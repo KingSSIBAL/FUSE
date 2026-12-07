@@ -11,7 +11,18 @@ import {
 
 export const OVERLAY_SHADOW = '0 4px 16px rgb(15 23 42 / 0.08)';
 
-const DARK_SHADES = ['#E5E7EB', '#CBD5E1', '#9CA3AF', '#94A3B8', '#334155', '#1E293B', '#111827', '#111827', '#0B1220', '#060B14'] as const;
+const DARK_SHADES = [
+  '#E5E7EB',
+  '#CBD5E1',
+  '#9CA3AF',
+  '#94A3B8',
+  '#334155',
+  '#1E293B',
+  '#111827',
+  '#111827',
+  '#0B1220',
+  '#060B14'
+] as const;
 
 type HueSpec = readonly [
   name: string,
@@ -64,7 +75,16 @@ const LIGHT_HUES: readonly HueSpec[] = [
   ['indigo', '#4338CA', '#3730A3', '#FFFFFF', 'rgba(67, 56, 202, 0.10)', 'rgba(67, 56, 202, 0.15)', '#3730A3'],
   ['grape', '#7E22CE', '#6B21A8', '#FFFFFF', 'rgba(126, 34, 206, 0.10)', 'rgba(126, 34, 206, 0.15)', '#6B21A8'],
   ['gray', '#475569', '#334155', '#FFFFFF', 'rgba(71, 85, 105, 0.10)', 'rgba(71, 85, 105, 0.15)', '#334155'],
-  ['orange', '#C2410C', '#9A3412', '#FFFFFF', 'rgba(194, 65, 12, 0.10)', 'rgba(194, 65, 12, 0.15)', '#9A3412', '#9A3412'],
+  [
+    'orange',
+    '#C2410C',
+    '#9A3412',
+    '#FFFFFF',
+    'rgba(194, 65, 12, 0.10)',
+    'rgba(194, 65, 12, 0.15)',
+    '#9A3412',
+    '#9A3412'
+  ],
   ['yellow', '#92400E', '#78350F', '#FFFFFF', 'rgba(245, 158, 11, 0.16)', 'rgba(245, 158, 11, 0.24)', '#78350F'],
 ];
 
@@ -74,7 +94,16 @@ const DARK_HUES: readonly HueSpec[] = [
   ['blue', '#60A5FA', '#93C5FD', '#0B1220', 'rgba(96, 165, 250, 0.16)', 'rgba(96, 165, 250, 0.24)', '#93C5FD'],
   ['indigo', '#818CF8', '#A5B4FC', '#0B1220', 'rgba(129, 140, 248, 0.16)', 'rgba(129, 140, 248, 0.24)', '#A5B4FC'],
   ['grape', '#C084FC', '#D8B4FE', '#0B1220', 'rgba(192, 132, 252, 0.16)', 'rgba(192, 132, 252, 0.24)', '#D8B4FE'],
-  ['gray', '#334155', '#475569', '#F8FAFC', 'rgba(148, 163, 184, 0.16)', 'rgba(148, 163, 184, 0.24)', '#CBD5E1', '#9CA3AF'],
+  [
+    'gray',
+    '#334155',
+    '#475569',
+    '#F8FAFC',
+    'rgba(148, 163, 184, 0.16)',
+    'rgba(148, 163, 184, 0.24)',
+    '#CBD5E1',
+    '#9CA3AF'
+  ],
   ['orange', '#FB923C', '#FDBA74', '#0B1220', 'rgba(251, 146, 60, 0.16)', 'rgba(251, 146, 60, 0.24)', '#FDBA74'],
   ['yellow', '#FBBF24', '#FCD34D', '#0B1220', 'rgba(251, 191, 36, 0.16)', 'rgba(251, 191, 36, 0.24)', '#FCD34D'],
 ];
@@ -111,14 +140,91 @@ export const fuseTheme = createTheme({
   fontFamilyMonospace: "'JetBrains Mono Variable', monospace",
   defaultRadius: 'md',
   colors: {
-    teal: ['#F0FDFA', '#CCFBF1', '#99F6E4', '#5EEAD4', '#2DD4BF', '#14B8A6', '#0F766E', '#115E59', '#134E4A', '#042F2E'],
+    teal: [
+      '#F0FDFA',
+      '#CCFBF1',
+      '#99F6E4',
+      '#5EEAD4',
+      '#2DD4BF',
+      '#14B8A6',
+      '#0F766E',
+      '#115E59',
+      '#134E4A',
+      '#042F2E'
+    ],
     red: ['#FEF2F2', '#FEE2E2', '#FECACA', '#FCA5A5', '#F87171', '#EF4444', '#B91C1C', '#991B1B', '#7F1D1D', '#450A0A'],
-    blue: ['#EFF6FF', '#DBEAFE', '#BFDBFE', '#93C5FD', '#60A5FA', '#3B82F6', '#1D4ED8', '#1E40AF', '#1E3A8A', '#172554'],
-    indigo: ['#EEF2FF', '#E0E7FF', '#C7D2FE', '#A5B4FC', '#818CF8', '#6366F1', '#4338CA', '#3730A3', '#312E81', '#1E1B4B'],
-    grape: ['#FAF5FF', '#F3E8FF', '#E9D5FF', '#D8B4FE', '#C084FC', '#A855F7', '#7E22CE', '#6B21A8', '#581C87', '#3B0764'],
-    gray: ['#F8FAFC', '#F1F5F9', '#E2E8F0', '#CBD5E1', '#9CA3AF', '#64748B', '#475569', '#334155', '#1F2937', '#0F172A'],
-    orange: ['#FFF7ED', '#FFEDD5', '#FED7AA', '#FDBA74', '#FB923C', '#EA580C', '#C2410C', '#9A3412', '#7C2D12', '#431407'],
-    yellow: ['#FFFBEB', '#FEF3C7', '#FDE68A', '#FCD34D', '#FBBF24', '#D97706', '#92400E', '#78350F', '#652B0D', '#451A03'],
+    blue: [
+      '#EFF6FF',
+      '#DBEAFE',
+      '#BFDBFE',
+      '#93C5FD',
+      '#60A5FA',
+      '#3B82F6',
+      '#1D4ED8',
+      '#1E40AF',
+      '#1E3A8A',
+      '#172554'
+    ],
+    indigo: [
+      '#EEF2FF',
+      '#E0E7FF',
+      '#C7D2FE',
+      '#A5B4FC',
+      '#818CF8',
+      '#6366F1',
+      '#4338CA',
+      '#3730A3',
+      '#312E81',
+      '#1E1B4B'
+    ],
+    grape: [
+      '#FAF5FF',
+      '#F3E8FF',
+      '#E9D5FF',
+      '#D8B4FE',
+      '#C084FC',
+      '#A855F7',
+      '#7E22CE',
+      '#6B21A8',
+      '#581C87',
+      '#3B0764'
+    ],
+    gray: [
+      '#F8FAFC',
+      '#F1F5F9',
+      '#E2E8F0',
+      '#CBD5E1',
+      '#9CA3AF',
+      '#64748B',
+      '#475569',
+      '#334155',
+      '#1F2937',
+      '#0F172A'
+    ],
+    orange: [
+      '#FFF7ED',
+      '#FFEDD5',
+      '#FED7AA',
+      '#FDBA74',
+      '#FB923C',
+      '#EA580C',
+      '#C2410C',
+      '#9A3412',
+      '#7C2D12',
+      '#431407'
+    ],
+    yellow: [
+      '#FFFBEB',
+      '#FEF3C7',
+      '#FDE68A',
+      '#FCD34D',
+      '#FBBF24',
+      '#D97706',
+      '#92400E',
+      '#78350F',
+      '#652B0D',
+      '#451A03'
+    ],
     dark: [...DARK_SHADES],
   },
   variantColorResolver: (input) => {

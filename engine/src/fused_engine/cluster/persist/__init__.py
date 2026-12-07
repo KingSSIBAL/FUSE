@@ -1,0 +1,33 @@
+"""Cluster persistence, KPI recording, and bridge resolution updates."""
+
+from .bridges import _bridge_row_predicate as _bridge_row_predicate
+from .bridges import _bridge_uid_fits_type as _bridge_uid_fits_type
+from .bridges import _build_bridge_resolution_sql as _build_bridge_resolution_sql
+from .bridges import _build_bridge_uid_predicate as _build_bridge_uid_predicate
+from .bridges import _cleanup_bridge_backup as _cleanup_bridge_backup
+from .bridges import _is_multisource_bridge_table as _is_multisource_bridge_table
+from .bridges import _normalize_bridge_src_and_uid as _normalize_bridge_src_and_uid
+from .bridges import _remount_sibling_cluster_views as _remount_sibling_cluster_views
+from .bridges import _resolve_bridge_target_parquet as _resolve_bridge_target_parquet
+from .bridges import _resolve_clusters_uid_col as _resolve_clusters_uid_col
+from .bridges import _resolve_clusters_view_version as _resolve_clusters_view_version
+from .bridges import _resolve_target_bridge_clusters_table as _resolve_target_bridge_clusters_table
+from .bridges import _restore_inmem_bridge_backup as _restore_inmem_bridge_backup
+from .bridges import _rollback_bridge_clusters as _rollback_bridge_clusters
+from .bridges import _snapshot_bridge_clusters_state as _snapshot_bridge_clusters_state
+from .bridges import apply_bridge_resolution_to_clusters as apply_bridge_resolution_to_clusters
+from .bridges import resolve_clusters_uid_col as resolve_clusters_uid_col
+from .storage import _build_cluster_kpis as _build_cluster_kpis
+from .storage import _cleanup_stale_cluster_variants as _cleanup_stale_cluster_variants
+from .storage import _persist_empty_clusters_table as _persist_empty_clusters_table
+from .storage import _persist_inmem_populated_clusters as _persist_inmem_populated_clusters
+from .storage import _persist_populated_clusters_table as _persist_populated_clusters_table
+from .storage import _replace_view_atomic as _replace_view_atomic
+from .storage import _resolve_hairball_cutoff as _resolve_hairball_cutoff
+from .storage import _stage_parquet_path as _stage_parquet_path
+from .storage import _store_write_locks as _store_write_locks
+from .storage import _verify_no_cluster_row_drops as _verify_no_cluster_row_drops
+from .storage import _write_clusters_cache_parquet as _write_clusters_cache_parquet
+from .storage import persist_clusters as persist_clusters
+
+__all__ = ["apply_bridge_resolution_to_clusters", "persist_clusters", "resolve_clusters_uid_col"]

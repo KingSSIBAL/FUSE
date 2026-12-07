@@ -13,7 +13,13 @@ from fastapi import HTTPException
 from splink.blocking_rule_library import CustomRule
 from sqlalchemy import select
 
-from fused_engine.api.routers.blocking import analyse_blocking_rules, estimate_suggestion_pairs, get_blocking_suggestions, skew_cache_key, validate_rules_or_400
+from fused_engine.api.routers.blocking import (
+    analyse_blocking_rules,
+    estimate_suggestion_pairs,
+    get_blocking_suggestions,
+    skew_cache_key,
+    validate_rules_or_400,
+)
 from fused_engine.blocking import (
     blocking_cache_prefix,
     count_comparisons,
@@ -115,8 +121,11 @@ def test_validate_blocking_sql_accepts_valid_equijoin_and_array_predicates(good_
 
 
 def test_validate_blocking_sql_none_ast_raises_value_error() -> None:
-    """Verify validate_blocking_sql raises ValueError when _norm_ast returns None instead of crashing with AttributeError."""
-    with patch("fused_engine.blocking._norm_ast", return_value=None), pytest.raises(ValueError, match="Invalid SQL in blocking rule"):
+    """Verify validate_blocking_sql raises ValueError when normalize_lr_suffix_ast returns None instead of crashing with AttributeError."""
+    with (
+        patch("fused_engine.sqlutil.normalize_lr_suffix_ast", return_value=None),
+        pytest.raises(ValueError, match="Invalid SQL in blocking rule"),
+    ):
         validate_blocking_sql("l.col = r.col")
 
 
@@ -151,7 +160,9 @@ async def test_p11_or_autosplit_equijoin_anchor_and_routes(client: AsyncClient) 
     v_bad = (await client.post("/api/v1/blocking/validate", json={"rule_sql": "l.a > r.a"})).json()
     assert v_bad["code"] == "BLOCKING_NO_EQUI_JOIN"
 
-    saved_rules = (await client.put("/api/v1/blocking/rules", json=[{"id": "rc", "rule_sql": "l.a = r.a OR l.b = r.b"}])).json()
+    saved_rules = (
+        await client.put("/api/v1/blocking/rules", json=[{"id": "rc", "rule_sql": "l.a = r.a OR l.b = r.b"}])
+    ).json()
     assert [r["id"] for r in saved_rules] == ["rc_1", "rc_2"]
     r_err = await client.put("/api/v1/blocking/rules", json=[{"id": "b", "rule_sql": "l.a > r.a"}])
     assert r_err.status_code == 400
@@ -160,14 +171,25 @@ async def test_p11_or_autosplit_equijoin_anchor_and_routes(client: AsyncClient) 
     compiled = compile_settings_dict(
         {
             "link_type": "dedupe_only",
-            "comparisons": [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True}, {"sql_condition": '"fn_l" = "fn_r"'}, {"sql_condition": "ELSE"}]}],
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+                        {"sql_condition": '"fn_l" = "fn_r"'},
+                        {"sql_condition": "ELSE"},
+                    ],
+                }
+            ],
             "blocking_rules": [{"rule_sql": "array_has_any(l.dm, r.dm)", "arrays_to_explode": ["dm"]}],
         }
     )
     assert compiled["blocking_rules_to_generate_predictions"][0]["arrays_to_explode"] == ["dm"]
 
 
-def test_p11_counts_skew_arrays_and_suggestions(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_p11_counts_skew_arrays_and_suggestions(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify count_comparisons, detect_block_skew on scalar/array rules, and blocking suggestions excluding internal/truth columns."""
     con = ephemeral_duckdb_con
     con.execute(
@@ -179,8 +201,14 @@ def test_p11_counts_skew_arrays_and_suggestions(ephemeral_duckdb_con: duckdb.Duc
     assert skew[0].block_key == "H10"
     assert skew[0].block_size == 10
 
-    con.execute("CREATE TABLE tag_hot (unique_id INT, tags VARCHAR[]); INSERT INTO tag_hot VALUES (1, ['a','b']), (2, ['b','c']), (3, ['b']), (4, ['z']);")
-    arr_rules: tuple[str | dict[str, Any], ...] = ("array_has_any(l.tags, r.tags)", "len(list_intersect(l.tags, r.tags)) > 0", {"rule_sql": "l.tags = r.tags", "arrays_to_explode": ["tags"]})
+    con.execute(
+        "CREATE TABLE tag_hot (unique_id INT, tags VARCHAR[]); INSERT INTO tag_hot VALUES (1, ['a','b']), (2, ['b','c']), (3, ['b']), (4, ['z']);"
+    )
+    arr_rules: tuple[str | dict[str, Any], ...] = (
+        "array_has_any(l.tags, r.tags)",
+        "len(list_intersect(l.tags, r.tags)) > 0",
+        {"rule_sql": "l.tags = r.tags", "arrays_to_explode": ["tags"]},
+    )
     for arr_rule in arr_rules:
         arr_skew = detect_block_skew(con, "tag_hot", arr_rule, limit=2)
         assert arr_skew[0].block_key == "b"
@@ -195,8 +223,12 @@ def test_p11_counts_skew_arrays_and_suggestions(ephemeral_duckdb_con: duckdb.Duc
             "CREATE TABLE src_t2 (__row BIGINT, unique_id INT, fn VARCHAR, sn VARCHAR, cluster BIGINT); "
             "INSERT INTO src_t2 VALUES (0,10,'Carol','Smith',10),(1,20,'Dave','Jones',20);"
         )
-        st.write_config({"link_mode": "link_and_dedupe", "sources": [{"name": "t1", "truth_col": "cluster"}, {"name": "t2"}]})
-        ar = analyse_blocking_rules(req=BlockingAnalysisRequest(rules=[BlockingRule(id="r1", rule_sql="l.sn = r.sn")]), store=st)
+        st.write_config(
+            {"link_mode": "link_and_dedupe", "sources": [{"name": "t1", "truth_col": "cluster"}, {"name": "t2"}]}
+        )
+        ar = analyse_blocking_rules(
+            req=BlockingAnalysisRequest(rules=[BlockingRule(id="r1", rule_sql="l.sn = r.sn")]), store=st
+        )
         assert ar.results[0].pair_count == 3
         sugs = get_blocking_suggestions(store=st)
         assert sugs
@@ -204,14 +236,18 @@ def test_p11_counts_skew_arrays_and_suggestions(ephemeral_duckdb_con: duckdb.Duc
 
 
 @pytest.mark.asyncio
-async def test_blocking_suggestions_corrupt_view_returns_422_problem(client: AsyncClient, temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture) -> None:
+async def test_blocking_suggestions_corrupt_view_returns_422_problem(
+    client: AsyncClient, temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture
+) -> None:
     """Verify PA3-A4-02 surfaces DuckDB/view failures in GET /api/v1/blocking/suggestions as RFC 9457 422 instead of empty []."""
     empty_resp = await client.get("/api/v1/blocking/suggestions")
     assert empty_resp.status_code == 200
     assert empty_resp.json() == []
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_broken_base (unique_id INT, fn VARCHAR); INSERT INTO src_broken_base VALUES (1, 'Alice');")
+    con.execute(
+        "CREATE TABLE src_broken_base (unique_id INT, fn VARCHAR); INSERT INTO src_broken_base VALUES (1, 'Alice');"
+    )
     con.execute("CREATE VIEW norm_broken AS SELECT * FROM src_broken_base;")
     con.execute("DROP TABLE src_broken_base;")
     temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "broken"}]})
@@ -224,7 +260,9 @@ async def test_blocking_suggestions_corrupt_view_returns_422_problem(client: Asy
     assert "Failed to compute blocking suggestions" in caplog.text
 
 
-def test_disjunctive_array_blocking_preserves_null_empty_and_counts_or_branches(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+def test_disjunctive_array_blocking_preserves_null_empty_and_counts_or_branches(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
     """Verify disjunctive array blocking does not explode inside OR and count_comparisons expands top-level OR branches."""
     con = ephemeral_duckdb_con
     con.execute(
@@ -233,9 +271,16 @@ def test_disjunctive_array_blocking_preserves_null_empty_and_counts_or_branches(
     )
     rule = CustomRule("l.city = r.city AND (l.zip = r.zip OR array_has_any(l.tags, r.tags))")
 
-    compiled = compile_settings_dict({"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("city")], "blocking_rules": [rule]})
+    compiled = compile_settings_dict(
+        {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("city")], "blocking_rules": [rule]}
+    )
     explicit_arr = create_custom_blocking_rule(rule.sql_condition, arrays_to_explode=["tags"])
-    linker = create_splink_linker(con, "br_or", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("city")], "blocking_rules": [rule]}, validate_settings=False)
+    linker = create_splink_linker(
+        con,
+        "br_or",
+        {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("city")], "blocking_rules": [rule]},
+        validate_settings=False,
+    )
     pairs = sorted((r["unique_id_l"], r["unique_id_r"]) for r in linker.inference.predict().as_record_list())
     counts = count_comparisons(con, "br_or", ["l.zip = r.zip OR array_has_any(l.tags, r.tags)"])
 
@@ -243,24 +288,43 @@ def test_disjunctive_array_blocking_preserves_null_empty_and_counts_or_branches(
     assert isinstance(explicit_arr, CustomRule)
     assert "array_has_any" in explicit_arr.sql_condition.lower()
     assert pairs == [(1, 2), (3, 4)]
-    assert [(c.rule_id, c.pair_count, c.cumulative_pair_count) for c in counts] == [("rule_1_1", 3, 3), ("rule_1_2", 1, 4)]
+    assert [(c.rule_id, c.pair_count, c.cumulative_pair_count) for c in counts] == [
+        ("rule_1_1", 3, 3),
+        ("rule_1_2", 1, 4),
+    ]
 
 
 @pytest.mark.asyncio
-async def test_analyse_blocking_rules_preserves_caller_id_for_or_rules(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_analyse_blocking_rules_preserves_caller_id_for_or_rules(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify POST /api/v1/blocking/analyse aggregates OR branches under the caller rule.id and zeroes disabled rules."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_or_a (unique_id INT, a VARCHAR, b VARCHAR); INSERT INTO src_or_a VALUES (1,'A1','B1'),(2,'A1','B2'),(3,'A2','B3'),(4,'A3','B3'),(5,'A4','B3')")
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "or_a"}]})
-    payload = {"rules": [{"id": "or_en", "rule_sql": "l.a = r.a OR l.b = r.b", "enabled": True}, {"id": "or_dis", "rule_sql": "l.a = r.a OR l.b = r.b", "enabled": False}]}
+    con.execute(
+        "CREATE TABLE src_or_a (unique_id INT, a VARCHAR, b VARCHAR); INSERT INTO src_or_a VALUES (1,'A1','B1'),(2,'A1','B2'),(3,'A2','B3'),(4,'A3','B3'),(5,'A4','B3')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "or_a"}]}
+    )
+    payload = {
+        "rules": [
+            {"id": "or_en", "rule_sql": "l.a = r.a OR l.b = r.b", "enabled": True},
+            {"id": "or_dis", "rule_sql": "l.a = r.a OR l.b = r.b", "enabled": False},
+        ]
+    }
 
     resp = await client.post("/api/v1/blocking/analyse", json=payload)
 
     assert resp.status_code == 200
-    assert resp.json()["results"] == [{"rule_id": "or_en", "pair_count": 4, "cached_pairs_count": 4, "skew_estimate": 0.6}, {"rule_id": "or_dis", "pair_count": 0, "cached_pairs_count": 0, "skew_estimate": 0.0}]
+    assert resp.json()["results"] == [
+        {"rule_id": "or_en", "pair_count": 4, "cached_pairs_count": 4, "skew_estimate": 0.6},
+        {"rule_id": "or_dis", "pair_count": 0, "cached_pairs_count": 0, "skew_estimate": 0.0},
+    ]
 
 
-def test_count_comparisons_multisource_asymmetric_and_non_first_uid(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+def test_count_comparisons_multisource_asymmetric_and_non_first_uid(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
     """Verify count_comparisons handles multi-source asymmetric schemas, non-first-column UIDs via cfg, and __fuse_uid synthesis."""
     con = ephemeral_duckdb_con
     con.execute(
@@ -272,11 +336,34 @@ def test_count_comparisons_multisource_asymmetric_and_non_first_uid(ephemeral_du
         "CREATE TABLE ms_diff_uid_b (fn VARCHAR, id_a INT, id_b INT); INSERT INTO ms_diff_uid_b VALUES ('Alice', 1, 10);"
     )
 
-    res_cfg = count_comparisons(con, {"a": "ms_cfg_a", "b": "ms_cfg_b"}, ["l.fn = r.fn", "l.email = r.email"], link_type="link_only", cfg={"unique_id_column_name": "person_id"})
-    res_synth = count_comparisons(con, {"a": "ms_no_uid_a", "b": "ms_no_uid_b"}, ["l.fn = r.fn", "l.email = r.email"], link_type="link_and_dedupe")
-    res_partial = count_comparisons(con, {"a": "ms_no_uid_a", "b": "ms_no_uid_b"}, ["l.fn = r.fn"], link_type="link_and_dedupe", cfg={"sources": [{"name": "ms_no_uid_a"}, {"name": "ms_no_uid_b", "unique_id_col": "id_b"}]})
+    res_cfg = count_comparisons(
+        con,
+        {"a": "ms_cfg_a", "b": "ms_cfg_b"},
+        ["l.fn = r.fn", "l.email = r.email"],
+        link_type="link_only",
+        cfg={"unique_id_column_name": "person_id"},
+    )
+    res_synth = count_comparisons(
+        con, {"a": "ms_no_uid_a", "b": "ms_no_uid_b"}, ["l.fn = r.fn", "l.email = r.email"], link_type="link_and_dedupe"
+    )
+    res_partial = count_comparisons(
+        con,
+        {"a": "ms_no_uid_a", "b": "ms_no_uid_b"},
+        ["l.fn = r.fn"],
+        link_type="link_and_dedupe",
+        cfg={"sources": [{"name": "ms_no_uid_a"}, {"name": "ms_no_uid_b", "unique_id_col": "id_b"}]},
+    )
     res_diff = count_comparisons(
-        con, {"a": "ms_diff_uid_a", "b": "ms_diff_uid_b"}, ["l.fn = r.fn"], link_type="link_and_dedupe", cfg={"sources": [{"name": "ms_diff_uid_a", "unique_id_col": "id_a"}, {"name": "ms_diff_uid_b", "unique_id_col": "id_b"}]}
+        con,
+        {"a": "ms_diff_uid_a", "b": "ms_diff_uid_b"},
+        ["l.fn = r.fn"],
+        link_type="link_and_dedupe",
+        cfg={
+            "sources": [
+                {"name": "ms_diff_uid_a", "unique_id_col": "id_a"},
+                {"name": "ms_diff_uid_b", "unique_id_col": "id_b"},
+            ]
+        },
     )
 
     assert [(r.pair_count, r.cumulative_pair_count) for r in res_cfg] == [(1, 1), (0, 1)]
@@ -299,17 +386,49 @@ def test_or_split_filters_arrays_to_explode_per_branch(ephemeral_duckdb_con: duc
             "comparisons": [cl.ExactMatch("zip")],
             "blocking_rules": [
                 {"rule_sql": "l.zip = r.zip OR array_has_any(l.tags, r.tags)", "arrays_to_explode": ["tags"]},
-                {"rule_sql": "array_has_any(l.tags, r.tags) OR array_has_any(l.emails, r.emails)", "arrays_to_explode": ["tags"]},
+                {
+                    "rule_sql": "array_has_any(l.tags, r.tags) OR array_has_any(l.emails, r.emails)",
+                    "arrays_to_explode": ["tags"],
+                },
             ],
         }
     )
     brs = compiled["blocking_rules_to_generate_predictions"]
-    expanded = expand_blocking_rule({"rule_sql": "l.zip = r.zip OR array_has_any(l.tags, r.tags)", "arrays_to_explode": ["tags"]})
-    expanded_explicit = expand_blocking_rule({"rule_sql": "array_has_any(l.tags, r.tags) OR array_has_any(l.emails, r.emails)", "arrays_to_explode": ["tags"]})
-    cnt_or = count_comparisons(con, "br_arr_or", [{"rule_sql": "l.zip = r.zip OR array_has_any(l.tags, r.tags)", "arrays_to_explode": ["tags"]}])
-    cnt_no_infer = count_comparisons(con, "br_arr_or", [{"rule_sql": "array_has_any(l.tags, r.tags) OR array_has_any(l.emails, r.emails)", "arrays_to_explode": ["tags"]}])
+    expanded = expand_blocking_rule(
+        {"rule_sql": "l.zip = r.zip OR array_has_any(l.tags, r.tags)", "arrays_to_explode": ["tags"]}
+    )
+    expanded_explicit = expand_blocking_rule(
+        {
+            "rule_sql": "array_has_any(l.tags, r.tags) OR array_has_any(l.emails, r.emails)",
+            "arrays_to_explode": ["tags"],
+        }
+    )
+    cnt_or = count_comparisons(
+        con,
+        "br_arr_or",
+        [{"rule_sql": "l.zip = r.zip OR array_has_any(l.tags, r.tags)", "arrays_to_explode": ["tags"]}],
+    )
+    cnt_no_infer = count_comparisons(
+        con,
+        "br_arr_or",
+        [
+            {
+                "rule_sql": "array_has_any(l.tags, r.tags) OR array_has_any(l.emails, r.emails)",
+                "arrays_to_explode": ["tags"],
+            }
+        ],
+    )
     linker = create_splink_linker(
-        con, "br_arr_or", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("zip")], "blocking_rules": [{"rule_sql": "l.zip = r.zip OR array_has_any(l.tags, r.tags)", "arrays_to_explode": ["tags"]}]}, validate_settings=False
+        con,
+        "br_arr_or",
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [cl.ExactMatch("zip")],
+            "blocking_rules": [
+                {"rule_sql": "l.zip = r.zip OR array_has_any(l.tags, r.tags)", "arrays_to_explode": ["tags"]}
+            ],
+        },
+        validate_settings=False,
     )
     pairs = sorted((r["unique_id_l"], r["unique_id_r"]) for r in linker.inference.predict().as_record_list())
 
@@ -318,46 +437,80 @@ def test_or_split_filters_arrays_to_explode_per_branch(ephemeral_duckdb_con: duc
     assert brs[2]["arrays_to_explode"] == ["tags"]
     assert brs[3].get("arrays_to_explode") == []
     assert "array_has_any" in brs[3]["blocking_rule"].lower()
-    assert expanded == ["l.zip = r.zip", {"blocking_rule": "ARRAY_HAS_ANY(l.tags, r.tags)", "arrays_to_explode": ["tags"]}]
-    assert expanded_explicit == [{"blocking_rule": "ARRAY_HAS_ANY(l.tags, r.tags)", "arrays_to_explode": ["tags"]}, {"blocking_rule": "ARRAY_HAS_ANY(l.emails, r.emails)", "arrays_to_explode": []}]
+    assert expanded == [
+        "l.zip = r.zip",
+        {"blocking_rule": "ARRAY_HAS_ANY(l.tags, r.tags)", "arrays_to_explode": ["tags"]},
+    ]
+    assert expanded_explicit == [
+        {"blocking_rule": "ARRAY_HAS_ANY(l.tags, r.tags)", "arrays_to_explode": ["tags"]},
+        {"blocking_rule": "ARRAY_HAS_ANY(l.emails, r.emails)", "arrays_to_explode": []},
+    ]
     assert [(r.pair_count, r.cumulative_pair_count) for r in cnt_or] == [(1, 1), (1, 2)]
     assert [(r.pair_count, r.cumulative_pair_count) for r in cnt_no_infer] == [(1, 1), (1, 2)]
     assert pairs == [(1, 2), (3, 4)]
 
 
 @pytest.mark.asyncio
-async def test_validate_rules_or_400_and_analyse_or_array_scalar_preserves_null_empty_rows(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_validate_rules_or_400_and_analyse_or_array_scalar_preserves_null_empty_rows(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify validate_rules_or_400 filters unreferenced arrays_to_explode on OR branches without dropping NULL/empty array rows."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_or_arr (unique_id INT, zip VARCHAR, tags VARCHAR[]); INSERT INTO src_or_arr VALUES (1, '10001', NULL), (2, '10001', []), (3, '20001', ['t1']), (4, '30001', ['t1']), (5, '40001', ['t2']);")
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "or_arr"}]})
-    mixed_rule = BlockingRule(id="mix", rule_sql="l.zip = r.zip OR array_has_any(l.tags, r.tags)", arrays_to_explode=["tags"])
+    con.execute(
+        "CREATE TABLE src_or_arr (unique_id INT, zip VARCHAR, tags VARCHAR[]); INSERT INTO src_or_arr VALUES (1, '10001', NULL), (2, '10001', []), (3, '20001', ['t1']), (4, '30001', ['t1']), (5, '40001', ['t2']);"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "or_arr"}]}
+    )
+    mixed_rule = BlockingRule(
+        id="mix", rule_sql="l.zip = r.zip OR array_has_any(l.tags, r.tags)", arrays_to_explode=["tags"]
+    )
     none_rule = BlockingRule(id="none_arr", rule_sql="l.zip = r.zip OR l.tags = r.tags", arrays_to_explode=None)
 
     assert filter_branch_arrays("l.zip = r.zip", None) is None
     assert filter_branch_arrays("l.zip = r.zip", ["tags"]) == []
     validated = validate_rules_or_400([mixed_rule, none_rule])
-    compiled = compile_settings_dict({"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("zip")], "blocking_rules": validated[:2]})
-    linker = create_splink_linker(con, "src_or_arr", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("zip")], "blocking_rules": validated[:2]}, validate_settings=False)
+    compiled = compile_settings_dict(
+        {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("zip")], "blocking_rules": validated[:2]}
+    )
+    linker = create_splink_linker(
+        con,
+        "src_or_arr",
+        {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("zip")], "blocking_rules": validated[:2]},
+        validate_settings=False,
+    )
     pairs = sorted((r["unique_id_l"], r["unique_id_r"]) for r in linker.inference.predict().as_record_list())
     analyse_resp = await client.post("/api/v1/blocking/analyse", json={"rules": [mixed_rule.model_dump()]})
     put_resp = await client.put("/api/v1/blocking/rules", json=[mixed_rule.model_dump()])
 
-    assert [(r.id, r.arrays_to_explode) for r in validated] == [("mix_1", []), ("mix_2", ["tags"]), ("none_arr_1", None), ("none_arr_2", None)]
+    assert [(r.id, r.arrays_to_explode) for r in validated] == [
+        ("mix_1", []),
+        ("mix_2", ["tags"]),
+        ("none_arr_1", None),
+        ("none_arr_2", None),
+    ]
     assert [br.get("arrays_to_explode") for br in compiled["blocking_rules_to_generate_predictions"]] == [[], ["tags"]]
     assert pairs == [(1, 2), (3, 4)]
     assert analyse_resp.status_code == 200
-    assert analyse_resp.json()["results"] == [{"rule_id": "mix", "pair_count": 2, "cached_pairs_count": 2, "skew_estimate": 0.4}]
+    assert analyse_resp.json()["results"] == [
+        {"rule_id": "mix", "pair_count": 2, "cached_pairs_count": 2, "skew_estimate": 0.4}
+    ]
     assert put_resp.status_code == 200
     assert [(r["id"], r["arrays_to_explode"]) for r in put_resp.json()] == [("mix_1", []), ("mix_2", ["tags"])]
 
 
 @pytest.mark.asyncio
-async def test_skew_cache_key_and_persistence_with_empty_arrays_to_explode(client: AsyncClient, temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture) -> None:
+async def test_skew_cache_key_and_persistence_with_empty_arrays_to_explode(
+    client: AsyncClient, temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture
+) -> None:
     """Verify skew_cache_key includes |arr= for arrays_to_explode=[] and PA2-A4-01 never poisons cache with 0.0 on skew failure."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_skew (unique_id INT, zip VARCHAR, tags VARCHAR[]); INSERT INTO src_skew VALUES (1, '10001', ['a']), (2, '10001', ['a']), (3, '20001', ['b']), (4, '30001', ['c']);")
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "skew"}]})
+    con.execute(
+        "CREATE TABLE src_skew (unique_id INT, zip VARCHAR, tags VARCHAR[]); INSERT INTO src_skew VALUES (1, '10001', ['a']), (2, '10001', ['a']), (3, '20001', ['b']), (4, '30001', ['c']);"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "skew"}]}
+    )
     r_none = BlockingRule(id="r1", rule_sql="l.zip = r.zip", arrays_to_explode=None)
     r_empty = BlockingRule(id="r1", rule_sql="l.zip = r.zip", arrays_to_explode=[])
     r_arr_empty = BlockingRule(id="r2", rule_sql="ARRAY_HAS_ANY(l.tags, r.tags)", arrays_to_explode=[])
@@ -367,9 +520,14 @@ async def test_skew_cache_key_and_persistence_with_empty_arrays_to_explode(clien
     key_empty = skew_cache_key(r_empty, pfx)
     key_arr_empty = skew_cache_key(r_arr_empty, pfx)
     caplog.clear()
-    first_resp = await client.post("/api/v1/blocking/analyse", json={"rules": [r_empty.model_dump(), r_arr_empty.model_dump()]})
+    first_resp = await client.post(
+        "/api/v1/blocking/analyse", json={"rules": [r_empty.model_dump(), r_arr_empty.model_dump()]}
+    )
     with temp_project_store.get_sqlite_session() as sess:
-        rows = {row.rule_hash: (row.input_fingerprint, row.est_pairs, row.largest_block_json) for row in sess.scalars(select(BlockingCache)).all()}
+        rows = {
+            row.rule_hash: (row.input_fingerprint, row.est_pairs, row.largest_block_json)
+            for row in sess.scalars(select(BlockingCache)).all()
+        }
     with patch("fused_engine.api.routers.blocking.detect_block_skew") as mock_skew:
         second_resp = await client.post("/api/v1/blocking/analyse", json={"rules": [r_empty.model_dump()]})
 
@@ -378,7 +536,10 @@ async def test_skew_cache_key_and_persistence_with_empty_arrays_to_explode(clien
     assert key_empty == hashlib.sha256(f"{pfx}|l.zip = r.zip|arr=".encode()).hexdigest()
     assert key_arr_empty == hashlib.sha256(f"{pfx}|ARRAY_HAS_ANY(l.tags, r.tags)|arr=".encode()).hexdigest()
     assert first_resp.status_code == 200
-    assert first_resp.json()["results"] == [{"rule_id": "r1", "pair_count": 1, "cached_pairs_count": 1, "skew_estimate": 0.5}, {"rule_id": "r2", "pair_count": 1, "cached_pairs_count": 1, "skew_estimate": 0.0}]
+    assert first_resp.json()["results"] == [
+        {"rule_id": "r1", "pair_count": 1, "cached_pairs_count": 1, "skew_estimate": 0.5},
+        {"rule_id": "r2", "pair_count": 1, "cached_pairs_count": 1, "skew_estimate": 0.0},
+    ]
     assert "Block skew detection failed for rule 'r2'" in caplog.text
     assert len(rows) == 2
     assert rows[key_empty][0] == f"{pfx}|l.zip = r.zip|arr="
@@ -409,16 +570,24 @@ def test_extract_rule_sql_supports_custom_rule_and_blocking_rule_creator() -> No
 
 
 @pytest.mark.asyncio
-async def test_analyse_overlapping_or_rule_deduplicates_union_and_clamps_sampled_estimates(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_analyse_overlapping_or_rule_deduplicates_union_and_clamps_sampled_estimates(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify overlapping OR rules report deduplicated union pair_count and sampled estimates clamp to total_possible_pairs."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_or_ov (unique_id INT, a VARCHAR, b VARCHAR, c VARCHAR); INSERT INTO src_or_ov VALUES (1,'X','Y','P'),(2,'X','Y','Q'),(3,'X','Y','R'),(4,'X','Y','S');")
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "or_ov"}]})
+    con.execute(
+        "CREATE TABLE src_or_ov (unique_id INT, a VARCHAR, b VARCHAR, c VARCHAR); INSERT INTO src_or_ov VALUES (1,'X','Y','P'),(2,'X','Y','Q'),(3,'X','Y','R'),(4,'X','Y','S');"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "or_ov"}]}
+    )
     r_disjoint = BlockingRule(id="r_c", rule_sql="l.c = r.c")
     r_overlap = BlockingRule(id="r_or", rule_sql="l.a = r.a OR l.b = r.b")
 
     resp_single = await client.post("/api/v1/blocking/analyse", json={"rules": [r_overlap.model_dump()]})
-    resp_second = await client.post("/api/v1/blocking/analyse", json={"rules": [r_disjoint.model_dump(), r_overlap.model_dump()]})
+    resp_second = await client.post(
+        "/api/v1/blocking/analyse", json={"rules": [r_disjoint.model_dump(), r_overlap.model_dump()]}
+    )
     assert resp_single.status_code == 200
     assert resp_single.json()["total_possible_pairs"] == 6
     assert resp_single.json()["results"][0]["pair_count"] == 6
@@ -426,17 +595,27 @@ async def test_analyse_overlapping_or_rule_deduplicates_union_and_clamps_sampled
     assert resp_second.status_code == 200
     assert [r["pair_count"] for r in resp_second.json()["results"]] == [0, 6]
 
-    con.execute("CREATE TABLE sug_big (unique_id INT, k VARCHAR); INSERT INTO sug_big SELECT i, 'ALL' FROM range(1, 2001) t(i);")
-    with patch("fused_engine.blocking.count_splink_comparisons_from_blocking_rules", return_value=[{"marginal_comparison_count": 9_999_999, "cumulative_comparison_count": 9_999_999}]):
+    con.execute(
+        "CREATE TABLE sug_big (unique_id INT, k VARCHAR); INSERT INTO sug_big SELECT i, 'ALL' FROM range(1, 2001) t(i);"
+    )
+    with patch(
+        "fused_engine.blocking.count_splink_comparisons_from_blocking_rules",
+        return_value=[{"marginal_comparison_count": 9_999_999, "cumulative_comparison_count": 9_999_999}],
+    ):
         clamped = count_comparisons(con, "sug_big", ["l.k = r.k"], record_sample_proportion=0.05)
     assert clamped[0].pair_count == 1_999_000
     assert clamped[0].cumulative_pair_count == 1_999_000
 
-    with patch("fused_engine.api.routers.blocking.count_table_rows", side_effect=lambda c, t, s=None: 1_000_001 if t == "sug_big" else 0):
+    with patch(
+        "fused_engine.api.routers.blocking.count_table_rows",
+        side_effect=lambda c, t, s=None: 1_000_001 if t == "sug_big" else 0,
+    ):
         est_sug = estimate_suggestion_pairs(con, ["sug_big"], ["k"], "dedupe_only", [{"k": "k"}], seed=1)
     max_sug = 1_000_001 * 1_000_000 // 2
     assert est_sug <= max_sug
-    temp_project_store.set_table_count("sug_big", 1_000_001)
+    temp_project_store.update_table_count("sug_big", 1_000_001)
     with patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=500):
-        est_clamped = estimate_suggestion_pairs(con, ["sug_big"], ["k"], "dedupe_only", [{"k": "k"}], seed=42, store=temp_project_store)
+        est_clamped = estimate_suggestion_pairs(
+            con, ["sug_big"], ["k"], "dedupe_only", [{"k": "k"}], seed=42, store=temp_project_store
+        )
     assert est_clamped == 500

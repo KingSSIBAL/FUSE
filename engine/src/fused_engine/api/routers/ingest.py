@@ -26,8 +26,20 @@ from fused_engine.ingest import (
 )
 from fused_engine.jobs.manager import job_manager
 from fused_engine.logging import _format_utc_z
-from fused_engine.schemas import JobSubmitResponse, SourceIngestRequest, SourceMappingRequest, SourcePreviewRequest, SourcePreviewResponse, SourceTruthColumnRequest, SourceUniqueIdRequest
-from fused_engine.schemas.ingest_projects import SourceMappingUpdateResponse, SourceTruthColumnUpdateResponse, SourceUniqueIdUpdateResponse
+from fused_engine.schemas import (
+    JobSubmitResponse,
+    SourceIngestRequest,
+    SourceMappingRequest,
+    SourcePreviewRequest,
+    SourcePreviewResponse,
+    SourceTruthColumnRequest,
+    SourceUniqueIdRequest,
+)
+from fused_engine.schemas.ingest_projects import (
+    SourceMappingUpdateResponse,
+    SourceTruthColumnUpdateResponse,
+    SourceUniqueIdUpdateResponse,
+)
 from fused_engine.sqlutil import describe_cols, drop_rel, escape_identifier, resolve_source_column_mapping
 from fused_engine.storage.models import Meta, _utc_now
 from fused_engine.storage.store import ProjectStore, StalenessGraph
@@ -40,12 +52,19 @@ if TYPE_CHECKING:
 router = APIRouter(tags=["Sources"], dependencies=[Depends(verify_token)])
 
 
-def _find_source_or_404(store: ProjectStore, sources: list[Any], name: str, cfg: Mapping[str, Any] | None = None) -> dict[str, Any]:
+def _find_source_or_404(
+    store: ProjectStore, sources: list[Any], name: str, cfg: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     target = resolve_target_source(store, name, cfg=cfg)
     for s in sources:
         if isinstance(s, dict) and s.get("name") == target:
             return s
-    raise prob(status.HTTP_404_NOT_FOUND, "SOURCE_NOT_FOUND", f"Source '{name}' not found", "Verify that the source has been ingested into the active project.")
+    raise prob(
+        status.HTTP_404_NOT_FOUND,
+        "SOURCE_NOT_FOUND",
+        f"Source '{name}' not found",
+        "Verify that the source has been ingested into the active project.",
+    )
 
 
 @router.post("/sources", response_model=JobSubmitResponse, status_code=status.HTTP_202_ACCEPTED)
@@ -56,11 +75,19 @@ def ingest_source(req: SourceIngestRequest, store: ProjectStore = Depends(get_cu
         require_col(req.truth_col, "truth column")
     resolved_path = _validate_source_file(req.file_path)
     params = {**req.model_dump(), "file_path": str(resolved_path)}
-    return JobSubmitResponse(job_id=job_manager.submit_job(store=store, kind="import", params=params, runner=run_ingest_job), message=f"Ingestion job for '{req.name}' queued")
+    return JobSubmitResponse(
+        job_id=job_manager.submit_job(store=store, kind="import", params=params, runner=run_ingest_job),
+        message=f"Ingestion job for '{req.name}' queued",
+    )
 
 
 @router.get("/sources/{source_name}/preview", response_model=SourcePreviewResponse, response_class=CustomORJSONResponse)
-def preview_source(source_name: str, limit: Annotated[int, Query(ge=1, le=1000)] = 50, offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0, store: ProjectStore = Depends(get_current_store)) -> SourcePreviewResponse:
+def preview_source(
+    source_name: str,
+    limit: Annotated[int, Query(ge=1, le=1000)] = 50,
+    offset: Annotated[int, Query(ge=0, le=2_147_483_647)] = 0,
+    store: ProjectStore = Depends(get_current_store),
+) -> SourcePreviewResponse:
     require_ident(source_name, "source name")
     source_name = require_ident(resolve_target_source(store, source_name), "source name")
     try:
@@ -68,11 +95,18 @@ def preview_source(source_name: str, limit: Annotated[int, Query(ge=1, le=1000)]
     except (HTTPException, FuseProblemError, IngestReaderError):
         raise
     except Exception as exc:
-        raise prob(status.HTTP_500_INTERNAL_SERVER_ERROR, "PREVIEW_FAILED", f"Failed to generate preview: {exc}", "Verify that the source file or table view is valid and accessible.") from exc
+        raise prob(
+            status.HTTP_500_INTERNAL_SERVER_ERROR,
+            "PREVIEW_FAILED",
+            f"Failed to generate preview: {exc}",
+            "Verify that the source file or table view is valid and accessible.",
+        ) from exc
 
 
 @router.post("/sources/preview", response_model=SourcePreviewResponse, response_class=CustomORJSONResponse)
-def preview_source_post(req: SourcePreviewRequest, store: ProjectStore = Depends(get_current_store)) -> SourcePreviewResponse:
+def preview_source_post(
+    req: SourcePreviewRequest, store: ProjectStore = Depends(get_current_store)
+) -> SourcePreviewResponse:
     if not req.file_path or not req.file_path.strip():
         raise prob(
             status.HTTP_422_UNPROCESSABLE_CONTENT,
@@ -85,7 +119,12 @@ def preview_source_post(req: SourcePreviewRequest, store: ProjectStore = Depends
     except (HTTPException, FuseProblemError, IngestReaderError):
         raise
     except Exception as exc:
-        raise prob(status.HTTP_400_BAD_REQUEST, "PREVIEW_FAILED", f"Failed to preview source file: {exc}", "Verify file readability and format integrity.") from exc
+        raise prob(
+            status.HTTP_400_BAD_REQUEST,
+            "PREVIEW_FAILED",
+            f"Failed to preview source file: {exc}",
+            "Verify file readability and format integrity.",
+        ) from exc
 
 
 def refresh_mapped_source_views(store: ProjectStore, sources: list[Any]) -> None:
@@ -127,7 +166,9 @@ def _validate_parquet_uid(cur: Any, pq_file: Any, uid_col: str, mapping: Mapping
     return True
 
 
-def _validate_materialized_source_uid(store: ProjectStore, actual_name: str, uid_col: str, *, mapping: Mapping[str, str] | None = None) -> None:
+def _validate_materialized_source_uid(
+    store: ProjectStore, actual_name: str, uid_col: str, *, mapping: Mapping[str, str] | None = None
+) -> None:
     if not uid_col or uid_col == "__row":
         return
     pq_file = get_effective_sources_dir(store) / f"{actual_name}.parquet"
@@ -170,7 +211,9 @@ def _validate_unmapped_collisions(t_name: str, t_cols: list[str], new_mapping: d
             )
 
 
-def _apply_special_col_remapping(cfg_s: list[dict[str, Any]], raw_cols: dict[str, list[str]], old_mapped: dict[str, dict[str, str]]) -> None:
+def _apply_special_col_remapping(
+    cfg_s: list[dict[str, Any]], raw_cols: dict[str, list[str]], old_mapped: dict[str, dict[str, str]]
+) -> None:
     for s in cfg_s:
         if not (s_name := str(s.get("name") or "")) or s_name not in raw_cols:
             continue
@@ -184,7 +227,9 @@ def _apply_special_col_remapping(cfg_s: list[dict[str, Any]], raw_cols: dict[str
             s["truth_col"] = new_mapped.get(raw_tc, raw_tc)
 
 
-def _remap_source_special_cols(store: ProjectStore, sources: list[Any], target_source: dict[str, Any], new_mapping: dict[str, str]) -> None:
+def _remap_source_special_cols(
+    store: ProjectStore, sources: list[Any], target_source: dict[str, Any], new_mapping: dict[str, str]
+) -> None:
     cfg_s = [s for s in sources if isinstance(s, dict)]
     raw_cols = _collect_raw_source_cols(store, cfg_s)
     t_name = str(target_source.get("name") or "")
@@ -194,7 +239,9 @@ def _remap_source_special_cols(store: ProjectStore, sources: list[Any], target_s
     _apply_special_col_remapping(cfg_s, raw_cols, old_mapped)
     for s in cfg_s:
         if (s_name := str(s.get("name") or "")) and (uid := s.get("unique_id_col")) and str(uid) != "__row":
-            _validate_materialized_source_uid(store, s_name, str(uid), mapping=resolve_source_column_mapping(cfg_s, s_name, raw_cols.get(s_name, [])))
+            _validate_materialized_source_uid(
+                store, s_name, str(uid), mapping=resolve_source_column_mapping(cfg_s, s_name, raw_cols.get(s_name, []))
+            )
 
 
 def _validate_mapping_request_targets(mapping: dict[str, str]) -> None:
@@ -204,14 +251,26 @@ def _validate_mapping_request_targets(mapping: dict[str, str]) -> None:
         require_ident(v, "canonical column")
         v_low = v.lower()
         if v_low == "__row":
-            raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_COLUMN_MAPPING", "Cannot map a column to reserved internal column '__row'.", "Choose a different canonical column name.")
+            raise prob(
+                status.HTTP_400_BAD_REQUEST,
+                "INVALID_COLUMN_MAPPING",
+                "Cannot map a column to reserved internal column '__row'.",
+                "Choose a different canonical column name.",
+            )
         if v_low in seen_targets:
-            raise prob(status.HTTP_400_BAD_REQUEST, "INVALID_COLUMN_MAPPING", f"Duplicate target canonical column '{v}' in mapping.", "Ensure each target canonical column name is unique.")
+            raise prob(
+                status.HTTP_400_BAD_REQUEST,
+                "INVALID_COLUMN_MAPPING",
+                f"Duplicate target canonical column '{v}' in mapping.",
+                "Ensure each target canonical column name is unique.",
+            )
         seen_targets.add(v_low)
 
 
 @router.put("/sources/mapping", response_model=SourceMappingUpdateResponse)
-def update_source_mapping(req: SourceMappingRequest, store: ProjectStore = Depends(get_current_store)) -> SourceMappingUpdateResponse:
+def update_source_mapping(
+    req: SourceMappingRequest, store: ProjectStore = Depends(get_current_store)
+) -> SourceMappingUpdateResponse:
     require_ident(req.source_name, "source name")
     _validate_mapping_request_targets(req.mapping)
 
@@ -230,12 +289,18 @@ def update_source_mapping(req: SourceMappingRequest, store: ProjectStore = Depen
     return SourceMappingUpdateResponse(status="updated", source_name=req.source_name, mapping=req.mapping)
 
 
-def _resolve_source_columns(store: ProjectStore, source_name: str, target_source: dict[str, Any], prefer_duckdb: bool = False) -> set[str]:
+def _resolve_source_columns(
+    store: ProjectStore, source_name: str, target_source: dict[str, Any], prefer_duckdb: bool = False
+) -> set[str]:
     cols: set[str] = set() if prefer_duckdb else set(target_source.get("columns") or [])
     if cols:
         return cols
     with contextlib.closing(store.get_duckdb_cursor()) as cur:
-        for tbl in (f"src_{source_name}", source_name, f"norm_{source_name}") if prefer_duckdb else (f"src_{source_name}", source_name):
+        for tbl in (
+            (f"src_{source_name}", source_name, f"norm_{source_name}")
+            if prefer_duckdb
+            else (f"src_{source_name}", source_name)
+        ):
             with contextlib.suppress(Exception):
                 cols.update(describe_cols(cur, tbl))
                 if cols and not prefer_duckdb:
@@ -248,17 +313,26 @@ def _resolve_source_columns(store: ProjectStore, source_name: str, target_source
     return set(target_source.get("columns") or [])
 
 
-def _ensure_source_column_exists(store: ProjectStore, req_source_name: str, actual_name: str, target_source: dict[str, Any], col: str) -> str:
+def _ensure_source_column_exists(
+    store: ProjectStore, req_source_name: str, actual_name: str, target_source: dict[str, Any], col: str
+) -> str:
     avail_cols = _resolve_source_columns(store, actual_name, target_source, prefer_duckdb=True)
     if avail_cols and col not in avail_cols:
         if (matched := {c.lower(): c for c in sorted(avail_cols)}.get(col.lower())) is None:
-            raise prob(status.HTTP_400_BAD_REQUEST, "COLUMN_NOT_FOUND", f"Column '{col}' does not exist in schema for source '{req_source_name}'", f"Ensure '{col}' exists in the source columns or mounted table view.")
+            raise prob(
+                status.HTTP_400_BAD_REQUEST,
+                "COLUMN_NOT_FOUND",
+                f"Column '{col}' does not exist in schema for source '{req_source_name}'",
+                f"Ensure '{col}' exists in the source columns or mounted table view.",
+            )
         return matched
     return col
 
 
 @router.put("/sources/unique-id", response_model=SourceUniqueIdUpdateResponse)
-def update_source_unique_id(req: SourceUniqueIdRequest, store: ProjectStore = Depends(get_current_store)) -> SourceUniqueIdUpdateResponse:
+def update_source_unique_id(
+    req: SourceUniqueIdRequest, store: ProjectStore = Depends(get_current_store)
+) -> SourceUniqueIdUpdateResponse:
     require_ident(req.source_name, "source name")
     require_col(req.unique_id_col, "unique ID column")
 
@@ -266,7 +340,11 @@ def update_source_unique_id(req: SourceUniqueIdRequest, store: ProjectStore = De
         sources = list(cfg.get("sources") or [])
         target_source = _find_source_or_404(store, sources, req.source_name, cfg=cfg)
         actual_name = str(target_source.get("name") or req.source_name)
-        resolved = _ensure_source_column_exists(store, req.source_name, actual_name, target_source, req.unique_id_col) if req.unique_id_col != "__row" else "__row"
+        resolved = (
+            _ensure_source_column_exists(store, req.source_name, actual_name, target_source, req.unique_id_col)
+            if req.unique_id_col != "__row"
+            else "__row"
+        )
         _validate_materialized_source_uid(store, actual_name, resolved)
         prev_uid = target_source.get("unique_id_col")
         target_source["unique_id_col"] = resolved
@@ -303,7 +381,9 @@ def _mark_evaluation_stages_stale(store: ProjectStore, reason: str) -> None:
 
 
 @router.put("/sources/truth-column", response_model=SourceTruthColumnUpdateResponse)
-def update_source_truth_column(req: SourceTruthColumnRequest, store: ProjectStore = Depends(get_current_store)) -> SourceTruthColumnUpdateResponse:
+def update_source_truth_column(
+    req: SourceTruthColumnRequest, store: ProjectStore = Depends(get_current_store)
+) -> SourceTruthColumnUpdateResponse:
     require_ident(req.source_name, "source name")
     if req.truth_col:
         require_col(req.truth_col, "truth column")
@@ -312,7 +392,11 @@ def update_source_truth_column(req: SourceTruthColumnRequest, store: ProjectStor
         sources = list(cfg.get("sources") or [])
         target_source = _find_source_or_404(store, sources, req.source_name, cfg=cfg)
         actual_name = str(target_source.get("name") or req.source_name)
-        res = _ensure_source_column_exists(store, req.source_name, actual_name, target_source, req.truth_col) if req.truth_col and req.truth_col != "__none__" else req.truth_col
+        res = (
+            _ensure_source_column_exists(store, req.source_name, actual_name, target_source, req.truth_col)
+            if req.truth_col and req.truth_col != "__none__"
+            else req.truth_col
+        )
         target_source["truth_col"] = res if (res and res != "__none__") else "__none__"
         cfg["sources"] = sources
         return None if (not res or res == "__none__") else res

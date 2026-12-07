@@ -183,7 +183,9 @@ describe('VegaChart options merging, low-memory guard & height calculation', () 
     const passedOpts = embedSpy.mock.calls[0]?.[2] as EmbedOptions | undefined;
 
     expect(passedOpts?.config).toEqual(FUSE_DARK_CHART_THEME);
-    const cfg = passedOpts?.config as { background?: string; font?: string; range?: { category?: string[]; diverging?: string[] } } | undefined;
+    const cfg = passedOpts?.config as
+      | { background?: string; font?: string; range?: { category?: string[]; diverging?: string[] } }
+      | undefined;
     expect(cfg?.background).toBe('transparent');
     expect(cfg?.font).toBe("'Inter Variable', system-ui, -apple-system, sans-serif");
     expect(cfg?.range?.category).toContain('#0072B2');
@@ -235,7 +237,9 @@ describe('VegaChart options merging, low-memory guard & height calculation', () 
     const passedOpts = embedSpy.mock.calls[0]?.[2] as EmbedOptions | undefined;
     expect(typeof passedSpec).toBe('object');
     expect(passedSpec.width).toBe('container');
-    const mergedCfg = passedOpts?.config as { font?: string; axis?: { labelAngle?: number; labelFontSize?: number } } | undefined;
+    const mergedCfg = passedOpts?.config as
+      | { font?: string; axis?: { labelAngle?: number; labelFontSize?: number } }
+      | undefined;
     expect(mergedCfg?.font).toBe(FUSE_LIGHT_CHART_THEME.font);
     expect(mergedCfg?.axis?.labelAngle).toBe(-45);
     expect(mergedCfg?.axis?.labelFontSize).toBe(12);
@@ -278,5 +282,69 @@ describe('VegaChart options merging, low-memory guard & height calculation', () 
     expect(screen.getByTestId('vega-chart-skeleton')).toBeInstanceOf(HTMLElement);
     expect(container.querySelector('.animate-spin')).toBeNull();
     unmount();
+  });
+});
+
+describe('VegaChart color swaps, error branches & ResizeObserver', () => {
+  beforeEach(resetVegaSpies);
+
+  it('covers light/dark color swaps, non-object specs, embed rejection, callbacks, and ResizeObserver', async () => {
+    const onViewCreated = vi.fn();
+    const onError = vi.fn();
+    const resizeCalls = vi.fn(() => ({ runAsync: () => Promise.resolve() }));
+    const resizeHolder: { fn: (() => void) | null } = { fn: null };
+    const origRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) {
+        resizeHolder.fn = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+
+    try {
+      embedSpy.mockImplementationOnce(() => {
+        const finalize = vi.fn();
+        finalizeSpies.push(finalize);
+        return Promise.resolve({ finalize, view: { resize: resizeCalls } } as unknown as Result);
+      });
+      const lightSpec = {
+        mark: 'bar',
+        data: { values: [{ x: 1 }] },
+        encoding: {
+          color: { value: '#e2e8f0' },
+          fill: { value: 'gray' },
+          stroke: { scale: { range: ['#aaa', { nested: 'red' }] } },
+        },
+      };
+      const { rerender, unmount } = renderWithMantine(
+        <VegaChart spec={lightSpec} isDark={false} onViewCreated={onViewCreated} onError={onError} />,
+      );
+      await waitFor(() => expect(onViewCreated).toHaveBeenCalledTimes(1));
+      const pLight = embedSpy.mock.calls[0]?.[1] as { encoding: { color: { value: string }; fill: { value: string } } };
+      expect(pLight.encoding.color.value).toBe('#0F172A');
+      expect(pLight.encoding.fill.value).toBe('#94A3B8');
+
+      vi.useFakeTimers();
+      resizeHolder.fn?.();
+      resizeHolder.fn?.();
+      vi.advanceTimersByTime(120);
+      vi.useRealTimers();
+      expect(resizeCalls).toHaveBeenCalledTimes(1);
+
+      // JSON array spec rejected
+      rerender(<VegaChart spec="[1, 2, 3]" onError={onError} />);
+      await waitFor(() => expect(onError).toHaveBeenCalledTimes(1));
+
+      // embed() rejection handled cleanly
+      embedSpy.mockRejectedValueOnce(new Error('SVG render exploded'));
+      rerender(<VegaChart spec={{ mark: 'line', data: { values: [{ x: 2 }] } }} isDark={true} onError={onError} />);
+      await waitFor(() => expect(screen.getByText('SVG render exploded')).toBeInstanceOf(HTMLElement));
+      expect(onError).toHaveBeenCalledTimes(2);
+      unmount();
+    } finally {
+      globalThis.ResizeObserver = origRO;
+    }
   });
 });

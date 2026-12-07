@@ -20,51 +20,17 @@ import {
   getSurvivorshipConfigApiV1OutputsSurvivorshipGet,
   updateSurvivorshipConfigApiV1OutputsSurvivorshipPut,
 } from '@/api/generated/endpoints';
+import type {
+  SurvivorshipConfig,
+  SurvivorshipConfigDefaultStrategy,
+  SurvivorshipConfigResponse,
+  SurvivorshipPreviewItem,
+} from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { showToast } from '@/lib/toast';
-import { useUIStore } from '@/state/useUIStore';
 
-export type SurvivorshipStrategy =
-  | 'medoid'
-  | 'fd_mpd'
-  | 'source_priority'
-  | 'most_frequent'
-  | 'most_complete'
-  | 'most_recent';
-
-export interface SurvivorshipConfigPayload {
-  enabled: boolean;
-  default_strategy: SurvivorshipStrategy;
-  source_priority: string[];
-  column_strategies: Record<string, SurvivorshipStrategy>;
-  fd_groups: string[][];
-  conflict_audit: boolean;
-}
-
-export interface SurvivorshipConflictEntry {
-  column: string;
-  strategy: string;
-  chosen: unknown;
-  candidates: unknown[];
-}
-
-export interface SurvivorshipPreviewItem {
-  cluster_id: string;
-  cluster_size: number;
-  golden_record: Record<string, unknown>;
-  conflict_count: number;
-  conflicts: SurvivorshipConflictEntry[];
-}
-
-export interface SurvivorshipConfigResponse {
-  config: SurvivorshipConfigPayload;
-  available_columns: string[];
-  available_sources: string[];
-  preview: SurvivorshipPreviewItem[];
-}
-
-const STRATEGY_OPTIONS: { value: SurvivorshipStrategy; label: string }[] = [
+const STRATEGY_OPTIONS: { value: SurvivorshipConfigDefaultStrategy; label: string }[] = [
   { value: 'medoid', label: 'Medoid Anchor (Default)' },
   { value: 'fd_mpd', label: 'Unary-FD MPD Repair' },
   { value: 'source_priority', label: 'Source Priority' },
@@ -73,7 +39,7 @@ const STRATEGY_OPTIONS: { value: SurvivorshipStrategy; label: string }[] = [
   { value: 'most_recent', label: 'Most Recent' },
 ];
 
-const DEFAULT_CONFIG: SurvivorshipConfigPayload = {
+const DEFAULT_CONFIG: SurvivorshipConfig = {
   enabled: false,
   default_strategy: 'medoid',
   source_priority: [],
@@ -104,7 +70,7 @@ function formatCell(val: unknown): string {
 
 export function SurvivorshipEditor(): React.JSX.Element {
   const { client } = useEngine();
-  const [config, setConfig] = useState<SurvivorshipConfigPayload>(DEFAULT_CONFIG);
+  const [config, setConfig] = useState<SurvivorshipConfig>(DEFAULT_CONFIG);
   const [sourcePriorityText, setSourcePriorityText] = useState('');
   const [fdGroupsText, setFdGroupsText] = useState('');
   const [availableColumns, setAvailableColumns] = useState<string[]>([]);
@@ -113,19 +79,21 @@ export function SurvivorshipEditor(): React.JSX.Element {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
 
-  const reqSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
 
   const applyResponse = useCallback((data: SurvivorshipConfigResponse) => {
     setConfig(data.config);
-    setSourcePriorityText(data.config.source_priority.join(', '));
-    setFdGroupsText(data.config.fd_groups.map((g) => g.join(', ')).join('\n'));
-    setAvailableColumns(data.available_columns);
-    setAvailableSources(data.available_sources);
-    setPreview(data.preview);
+    setSourcePriorityText((data.config.source_priority ?? []).join(', '));
+    setFdGroupsText((data.config.fd_groups ?? []).map((g) => g.join(', ')).join('\n'));
+    setAvailableColumns(data.available_columns ?? []);
+    setAvailableSources(data.available_sources ?? []);
+    setPreview(data.preview ?? []);
   }, []);
 
-  const { mountedRef, selectedProject } = useProjectGuard(() => {
-    reqSeqRef.current += 1;
+  const { selectedProject, captureGuard } = useProjectGuard(() => {
+    loadSeqRef.current += 1;
+    saveSeqRef.current += 1;
     setConfig(DEFAULT_CONFIG);
     setSourcePriorityText('');
     setFdGroupsText('');
@@ -138,19 +106,23 @@ export function SurvivorshipEditor(): React.JSX.Element {
 
   const loadConfig = useCallback(async () => {
     if (!client) return;
-    const seq = ++reqSeqRef.current;
-    const projId = useUIStore.getState().currentProjectId;
+    const isProjectStale = captureGuard();
+    const seq = ++loadSeqRef.current;
+    const isStale = () => isProjectStale() || seq !== loadSeqRef.current;
     setLoading(true);
     try {
-      const data = unwrap(await getSurvivorshipConfigApiV1OutputsSurvivorshipGet(undefined, { client })) as unknown as SurvivorshipConfigResponse;
-      if (!mountedRef.current || seq !== reqSeqRef.current || useUIStore.getState().currentProjectId !== projId) return;
+      const data = unwrap(await getSurvivorshipConfigApiV1OutputsSurvivorshipGet(
+        undefined,
+        { client }
+      ));
+      if (isStale()) return;
       applyResponse(data);
     } catch (e: unknown) {
-      if (mountedRef.current && seq === reqSeqRef.current) showToast.problem('Failed to load survivorship rules', e);
+      if (!isStale()) showToast.problem('Failed to load survivorship rules', e);
     } finally {
-      if (mountedRef.current && seq === reqSeqRef.current) setLoading(false);
+      if (!isStale()) setLoading(false);
     }
-  }, [applyResponse, client, mountedRef]);
+  }, [applyResponse, captureGuard, client]);
 
   useEffect(() => {
     void loadConfig();
@@ -158,25 +130,30 @@ export function SurvivorshipEditor(): React.JSX.Element {
 
   const handleSave = useCallback(async () => {
     if (!client) return;
-    const seq = ++reqSeqRef.current;
-    const projId = useUIStore.getState().currentProjectId;
+    const isProjectStale = captureGuard();
+    const seq = ++saveSeqRef.current;
+    const isStale = () => isProjectStale() || seq !== saveSeqRef.current;
     setSaving(true);
-    const payload: SurvivorshipConfigPayload = {
+    const payload: SurvivorshipConfig = {
       ...config,
       source_priority: parseCsvList(sourcePriorityText),
       fd_groups: parseFdGroups(fdGroupsText),
     };
     try {
-      const data = unwrap(await updateSurvivorshipConfigApiV1OutputsSurvivorshipPut(payload, undefined, { client })) as unknown as SurvivorshipConfigResponse;
-      if (!mountedRef.current || seq !== reqSeqRef.current || useUIStore.getState().currentProjectId !== projId) return;
+      const data = unwrap(await updateSurvivorshipConfigApiV1OutputsSurvivorshipPut(
+        payload,
+        undefined,
+        { client }
+      ));
+      if (isStale()) return;
       applyResponse(data);
       showToast.success('Golden-record survivorship rules saved.');
     } catch (e: unknown) {
-      if (mountedRef.current && seq === reqSeqRef.current) showToast.problem('Failed to save survivorship rules', e);
+      if (!isStale()) showToast.problem('Failed to save survivorship rules', e);
     } finally {
-      if (mountedRef.current && seq === reqSeqRef.current) setSaving(false);
+      if (!isStale()) setSaving(false);
     }
-  }, [applyResponse, client, config, fdGroupsText, mountedRef, sourcePriorityText]);
+  }, [applyResponse, captureGuard, client, config, fdGroupsText, sourcePriorityText]);
 
   const handleColumnStrategyChange = (col: string, nextVal: string | null) => {
     setConfig((prev) => {
@@ -184,13 +161,13 @@ export function SurvivorshipEditor(): React.JSX.Element {
       if (!nextVal || nextVal === '__default__') {
         delete nextMap[col];
       } else {
-        nextMap[col] = nextVal as SurvivorshipStrategy;
+        nextMap[col] = nextVal as SurvivorshipConfigDefaultStrategy;
       }
       return { ...prev, column_strategies: nextMap };
     });
   };
 
-  const totalConflicts = preview.reduce((acc, item) => acc + item.conflict_count, 0);
+  const totalConflicts = preview.reduce((acc, item) => acc + (item.conflict_count ?? 0), 0);
 
   return (
     <Paper withBorder p="md" radius="md" data-testid="survivorship-editor">
@@ -202,6 +179,15 @@ export function SurvivorshipEditor(): React.JSX.Element {
             <Badge
               size="xs"
               color={totalConflicts > 0 ? 'yellow' : 'teal'}
+              leftSection={totalConflicts > 0
+                ? <AlertTriangle
+                  size={11}
+                  aria-hidden="true"
+                />
+                : <CheckCircle2
+                  size={11}
+                  aria-hidden="true"
+                />}
               data-testid="survivorship-conflict-badge"
             >
               {totalConflicts} conflict{totalConflicts === 1 ? '' : 's'} in preview
@@ -237,9 +223,9 @@ export function SurvivorshipEditor(): React.JSX.Element {
             size="xs"
             label="Default Survivorship Strategy"
             data={STRATEGY_OPTIONS}
-            value={config.default_strategy}
+            value={config.default_strategy ?? 'medoid'}
             onChange={(v) => {
-              if (v) setConfig((prev) => ({ ...prev, default_strategy: v as SurvivorshipStrategy }));
+              if (v) setConfig((prev) => ({ ...prev, default_strategy: v as SurvivorshipConfigDefaultStrategy }));
             }}
             data-testid="survivorship-default-strategy"
           />
@@ -255,14 +241,14 @@ export function SurvivorshipEditor(): React.JSX.Element {
             <Switch
               size="xs"
               label="Enable survivorship rules on export"
-              checked={config.enabled}
+              checked={Boolean(config.enabled)}
               onChange={(e) => setConfig((prev) => ({ ...prev, enabled: e.currentTarget.checked }))}
               data-testid="survivorship-enabled-switch"
             />
             <Switch
               size="xs"
               label="Include conflict audit columns"
-              checked={config.conflict_audit}
+              checked={config.conflict_audit ?? true}
               onChange={(e) => setConfig((prev) => ({ ...prev, conflict_audit: e.currentTarget.checked }))}
               data-testid="survivorship-conflict-audit-switch"
             />
@@ -299,8 +285,14 @@ export function SurvivorshipEditor(): React.JSX.Element {
                       <Select
                         size="xs"
                         aria-label={`Strategy for ${col}`}
-                        data={[{ value: '__default__', label: `Inherit (${config.default_strategy})` }, ...STRATEGY_OPTIONS]}
-                        value={config.column_strategies[col] ?? '__default__'}
+                        data={[
+                          {
+                            value: '__default__',
+                            label: `Inherit (${config.default_strategy ?? 'medoid'})`
+                          },
+                          ...STRATEGY_OPTIONS
+                        ]}
+                        value={config.column_strategies?.[col] ?? '__default__'}
                         onChange={(v) => handleColumnStrategyChange(col, v)}
                         data-testid={`survivorship-col-select-${col}`}
                       />
@@ -315,7 +307,10 @@ export function SurvivorshipEditor(): React.JSX.Element {
         <Stack gap="xs">
           <Text size="xs" fw={600}>Conflict-Resolution Preview</Text>
           {preview.length === 0 ? (
-            <Text size="xs" c="dimmed">No resolved clusters available yet. Run clustering to preview golden records and conflicts.</Text>
+            <Text
+              size="xs"
+              c="dimmed"
+            >No resolved clusters available yet. Run clustering to preview golden records and conflicts.</Text>
           ) : (
             <Table striped highlightOnHover withTableBorder fz="xs" data-testid="survivorship-preview-table">
               <Table.Thead>
@@ -332,12 +327,12 @@ export function SurvivorshipEditor(): React.JSX.Element {
                     <Table.Td ff="monospace">{item.cluster_id}</Table.Td>
                     <Table.Td ta="right" ff="monospace" className="tabular-nums">{item.cluster_size}</Table.Td>
                     <Table.Td ff="monospace">
-                      {Object.entries(item.golden_record)
+                      {Object.entries(item.golden_record ?? {})
                         .map(([k, v]) => `${k}=${formatCell(v)}`)
                         .join(' · ') || '—'}
                     </Table.Td>
                     <Table.Td>
-                      {item.conflict_count === 0 ? (
+                      {(item.conflict_count ?? 0) === 0 ? (
                         <Group gap={4}>
                           <CheckCircle2 size={13} color="var(--mantine-color-teal-text)" aria-hidden="true" />
                           <Text size="xs" c="dimmed">Clean</Text>
@@ -347,12 +342,12 @@ export function SurvivorshipEditor(): React.JSX.Element {
                           <Group gap={4}>
                             <AlertTriangle size={13} color="var(--mantine-color-orange-text)" aria-hidden="true" />
                             <Badge size="xs" color="orange">
-                              {item.conflict_count} resolved
+                              {item.conflict_count ?? 0} resolved
                             </Badge>
                           </Group>
-                          {item.conflicts.map((cf) => (
+                          {(item.conflicts ?? []).map((cf) => (
                             <Text key={cf.column} size="xs" ff="monospace" c="dimmed">
-                              {cf.column}: {formatCell(cf.chosen)} ← [{cf.candidates.map(formatCell).join(', ')}] ({cf.strategy})
+                              {cf.column}: {formatCell(cf.chosen)} ← [{(cf.candidates ?? []).map(formatCell).join(', ')}] ({cf.strategy})
                             </Text>
                           ))}
                         </Stack>

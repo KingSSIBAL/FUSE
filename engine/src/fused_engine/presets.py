@@ -63,7 +63,11 @@ def _lvl(sql: str, lbl: str, **kw: Any) -> dict[str, Any]:
 
 
 def _clean_text_macro(col: str) -> dict[str, Any]:
-    steps = [{"type": "trim", "params": {}}, {"type": "lowercase", "params": {}}, {"type": "null_if", "params": {"values": [""]}}]
+    steps = [
+        {"type": "trim", "params": {}},
+        {"type": "lowercase", "params": {}},
+        {"type": "null_if", "params": {"values": [""]}},
+    ]
     return {"id": f"macro_{col}", "name": f"Clean {col}", "input_column": col, "output_column": col, "steps": steps}
 
 
@@ -71,7 +75,9 @@ def _compile_cmp(spec: str | dict[str, Any]) -> dict[str, Any]:
     d: dict[str, Any] = {"col": spec} if isinstance(spec, str) else spec
     col = str(d["col"])
     if "custom_levels" in d:
-        lvls = [_lvl(r[0], r[1], **({"is_null_level": True} if len(r) > 2 and r[2] else {})) for r in d["custom_levels"]]
+        lvls = [
+            _lvl(r[0], r[1], **({"is_null_level": True} if len(r) > 2 and r[2] else {})) for r in d["custom_levels"]
+        ]
         return {"output_column_name": col, "comparison_description": f"Comparison for {col}", "comparison_levels": lvls}
     jw = f'jaro_winkler_similarity("{col}_l", "{col}_r")'
     dl = f'damerau_levenshtein(CAST("{col}_l" AS VARCHAR), CAST("{col}_r" AS VARCHAR))'
@@ -86,12 +92,19 @@ def _compile_cmp(spec: str | dict[str, Any]) -> dict[str, Any]:
         sent = f"{jw} = -100" if d.get("jw_sentinel") else d.get("sentinel")
     base = f'"{col}_l" IS NULL OR "{col}_r" IS NULL OR TRIM(CAST("{col}_l" AS VARCHAR)) = \'\' OR TRIM(CAST("{col}_r" AS VARCHAR)) = \'\''
     null_c = f"{sent} OR {base}" if sent else base
-    lvls = [_lvl(null_c, "Null", is_null_level=True), _lvl(f'"{col}_l" = "{col}_r"', "Exact match", tf_adjustment=bool(d.get("tf", True))), *(_lvl(s, lb) for s, lb in pairs), _lvl("ELSE", "All other comparisons")]
+    lvls = [
+        _lvl(null_c, "Null", is_null_level=True),
+        _lvl(f'"{col}_l" = "{col}_r"', "Exact match", tf_adjustment=bool(d.get("tf", True))),
+        *(_lvl(s, lb) for s, lb in pairs),
+        _lvl("ELSE", "All other comparisons"),
+    ]
     return {"output_column_name": col, "comparison_description": f"Comparison for {col}", "comparison_levels": lvls}
 
 
 _RAW: dict[str, Any] = yaml.safe_load(_PRESETS_YAML)
-_BUNDLED_DATASETS: list[BenchmarkDatasetInfo] = [BenchmarkDatasetInfo(**d, has_ground_truth=True) for d in _RAW["datasets"]]
+_BUNDLED_DATASETS: list[BenchmarkDatasetInfo] = [
+    BenchmarkDatasetInfo(**d, has_ground_truth=True) for d in _RAW["datasets"]
+]
 _PRESET_CONFIGS: dict[str, dict[str, Any]] = {
     n: {
         "link_mode": r["link_mode"],

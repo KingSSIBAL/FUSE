@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
+use super::sql_redact::scrub_sql_string_literals;
 use regex::Regex;
 use serde_json::{Map, Value};
 use std::collections::HashSet;
@@ -11,6 +12,8 @@ use std::sync::LazyLock;
 const REDACTED_TOKEN: &str = "[REDACTED_TOKEN]";
 const REDACTED_WIN_PATH: &str = r"C:\Users\<REDACTED_USER>";
 const REDACTED_WIN_PATH_ESC: &str = r"C:\\Users\\<REDACTED_USER>";
+const REDACTED_UNC_PATH: &str = r"\\<REDACTED_HOST>\Users\<REDACTED_USER>";
+const REDACTED_UNC_PATH_ESC: &str = r"\\\\<REDACTED_HOST>\\Users\\<REDACTED_USER>";
 const BEARER_TOKEN_SENTINEL: &str = "\x00BT\x00";
 
 const JSON_LOG_ALLOWLIST: &[&str] = &[
@@ -43,7 +46,7 @@ static SSN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:SSN[-_ ]?)?\d{3}-\d{2}-\d{4}\b").expect("valid SSN_RE"));
 static WIN_USERS_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)[a-z]:(?P<sep>\\\\users\\\\|[\\/]users[\\/])(?P<first>(?:<REDACTED_USER>)?[^\\/"'\t\r\n,;)\]}>: ]+|<REDACTED_USER>)(?P<extra>(?: [^\\/"'\t\r\n,;)\]}>: ]+){1,4})?"#,
+        r#"(?i)(?P<prefix>[a-z]:|(?:\\\\\\\\|[\\/]{2})(?:\?(?:\\\\|[\\/])unc(?:\\\\|[\\/]))?[^\\/"'\t\r\n,;)\]}>: ]+(?:(?:\\\\|[\\/])[^\\/"'\t\r\n,;)\]}>: ]+)?)(?P<sep>\\\\users\\\\|[\\/]users[\\/])(?P<first>(?:<REDACTED_USER>)?[^\\/"'\t\r\n,;)\]}>: ]+|<REDACTED_USER>)(?P<extra>(?: [^\\/"'\t\r\n,;)\]}>: ]+){1,4})?"#,
     )
     .expect("valid WIN_USERS_RE")
 });
@@ -80,10 +83,6 @@ fn is_win_delim_byte(byte: Option<u8>) -> bool {
     })
 }
 
-fn is_word_byte(byte: Option<u8>) -> bool {
-    matches!(byte, Some(b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'_'))
-}
-
 fn replace_ci_at_path_boundary(input: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() || input.is_empty() {
         return input.to_string();
@@ -117,9 +116,12 @@ fn scrub_windows_users_paths(input: &str) -> String {
     let mut last = 0;
     let mut pos = 0;
     while let Some(caps) = WIN_USERS_RE.captures_at(input, pos) {
-        let (Some(full), Some(sep), Some(first)) =
-            (caps.get(0), caps.name("sep"), caps.name("first"))
-        else {
+        let (Some(full), Some(prefix), Some(sep), Some(first)) = (
+            caps.get(0),
+            caps.name("prefix"),
+            caps.name("sep"),
+            caps.name("first"),
+        ) else {
             break;
         };
         let next_is_drive = bytes.get(full.end()) == Some(&b':')
@@ -130,12 +132,18 @@ fn scrub_windows_users_paths(input: &str) -> String {
             && is_win_delim_byte(bytes.get(full.end()).copied());
         let end = if use_extra { full.end() } else { first.end() };
         out.push_str(&input[last..full.start()]);
+        let is_unc = !prefix.as_str().ends_with(':');
+        let is_esc = sep.as_str().starts_with(r"\\");
         if !use_extra && first.as_str() == "<REDACTED_USER>" {
             out.push_str(&input[full.start()..end]);
-        } else if sep.as_str().starts_with(r"\\") {
-            out.push_str(REDACTED_WIN_PATH_ESC);
         } else {
-            out.push_str(REDACTED_WIN_PATH);
+            let repl = match (is_unc, is_esc) {
+                (true, true) => REDACTED_UNC_PATH_ESC,
+                (true, false) => REDACTED_UNC_PATH,
+                (false, true) => REDACTED_WIN_PATH_ESC,
+                (false, false) => REDACTED_WIN_PATH,
+            };
+            out.push_str(repl);
         }
         last = end;
         pos = end;
@@ -297,7 +305,7 @@ impl ScrubContext {
             ),
             Value::Object(map) => Value::Object(
                 map.into_iter()
-                    .map(|(k, v)| (k, self.scrub_json_value(v)))
+                    .map(|(k, v)| (self.scrub_text(&k), self.scrub_json_value(v)))
                     .collect(),
             ),
         }
@@ -325,133 +333,6 @@ impl ScrubContext {
     }
 }
 
-fn match_dollar_tag(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'$') {
-        return None;
-    }
-    let mut i = start + 1;
-    if bytes.get(i) == Some(&b'$') {
-        return Some(i + 1);
-    }
-    let first = *bytes.get(i)?;
-    if !(first.is_ascii_alphabetic() || first == b'_') {
-        return None;
-    }
-    i += 1;
-    while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-        i += 1;
-    }
-    (bytes.get(i) == Some(&b'$')).then_some(i + 1)
-}
-
-fn line_end_from(bytes: &[u8], start: usize) -> usize {
-    bytes[start..]
-        .iter()
-        .position(|&b| matches!(b, b'\r' | b'\n'))
-        .map_or(bytes.len(), |rel| start + rel)
-}
-
-fn scan_single_quote(
-    bytes: &[u8],
-    quote_pos: usize,
-    allow_backslash: bool,
-    unclosed_from: &mut Option<usize>,
-) -> Option<usize> {
-    if unclosed_from.is_some_and(|pos| quote_pos >= pos) {
-        return Some(line_end_from(bytes, quote_pos + 1));
-    }
-    let mut i = quote_pos + 1;
-    let mut first_nl: Option<usize> = None;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\r' | b'\n' => {
-                first_nl.get_or_insert(i);
-                i += 1;
-            }
-            b'\\' if allow_backslash => {
-                i = (i + 2).min(bytes.len());
-            }
-            b'\\'
-                if bytes.get(i + 1) == Some(&b'\'') && is_word_byte(bytes.get(i + 2).copied()) =>
-            {
-                i += 2;
-            }
-            b'\'' => {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                } else if !is_word_byte(bytes.get(i + 1).copied()) {
-                    return Some(i + 1);
-                } else {
-                    return first_nl;
-                }
-            }
-            _ => i += 1,
-        }
-    }
-    // Redact EOF-truncated SQL literals to end-of-line in O(N) without swallowing later log lines.
-    *unclosed_from = Some(quote_pos);
-    Some(first_nl.unwrap_or(bytes.len()))
-}
-
-fn try_consume_sql_literal(
-    bytes: &[u8],
-    idx: usize,
-    unclosed_sq_from: &mut Option<usize>,
-    unclosed_dollar_from: &mut Option<usize>,
-) -> Option<usize> {
-    let prev = idx.checked_sub(1).and_then(|p| bytes.get(p).copied());
-    match bytes[idx] {
-        b'e' | b'E' if !is_word_byte(prev) && bytes.get(idx + 1) == Some(&b'\'') => {
-            scan_single_quote(bytes, idx + 1, true, unclosed_sq_from)
-        }
-        b'n' | b'N' | b'b' | b'B' | b'x' | b'X'
-            if !is_word_byte(prev) && bytes.get(idx + 1) == Some(&b'\'') =>
-        {
-            scan_single_quote(bytes, idx + 1, false, unclosed_sq_from)
-        }
-        b'\'' if !is_word_byte(prev) => scan_single_quote(bytes, idx, false, unclosed_sq_from),
-        b'$' => {
-            let tag_end = match_dollar_tag(bytes, idx)?;
-            let tag = &bytes[idx..tag_end];
-            if tag == b"$$" && unclosed_dollar_from.is_some_and(|pos| idx >= pos) {
-                return Some(line_end_from(bytes, tag_end));
-            }
-            if let Some(rel) = bytes[tag_end..].windows(tag.len()).position(|w| w == tag) {
-                Some(tag_end + rel + tag.len())
-            } else {
-                if tag == b"$$" {
-                    *unclosed_dollar_from = Some(idx);
-                }
-                Some(line_end_from(bytes, tag_end))
-            }
-        }
-        _ => None,
-    }
-}
-
-fn scrub_sql_string_literals(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut last = 0;
-    let mut idx = 0;
-    let mut unclosed_sq_from = None;
-    let mut unclosed_dollar_from = None;
-    while idx < bytes.len() {
-        if let Some(end) =
-            try_consume_sql_literal(bytes, idx, &mut unclosed_sq_from, &mut unclosed_dollar_from)
-        {
-            out.push_str(&input[last..idx]);
-            out.push_str("'?'");
-            idx = end;
-            last = end;
-            continue;
-        }
-        idx += 1;
-    }
-    out.push_str(&input[last..]);
-    out
-}
-
 /// Redact bearer tokens, `FUSED_TOKEN` values, OS user paths, emails, SSNs, and SQL string literals.
 #[must_use]
 pub fn scrub_sensitive_text(text: &str, token: Option<&str>) -> String {
@@ -467,48 +348,6 @@ pub fn scrub_json_log_line(line: &str, token: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn sql_literal_scanners_handle_quotes_escapes_and_dollar_tags() {
-        let cases = [
-            (
-                "WHERE a = 'line1\nline2' AND b = 'ok'",
-                "WHERE a = '?' AND b = '?'",
-            ),
-            ("WHERE a = 'line1\r\nline2'", "WHERE a = '?'"),
-            ("x 'unclosed\nKEEP", "x '?'\nKEEP"),
-            ("a 'abc\n''\nKEEP", "a '?'\n'?'\nKEEP"),
-            ("a 'unclosed\nb 'closed'\nc", "a '?'\nb '?'\nc"),
-            ("E'foo\\' bar' end", "'?' end"),
-            ("e'a\\'b' end", "'?' end"),
-            (
-                "n'v1' N'v2' b'10' B'01' x'ff' X'AA'",
-                "'?' '?' '?' '?' '?' '?'",
-            ),
-            ("name'foo' don't", "name'foo' don't"),
-            (
-                "WHERE n = 'O\\'Brien' AND m = 'O''Brien'",
-                "WHERE n = '?' AND m = '?'",
-            ),
-            ("'abc'def", "'abc'def"),
-            (
-                "SELECT $$s1$$, $a_1$s2$a_1$, $_x$s3$_x$, $1$123$1$",
-                "SELECT '?', '?', '?', $1$123$1$",
-            ),
-            ("SELECT $abc", "SELECT $abc"),
-            ("a $$unclosed\nb $$closed$$ c", "a '?'closed'?'"),
-            ("a $$unclosed\r\nb $tag$x", "a '?'\r\nb '?'"),
-            ("a $tag$unclosed\nKEEP", "a '?'\nKEEP"),
-        ];
-        for (raw, expected) in cases {
-            assert_eq!(scrub_sql_string_literals(raw), expected, "raw={raw:?}");
-        }
-        assert_eq!(match_dollar_tag(b"abc", 0), None);
-        assert_eq!(match_dollar_tag(b"$a$", 0), Some(3));
-        assert_eq!(match_dollar_tag(b"$a_1$", 0), Some(5));
-        assert_eq!(match_dollar_tag(b"$1$", 0), None);
-        assert_eq!(line_end_from(b"abcde\nfg", 2), 5);
-    }
 
     #[test]
     fn helpers_scrub_paths_and_json_allowlist() {
@@ -532,5 +371,52 @@ mod tests {
         assert!(scrubbed_json.contains("\"message\":\"ok\""));
         assert!(!scrubbed_json.contains("extra"));
         assert_eq!(scrub_json_log_line("plain text", None), "plain text");
+    }
+
+    #[test]
+    fn f054_scrubs_json_object_keys_and_unc_user_paths() {
+        let ctx = ScrubContext::from_env(Some("tok_secret_key"));
+        let val = serde_json::json!({
+            "alice@example.com": "ok",
+            "C:\\Users\\AliceSmith\\data.csv": {
+                "\\\\fileserver\\Users\\BobJones\\file.csv": "SELECT 'Secret PII'AS alias",
+                "123-45-6789": "Bearer tok_secret_key"
+            },
+            "items": [{ "FUSED_TOKEN=tok_secret_key": "nested" }]
+        });
+        let scrubbed = ctx.scrub_json_value(val);
+        let serialized = serde_json::to_string(&scrubbed).expect("serialize scrubbed json");
+        for leaked in [
+            "alice@example.com",
+            "AliceSmith",
+            "fileserver",
+            "BobJones",
+            "Secret PII",
+            "123-45-6789",
+            "tok_secret_key",
+        ] {
+            assert!(
+                !serialized.contains(leaked),
+                "expected {leaked:?} to be scrubbed from {serialized}"
+            );
+        }
+        assert!(serialized.contains("[REDACTED_EMAIL]"));
+        assert!(serialized.contains("[REDACTED_PII]"));
+        assert!(serialized.contains("[REDACTED_TOKEN]"));
+        assert!(serialized.contains("<REDACTED_USER>"));
+
+        for raw_unc in [
+            r"\\fileserver\Users\AliceSmith\Documents\secret.csv",
+            r"\\\\fileserver\\Users\\AliceSmith\\secret.csv",
+            "//fileserver/Users/AliceSmith/secret.csv",
+            r"\\fileserver\c$\Users\Alice Smith\secret.csv",
+            r"\\?\UNC\fileserver\Users\AliceSmith\secret.csv",
+        ] {
+            let once = scrub_windows_users_paths(raw_unc);
+            assert!(!once.contains("fileserver"), "leaked host in {once}");
+            assert!(!once.contains("Alice"), "leaked user in {once}");
+            assert!(once.contains("<REDACTED_USER>"), "missing marker in {once}");
+            assert_eq!(scrub_windows_users_paths(&once), once, "not idempotent");
+        }
     }
 }

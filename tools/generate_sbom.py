@@ -62,30 +62,30 @@ ALLOWED_SPDX_LICENSES: frozenset[str] = frozenset(
 
 _SPDX = license_expression.get_spdx_licensing()
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-_PINS_METADATA_KEYS: frozenset[str] = frozenset({"version", "platform", "encoding", "compression", "compression_level", "row_group_size"})
+_PINS_METADATA_KEYS: frozenset[str] = frozenset(
+    {"version", "platform", "encoding", "compression", "compression_level", "row_group_size"}
+)
 
 # Audited overrides for runtime PyPI wheels lacking valid SPDX metadata.
-_PYTHON_LICENSE_OVERRIDES: dict[str, str] = {"doublemetaphone": "Artistic-2.0", "duckdb": "MIT", "igraph": "GPL-2.0-or-later"}
+_PYTHON_LICENSE_OVERRIDES: dict[str, str] = {
+    "doublemetaphone": "Artistic-2.0",
+    "duckdb": "MIT",
+    "igraph": "GPL-2.0-or-later",
+}
 
-_PINNED_RESOURCE_LICENSES: dict[str, str] = {
-    "resources/duckdb_extensions/v1.5.6/windows_amd64/splink_udfs.duckdb_extension": "MIT",
-    "resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension": "MIT",
-    "resources/labelling_tool/slt.js": "MIT",
-    "resources/labelling_tool/d3.js": "ISC",
-    "resources/labelling_tool/stdlib.js": "ISC",
-    "resources/labelling_tool/template.html": "MIT",
-    "resources/labelling_tool/LICENSE": "BSD-3-Clause AND ISC AND MIT AND Unlicense",
-    "resources/datasets/fake_1000.parquet": "MIT",
-    "resources/datasets/fake_1000_labels.parquet": "MIT",
-    "resources/datasets/historical_50k.parquet": "CC0-1.0 AND MIT",
-    "resources/datasets/febrl3.parquet": "MIT",
-    "resources/datasets/febrl4a.parquet": "MIT",
-    "resources/datasets/febrl4b.parquet": "MIT",
-    "resources/datasets/transactions_origin.parquet": "MIT",
-    "resources/datasets/transactions_destination.parquet": "MIT",
-    "resources/libraries/seed/company_legal_forms.csv": "GPL-3.0-or-later",
-    "resources/libraries/seed/person_given_names.csv": "GPL-3.0-or-later",
-    "resources/libraries/seed/address_terms.csv": "GPL-3.0-or-later",
+# Section defaults and non-default filename license overrides for resources pinned in tools/pins.toml.
+_PINNED_SECTION_LICENSES: dict[str, str] = {
+    "duckdb_extensions": "MIT",
+    "labelling_tool": "MIT",
+    "datasets": "MIT",
+    "libraries": "GPL-3.0-or-later",
+}
+
+_PINNED_FILENAME_LICENSES: dict[str, str] = {
+    "d3.js": "ISC",
+    "stdlib.js": "ISC",
+    "LICENSE": "BSD-3-Clause AND ISC AND MIT AND Unlicense",
+    "historical_50k.parquet": "CC0-1.0 AND MIT",
 }
 
 
@@ -171,7 +171,11 @@ def _resolve_sbom_timestamp(repo_root: Path) -> str:
         return datetime.fromtimestamp(int(sde), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     git = shutil.which("git") or "git"
     proc = subprocess.run(  # noqa: S603
-        [git, "-C", str(repo_root), "log", "-1", "--format=%ct"], capture_output=True, text=True, encoding="utf-8", check=False
+        [git, "-C", str(repo_root), "log", "-1", "--format=%ct"],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
     )
     if proc.returncode == 0 and (ts := proc.stdout.strip()).isascii() and ts.isdigit():
         return datetime.fromtimestamp(int(ts), tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -179,7 +183,11 @@ def _resolve_sbom_timestamp(repo_root: Path) -> str:
 
 
 def _select_win312_sha(pkg: dict[str, Any]) -> str:
-    wheels = [(str(w.get("url") or w.get("filename") or "").rsplit("/", 1)[-1], str(w["hash"])[7:]) for w in (pkg.get("wheels") or ()) if isinstance(w, dict) and str(w.get("hash", "")).startswith("sha256:")]
+    wheels = [
+        (str(w.get("url") or w.get("filename") or "").rsplit("/", 1)[-1], str(w["hash"])[7:])
+        for w in (pkg.get("wheels") or ())
+        if isinstance(w, dict) and str(w.get("hash", "")).startswith("sha256:")
+    ]
     for name, sha in wheels:
         if "-cp312-" in name and "cp312t" not in name and "win_amd64" in name:
             return sha
@@ -207,7 +215,12 @@ def _collect_python_components(uv_lock_path: Path) -> list[dict[str, Any]]:
     for r in json.loads(cdx_out).get("components", []):
         n = str(r.get("name", ""))
         v = str(r.get("version", ""))
-        c: dict[str, Any] = {"type": str(r.get("type", "library")), "name": n, "version": v, "purl": str(r.get("purl", f"pkg:pypi/{n}@{v}"))}
+        c: dict[str, Any] = {
+            "type": str(r.get("type", "library")),
+            "name": n,
+            "version": v,
+            "purl": str(r.get("purl", f"pkg:pypi/{n}@{v}")),
+        }
         if isinstance(lics := r.get("licenses"), list) and lics:
             c["licenses"] = lics
         elif (dist := dist_map.get(_norm_pkg_name(n))) is not None and (resolved := _resolve_dist_licenses(dist)):
@@ -244,14 +257,27 @@ def _load_cargo_lock_hashes(repo_root: Path) -> dict[tuple[str, str], str]:
     if not lock_path.exists():
         return {}
     data = tomllib.loads(lock_path.read_text(encoding="utf-8"))
-    return {(str(p.get("name", "")), str(p.get("version", ""))): str(p["checksum"]) for p in data.get("package", []) if isinstance(p, dict) and isinstance(p.get("checksum"), str) and len(str(p["checksum"])) == 64}
+    return {
+        (str(p.get("name", "")), str(p.get("version", ""))): str(p["checksum"])
+        for p in data.get("package", [])
+        if isinstance(p, dict) and isinstance(p.get("checksum"), str) and len(str(p["checksum"])) == 64
+    }
 
 
 def _collect_rust_components(repo_root: Path) -> tuple[list[dict[str, Any]], str]:
     cargo_toml = repo_root / "apps/desktop/src-tauri/Cargo.toml"
     cargo_ver = str(tomllib.loads(cargo_toml.read_text(encoding="utf-8"))["package"]["version"])
     cargo = shutil.which("cargo") or "cargo"
-    c_args = ["metadata", "--format-version", "1", "--locked", "--filter-platform", "x86_64-pc-windows-msvc", "--manifest-path", str(cargo_toml)]
+    c_args = [
+        "metadata",
+        "--format-version",
+        "1",
+        "--locked",
+        "--filter-platform",
+        "x86_64-pc-windows-msvc",
+        "--manifest-path",
+        str(cargo_toml),
+    ]
     meta = json.loads(_run([cargo, *c_args]))
     rt_ids = _resolve_rust_runtime_pkg_ids(meta)
     lock_hashes = _load_cargo_lock_hashes(repo_root)
@@ -287,8 +313,15 @@ def _load_pnpm_lock_hashes(pnpm_lock_path: Path) -> dict[str, str]:
     return hashes
 
 
-def _build_frontend_component(name: str, version: str, info: dict[str, Any], repo_root: Path, lock_hashes: dict[str, str]) -> dict[str, Any]:
-    comp: dict[str, Any] = {"type": "library", "name": name, "version": version, "purl": f"pkg:npm/{name.replace('@', '%40')}@{version}"}
+def _build_frontend_component(
+    name: str, version: str, info: dict[str, Any], repo_root: Path, lock_hashes: dict[str, str]
+) -> dict[str, Any]:
+    comp: dict[str, Any] = {
+        "type": "library",
+        "name": name,
+        "version": version,
+        "purl": f"pkg:npm/{name.replace('@', '%40')}@{version}",
+    }
     pkg_dir = Path(str(info["path"])) if info.get("path") else None
     if lics := _resolve_npm_package_license(pkg_dir, repo_root, name):
         comp["licenses"] = lics
@@ -303,7 +336,9 @@ def _has_npm_children(info: dict[str, Any]) -> bool:
 
 def _collect_frontend_components(repo_root: Path) -> list[dict[str, Any]]:
     pnpm = shutil.which("pnpm") or shutil.which("pnpm.cmd") or "pnpm"
-    fe_raw = json.loads(_run([pnpm, "--dir", str(repo_root / "apps/desktop"), "list", "--prod", "--depth=Infinity", "--json"]))
+    fe_raw = json.loads(
+        _run([pnpm, "--dir", str(repo_root / "apps/desktop"), "list", "--prod", "--depth=Infinity", "--json"])
+    )
     fe_stack = [e for e in (fe_raw if isinstance(fe_raw, list) else [fe_raw]) if isinstance(e, dict)]
     lock_hashes = _load_pnpm_lock_hashes(repo_root / "pnpm-lock.yaml")
     seen: set[tuple[str, str]] = set()
@@ -327,10 +362,18 @@ def _collect_frontend_components(repo_root: Path) -> list[dict[str, Any]]:
     return fe
 
 
-def _resolve_pinned_license(resource_key: str) -> list[dict[str, Any]]:
-    if expr := _PINNED_RESOURCE_LICENSES.get(resource_key):
+def _resolve_pinned_license(section: str, resource_key: str) -> list[dict[str, Any]]:
+    expr = _PINNED_FILENAME_LICENSES.get(Path(resource_key).name) or _PINNED_SECTION_LICENSES.get(section)
+    if expr:
         return _to_cyclonedx_licenses(_normalize_spdx_expression(expr))
     return []
+
+
+def _expected_resource_pins(repo_root: Path) -> set[str]:
+    res_dir = repo_root / "resources"
+    if not res_dir.is_dir():
+        return set()
+    return {p.relative_to(repo_root).as_posix() for p in res_dir.rglob("*") if p.is_file()}
 
 
 def _require_sha256(value: object, label: str) -> str:
@@ -342,18 +385,32 @@ def _require_sha256(value: object, label: str) -> str:
 def _collect_runtime_pin(rt: object, *, unpinned_python: bool) -> dict[str, Any]:
     if not isinstance(rt, dict) or not isinstance(py_ver := rt.get("python_version"), str) or not py_ver.strip():
         raise ValueError("Missing [runtime].python_version in pins.toml")
-    py_c: dict[str, Any] = {"type": "framework", "name": "python-embed-amd64", "version": py_ver, "licenses": [{"license": {"id": "PSF-2.0"}}]}
+    py_c: dict[str, Any] = {
+        "type": "framework",
+        "name": "python-embed-amd64",
+        "version": py_ver,
+        "licenses": [{"license": {"id": "PSF-2.0"}}],
+    }
     if not unpinned_python:
-        py_c["hashes"] = [{"alg": "SHA-256", "content": _require_sha256(rt.get("python_embed_sha256"), "runtime.python_embed_sha256")}]
+        py_c["hashes"] = [
+            {"alg": "SHA-256", "content": _require_sha256(rt.get("python_embed_sha256"), "runtime.python_embed_sha256")}
+        ]
     return py_c
 
 
-def _collect_pinned(pins_toml: Path, *, unpinned_python: bool = False) -> list[dict[str, Any]]:
+def _collect_pinned(
+    pins_toml: Path, *, unpinned_python: bool = False, repo_root: Path = REPO_ROOT
+) -> list[dict[str, Any]]:
     pins = tomllib.loads(pins_toml.read_text(encoding="utf-8"))
     out: list[dict[str, Any]] = [_collect_runtime_pin(pins.get("runtime"), unpinned_python=unpinned_python)]
     schema_v = str(pins.get("schema_version", "1.0.0"))
     seen_resources: set[str] = set()
-    for sec, ctype in (("duckdb_extensions", "library"), ("labelling_tool", "file"), ("datasets", "data"), ("libraries", "data")):
+    for sec, ctype in (
+        ("duckdb_extensions", "library"),
+        ("labelling_tool", "file"),
+        ("datasets", "data"),
+        ("libraries", "data"),
+    ):
         sec_tbl = pins.get(sec)
         if not isinstance(sec_tbl, dict):
             raise ValueError(f"Missing [{sec}] table in {pins_toml.name}")
@@ -365,11 +422,16 @@ def _collect_pinned(pins_toml: Path, *, unpinned_python: bool = False) -> list[d
                 raise ValueError(f"Unexpected non-resource pin key {k!r} in [{sec}]")
             sha = _require_sha256(v, f"{sec}.{k}")
             seen_resources.add(k)
-            comp: dict[str, Any] = {"type": ctype, "name": k, "version": ver, "hashes": [{"alg": "SHA-256", "content": sha}]}
-            if lics := _resolve_pinned_license(k):
+            comp: dict[str, Any] = {
+                "type": ctype,
+                "name": k,
+                "version": ver,
+                "hashes": [{"alg": "SHA-256", "content": sha}],
+            }
+            if lics := _resolve_pinned_license(sec, k):
                 comp["licenses"] = lics
             out.append(comp)
-    missing = sorted(set(_PINNED_RESOURCE_LICENSES) - seen_resources)
+    missing = sorted(_expected_resource_pins(repo_root) - seen_resources)
     if missing:
         raise ValueError(f"Missing required resource pin(s) in {pins_toml.name}: {missing}")
     return out
@@ -417,16 +479,30 @@ def _validate_sbom_and_licenses(sbom: dict[str, Any]) -> None:
 def build_sbom(repo_root: Path = REPO_ROOT, *, unpinned_python: bool = False) -> dict[str, Any]:
     rust, app_version = _collect_rust_components(repo_root)
     fe = _collect_frontend_components(repo_root)
-    pinned = _collect_pinned(repo_root / "tools/pins.toml", unpinned_python=unpinned_python)
+    pinned = _collect_pinned(repo_root / "tools/pins.toml", unpinned_python=unpinned_python, repo_root=repo_root)
     py_comps = _collect_python_components(repo_root / "engine/uv.lock")
     all_c = [*pinned, *py_comps, *rust, *fe]
-    deduped = list({(c.get("purl") or (str(c.get("type")), str(c.get("name")), str(c.get("version")))): c for c in all_c}.values())
+    deduped = list(
+        {(c.get("purl") or (str(c.get("type")), str(c.get("name")), str(c.get("version")))): c for c in all_c}.values()
+    )
     if len(deduped) < 40:
         raise RuntimeError(f"Invalid lockfile SBOM output (components={len(deduped)})")
-    comp = {"name": "FUSE", "version": app_version, "type": "application", "description": "Offline Windows x64 desktop entity-resolution workbench"}
+    comp = {
+        "name": "FUSE",
+        "version": app_version,
+        "type": "application",
+        "description": "Offline Windows x64 desktop entity-resolution workbench",
+    }
     ts = _resolve_sbom_timestamp(repo_root)
     serial = f"urn:uuid:{uuid.uuid5(uuid.NAMESPACE_URL, json.dumps({'ts': ts, 'ver': app_version, 'components': deduped}, sort_keys=True))}"
-    sbom: dict[str, Any] = {"bomFormat": "CycloneDX", "specVersion": "1.6", "serialNumber": serial, "version": 1, "metadata": {"timestamp": ts, "component": comp}, "components": deduped}
+    sbom: dict[str, Any] = {
+        "bomFormat": "CycloneDX",
+        "specVersion": "1.6",
+        "serialNumber": serial,
+        "version": 1,
+        "metadata": {"timestamp": ts, "component": comp},
+        "components": deduped,
+    }
     _validate_sbom_and_licenses(sbom)
     return sbom
 
@@ -438,7 +514,9 @@ def main() -> int:
     args = parser.parse_args()
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
-    out.write_text(json.dumps(build_sbom(REPO_ROOT, unpinned_python=bool(args.unpinned_python)), indent=2), encoding="utf-8")
+    out.write_text(
+        json.dumps(build_sbom(REPO_ROOT, unpinned_python=bool(args.unpinned_python)), indent=2), encoding="utf-8"
+    )
     return 0
 
 

@@ -1,19 +1,21 @@
 """Shared Pydantic V2 base model, JSON coercers, and system/job envelope DTOs."""
 
+from __future__ import annotations
+
 import contextlib
 import math
 from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
-from typing import Annotated, Any, Generic, TypeVar
+from typing import Annotated, Generic, TypeVar
 from uuid import UUID
 
 from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, JsonValue, WithJsonSchema
 
 from fused_engine import __version__
+from fused_engine.storage.protocols import JobContext as JobContext
 
 T = TypeVar("T")
-JobContext = Any  # type: ignore[explicit-any]
 
 
 def _unwrap_item(val: object) -> object:

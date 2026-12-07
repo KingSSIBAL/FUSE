@@ -1,17 +1,61 @@
-export const OKABE_ITO_PALETTE = ['#0072B2', '#E69F00', '#009E73', '#CC79A7', '#56B4E9', '#D55E00', '#F0E442', '#000000'] as const;
+export const OKABE_ITO_PALETTE = [
+  '#0072B2',
+  '#E69F00',
+  '#009E73',
+  '#CC79A7',
+  '#56B4E9',
+  '#D55E00',
+  '#F0E442',
+  '#000000'
+] as const;
 export const DIVERGING_MATCH_WEIGHT_PALETTE = ['#C2410C', '#94A3B8', '#0072B2'] as const;
 export const DARK_DIVERGING_MATCH_WEIGHT_PALETTE = ['#FB923C', '#64748B', '#60A5FA'] as const;
 
 function getFuseVegaTheme(isDark: boolean): Record<string, unknown> {
   const textColor = isDark ? '#f8fafc' : '#0F172A', subtitleColor = isDark ? '#94a3b8' : '#475569';
-  const axisTitleColor = isDark ? '#cbd5e1' : '#334155', axisColor = isDark ? '#475569' : '#CBD5E1', gridColor = isDark ? '#1F2937' : '#E2E8F0';
+  const axisTitleColor = isDark
+    ? '#cbd5e1'
+    : '#334155',
+    axisColor = isDark
+      ? '#475569'
+      : '#CBD5E1',
+    gridColor = isDark
+      ? '#1F2937'
+      : '#E2E8F0';
   const font = "'Inter Variable', system-ui, -apple-system, sans-serif";
   return {
     background: 'transparent', view: { stroke: 'transparent' }, font,
     title: { color: textColor, subtitleColor, font, fontSize: 13, fontWeight: 'bold', anchor: 'start', offset: 10 },
-    header: { labelColor: textColor, titleColor: axisTitleColor, labelFontSize: 12, titleFontSize: 12, labelFont: font, titleFont: font },
-    axis: { domainColor: axisColor, gridColor, gridOpacity: 0.6, tickColor: axisColor, labelColor: subtitleColor, titleColor: axisTitleColor, labelFontSize: 12, titleFontSize: 12, labelFont: font, titleFont: font, titleFontWeight: 500 },
-    legend: { labelColor: textColor, titleColor: textColor, labelFontSize: 12, titleFontSize: 12, labelFont: font, titleFont: font, symbolType: 'circle' },
+    header: {
+      labelColor: textColor,
+      titleColor: axisTitleColor,
+      labelFontSize: 12,
+      titleFontSize: 12,
+      labelFont: font,
+      titleFont: font
+    },
+    axis: {
+      domainColor: axisColor,
+      gridColor,
+      gridOpacity: 0.6,
+      tickColor: axisColor,
+      labelColor: subtitleColor,
+      titleColor: axisTitleColor,
+      labelFontSize: 12,
+      titleFontSize: 12,
+      labelFont: font,
+      titleFont: font,
+      titleFontWeight: 500
+    },
+    legend: {
+      labelColor: textColor,
+      titleColor: textColor,
+      labelFontSize: 12,
+      titleFontSize: 12,
+      labelFont: font,
+      titleFont: font,
+      symbolType: 'circle'
+    },
     line: { strokeWidth: 2 }, rule: { color: '#94A3B8', strokeDash: [4, 4] }, text: { fill: textColor, font },
     range: {
       category: isDark ? OKABE_ITO_PALETTE.map((c) => (c === '#000000' ? '#F8FAFC' : c)) : [...OKABE_ITO_PALETTE],
@@ -41,7 +85,16 @@ export function hasVegaSpecData(spec: unknown, datasets?: Record<string, unknown
   if (!spec) return false;
   if (Array.isArray(spec)) return spec.length > 0;
   const inherited = datasets && typeof datasets === 'object' && !Array.isArray(datasets) ? datasets : undefined;
-  if (typeof spec === 'string') { try { return hasVegaSpecData(JSON.parse(spec), inherited); } catch { return spec.trim().length > 0; } }
+  if (typeof spec === 'string') {
+    try {
+      return hasVegaSpecData(
+        JSON.parse(spec),
+        inherited
+      );
+    } catch {
+      return spec.trim().length > 0;
+    }
+  }
   if (typeof spec !== 'object') return false;
   const obj = spec as Record<string, unknown>;
   const ownDatasets = obj['datasets'] && typeof obj['datasets'] === 'object' && !Array.isArray(obj['datasets'])

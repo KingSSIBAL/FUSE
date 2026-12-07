@@ -63,7 +63,11 @@ def test_synonym_store_overlay_import_csv_and_re2_replacer(temp_project_store: P
     try:
         mp = {"corp.": "Corporation", "corp": "Corporation", "inc.": "Incorporated", "llc": "Limited Liability Company"}
         expr = compile_synonym_replace_sql("raw_val", mp)
-        for raw_in, expected in (("Acme Corp.", "Acme Corporation"), ("Corpus Christi Inc.", "Corpus Christi Incorporated"), ("Alpha LLC", "Alpha Limited Liability Company")):
+        for raw_in, expected in (
+            ("Acme Corp.", "Acme Corporation"),
+            ("Corpus Christi Inc.", "Corpus Christi Incorporated"),
+            ("Alpha LLC", "Alpha Limited Liability Company"),
+        ):
             assert con.execute(f"SELECT {expr} FROM (SELECT '{raw_in}' AS raw_val)").fetchone() == (expected,)
 
         for cat, raw_in, expected in (
@@ -88,8 +92,26 @@ def test_synonym_store_category_pushdown_and_null_variants(temp_project_store: P
     """Verify SynonymStore pushes category into SQL query and safely coalesces NULL variants_json."""
     st = SynonymStore(temp_project_store)
     with temp_project_store.get_sqlite_session() as s:
-        s.add(Synonym(id=_uuid7_str(), category="custom_cat", term="null_var", canonical="Null Var Canon", variants_json=None, scope="project"))
-        s.add(Synonym(id=_uuid7_str(), category="other_cat", term="other_term", canonical="Other Canon", variants_json=["other"], scope="project"))
+        s.add(
+            Synonym(
+                id=_uuid7_str(),
+                category="custom_cat",
+                term="null_var",
+                canonical="Null Var Canon",
+                variants_json=None,
+                scope="project",
+            )
+        )
+        s.add(
+            Synonym(
+                id=_uuid7_str(),
+                category="other_cat",
+                term="other_term",
+                canonical="Other Canon",
+                variants_json=["other"],
+                scope="project",
+            )
+        )
         s.commit()
 
     mapping = st.get_canonical_mapping("custom_cat")
@@ -183,7 +205,9 @@ def test_lib_03_export_library_to_csv_unconstrained_export(temp_project_store: P
     assert "term_59" in file_content
 
 
-def test_lib_04_duplicate_synonym_on_conflict_do_update(temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection) -> None:
+def test_lib_04_duplicate_synonym_on_conflict_do_update(
+    temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection
+) -> None:
     """Verify SynonymStore.create_synonym atomically updates on conflict and shields shorter global seeds + NFKC."""
     st = SynonymStore(temp_project_store)
 
@@ -215,10 +239,14 @@ def test_lib_04_duplicate_synonym_on_conflict_do_update(temp_project_store: Proj
         assert lib_con.execute(f"SELECT {sql_expr} FROM (SELECT ? AS raw_co)", [raw_co]).fetchone() == (exp_co,)
 
     direct_sql = compile_synonym_replace_sql("raw_co", {"limited": "Ltd", "ltd": "Limited", "0": "Zero"}, chunk_size=1)
-    assert lib_con.execute(f"SELECT {direct_sql} FROM (SELECT 'Acme Limited 0' AS raw_co)").fetchone() == ("Acme Ltd Zero",)
+    assert lib_con.execute(f"SELECT {direct_sql} FROM (SELECT 'Acme Limited 0' AS raw_co)").fetchone() == (
+        "Acme Ltd Zero",
+    )
 
 
-def test_lib_05_synonym_diacritics_nfkc_casefold_matching(temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection) -> None:
+def test_lib_05_synonym_diacritics_nfkc_casefold_matching(
+    temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection
+) -> None:
     """Verify LIB-05: Case-insensitive synonym match applies NFKC and casefolding for accented terms."""
     st = SynonymStore(temp_project_store)
     st.create_synonym("accent_cat", "café", "Coffee Shop", ["cafeteria"], scope="project")
@@ -236,8 +264,12 @@ def test_lib_05_synonym_diacritics_nfkc_casefold_matching(temp_project_store: Pr
     assert mapping.get("café") == "Coffee Shop"
 
     sql_expr = compile_synonym_replace_sql("raw_name", mapping)
-    assert lib_con.execute(f"SELECT {sql_expr} FROM (SELECT 'Le Café Central' AS raw_name)").fetchone() == ("Le Coffee Shop Central",)
-    assert lib_con.execute(f"SELECT {sql_expr} FROM (SELECT 'Le Cafe\u0301 Central' AS raw_name)").fetchone() == ("Le Coffee Shop Central",)
+    assert lib_con.execute(f"SELECT {sql_expr} FROM (SELECT 'Le Café Central' AS raw_name)").fetchone() == (
+        "Le Coffee Shop Central",
+    )
+    assert lib_con.execute(f"SELECT {sql_expr} FROM (SELECT 'Le Cafe\u0301 Central' AS raw_name)").fetchone() == (
+        "Le Coffee Shop Central",
+    )
 
 
 def test_lib_export_win_dev_name_and_empty_dest_validation(temp_project_store: ProjectStore) -> None:
@@ -271,7 +303,10 @@ def test_lib_import_transient_dup_drop(temp_project_store: ProjectStore, tmp_pat
     """Verify LIB-IMPORT-TRANSIENT-DUP-DROP: Duplicate rows within the same CSV update the tracked Synonym instance."""
     st = SynonymStore(temp_project_store)
     csv_file = tmp_path / "intra_dup.csv"
-    csv_file.write_text('category,term,canonical,variants\ncompany_suffixes,acme,Acme Initial,acme\ncompany_suffixes,acme,Acme Updated,"acme,acme corp"\n', encoding="utf-8")
+    csv_file.write_text(
+        'category,term,canonical,variants\ncompany_suffixes,acme,Acme Initial,acme\ncompany_suffixes,acme,Acme Updated,"acme,acme corp"\n',
+        encoding="utf-8",
+    )
 
     assert st.import_csv(csv_file) == 2
 
@@ -344,13 +379,21 @@ def test_synonym_global_store_fused_data_dir_priority(tmp_path: Path, monkeypatc
         st_disk.close()
 
 
-def test_compile_synonym_replace_adjacent_nonascii_and_category_pushdown(temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_compile_synonym_replace_adjacent_nonascii_and_category_pushdown(
+    temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify adjacent non-ASCII synonym replacement, no self-expansion, and list_synonyms category pushdown."""
     expr = compile_synonym_replace_sql("raw_val", {"café": "Coffee"})
     assert lib_con.execute(f"SELECT {expr} FROM (SELECT 'Café Café' AS raw_val)").fetchone() == ("Coffee Coffee",)
-    assert lib_con.execute(f"SELECT {expr} FROM (SELECT 'Café Café Café' AS raw_val)").fetchone() == ("Coffee Coffee Coffee",)
+    assert lib_con.execute(f"SELECT {expr} FROM (SELECT 'Café Café Café' AS raw_val)").fetchone() == (
+        "Coffee Coffee Coffee",
+    )
 
-    for mp, raw_in, expected in (({"café": "1st Café"}, "the café place", "the 1st Café place"), ({"café": "1st Café"}, "Café Café", "1st Café 1st Café"), ({"café": "O'Brien \\1 Café"}, "the café place", "the O'Brien \\1 Café place")):
+    for mp, raw_in, expected in (
+        ({"café": "1st Café"}, "the café place", "the 1st Café place"),
+        ({"café": "1st Café"}, "Café Café", "1st Café 1st Café"),
+        ({"café": "O'Brien \\1 Café"}, "the café place", "the O'Brien \\1 Café place"),
+    ):
         self_expr = compile_synonym_replace_sql("raw_val", mp)
         assert lib_con.execute(f"SELECT {self_expr} FROM (SELECT ? AS raw_val)", [raw_in]).fetchone() == (expected,)
 
@@ -372,13 +415,29 @@ def test_compile_synonym_replace_adjacent_nonascii_and_category_pushdown(temp_pr
 
 @pytest.mark.parametrize(
     ("bad_input", "expected_code"),
-    [("", "INVALID_FILE_PATH"), ("bad\0file.csv", "PATH_TRAVERSAL_DETECTED"), ("CON.csv", "INVALID_FILE_PATH"), ("NUL", "INVALID_FILE_PATH"), ("__DIR__", "INVALID_FILE_TYPE"), ("__MISSING__", "FILE_NOT_FOUND")],
+    [
+        ("", "INVALID_FILE_PATH"),
+        ("bad\0file.csv", "PATH_TRAVERSAL_DETECTED"),
+        ("CON.csv", "INVALID_FILE_PATH"),
+        ("NUL", "INVALID_FILE_PATH"),
+        ("__DIR__", "INVALID_FILE_TYPE"),
+        ("__MISSING__", "FILE_NOT_FOUND"),
+    ],
 )
-def test_validate_local_file_path_and_bom_csv_imports(temp_project_store: ProjectStore, tmp_path: Path, bad_input: str, expected_code: str) -> None:
+def test_validate_local_file_path_and_bom_csv_imports(
+    temp_project_store: ProjectStore, tmp_path: Path, bad_input: str, expected_code: str
+) -> None:
     """Verify shared file path validation (null bytes, reserved device names, directories) and BOM CSV imports."""
-    target = str(tmp_path) if bad_input == "__DIR__" else (str(tmp_path / "missing.csv") if bad_input == "__MISSING__" else bad_input)
+    target = (
+        str(tmp_path)
+        if bad_input == "__DIR__"
+        else (str(tmp_path / "missing.csv") if bad_input == "__MISSING__" else bad_input)
+    )
     st = SynonymStore(temp_project_store)
-    validators: tuple[Callable[[], object], ...] = (lambda: _validate_source_file(target), lambda: st.import_csv(target))
+    validators: tuple[Callable[[], object], ...] = (
+        lambda: _validate_source_file(target),
+        lambda: st.import_csv(target),
+    )
 
     for fn in validators:
         with pytest.raises(FuseProblemError) as exc_info:
@@ -386,7 +445,11 @@ def test_validate_local_file_path_and_bom_csv_imports(temp_project_store: Projec
         assert exc_info.value.status_code == 400
         assert exc_info.value.code == expected_code
 
-    for name, bom, enc in (("u8.csv", b"\xef\xbb\xbf", "utf-8"), ("u16le.csv", b"\xff\xfe", "utf-16-le"), ("u16be.csv", b"\xfe\xff", "utf-16-be")):
+    for name, bom, enc in (
+        ("u8.csv", b"\xef\xbb\xbf", "utf-8"),
+        ("u16le.csv", b"\xff\xfe", "utf-16-le"),
+        ("u16be.csv", b"\xfe\xff", "utf-16-be"),
+    ):
         p = tmp_path / name
         p.write_bytes(bom + f"term,canonical\n{name.split('.')[0]},Canon_{enc}\n".encode(enc))
         assert st.import_csv(p, category="bom_cat") == 1
@@ -410,13 +473,20 @@ def test_export_library_csv_fresh_category_filter_and_last_export_count(temp_pro
     assert len(fresh_nonexistent.strip().splitlines()) == 1
 
 
-def test_synonym_chr1_preservation_seed_lock_retry_and_given_names_alias(temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_synonym_chr1_preservation_seed_lock_retry_and_given_names_alias(
+    temp_project_store: ProjectStore,
+    lib_con: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Verify chr(1) control characters survive synonym_replace, given_names matches person_names, and seed_default_libraries retries DB locks."""
     expr = compile_synonym_replace_sql("raw_val", {"corp": "Corporation", "inc": "Incorporated"})
     st = SynonymStore(temp_project_store)
     seed_dir = tmp_path / "res" / "libraries" / "seed"
     seed_dir.mkdir(parents=True)
-    (seed_dir / "company_legal_forms.csv").write_text("term,canonical,variants\ncorp,Corporation,corp.\n", encoding="utf-8")
+    (seed_dir / "company_legal_forms.csv").write_text(
+        "term,canonical,variants\ncorp,Corporation,corp.\n", encoding="utf-8"
+    )
     eng = create_sqlite_engine(":memory:")
     init_db(eng)
     raw_fac = create_session_factory(eng)
@@ -429,12 +499,19 @@ def test_synonym_chr1_preservation_seed_lock_retry_and_given_names_alias(temp_pr
         with raw_fac() as sess:
             orig_exec = sess.execute
             if attempts == 1:
-                monkeypatch.setattr(sess, "execute", lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")))
+                monkeypatch.setattr(
+                    sess,
+                    "execute",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+                )
             else:
                 monkeypatch.setattr(sess, "execute", orig_exec)
             yield sess
 
-    chr1_results = [lib_con.execute(f"SELECT {expr} FROM (SELECT ? AS raw_val)", [v]).fetchone() for v in ("alpha\x01beta", "\x01", "x\x010y\x011z\x01\x02\x03", "\x01corp\x01")]
+    chr1_results = [
+        lib_con.execute(f"SELECT {expr} FROM (SELECT ? AS raw_val)", [v]).fetchone()
+        for v in ("alpha\x01beta", "\x01", "x\x010y\x011z\x01\x02\x03", "\x01corp\x01")
+    ]
     gn_items, gn_total = st.list_synonyms(category="given_names", limit=None)
     pn_items, pn_total = st.list_synonyms(category="person_names", limit=None)
     monkeypatch.setattr("fused_engine.storage.database.time.sleep", lambda _d: None)
@@ -464,12 +541,22 @@ def test_synonym_replace_full_uax15_nfkc_compat_chars_via_preview(temp_project_s
     st = SynonymStore(temp_project_store)
     for term, canon in (("tm", "Trademark"), ("no", "Number"), ("ii", "Second"), ("2", "Two"), ("1", "One")):
         st.create_synonym("nfkc_compat", term, canon, scope="project")
-    m = MacroDefinition(id="m_nfkc_syn", name="CompatSyn", input_column="v", output_column="vo", steps=[MacroStep(type="synonym_replace", params={"category": "nfkc_compat"})])
-    res = preview_macro_transformations(m, ["Acme \u2122", "\u2116 5", "Henry \u2161", "item \u00b2", "rank \u2460", None], synonym_store=st)
+    m = MacroDefinition(
+        id="m_nfkc_syn",
+        name="CompatSyn",
+        input_column="v",
+        output_column="vo",
+        steps=[MacroStep(type="synonym_replace", params={"category": "nfkc_compat"})],
+    )
+    res = preview_macro_transformations(
+        m, ["Acme \u2122", "\u2116 5", "Henry \u2161", "item \u00b2", "rank \u2460", None], synonym_store=st
+    )
     assert res.output_values == ["Acme Trademark", "Number 5", "Henry Second", "item Two", "rank One", None]
 
 
-def test_libraries_eszett_given_names_global_canonical_preservation_and_owasp_csv(temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_libraries_eszett_given_names_global_canonical_preservation_and_owasp_csv(
+    temp_project_store: ProjectStore, lib_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     """Verify T3-03 (German Eszett), T3-07 (given_names listing), P2-A3-01 (global group preserved), M-01 (LF + scope OWASP formula escaping), and H-01 (exports/ confinement)."""
     import csv
     import io
@@ -479,7 +566,9 @@ def test_libraries_eszett_given_names_global_canonical_preservation_and_owasp_cs
     addr_map = st.get_canonical_mapping("address_terms")
     assert addr_map.get("straße") == "strasse"
     sql_expr = compile_synonym_replace_sql("col", addr_map)
-    assert lib_con.execute(f"SELECT {sql_expr} FROM (SELECT 'Haupt Straße 5' AS col)").fetchone() == ("Haupt strasse 5",)
+    assert lib_con.execute(f"SELECT {sql_expr} FROM (SELECT 'Haupt Straße 5' AS col)").fetchone() == (
+        "Haupt strasse 5",
+    )
 
     st.create_synonym("given_names", "al", "Alexander", variants=["alex"], scope="project")
     gn_rows, _ = st.list_synonyms(category="given_names", scope="project")
@@ -523,3 +612,30 @@ def test_libraries_eszett_given_names_global_canonical_preservation_and_owasp_cs
     ext_res = st.export_library_to_csv(destination_path=out_csv)
     assert ext_res == out_csv.resolve()
     assert out_csv.is_file()
+
+
+def test_f056_import_csv_enforces_extension_allowlist_and_vt_ff_formula_sanitization(
+    temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify F-056: SynonymStore.import_csv rejects non-CSV/TSV/TAB extensions with 400 UNSUPPORTED_FORMAT and accepts .csv/.tsv/.tab."""
+    st = SynonymStore(temp_project_store)
+    for bad_name in ("secrets.conf", "config.ini", "data.json", "notes.txt", "dump.parquet", "no_ext"):
+        bad_file = tmp_path / bad_name
+        bad_file.write_text("term,canonical\nfoo,Bar\n", encoding="utf-8")
+        with pytest.raises(FuseProblemError) as exc_info:
+            st.import_csv(bad_file, category="leak")
+        assert exc_info.value.status_code == 400
+        assert exc_info.value.code == "UNSUPPORTED_FORMAT"
+
+    for ok_name in ("upper.CSV", "syns.tsv", "syns.tab"):
+        ok_file = tmp_path / ok_name
+        ok_file.write_text("term,canonical\ncorp_ok,Corporation OK\n", encoding="utf-8")
+        assert st.import_csv(ok_file, category="ext_ok") == 1
+
+    assert lib_mod._sanitize_formula("\x0b=CMD()") == "'\x0b=CMD()"
+    assert lib_mod._sanitize_formula("\x0c+1") == "'\x0c+1"
+    assert lib_mod._sanitize_formula("\u00a0=HYPERLINK()") == "'\u00a0=HYPERLINK()"
+    assert lib_mod._sanitize_formula("\ufeff@SUM(1)") == "'\ufeff@SUM(1)"
+    assert lib_mod._sanitize_formula(" \u200b=CMD()") == "' \u200b=CMD()"
+    assert lib_mod._sanitize_formula("\u00a0\ufeff=CMD()") == "'\u00a0\ufeff=CMD()"
+    assert lib_mod._sanitize_formula("\u00a0safe") == "\u00a0safe"

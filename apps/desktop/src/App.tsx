@@ -50,10 +50,14 @@ export default function App(): React.JSX.Element {
 
   return (
     <MantineProvider theme={fuseTheme} cssVariablesResolver={fuseCssVariablesResolver} forceColorScheme={theme}>
-      <Notifications position="bottom-right" mb={36} limit={2} />
+      <Notifications position="bottom-right" mb={36} limit={5} />
       <ErrorBoundary FallbackComponent={StageErrorFallback}>
         {status === 'connecting' && (
-          <div role="status" aria-live="polite" className="fixed inset-0 z-[300] flex flex-col items-center justify-center bg-background/95 p-6">
+          <div
+            role="status"
+            aria-live="polite"
+            className="fixed inset-0 z-[300] flex flex-col items-center justify-center bg-background/95 p-6"
+          >
             <div className="flex flex-col items-center max-w-md text-center space-y-4">
               <RefreshCw className="w-10 h-10 text-primary animate-spin" />
               <h2 className="text-xl font-bold text-foreground">Connecting to FUSE Engine...</h2>
@@ -64,12 +68,22 @@ export default function App(): React.JSX.Element {
         <div ref={shellWrapRef} aria-hidden={status === 'connecting' || undefined}>
           <AppShell>
             {status === 'error' && (
-              <div role="alert" aria-live="assertive" className="flex flex-1 flex-col items-center justify-center py-16 px-6">
+              <div
+                role="alert"
+                aria-live="assertive"
+                className="flex flex-1 flex-col items-center justify-center py-16 px-6"
+              >
                 <div className="flex flex-col items-center max-w-md text-center space-y-4 rounded-xl border border-border bg-card p-8 shadow-sm">
                   <AlertCircle className="w-10 h-10 text-destructive" aria-hidden="true" />
                   <h1 className="text-xl font-bold text-foreground">Engine Connection Error</h1>
-                  <p className="text-sm text-muted-foreground">{error?.message || 'Failed to connect to FUSE Engine sidecar.'}</p>
-                  <Button leftSection={<RotateCcw className="w-4 h-4" />} onClick={() => void retryConnect()}>Retry Connection</Button>
+                  <p className="text-sm text-muted-foreground">
+                    {error?.message ||
+                      'Failed to connect to FUSE Engine sidecar.'}
+                  </p>
+                  <Button
+                    leftSection={<RotateCcw className="w-4 h-4" />}
+                    onClick={() => void retryConnect()}
+                  >Retry Connection</Button>
                 </div>
               </div>
             )}

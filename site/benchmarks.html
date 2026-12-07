@@ -4,11 +4,14 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmark Suite &amp; Evaluation Protocol — FUSE Research Portal</title>
-  <meta name="description" content="Reproducible offline Splink 5 benchmark presets (fake_1000, febrl3, febrl3_link_and_dedupe, febrl4, historical_50k, transactions_origin_destination), 50M-pair ground-truth combinatorial guards, oracle active-learning simulation, and commodity hardware calibration in FUSE v0.4.0.">
+  <meta name="description" content="Reproducible offline Splink 5 benchmark presets (fake_1000, febrl3, febrl3_link_and_dedupe, febrl4, historical_50k, transactions_origin_destination), 50M-pair ground-truth combinatorial guards, oracle active-learning simulation, and commodity hardware calibration in FUSE v0.6.0.">
   <meta name="author" content="Reijel C. Agub">
   <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="assets/styles.css">
+  <link rel="stylesheet" href="assets/article.css">
+  <link rel="stylesheet" href="assets/labs.css">
+  <link rel="stylesheet" href="assets/responsive.css">
   <style>
     #benchmark-explorer .bench-preset-bar {
       display: flex;
@@ -84,7 +87,7 @@
           <circle cx="12" cy="12" r="3.4" fill="currentColor"/>
         </svg>
         <span>FUSE</span>
-        <span class="version-pill">v0.4.0</span>
+        <span class="version-pill">v0.6.0</span>
       </a>
 
       <nav class="site-nav" aria-label="Research portal navigation">
@@ -153,7 +156,7 @@
 
         <div class="table-wrap" tabindex="0" role="region" aria-label="Comparative matrix of the six bundled offline Splink 5 benchmark presets">
           <table class="data-table">
-            <caption>Table 4.1. Summary of offline benchmark presets bundled in FUSE <code>v0.4.0</code>.</caption>
+            <caption>Table 4.1. Summary of offline benchmark presets bundled in FUSE <code>v0.6.0</code>.</caption>
             <thead>
               <tr>
                 <th scope="col">Preset identifier</th>
@@ -454,6 +457,54 @@ l."email" = r."email"</code></pre>
             </tbody>
           </table>
         </div>
+
+        <h3>Empirical constrained-RAM scale baselines (<code>v0.6.0</code>)</h3>
+        <p>Measured directly with <code>tools/bench_10m_scale.py</code> on Windows x64 (16 logical CPUs, Python 3.12.10, DuckDB 1.5.6, Splink 5.0.0) exercising NFKC/synonym/phonetic normalization, compound conjunctive ARCS RCNP meta-blocking with Parquet-spilled <code>SEMI JOIN</code> pruning, Leiden CPM + k-Truss / MaxST diagnostics, Hungarian incremental matching, and FD-MPD golden export. Nothing is extrapolated across scales.</p>
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Empirical v0.6.0 scale benchmark measurements across 100k, 1M, and 10M synthetic rows">
+          <table class="data-table">
+            <caption>Table 4.3. Direct empirical measurements recorded with <code>tools/bench_10m_scale.py</code> under explicit DuckDB RAM caps (Peak RSS budget <code>≤ 1.35×</code> cap).</caption>
+            <thead>
+              <tr>
+                <th scope="col">Scale &amp; scope</th>
+                <th scope="col" class="num">Runs</th>
+                <th scope="col" class="num">RAM cap</th>
+                <th scope="col" class="num">Wall time</th>
+                <th scope="col" class="num">Peak RSS</th>
+                <th scope="col" class="num">Temp spill</th>
+                <th scope="col" class="num">Verified work</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>100,000 rows</strong> (full 9-stage)</td>
+                <td class="num">3</td>
+                <td class="num">2,048 MiB</td>
+                <td class="num">27.15 s p50 [26.79–27.53 s]</td>
+                <td class="num">1,104.5 MiB p50 (1,201.7 max)</td>
+                <td class="num">0.46 MiB</td>
+                <td class="num">112,497 pairs · 68,708 clusters/golden · 58 inc</td>
+              </tr>
+              <tr>
+                <td><strong>1,000,000 rows</strong> (full 9-stage)</td>
+                <td class="num">1</td>
+                <td class="num">2,048 MiB</td>
+                <td class="num">225.56 s (predict 18.95 s)</td>
+                <td class="num">1,855.7 MiB (67.1% budget)</td>
+                <td class="num">4.98 MiB</td>
+                <td class="num">1,088,044 pairs · 723,297 clusters/golden · 58 inc</td>
+              </tr>
+              <tr>
+                <td><strong>10,000,000 rows</strong> (core 6-stage, <code>--skip-cluster</code>)</td>
+                <td class="num">1</td>
+                <td class="num">4,096 MiB</td>
+                <td class="num">2,505.85 s (predict 2,477.64 s)</td>
+                <td class="num">4,682.2 MiB (84.7% budget)</td>
+                <td class="num">9,165.1 MiB</td>
+                <td class="num">11,826,436 scored pairs (generate→predict)</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
       </section>
 
       <nav class="chapter-pager" aria-label="Chapter pagination">
@@ -471,7 +522,7 @@ l."email" = r."email"</code></pre>
 
   <footer class="site-footer">
     <div class="site-footer-inner">
-      <p><strong>FUSE v0.4.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <p><strong>FUSE v0.6.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
       <div class="site-footer-links">
         <a href="index.html">Paper &amp; Architecture</a>
         <a href="methodology.html">Statistical Methodology</a>

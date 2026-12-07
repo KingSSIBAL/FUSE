@@ -1,7 +1,8 @@
 [CmdletBinding()]
 param(
     [ValidateSet("context", "py", "ui", "rust", "all")]
-    [string]$Slice = "context"
+    [string]$Slice = "context",
+    [switch]$StubOnly = $false
 )
 
 $ErrorActionPreference = "Stop"
@@ -98,7 +99,7 @@ if ($Slice -in @("rust", "all")) {
     $distDir = Join-Path $RepoRoot "apps\desktop\dist"
     if (-not (Test-Path -LiteralPath $distDir)) {
         $mainDist = Join-Path $mainRoot "apps\desktop\dist"
-        if ($isLinked -and (Test-Path -LiteralPath $mainDist -PathType Container)) {
+        if (-not $StubOnly -and $isLinked -and (Test-Path -LiteralPath $mainDist -PathType Container)) {
             Copy-Item -LiteralPath $mainDist -Destination $distDir -Recurse -Force
         } else {
             # ponytail: compile-only stub for tauri-build custom-protocol; run `pnpm --dir apps/desktop build` for real UI bundle.

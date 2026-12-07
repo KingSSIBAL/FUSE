@@ -30,6 +30,14 @@ function lineEndFrom(s: string, start: number): number {
   return s.length;
 }
 
+const ADJACENT_SQL_KEYWORDS = new Set(['as', 'from', 'where', 'and', 'or', 'union', 'in', 'is', 'then', 'else', 'end']);
+
+function isAdjacentSqlKeyword(s: string, start: number): boolean {
+  let end = start;
+  while (end < s.length && isWordCode(codeAt(s, end))) end += 1;
+  return ADJACENT_SQL_KEYWORDS.has(s.slice(start, end).toLowerCase());
+}
+
 function scanSingleQuote(s: string, quotePos: number, allowBackslash: boolean, state: SqlScanState): number | null {
   if (state.unclosedSqFrom !== null && quotePos >= state.unclosedSqFrom) return lineEndFrom(s, quotePos + 1);
   let i = quotePos + 1;
@@ -45,8 +53,8 @@ function scanSingleQuote(s: string, quotePos: number, allowBackslash: boolean, s
       i += 2;
     } else if (c === 39) {
       if (codeAt(s, i + 1) === 39) i += 2;
-      else if (!isWordCode(codeAt(s, i + 1))) return i + 1;
-      else return firstNl;
+      else if (firstNl !== null && isWordCode(codeAt(s, i + 1)) && !isAdjacentSqlKeyword(s, i + 1)) return firstNl;
+      else return i + 1;
     } else {
       i += 1;
     }
@@ -61,7 +69,17 @@ function tryConsumeSqlLiteral(s: string, idx: number, state: SqlScanState): numb
   if ((c === 101 || c === 69) && !isWordCode(prev) && codeAt(s, idx + 1) === 39) {
     return scanSingleQuote(s, idx + 1, true, state);
   }
-  if ((c === 110 || c === 78 || c === 98 || c === 66 || c === 120 || c === 88) && !isWordCode(prev) && codeAt(s, idx + 1) === 39) {
+  if ((c === 110 ||
+    c === 78 ||
+    c === 98 ||
+    c === 66 ||
+    c === 120 ||
+    c === 88) &&
+    !isWordCode(prev) &&
+    codeAt(
+      s,
+      idx + 1
+    ) === 39) {
     return scanSingleQuote(s, idx + 1, false, state);
   }
   if (c === 39 && !isWordCode(prev)) return scanSingleQuote(s, idx, false, state);
@@ -69,7 +87,13 @@ function tryConsumeSqlLiteral(s: string, idx: number, state: SqlScanState): numb
     const tagEnd = matchDollarTag(s, idx);
     if (tagEnd === null) return null;
     const tag = s.slice(idx, tagEnd);
-    if (tag === '$$' && state.unclosedDollarFrom !== null && idx >= state.unclosedDollarFrom) return lineEndFrom(s, tagEnd);
+    if (tag === '$$' &&
+      state.unclosedDollarFrom !== null &&
+      idx >= state.unclosedDollarFrom)
+      return lineEndFrom(
+        s,
+        tagEnd
+      );
     const closeIdx = s.indexOf(tag, tagEnd);
     if (closeIdx !== -1) return closeIdx + tag.length;
     if (tag === '$$') state.unclosedDollarFrom = idx;
@@ -96,12 +120,22 @@ function scrubSqlStringLiterals(input: string): string {
   return out + input.slice(last);
 }
 
+const UNC_USERS_RE =
+  /(?:\\\\\\\\|[\\/]{2})(?:\?(?:\\\\|[\\/])UNC(?:\\\\|[\\/]))?[^\\/"'\s,;)\]}>:]+(?:(?:\\\\|[\\/])[^\\/"'\s,;)\]}>:]+)?(?:\\\\|[\\/])Users(?:\\\\|[\\/])(?:[^\\/"'\s,;)\]}>:]+(?: [^\\/"'\s,;)\]}>:]+){0,4}(?=[\\/"',;)\]}>:\r\n\t]|$)|[^\\/"'\s,;)\]}>:]+)/gi;
+
 export function scrubDiagnosticText(input: string): string {
   if (!input) return input;
   const redacted = input
     .replace(/\bBearer\s+(?!token\b)[A-Za-z0-9._\-~+/=]+/gi, 'Bearer [REDACTED_TOKEN]')
-    .replace(/(?:\\"|["'])?\bFUSED_TOKEN(?:\\"|["'])?\s*[:=]\s*(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*(?:\\")?|"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;"')\]}\\]+)/gi, 'FUSED_TOKEN=[REDACTED_TOKEN]')
-    .replace(/[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)(?:[^\\/"'\s,;)\]}>:]+(?: [^\\/"'\s,;)\]}>:]+){0,4}(?=[\\/"',;)\]}>:\r\n\t]|$)|[^\\/"'\s,;)\]}>:]+)/gi, 'C:\\Users\\<REDACTED_USER>')
+    .replace(
+      /(?:\\"|["'])?\bFUSED_TOKEN(?:\\"|["'])?\s*[:=]\s*(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*(?:\\")?|"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s,;"')\]}\\]+)/gi,
+      'FUSED_TOKEN=[REDACTED_TOKEN]'
+    )
+    .replace(UNC_USERS_RE, '\\\\<REDACTED_HOST>\\Users\\<REDACTED_USER>')
+    .replace(
+      /[A-Za-z]:(?:\\\\|\\|\/)Users(?:\\\\|\\|\/)(?:[^\\/"'\s,;)\]}>:]+(?: [^\\/"'\s,;)\]}>:]+){0,4}(?=[\\/"',;)\]}>:\r\n\t]|$)|[^\\/"'\s,;)\]}>:]+)/gi,
+      'C:\\Users\\<REDACTED_USER>'
+    )
     .replace(/\/(?:Users|home)\/[^\\/"'\s]+/gi, '/Users/<REDACTED_USER>')
     .replace(/\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g, '[REDACTED_EMAIL]')
     .replace(/\b(?:SSN[-_ ]?)?\d{3}-\d{2}-\d{4}\b/gi, '[REDACTED_PII]');
@@ -109,9 +143,22 @@ export function scrubDiagnosticText(input: string): string {
 }
 
 export async function exportSupportBundle(): Promise<string | null> {
-  if (!isTauri()) { showToast.info('Support bundle (.zip) export is available in the FUSE Desktop shell.'); return null; }
+  if (!isTauri()) {
+    showToast.info('Support bundle (.zip) export is available in the FUSE Desktop shell.');
+    return null;
+  }
   try {
-    const picked = await save({ title: 'Export PII-Redacted Support Bundle', defaultPath: `fuse-diagnostics-${new Date().toISOString().slice(0, 10)}.zip`, filters: [{ name: 'ZIP Archive', extensions: ['zip'] }] });
+    const picked = await save({
+      title: 'Export PII-Redacted Support Bundle',
+      defaultPath: `fuse-diagnostics-${new Date().toISOString().slice(
+        0,
+        10
+      )}.zip`,
+      filters: [{
+        name: 'ZIP Archive',
+        extensions: ['zip']
+      }]
+    });
     if (!picked || typeof picked !== 'string') return null;
     const res = await commands.exportDiagnosticsBundle(picked);
     if (res.status === 'error') { showToast.error(`Failed to export support bundle: ${res.error}`); return null; }

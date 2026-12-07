@@ -1,16 +1,27 @@
-"""Typed ProjectConfigV1 schema and deterministic v0.4 -> v0.5 upcaster."""
+"""Typed ProjectConfigV1 schema (frozen 1.0.0) and deterministic v0.3/v0.4/v0.5 -> 1.0.0 upcaster."""
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from pydantic import Field, JsonValue
 
-from fused_engine.schemas import BlockingRule, CoercedJsonValue, ComparisonConfig, FuseBaseModel, MacroDefinition, SynonymEntry
+from fused_engine.schemas import (
+    BlockingRule,
+    CoercedJsonValue,
+    ComparisonConfig,
+    FuseBaseModel,
+    MacroDefinition,
+    SynonymEntry,
+)
 from fused_engine.schemas.ingest_projects import SourceCatalogEntry
+from fused_engine.sqlutil import normalize_project_rel_posix
 
-CURRENT_CONFIG_SCHEMA_VERSION: Literal["0.5.0"] = "0.5.0"
-_SUPPORTED_UPCAST_VERSIONS = frozenset({"", "0.4", "0.4.0", "0.5", "0.5.0"})
+if TYPE_CHECKING:
+    from pathlib import Path
+
+CURRENT_CONFIG_SCHEMA_VERSION: Literal["1.0.0"] = "1.0.0"
+_SOURCE_PATH_KEYS = ("path", "parquet_path", "file_path")
 _NONE_DEFAULTS: dict[str, JsonValue] = {
     "name": "Untitled Project",
     "description": "",
@@ -18,6 +29,7 @@ _NONE_DEFAULTS: dict[str, JsonValue] = {
     "sources": [],
     "macros": [],
     "blocking": [],
+    "training_rules": [],
     "comparisons": [],
     "deterministic_matching_rules": [],
     "libraries": [],
@@ -56,7 +68,7 @@ class SurvivorshipConfig(FuseBaseModel):
 
 
 class ProjectConfigV1(FuseBaseModel):
-    schema_version: Literal["0.5.0"] = CURRENT_CONFIG_SCHEMA_VERSION
+    schema_version: Literal["1.0.0"] = CURRENT_CONFIG_SCHEMA_VERSION
     name: str = "Untitled Project"
     description: str = ""
     link_mode: str = "dedupe"
@@ -66,8 +78,11 @@ class ProjectConfigV1(FuseBaseModel):
     sources: list[SourceCatalogEntry] = Field(default_factory=list)
     macros: list[MacroDefinition] = Field(default_factory=list)
     blocking: list[BlockingRule] = Field(default_factory=list)
+    training_rules: list[BlockingRule | str] = Field(default_factory=list)
     comparisons: list[ComparisonConfig] = Field(default_factory=list)
     deterministic_matching_rules: list[str] = Field(default_factory=list)
+    deterministic_recall: float | None = None
+    truth_col: str | None = None
     libraries: list[SynonymEntry] = Field(default_factory=list)
     semantic_types: dict[str, str] = Field(default_factory=dict)
     governor_memory_limit_mb: int | None = None
@@ -83,12 +98,47 @@ class ProjectConfigV1(FuseBaseModel):
 _KNOWN_CONFIG_FIELDS = frozenset(ProjectConfigV1.model_fields)
 
 
-def upcast_project_config(raw: dict[str, JsonValue]) -> ProjectConfigV1:
-    """Deterministically upcast a legacy v0.4 untyped project config dict to ProjectConfigV1."""
+def _is_supported_config_version(ver_str: str) -> bool:
+    if ver_str in {"", "1.0", "1.0.0"}:
+        return True
+    parts = [p.strip() for p in ver_str.split(".")]
+    if len(parts) not in (2, 3) or any(not p or not (p.isascii() and p.isdigit()) for p in parts):
+        return False
+    nums = tuple(int(p) for p in parts)
+    return nums[0] == 0 and nums[1] in (3, 4, 5)
+
+
+def _normalize_sources(raw_sources: JsonValue, project_dir: Path | None) -> JsonValue:
+    if not isinstance(raw_sources, list):
+        return raw_sources
+    out: list[JsonValue] = []
+    for entry in raw_sources:
+        if not isinstance(entry, dict):
+            out.append(entry)
+            continue
+        updated = dict(entry)
+        for key in _SOURCE_PATH_KEYS:
+            val = updated.get(key)
+            if isinstance(val, str):
+                updated[key] = normalize_project_rel_posix(val, project_dir)
+        out.append(updated)
+    return out
+
+
+def upcast_project_config(raw: dict[str, JsonValue], *, project_dir: Path | None = None) -> ProjectConfigV1:
+    """Deterministically upcast a legacy v0.3/v0.4/v0.5 project config dict to frozen ProjectConfigV1 (1.0.0)."""
     raw_ver = raw.get("schema_version")
     ver_str = "" if raw_ver is None else str(raw_ver).strip()
-    if ver_str not in _SUPPORTED_UPCAST_VERSIONS:
-        raise ValueError(f"Unsupported project config schema_version '{ver_str}' (expected <= {CURRENT_CONFIG_SCHEMA_VERSION}).")
-    normalized: dict[str, JsonValue] = {k: (_NONE_DEFAULTS[k] if v is None and k in _NONE_DEFAULTS else v) for k, v in raw.items() if k in _KNOWN_CONFIG_FIELDS}
+    if not _is_supported_config_version(ver_str):
+        raise ValueError(
+            f"Unsupported project config schema_version '{ver_str}' (expected <= {CURRENT_CONFIG_SCHEMA_VERSION})."
+        )
+    normalized: dict[str, JsonValue] = {
+        k: (_NONE_DEFAULTS[k] if v is None and k in _NONE_DEFAULTS else v)
+        for k, v in raw.items()
+        if k in _KNOWN_CONFIG_FIELDS
+    }
+    if "sources" in normalized:
+        normalized["sources"] = _normalize_sources(normalized["sources"], project_dir)
     normalized["schema_version"] = CURRENT_CONFIG_SCHEMA_VERSION
     return ProjectConfigV1.model_validate(normalized)

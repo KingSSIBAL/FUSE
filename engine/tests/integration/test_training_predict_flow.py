@@ -36,7 +36,10 @@ def _seed_person_template_project(store: ProjectStore) -> None:
             **store.read_config(),
             "sources": [{"name": "people"}],
             "link_mode": "dedupe_only",
-            "blocking": [{"id": "r_sn", "rule_sql": "l.surname = r.surname"}, {"id": "r_dob", "rule_sql": "l.dob = r.dob"}],
+            "blocking": [
+                {"id": "r_sn", "rule_sql": "l.surname = r.surname"},
+                {"id": "r_dob", "rule_sql": "l.dob = r.dob"},
+            ],
             "comparisons": [c.model_dump() for c in person_tmpl.comparisons],
         }
     )
@@ -46,19 +49,49 @@ def _seed_review_round_labels(store: ProjectStore) -> None:
     with store.get_sqlite_session() as s:
         s.add(LabelSet(id="ls_it", name="IterHuman", kind="human"))
         s.flush()
-        s.add(ReviewRound(id="rr_it", label_set_id="ls_it", model_in_version="v2", status="ready_to_retrain", record_ids_json=["1:2", "1:5"]))
+        s.add(
+            ReviewRound(
+                id="rr_it",
+                label_set_id="ls_it",
+                model_in_version="v2",
+                status="ready_to_retrain",
+                record_ids_json=["1:2", "1:5"],
+            )
+        )
         s.flush()
         s.add_all(
             [
-                Label(label_set_id="ls_it", round_id="rr_it", uid_l="1", src_l="people", uid_r="2", src_r="people", clerical_match_score=1.0, reviewer="r", queue_source="uncertain"),
-                Label(label_set_id="ls_it", round_id="rr_it", uid_l="1", src_l="people", uid_r="5", src_r="people", clerical_match_score=0.0, reviewer="r", queue_source="uncertain"),
+                Label(
+                    label_set_id="ls_it",
+                    round_id="rr_it",
+                    uid_l="1",
+                    src_l="people",
+                    uid_r="2",
+                    src_r="people",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="uncertain",
+                ),
+                Label(
+                    label_set_id="ls_it",
+                    round_id="rr_it",
+                    uid_l="1",
+                    src_l="people",
+                    uid_r="5",
+                    src_r="people",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="uncertain",
+                ),
             ]
         )
         s.commit()
 
 
 @pytest.mark.asyncio
-async def test_iterative_stage2_training_predicts_v2_and_gates_round_retrain_until_apply(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_iterative_stage2_training_predicts_v2_and_gates_round_retrain_until_apply(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify Stage 2 v2 training activates v2 (threshold 2.4) for predict while round retrain waits for /apply."""
     store = temp_project_store
     _seed_person_template_project(store)
@@ -81,7 +114,10 @@ async def test_iterative_stage2_training_predicts_v2_and_gates_round_retrain_unt
     # Stage 2 selects the applied model version (v2, not stale v1) for predict & status
     active_ver = next(m["version"] for m in models_resp if m["applied"])
     assert active_ver == "v2"
-    r_pred = await client.post("/api/v1/predict", json={"model_version": active_ver, "mode": "full", "num_chunks": 1, "threshold_match_weight": -10.0})
+    r_pred = await client.post(
+        "/api/v1/predict",
+        json={"model_version": active_ver, "mode": "full", "num_chunks": 1, "threshold_match_weight": -10.0},
+    )
     assert r_pred.status_code == 202
     assert (await wait_for_job_async(store, r_pred.json()["job_id"])).status == "done"
     r_status = await client.get("/api/v1/predict/status")
@@ -98,7 +134,9 @@ async def test_iterative_stage2_training_predicts_v2_and_gates_round_retrain_unt
     assert r_retrain.status_code == 202
     assert (await wait_for_job_async(store, r_retrain.json()["job_id"])).status == "done"
     with store.get_sqlite_session() as s:
-        applied_before = [m.version for m in s.scalars(select(ModelVersion).where(ModelVersion.applied.is_(True))).all()]
+        applied_before = [
+            m.version for m in s.scalars(select(ModelVersion).where(ModelVersion.applied.is_(True))).all()
+        ]
         v3 = s.get(ModelVersion, "v3")
         assert applied_before == ["v2"]
         assert v3 is not None

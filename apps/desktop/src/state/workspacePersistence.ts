@@ -1,6 +1,9 @@
 import type { QueryClient } from '@tanstack/react-query';
 import type { ApiClient } from '@/api/client';
-import { closeProjectApiV1ProjectsClosePost, updateProjectSettingsApiV1ProjectsSettingsPut } from '@/api/generated/endpoints';
+import {
+  closeProjectApiV1ProjectsClosePost,
+  updateProjectSettingsApiV1ProjectsSettingsPut
+} from '@/api/generated/endpoints';
 import { queryKeys } from '@/api/queryKeys';
 import { showToast } from '@/lib/toast';
 import { useJobProgressStore } from './useJobProgressStore';

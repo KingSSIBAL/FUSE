@@ -41,9 +41,22 @@ def test_rescore_match_prob_target_src_bridge_refresh_and_non_active_view_fast(t
 
     with ProjectStore(tmp_path / "inc_mp_src") as st:
         st.initialize_layout("IncMpSrc")
-        st.write_config({**st.read_config(), "active_model_version": "v2", "link_mode": "link_and_dedupe", "sources": [{"name": "a"}, {"name": "b"}]})
+        st.write_config(
+            {
+                **st.read_config(),
+                "active_model_version": "v2",
+                "link_mode": "link_and_dedupe",
+                "sources": [{"name": "a"}, {"name": "b"}],
+            }
+        )
         with contextlib.closing(st.get_duckdb_cursor()) as con:
-            write_parquet_atomic(st, "SELECT 'cv2' AS cluster_id, 'x1' AS unique_id", st.cache_dir / "clusters_v2.parquet", con=con, mount_view_as="clusters")
+            write_parquet_atomic(
+                st,
+                "SELECT 'cv2' AS cluster_id, 'x1' AS unique_id",
+                st.cache_dir / "clusters_v2.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
             con.execute(
                 "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v1 VALUES ('c1','a:1'),('c2','b:2'),('c2','b:3'); "
                 "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
@@ -53,7 +66,16 @@ def test_rescore_match_prob_target_src_bridge_refresh_and_non_active_view_fast(t
             res1 = incremental.match_incremental_subgraph(
                 con,
                 st,
-                [{"unique_id": "10", "source_dataset": "a", "candidate_links": [{"target_uid": "a:1", "match_weight": 5.0}, {"target_uid": "2", "target_source_dataset": "b", "match_weight": 3.0}]}],
+                [
+                    {
+                        "unique_id": "10",
+                        "source_dataset": "a",
+                        "candidate_links": [
+                            {"target_uid": "a:1", "match_weight": 5.0},
+                            {"target_uid": "2", "target_source_dataset": "b", "match_weight": 3.0},
+                        ],
+                    }
+                ],
                 clusters_table="clusters_v1",
                 existing_edges_table="scored_pairs",
                 threshold_weight=0.0,
@@ -64,9 +86,20 @@ def test_rescore_match_prob_target_src_bridge_refresh_and_non_active_view_fast(t
             assert len(res1["bridges_queued"]) == 1
             assert con.execute("SELECT cluster_id, unique_id FROM clusters").fetchall() == [("cv2", "x1")]
             st.write_config({**st.read_config(), "active_model_version": "v1"})
-            incremental.persist_incremental_results(con, st, res1["assigned"], res1["bridges_queued"], clusters_table="clusters_v1", existing_edges_table="scored_pairs", model_version="v1")
+            incremental.persist_incremental_results(
+                con,
+                st,
+                res1["assigned"],
+                res1["bridges_queued"],
+                clusters_table="clusters_v1",
+                existing_edges_table="scored_pairs",
+                model_version="v1",
+            )
             sp_rows = {
-                (sl, ul, sr, ur): (round(float(w), 6), float(p)) for sl, ul, sr, ur, w, p in con.execute("SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r, match_weight, match_probability FROM scored_pairs").fetchall()
+                (sl, ul, sr, ur): (round(float(w), 6), float(p))
+                for sl, ul, sr, ur, w, p in con.execute(
+                    "SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r, match_weight, match_probability FROM scored_pairs"
+                ).fetchall()
             }
             assert sp_rows[("a", "10", "a", "1")][1] == pytest.approx(1.0 / (1.0 + math.pow(2.0, -5.0)), rel=1e-6)
             assert sp_rows[("a", "10", "b", "2")][1] == pytest.approx(1.0 / (1.0 + math.pow(2.0, -3.0)), rel=1e-6)
@@ -81,7 +114,14 @@ def test_rescore_match_prob_target_src_bridge_refresh_and_non_active_view_fast(t
                 "INSERT INTO scored_pairs VALUES ('n3','n4',6.0);"
             )
             res2 = incremental.match_incremental_subgraph(
-                con2, st2, [_lnk("br_x", ("n1", 8.0), ("n3", 9.0), ("n4", 7.0)), _lnk("n3", ("n5", 9.0))], clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, persist=False, force_rescore=True
+                con2,
+                st2,
+                [_lnk("br_x", ("n1", 8.0), ("n3", 9.0), ("n4", 7.0)), _lnk("n3", ("n5", 9.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                persist=False,
+                force_rescore=True,
             )
             b = {x["uid"]: x for x in res2["bridges_queued"]}["br_x"]
             assert set(b["candidate_cluster_ids"]) == {"c_aaa", "d1", "c_zzz"}
@@ -104,14 +144,25 @@ def test_split_singleton_cid_collision_and_br_exclude_ms_fast(tmp_path: Path) ->
                 "INSERT INTO scored_pairs VALUES ('a','b',6.0),('b','c',6.0);"
             )
             # Rescore 'b' with no edges: splits c_big into {'a'} (orig='c_big', m='a'), {'b'}, {'c'} (both orig='c_big' != m, one claims 'c_big' and others take m!).
-            res = incremental.match_incremental_subgraph(con, st, [_lnk("b")], clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, persist=False, force_rescore=True)
+            res = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("b")],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                persist=False,
+                force_rescore=True,
+            )
             cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert cmap["a"] != cmap["b"] != cmap["c"] != cmap["a"]
             assert res["assigned"]
 
     with ProjectStore(tmp_path / "inc_split_ms") as st2:
         st2.initialize_layout("IncSplitMs")
-        st2.write_config({**st2.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "a"}, {"name": "b"}]})
+        st2.write_config(
+            {**st2.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "a"}, {"name": "b"}]}
+        )
         with contextlib.closing(st2.get_duckdb_cursor()) as con2:
             # Multi-source alias where node 'src_a:1' was in 'a:1' (touched_cid!) and becomes bridge_pending -> must get collision-avoided cid AND stay excluded from subgraph!
             con2.execute(
@@ -123,7 +174,16 @@ def test_split_singleton_cid_collision_and_br_exclude_ms_fast(tmp_path: Path) ->
             res_ms = incremental.match_incremental_subgraph(
                 con2,
                 st2,
-                [{"unique_id": "1", "source_dataset": "Src_A", "candidate_links": [{"target_uid": "2", "target_source_dataset": "src_a", "match_weight": 8.0}, {"target_uid": "1", "target_source_dataset": "b", "match_weight": 7.0}]}],
+                [
+                    {
+                        "unique_id": "1",
+                        "source_dataset": "Src_A",
+                        "candidate_links": [
+                            {"target_uid": "2", "target_source_dataset": "src_a", "match_weight": 8.0},
+                            {"target_uid": "1", "target_source_dataset": "b", "match_weight": 7.0},
+                        ],
+                    }
+                ],
                 clusters_table="cl_ms",
                 existing_edges_table="sc_ms",
                 threshold_weight=0.0,
@@ -145,18 +205,40 @@ def test_p14_touched_subgraph_incremental_match_and_bridges(tmp_path: Path) -> N
         st.initialize_layout("Incremental")
         con = st.get_duckdb_cursor()
         p_v1 = st.cache_dir / "clusters_v1.parquet"
-        write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'n1' AS unique_id UNION ALL SELECT 'c2', 'n2'", p_v1, con=con, mount_view_as="clusters")
+        write_parquet_atomic(
+            st,
+            "SELECT 'c1' AS cluster_id, 'n1' AS unique_id UNION ALL SELECT 'c2', 'n2'",
+            p_v1,
+            con=con,
+            mount_view_as="clusters",
+        )
 
-        res = incremental.match_incremental_subgraph(con, st, [_lnk("new1", ("n1", 5.0)), _lnk("new2")], clusters_table="clusters", threshold_weight=0.0, model_version="v1")
+        res = incremental.match_incremental_subgraph(
+            con,
+            st,
+            [_lnk("new1", ("n1", 5.0)), _lnk("new2")],
+            clusters_table="clusters",
+            threshold_weight=0.0,
+            model_version="v1",
+        )
         am = {a["unique_id"]: a for a in res["assigned"]}
         assert am["new1"]["cluster_id"] == "c1"
         assert am["new2"]["status"] == "singleton"
 
-        rb = incremental.match_incremental_subgraph(con, st, [_lnk("b1", ("n1", 8.0), ("n2", 7.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1")
+        rb = incremental.match_incremental_subgraph(
+            con,
+            st,
+            [_lnk("b1", ("n1", 8.0), ("n2", 7.0))],
+            clusters_table="clusters",
+            threshold_weight=0.0,
+            model_version="v1",
+        )
         assert len(rb["bridges_queued"]) == 1
         assert rb["assigned"][0]["status"] == "bridge_pending"
         bid = outputs.list_bridge_items(store=st)[0].id
-        outputs.resolve_bridge(bridge_id=bid, req=BridgeResolveRequest(action="merge", target_cluster_id="c1"), store=st)
+        outputs.resolve_bridge(
+            bridge_id=bid, req=BridgeResolveRequest(action="merge", target_cluster_id="c1"), store=st
+        )
         cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
         assert cmap["n1"] == "c1"
         assert cmap["n2"] == "c1"
@@ -172,14 +254,30 @@ def test_p14_touched_subgraph_incremental_match_and_bridges(tmp_path: Path) -> N
             targets.append(Path(tp).name)
             return write_parquet_atomic(self_st, q, tp, **kw)
 
-        with patch("fused_engine.api.routers.outputs_export.ProjectStore.write_parquet_atomic", side_effect=_mock_write, autospec=True):
+        with patch(
+            "fused_engine.api.routers.outputs_export.ProjectStore.write_parquet_atomic",
+            side_effect=_mock_write,
+            autospec=True,
+        ):
             outputs._apply_bridge_resolution_to_clusters(st, "u1", ["c1"], "merge", "c1")
         assert targets == ["clusters_v10.parquet"]
 
-        con.execute("CREATE TABLE src_p (unique_id VARCHAR, first_name VARCHAR, city VARCHAR); INSERT INTO src_p VALUES ('p1','Jonathan','London');")
-        con.execute("DROP VIEW IF EXISTS clusters; CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c_p1', 'p1');")
+        con.execute(
+            "CREATE TABLE src_p (unique_id VARCHAR, first_name VARCHAR, city VARCHAR); INSERT INTO src_p VALUES ('p1','Jonathan','London');"
+        )
+        con.execute(
+            "DROP VIEW IF EXISTS clusters; CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c_p1', 'p1');"
+        )
         res_splink = incremental.match_incremental_subgraph(
-            con, st, [{"unique_id": "d1", "first_name": "Jonathon", "city": "London"}, {"unique_id": "d2", "first_name": "Jonathon", "city": "London"}], clusters_table="clusters", threshold_weight=0.0, persist=False
+            con,
+            st,
+            [
+                {"unique_id": "d1", "first_name": "Jonathon", "city": "London"},
+                {"unique_id": "d2", "first_name": "Jonathon", "city": "London"},
+            ],
+            clusters_table="clusters",
+            threshold_weight=0.0,
+            persist=False,
         )
         by_splink = {a["unique_id"]: a for a in res_splink["assigned"]}
         assert by_splink["d1"]["cluster_id"] == "c_p1"
@@ -192,10 +290,18 @@ def test_inc_zero_uid_corruption(tmp_path: Path) -> None:
         st.initialize_layout("IncZero")
         con = st.get_duckdb_cursor()
         p_v1 = st.cache_dir / "clusters_v1.parquet"
-        write_parquet_atomic(st, "SELECT 'c0' AS cluster_id, 'node_zero' AS unique_id UNION ALL SELECT 'c1', '1'", p_v1, con=con, mount_view_as="clusters")
+        write_parquet_atomic(
+            st,
+            "SELECT 'c0' AS cluster_id, 'node_zero' AS unique_id UNION ALL SELECT 'c1', '1'",
+            p_v1,
+            con=con,
+            mount_view_as="clusters",
+        )
 
         rec_zero = {"unique_id": 0, "candidate_links": [{"target_uid": "node_zero", "match_weight": 5.0}]}
-        res = incremental.match_incremental_subgraph(con, st, [rec_zero], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+        res = incremental.match_incremental_subgraph(
+            con, st, [rec_zero], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False
+        )
         assigned = res["assigned"]
         assert len(assigned) >= 1
         assert assigned[0]["unique_id"] == "0"
@@ -203,7 +309,9 @@ def test_inc_zero_uid_corruption(tmp_path: Path) -> None:
 
         con.execute("CREATE OR REPLACE VIEW clusters AS SELECT 'c0' AS cluster_id, '0' AS unique_id")
         rec_link_zero = {"unique_id": 2, "candidate_links": [{"target_uid": 0, "match_weight": 4.5}]}
-        res2 = incremental.match_incremental_subgraph(con, st, [rec_link_zero], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+        res2 = incremental.match_incremental_subgraph(
+            con, st, [rec_link_zero], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False
+        )
         by_uid = {a["unique_id"]: a for a in res2["assigned"]}
         assert "2" in by_uid
         assert by_uid["2"]["cluster_id"] == "c0"
@@ -223,7 +331,9 @@ def test_inc_view_ddl_multiline_collapse() -> None:
                 'c2' AS cluster_id,
                 'u2' AS unique_id"""
         )
-        overlay_sql = incremental._stage_incremental_overlay(con, [{"unique_id": "u3", "cluster_id": "c1"}], "multiline_clusters")
+        overlay_sql = incremental._stage_incremental_overlay(
+            con, [{"unique_id": "u3", "cluster_id": "c1"}], "multiline_clusters"
+        )
         con.execute(f"CREATE OR REPLACE VIEW test_merged AS\n{overlay_sql}")
         rows = con.execute("SELECT cluster_id, unique_id FROM test_merged ORDER BY unique_id").fetchall()
         assert len(rows) == 3
@@ -243,7 +353,14 @@ def test_multisource_incremental_collision_low_card_and_cancellation(tmp_path: P
             "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO scored_pairs VALUES ('delta','1','a','5',6.0), ('delta','1','b','5',7.0), ('other','1','a','99',5.0);"
         )
-        res = incremental.match_incremental_subgraph(con, st, [{"unique_id": "1", "source_dataset": "delta"}], clusters_table="clusters", threshold_weight=0.0, persist=False)
+        res = incremental.match_incremental_subgraph(
+            con,
+            st,
+            [{"unique_id": "1", "source_dataset": "delta"}],
+            clusters_table="clusters",
+            threshold_weight=0.0,
+            persist=False,
+        )
         assert res["touched_clusters"] == ["c_a", "c_b"]
         assert len(res["bridges_queued"]) == 1
         assert (res["bridges_queued"][0]["uid"], res["bridges_queued"][0]["src"]) == ("1", "delta")
@@ -251,7 +368,14 @@ def test_multisource_incremental_collision_low_card_and_cancellation(tmp_path: P
         res_pair = incremental.match_incremental_subgraph(
             con,
             st,
-            [{"unique_id": "1", "source_dataset": "src_x", "candidate_links": [{"target_uid": "a:5", "match_weight": 5.0}]}, {"unique_id": "1", "source_dataset": "src_y"}],
+            [
+                {
+                    "unique_id": "1",
+                    "source_dataset": "src_x",
+                    "candidate_links": [{"target_uid": "a:5", "match_weight": 5.0}],
+                },
+                {"unique_id": "1", "source_dataset": "src_y"},
+            ],
             clusters_table="clusters",
             threshold_weight=0.0,
             persist=False,
@@ -262,11 +386,17 @@ def test_multisource_incremental_collision_low_card_and_cancellation(tmp_path: P
         assert by_u["y:1"]["status"] == "singleton"
 
         con.execute("CREATE TABLE src_people (unique_id VARCHAR, first_name VARCHAR, gender VARCHAR)")
-        con.executemany("INSERT INTO src_people VALUES (?, ?, ?)", [(f"p{i}", f"Name_{i:03d}_x", "Male" if i % 2 == 0 else "Female") for i in range(40)])
+        con.executemany(
+            "INSERT INTO src_people VALUES (?, ?, ?)",
+            [(f"p{i}", f"Name_{i:03d}_x", "Male" if i % 2 == 0 else "Female") for i in range(40)],
+        )
         res_within = incremental.match_incremental_subgraph(
             con,
             st,
-            [{"unique_id": "dw1", "source_dataset": "people", "first_name": "UniqueNew", "gender": "Female"}, {"unique_id": "dw2", "source_dataset": "people", "first_name": "UniqueNew", "gender": "Female"}],
+            [
+                {"unique_id": "dw1", "source_dataset": "people", "first_name": "UniqueNew", "gender": "Female"},
+                {"unique_id": "dw2", "source_dataset": "people", "first_name": "UniqueNew", "gender": "Female"},
+            ],
             clusters_table="clusters",
             threshold_weight=0.0,
             persist=False,
@@ -276,9 +406,13 @@ def test_multisource_incremental_collision_low_card_and_cancellation(tmp_path: P
 
         ev = threading.Event()
         ev.set()
-        cc: Any = CancellableCursor(con._raw if hasattr(con, "_raw") else con, JobContext("j_cancel", "incremental_match", {}, st, ev))
+        cc: Any = CancellableCursor(
+            con._raw if hasattr(con, "_raw") else con, JobContext("j_cancel", "incremental_match", {}, st, ev)
+        )
         with pytest.raises(JobCancelledException):
-            incremental.match_incremental_subgraph(cc, st, [{"unique_id": "1", "source_dataset": "delta"}], clusters_table="clusters", persist=False)
+            incremental.match_incremental_subgraph(
+                cc, st, [{"unique_id": "1", "source_dataset": "delta"}], clusters_table="clusters", persist=False
+            )
 
 
 def test_apply_bridge_resolution_replaces_physical_clusters_v_table(tmp_path: Path) -> None:
@@ -286,7 +420,9 @@ def test_apply_bridge_resolution_replaces_physical_clusters_v_table(tmp_path: Pa
     with ProjectStore(tmp_path / "bridge_tbl_proj") as st:
         st.initialize_layout("BridgeTblProj")
         con = st.get_duckdb_cursor()
-        con.execute("CREATE TABLE clusters_v0001 AS SELECT 'c1' AS cluster_id, 'a' AS unique_id UNION ALL SELECT 'c2', 'b'")
+        con.execute(
+            "CREATE TABLE clusters_v0001 AS SELECT 'c1' AS cluster_id, 'a' AS unique_id UNION ALL SELECT 'c2', 'b'"
+        )
 
         runner.apply_bridge_resolution_to_clusters(st, "br1", ["c1", "c2"], "merge", "c1")
 
@@ -301,13 +437,17 @@ def test_detect_multisource_skips_colon_heuristic_for_explicit_single_dedupe(tmp
     with ProjectStore(tmp_path / "ms_detect_proj") as st:
         st.initialize_layout("MsDetectProj")
         con = st.get_duckdb_cursor()
-        con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'ns:1'), ('c2', 'ns:2');")
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'ns:1'), ('c2', 'ns:2');"
+        )
         st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "people"}]})
 
         assert incremental._detect_multisource(con, st, "clusters", "missing_edges") is False
         assert incremental._detect_multisource(con, None, "clusters", "missing_edges") is True
 
-        con.execute("CREATE TABLE clusters_src (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); INSERT INTO clusters_src VALUES ('c1', 'ns:1', 'a');")
+        con.execute(
+            "CREATE TABLE clusters_src (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); INSERT INTO clusters_src VALUES ('c1', 'ns:1', 'a');"
+        )
         assert incremental._detect_multisource(con, st, "clusters_src", "missing_edges") is True
 
 
@@ -316,11 +456,22 @@ def test_detect_multisource_default_empty_sources_enables_colon_check_and_match(
     with ProjectStore(tmp_path / "ms_default_proj") as st:
         st.initialize_layout("MsDefaultProj")
         con = st.get_duckdb_cursor()
-        con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'a:1'), ('c2', 'b:2');")
-        con.execute("CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('src_a', '1', 'src_a', '99', 6.0);")
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'a:1'), ('c2', 'b:2');"
+        )
+        con.execute(
+            "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('src_a', '1', 'src_a', '99', 6.0);"
+        )
 
         assert incremental._detect_multisource(con, st, "clusters", "scored_pairs") is True
-        res = incremental.match_incremental_subgraph(con, st, [{"unique_id": "99", "source_dataset": "a"}], clusters_table="clusters", existing_edges_table="scored_pairs", persist=False)
+        res = incremental.match_incremental_subgraph(
+            con,
+            st,
+            [{"unique_id": "99", "source_dataset": "a"}],
+            clusters_table="clusters",
+            existing_edges_table="scored_pairs",
+            persist=False,
+        )
         assert res["assigned"] == [{"unique_id": "a:99", "cluster_id": "c1", "status": "joined"}]
 
 
@@ -378,9 +529,30 @@ def test_inc_null_attr_not_stringified_and_falsy_fallback_preserved(tmp_path: Pa
                 con,
                 st,
                 [
-                    {"unique_id": "d1", "FirstName": "Alice", "City": "London", "MiddleName": None, "Notes": None, "AgeBucket": None},
-                    {"unique_id": "d2", "FirstName": "Bob", "City": None, "MiddleName": None, "Notes": None, "agebucket": 0},
-                    {"unique_id": "d3", "FirstName": None, "City": None, "MiddleName": None, "Notes": None, "AgeBucket": None},
+                    {
+                        "unique_id": "d1",
+                        "FirstName": "Alice",
+                        "City": "London",
+                        "MiddleName": None,
+                        "Notes": None,
+                        "AgeBucket": None,
+                    },
+                    {
+                        "unique_id": "d2",
+                        "FirstName": "Bob",
+                        "City": None,
+                        "MiddleName": None,
+                        "Notes": None,
+                        "agebucket": 0,
+                    },
+                    {
+                        "unique_id": "d3",
+                        "FirstName": None,
+                        "City": None,
+                        "MiddleName": None,
+                        "Notes": None,
+                        "AgeBucket": None,
+                    },
                 ],
                 clusters_table="clusters",
                 threshold_weight=0.0,
@@ -412,7 +584,14 @@ def test_attr_str_case_insensitive_fallback_and_precedence(tmp_path: Path) -> No
                 "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
                 "INSERT INTO clusters VALUES ('c1', 'p1');"
             )
-            res = incremental.match_incremental_subgraph(con, st, [{"unique_id": "d_uc", "FIRSTNAME": "Alice", "CITY": "London"}], clusters_table="clusters", threshold_weight=0.0, persist=False)
+            res = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [{"unique_id": "d_uc", "FIRSTNAME": "Alice", "CITY": "London"}],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                persist=False,
+            )
             assert res["assigned"] == [{"unique_id": "d_uc", "cluster_id": "c1", "status": "joined"}]
         finally:
             con.close()
@@ -425,14 +604,24 @@ def test_persist_incremental_cache_uses_existing_variant_and_clusters_table(tmp_
         con = st.get_duckdb_cursor()
         try:
             p_v1 = st.cache_dir / "clusters_v1.parquet"
-            write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id", p_v1, con=con, mount_view_as="clusters_v1")
+            write_parquet_atomic(
+                st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id", p_v1, con=con, mount_view_as="clusters_v1"
+            )
             con.execute('CREATE OR REPLACE VIEW "clusters" AS SELECT cluster_id, unique_id FROM clusters_v1')
 
-            incremental._persist_incremental_cluster_assignments(con, st, [{"unique_id": "p2", "cluster_id": "c1"}], "clusters", "v0001")
+            incremental._persist_incremental_cluster_assignments(
+                con, st, [{"unique_id": "p2", "cluster_id": "c1"}], "clusters", "v0001"
+            )
             assert not (st.cache_dir / "clusters_v0001.parquet").exists()
             assert pq.read_metadata(p_v1).num_rows == 2
-            assert dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()) == {"p1": "c1", "p2": "c1"}
-            assert dict(con.execute("SELECT unique_id, cluster_id FROM clusters_v1").fetchall()) == {"p1": "c1", "p2": "c1"}
+            assert dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()) == {
+                "p1": "c1",
+                "p2": "c1",
+            }
+            assert dict(con.execute("SELECT unique_id, cluster_id FROM clusters_v1").fetchall()) == {
+                "p1": "c1",
+                "p2": "c1",
+            }
         finally:
             con.close()
 
@@ -443,9 +632,16 @@ def test_recluster_induced_subgraph_merges_existing_clusters(tmp_path: Path) -> 
         st.initialize_layout("IncMerge")
         con = st.get_duckdb_cursor()
         try:
-            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c_alpha','1'),('c_alpha','2'),('c_beta','10'),('c_beta','11'),('c_other','99')")
-            sg_records = [("new_a", [{"target_uid": "1", "cluster_id": "c_alpha"}, {"target_uid": "new_b"}]), ("new_b", [{"target_uid": "10", "cluster_id": "c_beta"}])]
-            assigned, touched = incremental._recluster_induced_subgraph(con, sg_records, {"1": "c_alpha", "10": "c_beta"}, "clusters")
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c_alpha','1'),('c_alpha','2'),('c_beta','10'),('c_beta','11'),('c_other','99')"
+            )
+            sg_records = [
+                ("new_a", [{"target_uid": "1", "cluster_id": "c_alpha"}, {"target_uid": "new_b"}]),
+                ("new_b", [{"target_uid": "10", "cluster_id": "c_beta"}]),
+            ]
+            assigned, touched = incremental._recluster_induced_subgraph(
+                con, sg_records, {"1": "c_alpha", "10": "c_beta"}, "clusters"
+            )
             assert touched == {"c_alpha", "c_beta"}
             by_uid = {a["unique_id"]: a for a in assigned}
             assert by_uid["new_a"] == {"unique_id": "new_a", "cluster_id": "c_alpha", "status": "joined"}
@@ -453,9 +649,19 @@ def test_recluster_induced_subgraph_merges_existing_clusters(tmp_path: Path) -> 
             assert by_uid["10"] == {"unique_id": "10", "cluster_id": "c_alpha", "status": "merged"}
             assert by_uid["11"] == {"unique_id": "11", "cluster_id": "c_alpha", "status": "merged"}
 
-            incremental.persist_incremental_results(con, st, assigned, [], clusters_table="clusters", model_version="v1")
+            incremental.persist_incremental_results(
+                con, st, assigned, [], clusters_table="clusters", model_version="v1"
+            )
             rows = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
-            assert rows == {"1": "c_alpha", "2": "c_alpha", "10": "c_alpha", "11": "c_alpha", "new_a": "c_alpha", "new_b": "c_alpha", "99": "c_other"}
+            assert rows == {
+                "1": "c_alpha",
+                "2": "c_alpha",
+                "10": "c_alpha",
+                "11": "c_alpha",
+                "new_a": "c_alpha",
+                "new_b": "c_alpha",
+                "99": "c_other",
+            }
         finally:
             con.close()
 
@@ -468,7 +674,13 @@ def test_apply_bridge_resolution_syncs_version_variants_and_inmem_table(tmp_path
         con = st.get_duckdb_cursor()
         try:
             p_v0001 = st.cache_dir / "clusters_v0001.parquet"
-            write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'a' AS unique_id UNION ALL SELECT 'c2', 'b'", p_v0001, con=con, mount_view_as="clusters_v0001")
+            write_parquet_atomic(
+                st,
+                "SELECT 'c1' AS cluster_id, 'a' AS unique_id UNION ALL SELECT 'c2', 'b'",
+                p_v0001,
+                con=con,
+                mount_view_as="clusters_v0001",
+            )
             con.execute('CREATE OR REPLACE VIEW "clusters" AS SELECT cluster_id, unique_id FROM clusters_v0001')
 
             runner.apply_bridge_resolution_to_clusters(st, "br1", ["c1", "c2"], "merge", "c1")
@@ -484,7 +696,9 @@ def test_apply_bridge_resolution_syncs_version_variants_and_inmem_table(tmp_path
         st_mem.initialize_layout("BrMem")
         con_m = st_mem.get_duckdb_cursor()
         try:
-            con_m.execute("CREATE TABLE clusters_v1 AS SELECT 'c1' AS cluster_id, 'a' AS unique_id UNION ALL SELECT 'c2', 'b'; CREATE VIEW \"clusters\" AS SELECT cluster_id, unique_id FROM clusters_v1;")
+            con_m.execute(
+                "CREATE TABLE clusters_v1 AS SELECT 'c1' AS cluster_id, 'a' AS unique_id UNION ALL SELECT 'c2', 'b'; CREATE VIEW \"clusters\" AS SELECT cluster_id, unique_id FROM clusters_v1;"
+            )
             runner.apply_bridge_resolution_to_clusters(st_mem, "br2", ["c1"], "attach", "c1")
             expected_mem = {"a": "c1", "b": "c2", "br2": "c1"}
             assert dict(con_m.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()) == expected_mem
@@ -499,12 +713,31 @@ def test_profile_cardinality_and_failed_persist_rollback(tmp_path: Path, monkeyp
         st.initialize_layout("IncFailRb")
         ic = st.get_duckdb_cursor()
         try:
-            write_parquet_atomic(st, "SELECT 'old_c' AS cluster_id, 'old_u' AS unique_id", st.cache_dir / "clusters_v0001.parquet", con=ic, mount_view_as="clusters_v0001")
-            ic.execute("CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0002 VALUES ('c2', 'u2'); CREATE OR REPLACE VIEW \"clusters\" AS SELECT cluster_id, unique_id FROM clusters_v0002;")
+            write_parquet_atomic(
+                st,
+                "SELECT 'old_c' AS cluster_id, 'old_u' AS unique_id",
+                st.cache_dir / "clusters_v0001.parquet",
+                con=ic,
+                mount_view_as="clusters_v0001",
+            )
+            ic.execute(
+                "CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0002 VALUES ('c2', 'u2'); CREATE OR REPLACE VIEW \"clusters\" AS SELECT cluster_id, unique_id FROM clusters_v0002;"
+            )
             with monkeypatch.context() as mp:
-                mp.setattr(st, "write_parquet_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("parquet write failed")))
+                mp.setattr(
+                    st,
+                    "write_parquet_atomic",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(OSError("parquet write failed")),
+                )
                 with pytest.raises(OSError, match="parquet write failed"):
-                    incremental.persist_incremental_results(ic, st, [{"unique_id": "u3", "cluster_id": "c2"}], [], clusters_table="clusters_v0002", model_version="2")
+                    incremental.persist_incremental_results(
+                        ic,
+                        st,
+                        [{"unique_id": "u3", "cluster_id": "c2"}],
+                        [],
+                        clusters_table="clusters_v0002",
+                        model_version="2",
+                    )
 
             assert ic.execute("SELECT cluster_id, unique_id FROM clusters_v0002").fetchall() == [("c2", "u2")]
             assert ic.execute("SELECT cluster_id, unique_id FROM clusters").fetchall() == [("c2", "u2")]
@@ -512,9 +745,13 @@ def test_profile_cardinality_and_failed_persist_rollback(tmp_path: Path, monkeyp
 
             st.hydrate_views(con=ic)
             with monkeypatch.context() as mp:
-                mp.setattr(st, "write_parquet_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("view write failed")))
+                mp.setattr(
+                    st, "write_parquet_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("view write failed"))
+                )
                 with pytest.raises(OSError, match="view write failed"):
-                    incremental._persist_incremental_cluster_assignments(ic, st, [{"unique_id": "u4", "cluster_id": "old_c"}], "clusters", "v0001")
+                    incremental._persist_incremental_cluster_assignments(
+                        ic, st, [{"unique_id": "u4", "cluster_id": "old_c"}], "clusters", "v0001"
+                    )
 
             assert ic.execute("SELECT cluster_id, unique_id FROM clusters").fetchall() == [("old_c", "old_u")]
             assert all(not sqlutil.table_exists(ic, t) for t in _INC_STAGING_OBJS)
@@ -529,7 +766,13 @@ def test_apply_bridge_resolution_targets_clusters_view_version_over_active_confi
         st.initialize_layout("BrNonActive")
         st.write_config({**st.read_config(), "active_model_version": "v1"})
         with contextlib.closing(st.get_duckdb_cursor()) as con:
-            write_parquet_atomic(st, "SELECT 'c_v1' AS cluster_id, 'u_v1' AS unique_id", st.cache_dir / "clusters_v1.parquet", con=con, mount_view_as="clusters_v1")
+            write_parquet_atomic(
+                st,
+                "SELECT 'c_v1' AS cluster_id, 'u_v1' AS unique_id",
+                st.cache_dir / "clusters_v1.parquet",
+                con=con,
+                mount_view_as="clusters_v1",
+            )
             con.execute("CREATE TABLE stg_v2 AS SELECT 'c1' AS cluster_id, 'a' AS unique_id UNION ALL SELECT 'c2', 'b'")
             runner.persist_clusters(st, "v2", clusters_table="stg_v2", con=con)
 
@@ -537,19 +780,30 @@ def test_apply_bridge_resolution_targets_clusters_view_version_over_active_confi
         runner.apply_bridge_resolution_to_clusters(st, "br2", ["c1"], "attach", "c1")
 
         with contextlib.closing(st.get_duckdb_cursor()) as chk:
-            v1_rows = chk.execute(f"SELECT unique_id, cluster_id FROM read_parquet('{(st.cache_dir / 'clusters_v1.parquet').as_posix()}')").fetchall()
-            v2_rows = chk.execute(f"SELECT unique_id, cluster_id FROM read_parquet('{(st.cache_dir / 'clusters_v2.parquet').as_posix()}')").fetchall()
+            v1_rows = chk.execute(
+                f"SELECT unique_id, cluster_id FROM read_parquet('{(st.cache_dir / 'clusters_v1.parquet').as_posix()}')"
+            ).fetchall()
+            v2_rows = chk.execute(
+                f"SELECT unique_id, cluster_id FROM read_parquet('{(st.cache_dir / 'clusters_v2.parquet').as_posix()}')"
+            ).fetchall()
             assert dict(v1_rows) == {"u_v1": "c_v1"}
             assert dict(v2_rows) == {"a": "c1", "b": "c1", "br1": "c1", "br2": "c1"}
 
         st.write_config({**st.read_config(), "active_model_version": "v2"})
 
     with ProjectStore(proj) as reopened, contextlib.closing(reopened.get_duckdb_cursor()) as rcon:
-        assert dict(rcon.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()) == {"a": "c1", "b": "c1", "br1": "c1", "br2": "c1"}
+        assert dict(rcon.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()) == {
+            "a": "c1",
+            "b": "c1",
+            "br1": "c1",
+            "br2": "c1",
+        }
 
 
 @pytest.mark.asyncio
-async def test_list_bridge_items_surfaces_sqlite_error_as_problem_500(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_list_bridge_items_surfaces_sqlite_error_as_problem_500(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify list_bridge_items does not swallow SQLite errors and surfaces HTTP 500 problem+json."""
 
     def _boom() -> Any:
@@ -569,11 +823,21 @@ def test_multisource_bridge_stores_bare_uid_and_resolves_cleanly(tmp_path: Path)
     """Verify multi-source _build_bridge_item stores bare uid on BridgeResolution while preserving native colons and resolving cleanly."""
     with ProjectStore(tmp_path / "ms_bare_br") as st:
         st.initialize_layout("MsBareBr")
-        cfg = {**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "Sales_A", "unique_id_col": "a_id"}, {"name": "Sales_B", "unique_id_col": "b_id"}]}
+        cfg = {
+            **st.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [{"name": "Sales_A", "unique_id_col": "a_id"}, {"name": "Sales_B", "unique_id_col": "b_id"}],
+        }
         st.write_config(cfg)
         con = st.get_duckdb_cursor()
         try:
-            write_parquet_atomic(st, "SELECT 'c_a1' AS cluster_id, 'Sales_A:1' AS unique_id UNION ALL SELECT 'c_a2', 'Sales_A:2'", st.cache_dir / "clusters_v1.parquet", con=con, mount_view_as="clusters")
+            write_parquet_atomic(
+                st,
+                "SELECT 'c_a1' AS cluster_id, 'Sales_A:1' AS unique_id UNION ALL SELECT 'c_a2', 'Sales_A:2'",
+                st.cache_dir / "clusters_v1.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
             res = incremental.match_incremental_subgraph(
                 con,
                 st,
@@ -581,12 +845,18 @@ def test_multisource_bridge_stores_bare_uid_and_resolves_cleanly(tmp_path: Path)
                     {
                         "source_dataset": "sales_b",
                         "b_id": "11",
-                        "candidate_links": [{"target_uid": "1", "target_source_dataset": "Sales_A", "match_weight": 5.0}, {"target_uid": "2", "target_source_dataset": "Sales_A", "match_weight": 4.0}],
+                        "candidate_links": [
+                            {"target_uid": "1", "target_source_dataset": "Sales_A", "match_weight": 5.0},
+                            {"target_uid": "2", "target_source_dataset": "Sales_A", "match_weight": 4.0},
+                        ],
                     },
                     {
                         "source_dataset": "Sales_B",
                         "b_id": "urn:12",
-                        "candidate_links": [{"target_uid": "1", "target_source_dataset": "Sales_A", "match_weight": 5.0}, {"target_uid": "2", "target_source_dataset": "Sales_A", "match_weight": 4.0}],
+                        "candidate_links": [
+                            {"target_uid": "1", "target_source_dataset": "Sales_A", "match_weight": 5.0},
+                            {"target_uid": "2", "target_source_dataset": "Sales_A", "match_weight": 4.0},
+                        ],
                     },
                 ],
                 clusters_table="clusters",
@@ -600,7 +870,9 @@ def test_multisource_bridge_stores_bare_uid_and_resolves_cleanly(tmp_path: Path)
             listed = {b.record_id: b for b in outputs.list_bridge_items(store=st)}
             assert set(listed) == {"11", "urn:12"}
             assert listed["11"].source_dataset == "Sales_B"
-            outputs.resolve_bridge(bridge_id=listed["11"].id, req=BridgeResolveRequest(action="attach", target_cluster_id="c_a1"), store=st)
+            outputs.resolve_bridge(
+                bridge_id=listed["11"].id, req=BridgeResolveRequest(action="attach", target_cluster_id="c_a1"), store=st
+            )
             cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert cmap["Sales_B:11"] == "c_a1"
             assert cmap["Sales_B:urn:12"] == "Sales_B:urn:12"
@@ -612,7 +884,14 @@ def test_link_only_incremental_drop_ties_splits_cluster_and_skips_bridges(tmp_pa
     """Verify link_only ties_method='drop' splits invalidated 2-node clusters into singletons and routes multi-candidate links to SBL without bridges."""
     with ProjectStore(tmp_path / "sbl_drop_br") as st:
         st.initialize_layout("SblDropBr")
-        st.write_config({**st.read_config(), "link_mode": "link_only", "ties_method": "drop", "sources": [{"name": "A"}, {"name": "B"}]})
+        st.write_config(
+            {
+                **st.read_config(),
+                "link_mode": "link_only",
+                "ties_method": "drop",
+                "sources": [{"name": "A"}, {"name": "B"}],
+            }
+        )
         con = st.get_duckdb_cursor()
         try:
             con.execute(
@@ -626,7 +905,13 @@ def test_link_only_incremental_drop_ties_splits_cluster_and_skips_bridges(tmp_pa
             res_tie = incremental.match_incremental_subgraph(
                 con,
                 st,
-                [{"unique_id": "2", "source_dataset": "B", "candidate_links": [{"target_uid": "1", "target_source_dataset": "A", "match_weight": 5.0}]}],
+                [
+                    {
+                        "unique_id": "2",
+                        "source_dataset": "B",
+                        "candidate_links": [{"target_uid": "1", "target_source_dataset": "A", "match_weight": 5.0}],
+                    }
+                ],
                 clusters_table="clusters",
                 existing_edges_table="scored_pairs",
                 threshold_weight=0.0,
@@ -672,21 +957,61 @@ def test_unresolved_bridge_isolated_across_chunks_runs_and_stranded_attach(tmp_p
         st.initialize_layout("BrIso")
         con = st.get_duckdb_cursor()
         try:
-            write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'm1' AS unique_id UNION ALL SELECT 'c2', 'm2'", st.cache_dir / "clusters_v0001.parquet", con=con, mount_view_as="clusters")
-            c1_out = incremental.match_incremental_subgraph(con, st, [_lnk("b1", ("m1", 8.0), ("m2", 7.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v0001", persist=False)
-            c2_out = incremental.match_incremental_subgraph(con, st, [_lnk("n_chunk2", ("b1", 6.0)), _lnk("n_both", ("m1", 5.0), ("b1", 6.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v0001", persist=False)
+            write_parquet_atomic(
+                st,
+                "SELECT 'c1' AS cluster_id, 'm1' AS unique_id UNION ALL SELECT 'c2', 'm2'",
+                st.cache_dir / "clusters_v0001.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
+            c1_out = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("b1", ("m1", 8.0), ("m2", 7.0))],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=False,
+            )
+            c2_out = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("n_chunk2", ("b1", 6.0)), _lnk("n_both", ("m1", 5.0), ("b1", 6.0))],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=False,
+            )
             by_c2 = {a["unique_id"]: a for a in c2_out["assigned"]}
             assert by_c2["n_chunk2"] == {"unique_id": "n_chunk2", "cluster_id": "n_chunk2", "status": "singleton"}
             assert by_c2["n_both"] == {"unique_id": "n_both", "cluster_id": "c1", "status": "joined"}
             assert c2_out["bridges_queued"] == []
 
-            incremental.persist_incremental_results(con, st, [], c1_out["bridges_queued"], clusters_table="clusters", model_version="v0001", total_records=3)
-            run2_out = incremental.match_incremental_subgraph(con, st, [_lnk("n_run2", ("b1", 6.5))], clusters_table="clusters", threshold_weight=0.0, model_version="v0001", persist=True)
+            incremental.persist_incremental_results(
+                con, st, [], c1_out["bridges_queued"], clusters_table="clusters", model_version="v0001", total_records=3
+            )
+            run2_out = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("n_run2", ("b1", 6.5))],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+            )
             assert run2_out["assigned"] == [{"unique_id": "n_run2", "cluster_id": "n_run2", "status": "singleton"}]
 
-            write_parquet_atomic(st, "SELECT cluster_id, unique_id FROM clusters UNION ALL SELECT 'b1', 'stranded_neighbor'", st.cache_dir / "clusters_v0001.parquet", con=con, mount_view_as="clusters")
+            write_parquet_atomic(
+                st,
+                "SELECT cluster_id, unique_id FROM clusters UNION ALL SELECT 'b1', 'stranded_neighbor'",
+                st.cache_dir / "clusters_v0001.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
             bid = outputs.list_bridge_items(store=st)[0].id
-            outputs.resolve_bridge(bridge_id=bid, req=BridgeResolveRequest(action="attach", target_cluster_id="c1"), store=st)
+            outputs.resolve_bridge(
+                bridge_id=bid, req=BridgeResolveRequest(action="attach", target_cluster_id="c1"), store=st
+            )
             cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert cmap["b1"] == "c1"
             assert cmap["stranded_neighbor"] == "c1"
@@ -718,40 +1043,91 @@ def test_incremental_tf_table_reused_across_chunks_and_dropped_on_persist(tmp_pa
                     {
                         "output_column_name": "first_name",
                         "comparison_levels": [
-                            {"sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL', "label_for_charts": "Null", "is_null_level": True},
-                            {"sql_condition": '"first_name_l" = "first_name_r"', "label_for_charts": "Exact", "m_probability": 0.95, "u_probability": 0.01, "tf_adjustment_column": "first_name", "tf_adjustment_weight": 1.0},
-                            {"sql_condition": "ELSE", "label_for_charts": "Else", "m_probability": 0.05, "u_probability": 0.99},
+                            {
+                                "sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL',
+                                "label_for_charts": "Null",
+                                "is_null_level": True,
+                            },
+                            {
+                                "sql_condition": '"first_name_l" = "first_name_r"',
+                                "label_for_charts": "Exact",
+                                "m_probability": 0.95,
+                                "u_probability": 0.01,
+                                "tf_adjustment_column": "first_name",
+                                "tf_adjustment_weight": 1.0,
+                            },
+                            {
+                                "sql_condition": "ELSE",
+                                "label_for_charts": "Else",
+                                "m_probability": 0.05,
+                                "u_probability": 0.99,
+                            },
                         ],
                     }
                 ],
                 "blocking_rules_to_generate_predictions": [{"blocking_rule": 'l."first_name" = r."first_name"'}],
             }
             with st.uow() as s:
-                s.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, settings_json=tf_settings))
+                s.add(
+                    ModelVersion(
+                        version="v0001", kind="em", applied=True, threshold_weight=0.0, settings_json=tf_settings
+                    )
+                )
 
-            with patch.object(incremental, "_create_inc_tf_temp_table", wraps=incremental._create_inc_tf_temp_table) as spy_create:
-                incremental.match_incremental_subgraph(con, st, [{"unique_id": "d1", "first_name": "Alice"}], clusters_table="clusters", threshold_weight=0.0, model_version="v0001", persist=False)
+            with patch.object(
+                incremental, "_create_inc_tf_temp_table", wraps=incremental._create_inc_tf_temp_table
+            ) as spy_create:
+                incremental.match_incremental_subgraph(
+                    con,
+                    st,
+                    [{"unique_id": "d1", "first_name": "Alice"}],
+                    clusters_table="clusters",
+                    threshold_weight=0.0,
+                    model_version="v0001",
+                    persist=False,
+                )
                 assert sqlutil.table_exists(con, "_fused_inc_tf_first_name")
                 assert spy_create.call_count == 1
                 con.execute("DELETE FROM src_people WHERE unique_id = 'p3'")
-                incremental.match_incremental_subgraph(con, st, [{"unique_id": "d2", "first_name": "Bob"}], clusters_table="clusters", threshold_weight=0.0, model_version="v0001", persist=False)
+                incremental.match_incremental_subgraph(
+                    con,
+                    st,
+                    [{"unique_id": "d2", "first_name": "Bob"}],
+                    clusters_table="clusters",
+                    threshold_weight=0.0,
+                    model_version="v0001",
+                    persist=False,
+                )
                 assert spy_create.call_count == 1
             assert con.execute("SELECT COUNT(*) FROM _fused_inc_tf_first_name").fetchone() == (3,)
-            incremental.persist_incremental_results(con, st, [], [], clusters_table="clusters", model_version="v0001", total_records=2)
+            incremental.persist_incremental_results(
+                con, st, [], [], clusters_table="clusters", model_version="v0001", total_records=2
+            )
             assert not sqlutil.table_exists(con, "_fused_inc_tf_first_name")
         finally:
             con.close()
 
 
-def test_persist_incremental_results_bak_parquet_rollback_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_persist_incremental_results_bak_parquet_rollback_on_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify persist_incremental_results stages .bak Parquet backups and restores clusters + scored Parquet on SQLite or on_commit failure."""
     with ProjectStore(tmp_path / "inc_bak_rb") as st:
         st.initialize_layout("IncBakRb")
-        st.write_config({**st.read_config(), "active_blocking_hash": "h1", "active_model_version": "v0001", "sources": [{"name": "people"}]})
+        st.write_config(
+            {
+                **st.read_config(),
+                "active_blocking_hash": "h1",
+                "active_model_version": "v0001",
+                "sources": [{"name": "people"}],
+            }
+        )
         con = st.get_duckdb_cursor()
         try:
             cl_pq = st.cache_dir / "clusters_v0001.parquet"
-            write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id", cl_pq, con=con, mount_view_as="clusters_v0001")
+            write_parquet_atomic(
+                st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id", cl_pq, con=con, mount_view_as="clusters_v0001"
+            )
             con.execute('CREATE OR REPLACE VIEW "clusters" AS SELECT cluster_id, unique_id FROM clusters_v0001')
             sdir = st.pairs_dir / "h1" / "scored" / "v0001"
             sdir.mkdir(parents=True, exist_ok=True)
@@ -762,18 +1138,37 @@ def test_persist_incremental_results_bak_parquet_rollback_on_failure(tmp_path: P
             st.hydrate_views(con=con)
 
             for fail_mode in ("bridge", "commit"):
-                incremental._stage_incremental_overlay(con, [{"unique_id": "d_fail", "cluster_id": "d_fail"}], "clusters", update_active=True)
+                incremental._stage_incremental_overlay(
+                    con, [{"unique_id": "d_fail", "cluster_id": "d_fail"}], "clusters", update_active=True
+                )
                 incremental._stage_rescored_uids(con, [("p1", "p1")], {}, is_ms=False)
-                incremental._stage_incremental_edges_overlay(con, [("people", "p1", "p1", "people", "d_fail", "d_fail", 6.0, 0.98)])
+                incremental._stage_incremental_edges_overlay(
+                    con, [("people", "p1", "p1", "people", "d_fail", "d_fail", 6.0, 0.98)]
+                )
                 br = [{"uid": "b_fail", "src": "people", "candidate_cluster_ids": ["c1", "c2"]}]
                 with monkeypatch.context() as mp:
                     if fail_mode == "bridge":
-                        mp.setattr(incremental, "_persist_bridge_resolutions", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("bridge boom")))
+                        mp.setattr(
+                            incremental,
+                            "_persist_bridge_resolutions",
+                            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("bridge boom")),
+                        )
                         with pytest.raises(RuntimeError, match="bridge boom"):
-                            incremental.persist_incremental_results(con, st, [], br, clusters_table="clusters", model_version="v0001", total_records=1)
+                            incremental.persist_incremental_results(
+                                con, st, [], br, clusters_table="clusters", model_version="v0001", total_records=1
+                            )
                     else:
                         with pytest.raises(RuntimeError, match="commit boom"):
-                            incremental.persist_incremental_results(con, st, [], br, clusters_table="clusters", model_version="v0001", total_records=1, on_commit=lambda: (_ for _ in ()).throw(RuntimeError("commit boom")))
+                            incremental.persist_incremental_results(
+                                con,
+                                st,
+                                [],
+                                br,
+                                clusters_table="clusters",
+                                model_version="v0001",
+                                total_records=1,
+                                on_commit=lambda: (_ for _ in ()).throw(RuntimeError("commit boom")),
+                            )
                 assert pq.read_table(cl_pq).to_pydict() == {"cluster_id": ["c1"], "unique_id": ["p1"]}
                 assert pq.read_table(sib_pq).num_rows == 1
                 assert not (sdir / "incremental_edges.parquet").exists()
@@ -801,7 +1196,13 @@ def test_link_only_incremental_eviction_3source_weights_and_split_cids(tmp_path:
             incremental.match_incremental_subgraph(
                 c2,
                 st2,
-                [{"unique_id": "0", "source_dataset": "A", "candidate_links": [{"target_uid": "2", "target_source_dataset": "B", "match_weight": 9.0}]}],
+                [
+                    {
+                        "unique_id": "0",
+                        "source_dataset": "A",
+                        "candidate_links": [{"target_uid": "2", "target_source_dataset": "B", "match_weight": 9.0}],
+                    }
+                ],
                 clusters_table="clusters",
                 existing_edges_table="scored_pairs",
                 threshold_weight=0.0,
@@ -816,7 +1217,9 @@ def test_link_only_incremental_eviction_3source_weights_and_split_cids(tmp_path:
 
     with ProjectStore(tmp_path / "sbl_3src_real") as st3:
         st3.initialize_layout("Sbl3Src")
-        st3.write_config({**st3.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}, {"name": "C"}]})
+        st3.write_config(
+            {**st3.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}, {"name": "C"}]}
+        )
         c3 = st3.get_duckdb_cursor()
         try:
             c3.execute(
@@ -828,7 +1231,13 @@ def test_link_only_incremental_eviction_3source_weights_and_split_cids(tmp_path:
             incremental.match_incremental_subgraph(
                 c3,
                 st3,
-                [{"unique_id": "2", "source_dataset": "B", "candidate_links": [{"target_uid": "1", "target_source_dataset": "C", "match_weight": 6.0}]}],
+                [
+                    {
+                        "unique_id": "2",
+                        "source_dataset": "B",
+                        "candidate_links": [{"target_uid": "1", "target_source_dataset": "C", "match_weight": 6.0}],
+                    }
+                ],
                 clusters_table="clusters",
                 existing_edges_table="scored_pairs",
                 threshold_weight=0.0,
@@ -842,7 +1251,13 @@ def test_link_only_incremental_eviction_3source_weights_and_split_cids(tmp_path:
             incremental.match_incremental_subgraph(
                 c3,
                 st3,
-                [{"unique_id": "3", "source_dataset": "B", "candidate_links": [{"target_uid": "1", "target_source_dataset": "C", "match_weight": 9.5}]}],
+                [
+                    {
+                        "unique_id": "3",
+                        "source_dataset": "B",
+                        "candidate_links": [{"target_uid": "1", "target_source_dataset": "C", "match_weight": 9.5}],
+                    }
+                ],
                 clusters_table="clusters",
                 existing_edges_table="scored_pairs",
                 threshold_weight=0.0,
@@ -863,9 +1278,17 @@ def test_two_hop_intra_batch_chain_quarantined_as_bridges(tmp_path: Path) -> Non
         st.initialize_layout("Inc2Hop")
         con = st.get_duckdb_cursor()
         try:
-            write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id UNION ALL SELECT 'c2', 'p2'", st.cache_dir / "clusters_v1.parquet", con=con, mount_view_as="clusters")
+            write_parquet_atomic(
+                st,
+                "SELECT 'c1' AS cluster_id, 'p1' AS unique_id UNION ALL SELECT 'c2', 'p2'",
+                st.cache_dir / "clusters_v1.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
             batch = [_lnk("d1", ("p1", 8.0), ("d2", 8.0)), _lnk("d2", ("p2", 8.0), ("d1", 8.0))]
-            res = incremental.match_incremental_subgraph(con, st, batch, clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=True)
+            res = incremental.match_incremental_subgraph(
+                con, st, batch, clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=True
+            )
             assert res["touched_clusters"] == ["c1", "c2"]
             assert len(res["bridges_queued"]) == 2
             cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
@@ -883,18 +1306,44 @@ def test_incremental_match_executes_phone_e164_and_nfkc_macros_via_unified_mater
             **st.read_config(),
             "sources": [{"name": "contacts"}],
             "macros": [
-                {"id": "m_ph", "name": "Phone", "input_column": "phone", "output_column": "phone_e164", "steps": [{"type": "phone_e164", "params": {"country": "GB"}}]},
-                {"id": "m_nf", "name": "NFKC", "input_column": "label", "output_column": "label_nf", "steps": [{"type": "nfkc"}]},
+                {
+                    "id": "m_ph",
+                    "name": "Phone",
+                    "input_column": "phone",
+                    "output_column": "phone_e164",
+                    "steps": [{"type": "phone_e164", "params": {"country": "GB"}}],
+                },
+                {
+                    "id": "m_nf",
+                    "name": "NFKC",
+                    "input_column": "label",
+                    "output_column": "label_nf",
+                    "steps": [{"type": "nfkc"}],
+                },
             ],
             "blocking": ["l.phone_e164 = r.phone_e164"],
-            "comparisons": [{"col_name": "phone_e164", "comparison_type": "ExactMatch"}, {"col_name": "label_nf", "comparison_type": "ExactMatch"}],
+            "comparisons": [
+                {"col_name": "phone_e164", "comparison_type": "ExactMatch"},
+                {"col_name": "label_nf", "comparison_type": "ExactMatch"},
+            ],
         }
         st.write_config(cfg)
         con = st.get_duckdb_cursor()
         try:
-            con.execute("CREATE TABLE src_contacts (unique_id VARCHAR, phone VARCHAR, label VARCHAR); INSERT INTO src_contacts VALUES ('p1', '020 7946 0921 ext 42', 'file 21 TM No');")
-            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c_p1', 'p1');")
-            res = incremental.match_incremental_subgraph(con, st, [{"unique_id": "d1", "phone": "+44 20 7946 0921", "label": "file \u00b2\u2460 \u2122 \u2116"}], clusters_table="clusters", threshold_weight=0.0, persist=False)
+            con.execute(
+                "CREATE TABLE src_contacts (unique_id VARCHAR, phone VARCHAR, label VARCHAR); INSERT INTO src_contacts VALUES ('p1', '020 7946 0921 ext 42', 'file 21 TM No');"
+            )
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c_p1', 'p1');"
+            )
+            res = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [{"unique_id": "d1", "phone": "+44 20 7946 0921", "label": "file \u00b2\u2460 \u2122 \u2116"}],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                persist=False,
+            )
             by_uid = {a["unique_id"]: a for a in res["assigned"]}
             assert by_uid["d1"]["cluster_id"] == "c_p1"
         finally:
@@ -945,7 +1394,15 @@ def test_force_rescore_rebuilds_cut_vertex_triangle_and_star_fallback(tmp_path: 
                 "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
                 "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0), ('u1', 'u3', 5.0);"
             )
-            incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            incremental.match_incremental_subgraph(
+                con,
+                st,
+                [{"unique_id": "u1", "candidate_links": []}],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                persist=True,
+                force_rescore=True,
+            )
             cut_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert _partition_sets(cut_map) == {frozenset({"u1"}), frozenset({"u2"}), frozenset({"u3"})}
 
@@ -957,14 +1414,32 @@ def test_force_rescore_rebuilds_cut_vertex_triangle_and_star_fallback(tmp_path: 
                 "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
                 "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0), ('u1', 'u3', 5.0), ('u2', 'u3', 5.0);"
             )
-            incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            incremental.match_incremental_subgraph(
+                con,
+                st,
+                [{"unique_id": "u1", "candidate_links": []}],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                persist=True,
+                force_rescore=True,
+            )
             tri_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert _partition_sets(tri_map) == {frozenset({"u1"}), frozenset({"u2", "u3"})}
 
             sqlutil.drop_rel(con, "scored_pairs")
             sqlutil.drop_rel(con, "clusters")
-            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('u1', 'u1'), ('u1', 'u2'), ('u1', 'u3');")
-            incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('u1', 'u1'), ('u1', 'u2'), ('u1', 'u3');"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st,
+                [{"unique_id": "u1", "candidate_links": []}],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                persist=True,
+                force_rescore=True,
+            )
             fb_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert _partition_sets(fb_map) == {frozenset({"u1"}), frozenset({"u2", "u3"})}
 
@@ -977,7 +1452,15 @@ def test_force_rescore_rebuilds_cut_vertex_triangle_and_star_fallback(tmp_path: 
                 "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
                 "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0);"
             )
-            res_move = incremental.match_incremental_subgraph(con, st, [_lnk("u1", ("v1", 5.0)), _lnk("u3", ("u1", 5.0))], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            res_move = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("u1", ("v1", 5.0)), _lnk("u3", ("u1", 5.0))],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                persist=True,
+                force_rescore=True,
+            )
             assert res_move["bridges_queued"] == []
             move_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert _partition_sets(move_map) == {frozenset({"u2"}), frozenset({"u1", "u3", "v1"})}
@@ -1003,7 +1486,15 @@ def test_map_components_and_incremental_avoid_same_and_cross_batch_cid_collision
                 "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
                 "INSERT INTO scored_pairs VALUES ('u1', 'u2', 5.0), ('z1', 'z2', 5.0);"
             )
-            incremental.match_incremental_subgraph(con, st, [{"unique_id": "u1", "candidate_links": []}], clusters_table="clusters", threshold_weight=0.0, persist=True, force_rescore=True)
+            incremental.match_incremental_subgraph(
+                con,
+                st,
+                [{"unique_id": "u1", "candidate_links": []}],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                persist=True,
+                force_rescore=True,
+            )
             cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert _partition_sets(cmap) == {frozenset({"u1"}), frozenset({"u2"}), frozenset({"z1", "z2"})}
         finally:
@@ -1024,10 +1515,27 @@ def test_link_only_sbl_preserves_touched_inter_cluster_edges_even_when_singleton
                 "INSERT INTO scored_pairs VALUES ('A', '1', 'B', '1', 8.0), ('A', '1', 'B', '2', 6.0);"
             )
             batch = [
-                {"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 10.0}]},
-                {"unique_id": "3", "source_dataset": "A", "candidate_links": [{"target_uid": "2", "target_source_dataset": "B", "match_weight": 4.0}]},
+                {
+                    "unique_id": "2",
+                    "source_dataset": "A",
+                    "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 10.0}],
+                },
+                {
+                    "unique_id": "3",
+                    "source_dataset": "A",
+                    "candidate_links": [{"target_uid": "2", "target_source_dataset": "B", "match_weight": 4.0}],
+                },
             ]
-            incremental.match_incremental_subgraph(con, st, batch, clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v1", persist=True)
+            incremental.match_incremental_subgraph(
+                con,
+                st,
+                batch,
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+            )
             cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert cmap["A:2"] == cmap["B:1"]
             assert cmap["A:1"] == cmap["B:2"]
@@ -1042,16 +1550,56 @@ def test_multi_chunk_in_job_new_cids_do_not_trigger_false_bridges(tmp_path: Path
         st.initialize_layout("I5Chunks")
         con = st.get_duckdb_cursor()
         try:
-            write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id UNION ALL SELECT 'c2', 'p2'", st.cache_dir / "clusters_v1.parquet", con=con, mount_view_as="clusters")
-            r1 = incremental.match_incremental_subgraph(con, st, [_lnk("d1"), _lnk("d2"), _lnk("d_mid")], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+            write_parquet_atomic(
+                st,
+                "SELECT 'c1' AS cluster_id, 'p1' AS unique_id UNION ALL SELECT 'c2', 'p2'",
+                st.cache_dir / "clusters_v1.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
+            r1 = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("d1"), _lnk("d2"), _lnk("d_mid")],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=False,
+            )
             assert r1["bridges_queued"] == []
-            r2 = incremental.match_incremental_subgraph(con, st, [_lnk("d3", ("d1", 6.0), ("d2", 6.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+            r2 = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("d3", ("d1", 6.0), ("d2", 6.0))],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=False,
+            )
             assert r2["bridges_queued"] == []
-            r3 = incremental.match_incremental_subgraph(con, st, [_lnk("d4", ("d3", 6.0), ("p1", 6.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+            r3 = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("d4", ("d3", 6.0), ("p1", 6.0))],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=False,
+            )
             assert r3["bridges_queued"] == []
-            r4 = incremental.match_incremental_subgraph(con, st, [_lnk("d5", ("p1", 6.0), ("d_mid", 6.0)), _lnk("d6", ("p2", 6.0), ("d_mid", 6.0))], clusters_table="clusters", threshold_weight=0.0, model_version="v1", persist=False)
+            r4 = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("d5", ("p1", 6.0), ("d_mid", 6.0)), _lnk("d6", ("p2", 6.0), ("d_mid", 6.0))],
+                clusters_table="clusters",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=False,
+            )
             assert len(r4["bridges_queued"]) == 2
-            incremental.persist_incremental_results(con, st, [], r4["bridges_queued"], clusters_table="clusters", model_version="v1", total_records=7)
+            incremental.persist_incremental_results(
+                con, st, [], r4["bridges_queued"], clusters_table="clusters", model_version="v1", total_records=7
+            )
             assert not sqlutil.table_exists(con, "_fused_inc_new_cids")
             cmap = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
             assert cmap["d1"] == cmap["d2"] == cmap["d3"] == cmap["d4"] == cmap["p1"] == "c1"
@@ -1073,7 +1621,15 @@ def test_force_rescore_bridge_collision_cid_does_not_sweep_detached_peer() -> No
                 "INSERT INTO scored_pairs VALUES ('n0','n3',5.0);"
             )
             res = incremental.match_incremental_subgraph(
-                con, st, [_lnk("n0", ("n1", 5.0), ("n2", 5.0))], clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v1", persist=True, force_rescore=True
+                con,
+                st,
+                [_lnk("n0", ("n1", 5.0), ("n2", 5.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+                force_rescore=True,
             )
             assert res["assigned"] == [{"unique_id": "n0", "cluster_id": "n0__s1", "status": "bridge_pending"}]
             for item in outputs.list_bridge_items(store=st):
@@ -1085,14 +1641,24 @@ def test_force_rescore_bridge_collision_cid_does_not_sweep_detached_peer() -> No
             con.close()
 
 
-def test_execute_incremental_job_rollback_parquet_views_on_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_execute_incremental_job_rollback_parquet_views_on_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify multi-chunk _execute_incremental_job restores Parquet-backed clusters + clusters_v0001 views and drops staging on cancel."""
     with ProjectStore(tmp_path / "inc_rb_pq") as st:
         st.initialize_layout("IncRbPq")
         con = st.get_duckdb_cursor()
-        write_parquet_atomic(st, "SELECT 'c1' AS cluster_id, 'p1' AS unique_id", st.cache_dir / "clusters_v0001.parquet", con=con, mount_view_as="clusters_v0001")
+        write_parquet_atomic(
+            st,
+            "SELECT 'c1' AS cluster_id, 'p1' AS unique_id",
+            st.cache_dir / "clusters_v0001.parquet",
+            con=con,
+            mount_view_as="clusters_v0001",
+        )
         st.hydrate_views(con=con)
-        con.execute("CREATE TABLE src_delta AS SELECT ('d_' || i::VARCHAR) AS unique_id, md5(i::VARCHAR) AS name FROM range(10005) t(i)")
+        con.execute(
+            "CREATE TABLE src_delta AS SELECT ('d_' || i::VARCHAR) AS unique_id, md5(i::VARCHAR) AS name FROM range(10005) t(i)"
+        )
         ev = threading.Event()
         calls = 0
         orig_match = runner.match_incremental_subgraph
@@ -1107,7 +1673,11 @@ def test_execute_incremental_job_rollback_parquet_views_on_cancel(tmp_path: Path
 
         monkeypatch.setattr(outputs_export, "match_incremental_subgraph", _match_then_cancel)
         with pytest.raises(JobCancelledException):
-            outputs._execute_incremental_job(JobContext("j_rb_cancel", "incremental_match", {}, st, ev), st, IncrementalMatchRequest(source_name="delta", model_version="v0001"))
+            outputs._execute_incremental_job(
+                JobContext("j_rb_cancel", "incremental_match", {}, st, ev),
+                st,
+                IncrementalMatchRequest(source_name="delta", model_version="v0001"),
+            )
 
         chk = st.get_duckdb_cursor()
         try:
@@ -1119,12 +1689,16 @@ def test_execute_incremental_job_rollback_parquet_views_on_cancel(tmp_path: Path
             chk.close()
 
 
-def test_execute_incremental_job_rollback_physical_table_on_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_execute_incremental_job_rollback_physical_table_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify multi-chunk _execute_incremental_job renames _fused_inc_base_tbl back to physical clusters table on chunk error."""
     with ProjectStore(tmp_path / "inc_rb_tbl") as st_tbl:
         st_tbl.initialize_layout("IncRbTbl")
         con_t = st_tbl.get_duckdb_cursor()
-        con_t.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'p1'); CREATE TABLE src_delta AS SELECT ('d_' || i::VARCHAR) AS unique_id FROM range(10005) t(i)")
+        con_t.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'p1'); CREATE TABLE src_delta AS SELECT ('d_' || i::VARCHAR) AS unique_id FROM range(10005) t(i)"
+        )
         calls_t = 0
         orig_match_t = runner.match_incremental_subgraph
 
@@ -1137,7 +1711,11 @@ def test_execute_incremental_job_rollback_physical_table_on_error(tmp_path: Path
 
         monkeypatch.setattr(outputs_export, "match_incremental_subgraph", _match_then_boom)
         with pytest.raises(RuntimeError, match="chunk 2 boom"):
-            outputs._execute_incremental_job(JobContext("j_rb_err", "incremental_match", {}, st_tbl, threading.Event()), st_tbl, IncrementalMatchRequest(source_name="delta"))
+            outputs._execute_incremental_job(
+                JobContext("j_rb_err", "incremental_match", {}, st_tbl, threading.Event()),
+                st_tbl,
+                IncrementalMatchRequest(source_name="delta"),
+            )
 
         chk_t = st_tbl.get_duckdb_cursor()
         try:
@@ -1155,7 +1733,9 @@ def test_execute_incremental_job_rollback_physical_table_on_error(tmp_path: Path
     orig_cids=st.lists(st.integers(min_value=0, max_value=9), min_size=1, max_size=14),
     reserved_idxs=st.sets(st.integers(min_value=0, max_value=15), max_size=8),
 )
-def test_hypothesis_map_components_to_cids_bijection_and_disjoint_from_reserved(n_nodes: int, comp_assign: list[int], orig_cids: list[int], reserved_idxs: set[int]) -> None:
+def test_hypothesis_map_components_to_cids_bijection_and_disjoint_from_reserved(
+    n_nodes: int, comp_assign: list[int], orig_cids: list[int], reserved_idxs: set[int]
+) -> None:
     """Phase 2 Oracle: _map_components_to_cids is always a strict bijection disjoint from untouched reserved_cids."""
     k = min(n_nodes, len(comp_assign), len(orig_cids))
     nodes = [f"n{i}" for i in range(k)]
@@ -1176,14 +1756,18 @@ def _norm_edge(u: str, v: str) -> tuple[str, str]:
 
 
 def _seed_oracle_graph(con: duckdb.DuckDBPyConnection, nodes: set[str], edges: set[tuple[str, str]]) -> None:
-    con.execute("CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+    con.execute(
+        "CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+    )
     cl_rows = [(min(comp), u) for comp in _bfs_connected_components(nodes, edges) for u in comp]
     con.executemany("INSERT INTO clusters VALUES (?, ?)", cl_rows)
     if edges:
         con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [(u, v, 5.0) for u, v in sorted(edges)])
 
 
-def _build_rescore_batch(nodes: set[str], edges: set[tuple[str, str]], raw_ops: list[tuple[int, list[int]]]) -> list[dict[str, Any]]:
+def _build_rescore_batch(
+    nodes: set[str], edges: set[tuple[str, str]], raw_ops: list[tuple[int, list[int]]]
+) -> list[dict[str, Any]]:
     existing_sorted = sorted(nodes)
     targets = list(dict.fromkeys(existing_sorted[idx % len(existing_sorted)] for idx, _ in raw_ops))
     target_set = set(targets)
@@ -1194,14 +1778,22 @@ def _build_rescore_batch(nodes: set[str], edges: set[tuple[str, str]], raw_ops: 
         if u not in target_set:
             continue
         target_set.remove(u)
-        nbrs = sorted({existing_sorted[j % len(existing_sorted)] for j in nbr_idxs if existing_sorted[j % len(existing_sorted)] != u})
+        nbrs = sorted(
+            {
+                existing_sorted[j % len(existing_sorted)]
+                for j in nbr_idxs
+                if existing_sorted[j % len(existing_sorted)] != u
+            }
+        )
         for v in nbrs:
             edges.add(_norm_edge(u, v))
         batch_recs.append(_lnk(u, *((v, 5.0) for v in nbrs)))
     return batch_recs
 
 
-def _build_append_batch(nodes: set[str], edges: set[tuple[str, str]], raw_ops: list[tuple[int, list[int]]], next_id: int) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
+def _build_append_batch(
+    nodes: set[str], edges: set[tuple[str, str]], raw_ops: list[tuple[int, list[int]]], next_id: int
+) -> tuple[list[dict[str, Any]], list[tuple[str, str]], int]:
     existing_sorted = sorted(nodes)
     batch_uids = [f"n{next_id + k}" for k in range(len(raw_ops))]
     pool = existing_sorted + batch_uids
@@ -1217,19 +1809,42 @@ def _build_append_batch(nodes: set[str], edges: set[tuple[str, str]], raw_ops: l
     return batch_recs, new_edges, next_id + len(raw_ops)
 
 
-def _apply_oracle_batch(con: duckdb.DuckDBPyConnection, st: ProjectStore, nodes: set[str], edges: set[tuple[str, str]], is_rescore: bool, raw_ops: list[tuple[int, list[int]]], next_id: int) -> int:
+def _apply_oracle_batch(
+    con: duckdb.DuckDBPyConnection,
+    st: ProjectStore,
+    nodes: set[str],
+    edges: set[tuple[str, str]],
+    is_rescore: bool,
+    raw_ops: list[tuple[int, list[int]]],
+    next_id: int,
+) -> int:
     pre_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
     new_append_edges: list[tuple[str, str]] = []
     if is_rescore and nodes:
         batch_recs = _build_rescore_batch(nodes, edges, raw_ops)
     else:
         batch_recs, new_append_edges, next_id = _build_append_batch(nodes, edges, raw_ops, next_id)
-    res = incremental.match_incremental_subgraph(con, st, batch_recs, clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, model_version="v1", persist=True, force_rescore=is_rescore)
+    res = incremental.match_incremental_subgraph(
+        con,
+        st,
+        batch_recs,
+        clusters_table="clusters",
+        existing_edges_table="scored_pairs",
+        threshold_weight=0.0,
+        model_version="v1",
+        persist=True,
+        force_rescore=is_rescore,
+    )
     if not is_rescore and new_append_edges:
         con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [(u, v, 5.0) for u, v in set(new_append_edges)])
     pre_merge_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
     for br in res["bridges_queued"]:
-        valid_reps = [u for cid in br["candidate_cluster_ids"] if (u := next((k for k, c in pre_map.items() if c == cid and pre_merge_map.get(k) == cid), None)) is not None]
+        valid_reps = [
+            u
+            for cid in br["candidate_cluster_ids"]
+            if (u := next((k for k, c in pre_map.items() if c == cid and pre_merge_map.get(k) == cid), None))
+            is not None
+        ]
         assert len({pre_merge_map[u] for u in valid_reps}) == len(valid_reps)
     for item in outputs.list_bridge_items(store=st):
         outputs.resolve_bridge(bridge_id=item.id, req=BridgeResolveRequest(action="merge"), store=st)
@@ -1242,9 +1857,18 @@ def _apply_oracle_batch(con: duckdb.DuckDBPyConnection, st: ProjectStore, nodes:
 @given(
     n_init=st.integers(min_value=3, max_value=7),
     init_edges_idx=st.lists(st.tuples(st.integers(0, 6), st.integers(0, 6)), max_size=8),
-    batches=st.lists(st.tuples(st.booleans(), st.lists(st.tuples(st.integers(0, 10), st.lists(st.integers(0, 12), max_size=3)), min_size=1, max_size=3)), min_size=1, max_size=3),
+    batches=st.lists(
+        st.tuples(
+            st.booleans(),
+            st.lists(st.tuples(st.integers(0, 10), st.lists(st.integers(0, 12), max_size=3)), min_size=1, max_size=3),
+        ),
+        min_size=1,
+        max_size=3,
+    ),
 )
-def test_hypothesis_differential_cc_incremental_oracle(n_init: int, init_edges_idx: list[tuple[int, int]], batches: list[tuple[bool, list[tuple[int, list[int]]]]]) -> None:
+def test_hypothesis_differential_cc_incremental_oracle(
+    n_init: int, init_edges_idx: list[tuple[int, int]], batches: list[tuple[bool, list[tuple[int, list[int]]]]]
+) -> None:
     """Phase 2 Oracle: random graphs + 1..3 append/force_rescore batches match batch CC exactly after bridge merges, with zero false merges before."""
     nodes = {f"n{i}" for i in range(n_init)}
     edges = {_norm_edge(f"n{a % n_init}", f"n{b % n_init}") for a, b in init_edges_idx if (a % n_init) != (b % n_init)}
@@ -1256,6 +1880,51 @@ def test_hypothesis_differential_cc_incremental_oracle(n_init: int, init_edges_i
             next_id = n_init
             for is_rescore, raw_ops in batches:
                 next_id = _apply_oracle_batch(con, st, nodes, edges, is_rescore, raw_ops, next_id)
+        finally:
+            con.close()
+
+
+@pytest.mark.parametrize("is_rescore", [True, False])
+def test_bridge_candidates_refresh_on_sibling_subgraph_reassign(is_rescore: bool) -> None:
+    """Regression: queued bridges refresh candidate cluster IDs when another batch record reassigns a target cluster in sg_ass."""
+    nodes = {f"n{i}" for i in range(5)}
+    edges: set[tuple[str, str]] = set()
+    with ProjectStore(":memory:") as st:
+        st.initialize_layout("bridge_refresh_reg")
+        con = st.get_duckdb_cursor()
+        try:
+            _seed_oracle_graph(con, nodes, edges)
+            if is_rescore:
+                batch = [_lnk("n0", ("n1", 5.0), ("n3", 5.0)), _lnk("n2", ("n3", 5.0))]
+                expected_sets = {frozenset({"n0", "n1", "n2", "n3"}), frozenset({"n4"})}
+            else:
+                batch = [_lnk("a_joiner", ("n3", 5.0)), _lnk("z_bridge", ("n1", 5.0), ("n3", 5.0))]
+                expected_sets = {
+                    frozenset({"a_joiner", "z_bridge", "n1", "n3"}),
+                    frozenset({"n0"}),
+                    frozenset({"n2"}),
+                    frozenset({"n4"}),
+                }
+            res = incremental.match_incremental_subgraph(
+                con,
+                st,
+                batch,
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+                force_rescore=is_rescore,
+            )
+            cands = res["bridges_queued"][0]["candidate_cluster_ids"]
+            assert len(cands) == 2
+            if is_rescore:
+                assert "n3" not in cands
+                assert set(cands) == {"n1", "n2"}
+            for item in outputs.list_bridge_items(store=st):
+                outputs.resolve_bridge(bridge_id=item.id, req=BridgeResolveRequest(action="merge"), store=st)
+            post_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert _partition_sets(post_map) == expected_sets
         finally:
             con.close()
 
@@ -1287,25 +1956,44 @@ def _naive_single_source_sbl(nodes: list[str], raw_edges: list[tuple[str, str, f
 
 
 @hyp_settings(max_examples=30, deadline=None)
-@given(n_nodes=st.integers(min_value=2, max_value=8), raw_edges=st.lists(st.tuples(st.integers(0, 7), st.integers(0, 7), st.integers(1, 20)), max_size=14), use_colon_uids=st.booleans())
-def test_hypothesis_sbl_single_source_mutual_best_oracle(n_nodes: int, raw_edges: list[tuple[int, int, int]], use_colon_uids: bool) -> None:
+@given(
+    n_nodes=st.integers(min_value=2, max_value=8),
+    raw_edges=st.lists(st.tuples(st.integers(0, 7), st.integers(0, 7), st.integers(1, 20)), max_size=14),
+    use_colon_uids=st.booleans(),
+)
+def test_hypothesis_sbl_single_source_mutual_best_oracle(
+    n_nodes: int, raw_edges: list[tuple[int, int, int]], use_colon_uids: bool
+) -> None:
     """Phase 2 Oracle + I5b: single-source dedupe_only SBL (including colon UIDs) matches naive greedy mutual-best matching exactly."""
     nodes = [f"ns{i % 3}:u{i}" if use_colon_uids else f"u{i}" for i in range(n_nodes)]
-    edges = [(nodes[a % n_nodes], nodes[b % n_nodes], float(w)) for a, b, w in raw_edges if (a % n_nodes) != (b % n_nodes)]
+    edges = [
+        (nodes[a % n_nodes], nodes[b % n_nodes], float(w)) for a, b, w in raw_edges if (a % n_nodes) != (b % n_nodes)
+    ]
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE sbl_n (unique_id VARCHAR); CREATE TABLE sbl_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+        con.execute(
+            "CREATE TABLE sbl_n (unique_id VARCHAR); CREATE TABLE sbl_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+        )
         con.executemany("INSERT INTO sbl_n VALUES (?)", [(n,) for n in nodes])
         if edges:
             con.executemany("INSERT INTO sbl_e VALUES (?, ?, ?)", edges)
-        splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_e", "sbl_out", ties_method="lowest_id", link_type="dedupe_only")
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "sbl_n", "sbl_e", "sbl_out", ties_method="lowest_id", link_type="dedupe_only"
+        )
         got = dict(con.execute("SELECT unique_id, cluster_id FROM sbl_out").fetchall())
         assert _partition_sets(got) == _naive_single_source_sbl(nodes, edges)
     finally:
         con.close()
 
 
-def _assert_sbl_multisource_invariants(rows: list[tuple[str, str, str]], edges: list[tuple[tuple[str, str], tuple[str, str], float]], *, n_nodes: int, n_sources: int, ties_method: str) -> None:
+def _assert_sbl_multisource_invariants(
+    rows: list[tuple[str, str, str]],
+    edges: list[tuple[tuple[str, str], tuple[str, str], float]],
+    *,
+    n_nodes: int,
+    n_sources: int,
+    ties_method: str,
+) -> None:
     assert len(rows) == n_nodes
     by_cid: dict[str, list[tuple[str, str]]] = {}
     for s, u, c in rows:
@@ -1329,20 +2017,31 @@ def _assert_sbl_multisource_invariants(rows: list[tuple[str, str, str]], edges: 
     raw_edges=st.lists(st.tuples(st.integers(0, 11), st.integers(0, 11), st.integers(1, 30)), max_size=18),
     ties_method=st.sampled_from(["lowest_id", "drop"]),
 )
-def test_hypothesis_sbl_multisource_invariants(n_sources: int, per_src: int, raw_edges: list[tuple[int, int, int]], ties_method: str) -> None:
+def test_hypothesis_sbl_multisource_invariants(
+    n_sources: int, per_src: int, raw_edges: list[tuple[int, int, int]], ties_method: str
+) -> None:
     """Phase 2 Oracle + I5b: 2/3-source SBL enforces <=1 node per source (case-insensitive), edge-backed clusters, and 2-source maximality."""
     src_labels = ["SrcA", "srcb", "SrcC"][:n_sources]
     nodes = [(src_labels[s], f"r{i}") for s in range(n_sources) for i in range(per_src)]
     edges = [(nodes[a % len(nodes)], nodes[b % len(nodes)], float(w)) for a, b, w in raw_edges]
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE ms_n (source_dataset VARCHAR, unique_id VARCHAR); CREATE TABLE ms_e (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+        con.execute(
+            "CREATE TABLE ms_n (source_dataset VARCHAR, unique_id VARCHAR); CREATE TABLE ms_e (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+        )
         con.executemany("INSERT INTO ms_n VALUES (?, ?)", nodes)
         if edges:
-            con.executemany("INSERT INTO ms_e VALUES (?, ?, ?, ?, ?)", [(u[0], u[1], v[0], v[1], w) for u, v, w in edges])
+            con.executemany(
+                "INSERT INTO ms_e VALUES (?, ?, ?, ?, ?)", [(u[0], u[1], v[0], v[1], w) for u, v, w in edges]
+            )
         splink_cluster.cluster_single_best_links_standalone(con, "ms_n", "ms_e", "ms_out", ties_method=ties_method)
-        rows = [(str(s), str(u), str(c)) for s, u, c in con.execute("SELECT source_dataset, unique_id, cluster_id FROM ms_out").fetchall()]
-        _assert_sbl_multisource_invariants(rows, edges, n_nodes=len(nodes), n_sources=n_sources, ties_method=ties_method)
+        rows = [
+            (str(s), str(u), str(c))
+            for s, u, c in con.execute("SELECT source_dataset, unique_id, cluster_id FROM ms_out").fetchall()
+        ]
+        _assert_sbl_multisource_invariants(
+            rows, edges, n_nodes=len(nodes), n_sources=n_sources, ties_method=ties_method
+        )
     finally:
         con.close()
 
@@ -1368,7 +2067,16 @@ def test_link_only_incremental_2source_passes_positive_threshold_excess_objectiv
                 incremental.match_incremental_subgraph(
                     con,
                     st,
-                    [{"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0}, {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.1}]}],
+                    [
+                        {
+                            "unique_id": "2",
+                            "source_dataset": "A",
+                            "candidate_links": [
+                                {"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0},
+                                {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.1},
+                            ],
+                        }
+                    ],
                     clusters_table="clusters",
                     existing_edges_table="scored_pairs",
                     threshold_weight=tau,
@@ -1403,8 +2111,26 @@ def test_link_only_incremental_enforces_non_holdout_mlcl_and_quarantines_holdout
             s.flush()
             s.add_all(
                 [
-                    Label(label_set_id=ls_al.id, src_l="A", uid_l="1", src_r="B", uid_r="1", clerical_match_score=0.0, reviewer="tester", queue_source="active_learning"),
-                    Label(label_set_id=ls_ho.id, src_l="A", uid_l="2", src_r="B", uid_r="1", clerical_match_score=0.0, reviewer="tester", queue_source="holdout"),
+                    Label(
+                        label_set_id=ls_al.id,
+                        src_l="A",
+                        uid_l="1",
+                        src_r="B",
+                        uid_r="1",
+                        clerical_match_score=0.0,
+                        reviewer="tester",
+                        queue_source="active_learning",
+                    ),
+                    Label(
+                        label_set_id=ls_ho.id,
+                        src_l="A",
+                        uid_l="2",
+                        src_r="B",
+                        uid_r="1",
+                        clerical_match_score=0.0,
+                        reviewer="tester",
+                        queue_source="holdout",
+                    ),
                 ]
             )
             s.commit()
@@ -1419,14 +2145,25 @@ def test_link_only_incremental_enforces_non_holdout_mlcl_and_quarantines_holdout
             incremental.match_incremental_subgraph(
                 con,
                 st_cl,
-                [{"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 5.5}, {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.5}]}],
+                [
+                    {
+                        "unique_id": "2",
+                        "source_dataset": "A",
+                        "candidate_links": [
+                            {"target_uid": "1", "target_source_dataset": "B", "match_weight": 5.5},
+                            {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.5},
+                        ],
+                    }
+                ],
                 clusters_table="clusters",
                 existing_edges_table="scored_pairs",
                 threshold_weight=5.0,
                 model_version="v1",
                 persist=True,
             )
-            parts_cl = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+            parts_cl = _partition_sets(
+                {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+            )
         finally:
             con.close()
 
@@ -1438,7 +2175,18 @@ def test_link_only_incremental_enforces_non_holdout_mlcl_and_quarantines_holdout
             ls_al = LabelSet(name="al", kind="active_learning")
             s.add(ls_al)
             s.flush()
-            s.add(Label(label_set_id=ls_al.id, src_l="A", uid_l="1", src_r="B", uid_r="1", clerical_match_score=1.0, reviewer="tester", queue_source="active_learning"))
+            s.add(
+                Label(
+                    label_set_id=ls_al.id,
+                    src_l="A",
+                    uid_l="1",
+                    src_r="B",
+                    uid_r="1",
+                    clerical_match_score=1.0,
+                    reviewer="tester",
+                    queue_source="active_learning",
+                )
+            )
             s.commit()
         con = st_ml.get_duckdb_cursor()
         try:
@@ -1448,14 +2196,22 @@ def test_link_only_incremental_enforces_non_holdout_mlcl_and_quarantines_holdout
             incremental.match_incremental_subgraph(
                 con,
                 st_ml,
-                [{"unique_id": "2", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0}]}],
+                [
+                    {
+                        "unique_id": "2",
+                        "source_dataset": "A",
+                        "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0}],
+                    }
+                ],
                 clusters_table="clusters",
                 existing_edges_table="scored_pairs",
                 threshold_weight=5.0,
                 model_version="v1",
                 persist=True,
             )
-            parts_ml = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+            parts_ml = _partition_sets(
+                {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+            )
         finally:
             con.close()
 
@@ -1482,14 +2238,25 @@ def test_link_only_incremental_missing_scored_pairs_preserves_incumbent_when_ove
             incremental.match_incremental_subgraph(
                 con,
                 st,
-                [{"unique_id": "3", "source_dataset": "A", "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0}, {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.1}]}],
+                [
+                    {
+                        "unique_id": "3",
+                        "source_dataset": "A",
+                        "candidate_links": [
+                            {"target_uid": "1", "target_source_dataset": "B", "match_weight": 9.0},
+                            {"target_uid": "2", "target_source_dataset": "B", "match_weight": 5.1},
+                        ],
+                    }
+                ],
                 clusters_table="clusters",
                 existing_edges_table="scored_pairs",
                 threshold_weight=5.0,
                 model_version="v1",
                 persist=True,
             )
-            parts = _partition_sets({str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()})
+            parts = _partition_sets(
+                {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+            )
         finally:
             con.close()
 
@@ -1497,14 +2264,18 @@ def test_link_only_incremental_missing_scored_pairs_preserves_incumbent_when_ove
     assert parts == {frozenset({"A:3", "B:1"}), frozenset({"A:1"}), frozenset({"A:2", "B:2"})}
 
 
-def test_incremental_inmem_rollback_overlay_cols_case_uids_stale_batch_and_nonactive_mv(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_incremental_inmem_rollback_overlay_cols_case_uids_stale_batch_and_nonactive_mv(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify P3-A6-01, P6-A6-01, P6-A6-02, P8-A6-01, P11-A6-01, PA2-A6-01, and PA4-A6-02 in cluster/incremental*.py."""
     # 1) P3-A6-01: in-memory persist_incremental_results rolls back clusters table via backup.inmem_cl_snap on error
     with ProjectStore(":memory:", in_memory=True) as st_mem:
         st_mem.initialize_layout("InMemRollback")
         con_m = st_mem.get_duckdb_cursor()
         try:
-            con_m.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1');")
+            con_m.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1');"
+            )
 
             def _boom_bridges(*_a: Any, **_kw: Any) -> list[str]:
                 raise RuntimeError("bridge_db_fail")
@@ -1513,9 +2284,16 @@ def test_incremental_inmem_rollback_overlay_cols_case_uids_stale_batch_and_nonac
                 mp.setattr(incremental, "_persist_bridge_resolutions", _boom_bridges)
                 with pytest.raises(RuntimeError, match="bridge_db_fail"):
                     incremental.persist_incremental_results(
-                        con_m, st_mem, [{"unique_id": "u2", "cluster_id": "c1", "source_dataset": "default"}], [{"uid": "u3", "candidate_cluster_ids": ["c1", "c2"]}], clusters_table="clusters", job_id="j_mem_fail"
+                        con_m,
+                        st_mem,
+                        [{"unique_id": "u2", "cluster_id": "c1", "source_dataset": "default"}],
+                        [{"uid": "u3", "candidate_cluster_ids": ["c1", "c2"]}],
+                        clusters_table="clusters",
+                        job_id="j_mem_fail",
                     )
-            assert con_m.execute("SELECT cluster_id, unique_id FROM clusters ORDER BY unique_id").fetchall() == [("c1", "u1")]
+            assert con_m.execute("SELECT cluster_id, unique_id FROM clusters ORDER BY unique_id").fetchall() == [
+                ("c1", "u1")
+            ]
         finally:
             con_m.close()
 
@@ -1530,10 +2308,31 @@ def test_incremental_inmem_rollback_overlay_cols_case_uids_stale_batch_and_nonac
                 "INSERT INTO clusters VALUES ('cA', 'A1'), ('ca', 'a1'), ('c2', 'B2'); "
                 "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, first_name_l VARCHAR, first_name_r VARCHAR, tf_name_l DOUBLE, match_weight DOUBLE);"
             )
-            recs_case = [{"unique_id": "A1", "candidate_links": [{"target_uid": "B2", "match_weight": 5.0}]}, {"unique_id": "a1", "candidate_links": [{"target_uid": "B2", "match_weight": 6.0}]}]
-            res_cc = incremental.match_incremental_subgraph(con_c, st_cc, recs_case, clusters_table="clusters", existing_edges_table="scored_pairs", threshold_weight=0.0, persist=False, force_rescore=True)
-            incremental.persist_incremental_results(con_c, st_cc, res_cc["assigned"], res_cc["bridges_queued"], clusters_table="clusters", existing_edges_table="scored_pairs")
-            rows_sp = con_c.execute("SELECT unique_id_l, unique_id_r, first_name_l, first_name_r, tf_name_l, match_weight FROM scored_pairs ORDER BY match_weight").fetchall()
+            recs_case = [
+                {"unique_id": "A1", "candidate_links": [{"target_uid": "B2", "match_weight": 5.0}]},
+                {"unique_id": "a1", "candidate_links": [{"target_uid": "B2", "match_weight": 6.0}]},
+            ]
+            res_cc = incremental.match_incremental_subgraph(
+                con_c,
+                st_cc,
+                recs_case,
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                persist=False,
+                force_rescore=True,
+            )
+            incremental.persist_incremental_results(
+                con_c,
+                st_cc,
+                res_cc["assigned"],
+                res_cc["bridges_queued"],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+            )
+            rows_sp = con_c.execute(
+                "SELECT unique_id_l, unique_id_r, first_name_l, first_name_r, tf_name_l, match_weight FROM scored_pairs ORDER BY match_weight"
+            ).fetchall()
             assert len(rows_sp) == 2
             assert {frozenset((r[0], r[1])) for r in rows_sp} == {frozenset(("A1", "B2")), frozenset(("a1", "B2"))}
             assert all(r[2] is None and r[3] is None and r[4] is None for r in rows_sp)
@@ -1551,7 +2350,9 @@ def test_incremental_stale_batch_skip_hub_upsert_and_nonactive_mv_parquet(tmp_pa
     edges_hub: dict[str, list[dict[str, Any]]] = {}
     edge_idx: dict[str, dict[str, dict[str, Any]]] = {}
     for w in (1.5, 4.5, 2.5):
-        incremental._upsert_edge_link(edges_hub, "CRM:1", "ERP:9", w, {"crm": "CRM", "erp": "ERP"}, is_ms=True, keep_max=True, edge_idx=edge_idx)
+        incremental._upsert_edge_link(
+            edges_hub, "CRM:1", "ERP:9", w, {"crm": "CRM", "erp": "ERP"}, is_ms=True, keep_max=True, edge_idx=edge_idx
+        )
     assert len(edges_hub["CRM:1"]) == 1
     assert edges_hub["CRM:1"][0]["match_weight"] == 4.5
 
@@ -1559,23 +2360,58 @@ def test_incremental_stale_batch_skip_hub_upsert_and_nonactive_mv_parquet(tmp_pa
         physical_name = "_fake_between_sdf"
 
     with duckdb.connect(":memory:") as con_b:
-        con_b.execute("CREATE TABLE _fake_between_sdf (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO _fake_between_sdf VALUES ('1', '2', 9.5, 0.999), ('1', '3', 6.0, 0.98);")
+        con_b.execute(
+            "CREATE TABLE _fake_between_sdf (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO _fake_between_sdf VALUES ('1', '2', 9.5, 0.999), ('1', '3', 6.0, 0.98);"
+        )
         eb: dict[str, list[dict[str, Any]]] = {}
         ov: list[tuple[str, str, str, str, str, str, float, float]] = []
         q_to_raw = {"1": "1", "2": "2"}
-        incremental._record_scored_sdf_edges(con_b, _FakeSDF(), uid_col="unique_id", is_ms=False, src_canon_map={}, q_to_raw=q_to_raw, edges_by_uid=eb, within=False, persisted_rows=ov, default_src="a")
+        incremental._record_scored_sdf_edges(
+            con_b,
+            _FakeSDF(),
+            uid_col="unique_id",
+            is_ms=False,
+            src_canon_map={},
+            q_to_raw=q_to_raw,
+            edges_by_uid=eb,
+            within=False,
+            persisted_rows=ov,
+            default_src="a",
+        )
         assert "2" not in eb
         assert [e["target_uid"] for e in eb.get("1", [])] == ["3"]
 
     # 4) P11-A6-01 + PA4-A6-02: non-active model_version persists incremental_edges.parquet into scored/v1 without returning early or crashing on .parquet dir
     with ProjectStore(tmp_path / "inc_nonactive_mv") as st_mv:
         st_mv.initialize_layout("IncNonActiveMV")
-        st_mv.write_config({**st_mv.read_config(), "link_mode": "dedupe_only", "active_blocking_hash": "bh_mv", "active_model_version": "v2", "sources": [{"name": "a"}]})
+        st_mv.write_config(
+            {
+                **st_mv.read_config(),
+                "link_mode": "dedupe_only",
+                "active_blocking_hash": "bh_mv",
+                "active_model_version": "v2",
+                "sources": [{"name": "a"}],
+            }
+        )
         with st_mv.get_sqlite_session() as s:
             s.add_all(
                 [
-                    ModelVersion(version="v1", kind="em", blocking_hash="bh_mv", applied=False, threshold_weight=0.0, settings_json={}),
-                    ModelVersion(version="v2", kind="em", blocking_hash="bh_mv", applied=True, threshold_weight=0.0, settings_json={}),
+                    ModelVersion(
+                        version="v1",
+                        kind="em",
+                        blocking_hash="bh_mv",
+                        applied=False,
+                        threshold_weight=0.0,
+                        settings_json={},
+                    ),
+                    ModelVersion(
+                        version="v2",
+                        kind="em",
+                        blocking_hash="bh_mv",
+                        applied=True,
+                        threshold_weight=0.0,
+                        settings_json={},
+                    ),
                 ]
             )
             s.commit()
@@ -1586,14 +2422,44 @@ def test_incremental_stale_batch_skip_hub_upsert_and_nonactive_mv_parquet(tmp_pa
         pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [5.0]}), v1_pq)
         con_mv = st_mv.get_duckdb_cursor()
         try:
-            st_mv.write_parquet_atomic("SELECT 'c1' AS cluster_id, '1' AS unique_id UNION ALL SELECT 'c1', '2'", st_mv.cache_dir / "clusters_v1.parquet", con=con_mv, mount_view_as="clusters_v1")
+            st_mv.write_parquet_atomic(
+                "SELECT 'c1' AS cluster_id, '1' AS unique_id UNION ALL SELECT 'c1', '2'",
+                st_mv.cache_dir / "clusters_v1.parquet",
+                con=con_mv,
+                mount_view_as="clusters_v1",
+            )
             con_mv.execute(f"CREATE OR REPLACE VIEW scored_v1 AS SELECT * FROM read_parquet('{v1_pq.as_posix()}')")
             res_mv = incremental.match_incremental_subgraph(
-                con_mv, st_mv, [{"unique_id": "3", "candidate_links": [{"target_uid": "1", "match_weight": 7.0}]}], clusters_table="clusters_v1", existing_edges_table="scored_v1", threshold_weight=0.0, model_version="v1", persist=False
+                con_mv,
+                st_mv,
+                [{"unique_id": "3", "candidate_links": [{"target_uid": "1", "match_weight": 7.0}]}],
+                clusters_table="clusters_v1",
+                existing_edges_table="scored_v1",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=False,
             )
-            incremental.persist_incremental_results(con_mv, st_mv, res_mv["assigned"], res_mv["bridges_queued"], clusters_table="clusters_v1", existing_edges_table="scored_v1", model_version="v1")
-            incremental._stage_incremental_edges_overlay(con_mv, [("a", "3", "3", "a", "1", "1", 7.0, 0.99)], is_ms=False, src_canon_map={})
-            incremental.persist_incremental_results(con_mv, st_mv, [], [], clusters_table="clusters_v1", existing_edges_table="scored_v1", model_version="v1")
+            incremental.persist_incremental_results(
+                con_mv,
+                st_mv,
+                res_mv["assigned"],
+                res_mv["bridges_queued"],
+                clusters_table="clusters_v1",
+                existing_edges_table="scored_v1",
+                model_version="v1",
+            )
+            incremental._stage_incremental_edges_overlay(
+                con_mv, [("a", "3", "3", "a", "1", "1", 7.0, 0.99)], is_ms=False, src_canon_map={}
+            )
+            incremental.persist_incremental_results(
+                con_mv,
+                st_mv,
+                [],
+                [],
+                clusters_table="clusters_v1",
+                existing_edges_table="scored_v1",
+                model_version="v1",
+            )
             assert (v1_dir / "incremental_edges.parquet").is_file()
             assert not (st_mv.pairs_dir / "bh_mv" / "scored" / "v2" / "incremental_edges.parquet").exists()
         finally:
@@ -1609,13 +2475,24 @@ def test_incremental_persist_inmem_edges_existing_inc_merge_and_bridge_weights(t
         st_m.initialize_layout("InMemEdges")
         con_m = st_m.get_duckdb_cursor()
         try:
-            con_m.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1'), ('c2', 'u2');")
-            incremental._stage_incremental_edges_overlay(con_m, [("default", "u3", "u3", "default", "u1", "u1", 5.5, 0.97)], is_ms=False, src_canon_map={})
+            con_m.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1'), ('c2', 'u2');"
+            )
+            incremental._stage_incremental_edges_overlay(
+                con_m, [("default", "u3", "u3", "default", "u1", "u1", 5.5, 0.97)], is_ms=False, src_canon_map={}
+            )
             incremental.persist_incremental_results(
                 con_m,
                 st_m,
                 [{"unique_id": "u3", "cluster_id": "c1", "source_dataset": "default"}],
-                [{"uid": "u4", "src": "default", "candidate_cluster_ids": ["c1", "c2", {"id": "c3", "weight": 1.2}], "match_weights": {"c1": 6.12345}}],
+                [
+                    {
+                        "uid": "u4",
+                        "src": "default",
+                        "candidate_cluster_ids": ["c1", "c2", {"id": "c3", "weight": 1.2}],
+                        "match_weights": {"c1": 6.12345},
+                    }
+                ],
                 clusters_table="clusters",
                 model_version="v1",
             )
@@ -1633,18 +2510,554 @@ def test_incremental_persist_inmem_edges_existing_inc_merge_and_bridge_weights(t
     # 2) Disk had_inc=True merge in _write_merged_inc_edges_file (with no sibling part_0.parquet + rescored + overlay)
     with ProjectStore(tmp_path / "inc_had_inc") as st_d:
         st_d.initialize_layout("HadInc")
-        st_d.write_config({**st_d.read_config(), "active_blocking_hash": "bh_hi", "active_model_version": "v1", "sources": [{"name": "a"}]})
+        st_d.write_config(
+            {
+                **st_d.read_config(),
+                "active_blocking_hash": "bh_hi",
+                "active_model_version": "v1",
+                "sources": [{"name": "a"}],
+            }
+        )
         con_d = st_d.get_duckdb_cursor()
         try:
-            con_d.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1');")
-            incremental._stage_incremental_edges_overlay(con_d, [("a", "1", "1", "a", "2", "2", 4.0, 0.94), ("a", "2", "2", "a", "3", "3", 5.0, 0.96)], is_ms=False, src_canon_map={})
+            con_d.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1');"
+            )
+            incremental._stage_incremental_edges_overlay(
+                con_d,
+                [("a", "1", "1", "a", "2", "2", 4.0, 0.94), ("a", "2", "2", "a", "3", "3", 5.0, 0.96)],
+                is_ms=False,
+                src_canon_map={},
+            )
             incremental.persist_incremental_results(con_d, st_d, [], [], clusters_table="clusters", model_version="v1")
 
             inc_pq = st_d.pairs_dir / "bh_hi" / "scored" / "v1" / "incremental_edges.parquet"
             assert inc_pq.is_file()
             incremental._stage_rescored_uids(con_d, [("1", "1")], {}, is_ms=False)
-            incremental._stage_incremental_edges_overlay(con_d, [("a", "1", "1", "a", "4", "4", 8.0, 0.99)], is_ms=False, src_canon_map={})
+            incremental._stage_incremental_edges_overlay(
+                con_d, [("a", "1", "1", "a", "4", "4", 8.0, 0.99)], is_ms=False, src_canon_map={}
+            )
             incremental.persist_incremental_results(con_d, st_d, [], [], clusters_table="clusters", model_version="v1")
             assert pq.read_metadata(inc_pq).num_rows == 2
         finally:
             con_d.close()
+
+
+def test_f123_incremental_cc_loads_real_intra_cluster_edges_for_cannot_link(tmp_path: Path) -> None:
+    """Verify F-123: non-rescored touched CC clusters load real intra-cluster edges so cannot_link(B,C) splits chain A-B-C."""
+    from fused_engine.storage.models import Label, LabelSet
+
+    with ProjectStore(tmp_path / "inc_f123") as st:
+        st.initialize_layout("IncF123")
+        st.write_config({**st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "s"}]})
+        with st.get_sqlite_session() as sess:
+            ls = LabelSet(name="al", kind="active_learning")
+            sess.add(ls)
+            sess.flush()
+            sess.add(
+                Label(
+                    label_set_id=ls.id,
+                    src_l="s",
+                    uid_l="B",
+                    src_r="s",
+                    uid_r="C",
+                    clerical_match_score=0.0,
+                    reviewer="tester",
+                    queue_source="active_learning",
+                )
+            )
+            sess.commit()
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'A'), ('c1', 'B'), ('c1', 'C'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', 'B', 6.0), ('B', 'C', 6.0);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("D", ("A", 7.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+            )
+            parts = _partition_sets(
+                {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+            )
+        finally:
+            con.close()
+
+    assert parts == {frozenset({"A", "B", "D"}), frozenset({"C"})}
+
+
+def test_f121_incremental_correlation_retains_subthreshold_negative_edges(tmp_path: Path) -> None:
+    """Verify F-121: incremental correlation clustering retains sub-threshold negative edges (explicit and Splink-scored)."""
+    from fused_engine.storage.models import ModelVersion
+
+    with ProjectStore(tmp_path / "inc_f121_explicit") as st:
+        st.initialize_layout("IncF121Explicit")
+        st.write_config(
+            {
+                **st.read_config(),
+                "link_mode": "dedupe_only",
+                "clustering_method": "correlation_clustering",
+                "sources": [{"name": "s"}],
+            }
+        )
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'A'), ('c1', 'B'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', 'B', 3.0);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("X", ("A", 4.0), ("B", -12.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+                method="correlation_clustering",
+            )
+            cmap = {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+        finally:
+            con.close()
+    assert cmap["X"] != cmap["B"]
+
+    # Splink-scored path: predict_between must not drop sub-threshold negative edges when correlation_clustering is active
+    with ProjectStore(tmp_path / "inc_f121_splink") as st_s:
+        st_s.initialize_layout("IncF121Splink")
+        st_s.write_config(
+            {
+                **st_s.read_config(),
+                "link_mode": "dedupe_only",
+                "clustering_method": "correlation_clustering",
+                "sources": [{"name": "s", "unique_id_col": "unique_id"}],
+            }
+        )
+        settings = {
+            "link_type": "dedupe_only",
+            "unique_id_column_name": "unique_id",
+            "probability_two_random_records_match": 0.1,
+            "blocking_rules_to_generate_predictions": ["l.grp = r.grp"],
+            "comparisons": [
+                {
+                    "output_column_name": "name",
+                    "comparison_levels": [
+                        {
+                            "sql_condition": '"name_l" IS NULL OR "name_r" IS NULL',
+                            "label_for_charts": "Null",
+                            "is_null_level": True,
+                        },
+                        {
+                            "sql_condition": '"name_l" = "name_r"',
+                            "label_for_charts": "Exact",
+                            "m_probability": 0.95,
+                            "u_probability": 0.05,
+                        },
+                        {
+                            "sql_condition": "ELSE",
+                            "label_for_charts": "Else",
+                            "m_probability": 0.01,
+                            "u_probability": 0.99,
+                        },
+                    ],
+                }
+            ],
+        }
+        with st_s.get_sqlite_session() as sess:
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json=settings,
+                    metrics_json={"cluster_metrics": {"method": "correlation_clustering"}},
+                )
+            )
+            sess.commit()
+        con_s = st_s.get_duckdb_cursor()
+        try:
+            con_s.execute(
+                "CREATE TABLE src_s (unique_id VARCHAR, grp VARCHAR, name VARCHAR); "
+                "INSERT INTO src_s VALUES ('1', 'g1', 'alice'), ('2', 'g1', 'bob'); "
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', '1'), ('c1', '2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('1', '2', 2.0, 0.8);"
+            )
+            incremental.match_incremental_subgraph(
+                con_s,
+                st_s,
+                [{"unique_id": "3", "grp": "g1", "name": "alice"}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+            )
+            weights = {
+                (str(u), str(v)): float(w)
+                for u, v, w in con_s.execute(
+                    "SELECT LEAST(unique_id_l, unique_id_r), GREATEST(unique_id_l, unique_id_r), match_weight FROM scored_pairs"
+                ).fetchall()
+            }
+            cmap_s = {str(u): str(c) for u, c in con_s.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+        finally:
+            con_s.close()
+    assert ("2", "3") in weights
+    assert weights[("2", "3")] < 0.0
+    assert cmap_s["3"] != cmap_s["2"]
+
+
+def test_f122_incremental_method_dispatch_decoupled_from_link_only(tmp_path: Path) -> None:
+    """Verify F-122: incremental clustering dispatches by resolved method (SBL/CC/Correlation) independently of link_type."""
+    from fused_engine.storage.models import ModelVersion
+
+    # 1) Single-source dedupe_only with colon UIDs + ModelVersion method=single_best_links (method=None): SBL must match org:1 <-> org:2
+    with ProjectStore(tmp_path / "inc_f122_dedupe_sbl") as st_ds:
+        st_ds.initialize_layout("IncF122DedupeSbl")
+        st_ds.write_config({**st_ds.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "org_src"}]})
+        with st_ds.get_sqlite_session() as sess:
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={},
+                    metrics_json={"cluster_metrics": {"method": "single_best_links"}},
+                )
+            )
+            sess.commit()
+        con = st_ds.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('org:1', 'org:1'), ('org:1', 'org:2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('org:1', 'org:2', 5.0);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st_ds,
+                [_lnk("org:3", ("org:2", 9.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+            )
+            parts_ds = _partition_sets(
+                {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+            )
+        finally:
+            con.close()
+    assert parts_ds == {frozenset({"org:2", "org:3"}), frozenset({"org:1"})}
+
+    # 2) Multi-source link_and_dedupe + method=single_best_links must NOT drop intra-source edges (A:1 <-> A:2)
+    with ProjectStore(tmp_path / "inc_f122_lad_sbl") as st_ls:
+        st_ls.initialize_layout("IncF122LadSbl")
+        st_ls.write_config(
+            {**st_ls.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "A"}, {"name": "B"}]}
+        )
+        with st_ls.get_sqlite_session() as sess:
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={},
+                    metrics_json={"cluster_metrics": {"method": "single_best_links"}},
+                )
+            )
+            sess.commit()
+        con = st_ls.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('A:1', 'A:1'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st_ls,
+                [
+                    {
+                        "unique_id": "2",
+                        "source_dataset": "A",
+                        "candidate_links": [{"target_uid": "1", "target_source_dataset": "A", "match_weight": 8.0}],
+                    }
+                ],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+            )
+            parts_ls = _partition_sets(
+                {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+            )
+        finally:
+            con.close()
+    assert parts_ls == {frozenset({"A:1", "A:2"})}
+
+    # 3) link_only + ModelVersion method=connected_components (method=None): transitive A:1-B:1-A:2 must merge via CC instead of SBL
+    with ProjectStore(tmp_path / "inc_f122_lo_cc") as st_lc:
+        st_lc.initialize_layout("IncF122LoCc")
+        st_lc.write_config({**st_lc.read_config(), "link_mode": "link_only", "sources": [{"name": "A"}, {"name": "B"}]})
+        with st_lc.get_sqlite_session() as sess:
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={"link_type": "link_only"},
+                    metrics_json={"cluster_metrics": {"method": "connected_components"}},
+                )
+            )
+            sess.commit()
+        con = st_lc.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'A:1'), ('c1', 'B:1'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('A', '1', 'B', '1', 6.0);"
+            )
+            incremental.match_incremental_subgraph(
+                con,
+                st_lc,
+                [
+                    {
+                        "unique_id": "2",
+                        "source_dataset": "A",
+                        "candidate_links": [{"target_uid": "1", "target_source_dataset": "B", "match_weight": 8.0}],
+                    }
+                ],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v0001",
+                persist=True,
+            )
+            parts_lc = _partition_sets(
+                {str(u): str(c) for u, c in con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall()}
+            )
+        finally:
+            con.close()
+    assert parts_lc == {frozenset({"A:1", "B:1", "A:2"})}
+
+
+def test_f005_f125_f083_incremental_model_version_bigint_widen_and_blocking_hash(tmp_path: Path) -> None:
+    """Verify F-005 nonexistent model_version rejection, F-125 BIGINT physical edge widening, and F-083 blocking-hash isolation."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.storage.models import ModelVersion
+
+    # F-005 + F-125: nonexistent explicit model_version never falls back; physical BIGINT scored_pairs widens cleanly to VARCHAR
+    with ProjectStore(tmp_path / "inc_f005_f125") as st:
+        st.initialize_layout("IncF005F125")
+        st.write_config(
+            {
+                **st.read_config(),
+                "link_mode": "dedupe_only",
+                "active_blocking_hash": "bh_new",
+                "sources": [{"name": "s"}],
+            }
+        )
+        with st.get_sqlite_session() as sess:
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    blocking_hash="bh_new",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={"comparisons": [{"output_column_name": "name"}]},
+                )
+            )
+            sess.commit()
+        assert incremental._load_incremental_model_settings(st, st.read_config(), "v9999") is None
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id BIGINT); INSERT INTO clusters VALUES ('c1', 1); "
+                "CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES (1, 2, 5.0, 0.96);"
+            )
+            with pytest.raises(ValueError, match="v9999"):
+                incremental.match_incremental_subgraph(
+                    con,
+                    st,
+                    [_lnk("inc_s_1", ("1", 6.0))],
+                    clusters_table="clusters",
+                    existing_edges_table="scored_pairs",
+                    model_version="v9999",
+                )
+
+            # F-125: persist non-integer string ID 'inc_s_1' into physical BIGINT scored_pairs without ConversionException
+            incremental._stage_incremental_edges_overlay(
+                con, [("s", "inc_s_1", "inc_s_1", "s", "1", "1", 6.5, 0.98)], is_ms=False, src_canon_map={}
+            )
+            incremental.persist_incremental_results(
+                con,
+                st,
+                [{"unique_id": "inc_s_1", "cluster_id": "c1"}],
+                [],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                model_version="v0001",
+            )
+            edge_ids = {
+                (str(a), str(b)) for a, b in con.execute("SELECT unique_id_l, unique_id_r FROM scored_pairs").fetchall()
+            }
+            assert ("inc_s_1", "1") in edge_ids
+            assert ("1", "2") in edge_ids
+        finally:
+            con.close()
+
+    # F-083: incremental edge persistence writes strictly under active_blocking_hash and never touches older blocking hashes
+    with ProjectStore(tmp_path / "inc_f083") as st_h:
+        st_h.initialize_layout("IncF083")
+        old_dir = st_h.pairs_dir / "bh_old" / "scored" / "v0001"
+        old_dir.mkdir(parents=True, exist_ok=True)
+        old_pq = old_dir / "part_0.parquet"
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [5.0]}), old_pq)
+        st_h.write_config(
+            {
+                **st_h.read_config(),
+                "active_blocking_hash": "bh_new",
+                "active_model_version": "v0001",
+                "sources": [{"name": "s"}],
+            }
+        )
+        con_h = st_h.get_duckdb_cursor()
+        try:
+            con_h.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1');"
+            )
+            incremental._stage_incremental_edges_overlay(
+                con_h, [("s", "3", "3", "s", "1", "1", 7.0, 0.99)], is_ms=False, src_canon_map={}
+            )
+            incremental.persist_incremental_results(
+                con_h,
+                st_h,
+                [],
+                [],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                model_version="v0001",
+            )
+        finally:
+            con_h.close()
+        assert not (old_dir / "incremental_edges.parquet").exists()
+        assert (st_h.pairs_dir / "bh_new" / "scored" / "v0001" / "incremental_edges.parquet").is_file()
+
+
+def test_incremental_unbacked_candidate_link_member_not_detached_on_second_touch(tmp_path: Path) -> None:
+    """Members joined via explicit candidate_links (no scored_pairs row) must stay attached on subsequent touches."""
+    with ProjectStore(tmp_path / "inc_unbacked_reattach") as st:
+        st.initialize_layout("IncUnbacked")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('1', '1'), ('1', '3'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('1', '3', -0.5, 0.41);"
+            )
+            r1 = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("inc_j_1", ("1", 4.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=-1.0,
+            )
+            assert r1["assigned"][0]["status"] == "joined"
+            r2 = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [_lnk("inc_j_2", ("1", 4.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=-1.0,
+            )
+            assert r2["assigned"][0]["status"] == "joined"
+            by_uid = {str(u): str(c) for c, u in con.execute("SELECT cluster_id, unique_id FROM clusters").fetchall()}
+            assert len({by_uid["1"], by_uid["3"], by_uid["inc_j_1"], by_uid["inc_j_2"]}) == 1
+        finally:
+            con.close()
+
+
+def test_link_only_bridge_refresh_does_not_leak_same_source_clusters(tmp_path: Path) -> None:
+    """Verify _refresh_bridges_after_rescore preserves is_link_only=True so same-source clusters never enter bridge candidates."""
+    with ProjectStore(tmp_path / "inc_link_only_br") as st:
+        st.initialize_layout("IncLinkOnlyBridge")
+        st.write_config({**st.read_config(), "link_mode": "link_only"})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, source_dataset VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES "
+                "('c0_same_src', 'crm', 'crm_0'), "
+                "('c1', 'erp', 'erp_1'), "
+                "('c2', 'erp', 'erp_2'), "
+                "('c_sib', 'erp', 'erp_sib'); "
+                "CREATE TABLE scored_pairs ("
+                "source_dataset_l VARCHAR, unique_id_l VARCHAR, "
+                "source_dataset_r VARCHAR, unique_id_r VARCHAR, "
+                "match_weight DOUBLE, match_probability DOUBLE);"
+            )
+            res = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [
+                    {
+                        "unique_id": "crm_br",
+                        "source_dataset": "crm",
+                        "candidate_links": [
+                            {"target_uid": "crm_0", "target_source_dataset": "crm", "match_weight": 9.0},
+                            {"target_uid": "erp_1", "target_source_dataset": "erp", "match_weight": 5.0},
+                            {"target_uid": "erp_2", "target_source_dataset": "erp", "match_weight": 5.0},
+                        ],
+                    },
+                    {
+                        "unique_id": "crm_sib",
+                        "source_dataset": "crm",
+                        "candidate_links": [
+                            {"target_uid": "erp_sib", "target_source_dataset": "erp", "match_weight": 6.0}
+                        ],
+                    },
+                ],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=1.0,
+                method="connected_components",
+            )
+            assert len(res["bridges_queued"]) == 1
+            br = res["bridges_queued"][0]
+            assert "c0_same_src" not in br["candidate_cluster_ids"]
+            assert set(br["candidate_cluster_ids"]) == {"c1", "c2"}
+            assert br["cluster_id_a"] in {"c1", "c2"}
+            assert br["cluster_id_b"] in {"c1", "c2"}
+            assert br["cluster_id_a"] != br["cluster_id_b"]
+        finally:
+            con.close()

@@ -23,13 +23,18 @@ const tauriMocks = vi.hoisted(() => ({
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => tauriMocks.isTauri() }));
-vi.mock('@tauri-apps/api/event', () => ({
-  listen: (evt: string, cb: TauriListenCb) => tauriMocks.listen(evt, cb),
-}));
 vi.mock('../bindings', () => ({
   commands: {
     getEngineEndpoint: () => tauriMocks.getEngineEndpoint(),
     restartEngine: () => tauriMocks.restartEngine(),
+  },
+  events: {
+    engineRestarted: {
+      listen: (cb: TauriListenCb) => tauriMocks.listen('engine-restarted', cb),
+    },
+    engineWatchdogTripped: {
+      listen: (cb: TauriListenCb) => tauriMocks.listen('engine-watchdog-tripped', cb),
+    },
   },
 }));
 
@@ -62,6 +67,8 @@ function seedActiveWorkspaceAndJobs(): void {
     status: 'running',
   });
 }
+
+type RestartPayload = { port: number; token: string; pid: number; base_url: string; version: string };
 
 function resetAll(): void {
   vi.restoreAllMocks();
@@ -184,6 +191,11 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
     );
     unmount();
   });
+});
+
+describe('EngineContext sidecar-restart deduplication & online sync (W3-S5-03)', () => {
+  beforeEach(resetAll);
+  afterEach(resetAll);
 
   it('deduplicates engine-restarted emitted before and after manual restartEngine resolves, and surfaces watchdog health failure (W3-S5-03)', async () => {
     seedActiveWorkspaceAndJobs();
@@ -283,6 +295,11 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
       useJobStore.setState({ handleJobEvent: origHandleJobEvent });
     }
   });
+});
+
+describe('EngineContext provider binding, error guard, and newer-sidecar race (F-096)', () => {
+  beforeEach(resetAll);
+  afterEach(resetAll);
 
   it('sets activeApiClient before child useEffect hooks call orvalFetch on online transition', async () => {
     server.use(
@@ -319,5 +336,212 @@ describe('EngineContext sidecar-restart reopen failure recovery (PA1-A8-06 & PA2
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     expect(() => renderHook(() => useEngine())).toThrow('useEngine must be used within an EngineProvider');
     errSpy.mockRestore();
+  });
+
+  it('accepts watchdog engine-restarted for a newer sidecar while manual restart recovery is still in flight (F-096)', async () => {
+    seedActiveWorkspaceAndJobs();
+    let onRestarted: ((ev: { payload: RestartPayload }) => void) | undefined;
+    let resolveListenersReady!: () => void;
+    const listenersReady = new Promise<void>((r) => {
+      resolveListenersReady = r;
+    });
+    let releaseE1Open!: () => void;
+    const e1OpenGate = new Promise<void>((r) => {
+      releaseE1Open = r;
+    });
+    let e1OpenStarted!: () => void;
+    const e1OpenStartedPromise = new Promise<void>((r) => {
+      e1OpenStarted = r;
+    });
+    let e1Restarted = false;
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/health', () =>
+        e1Restarted ? HttpResponse.json(buildHealthResponse()) : new HttpResponse(null, { status: 503 }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/projects/open', async ({ request }) => {
+        if (request.headers.get('authorization') === 'Bearer e1-tok') {
+          e1OpenStarted();
+          await e1OpenGate;
+          return new HttpResponse(null, { status: 503 });
+        }
+        return HttpResponse.json({ id: 'proj_crash', path: 'C:/Workspaces/locked_hospital' });
+      }),
+    );
+
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.listen.mockImplementation(async (evt, cb) => {
+      if (evt === 'engine-restarted') {
+        onRestarted = cb as (ev: { payload: RestartPayload }) => void;
+        resolveListenersReady();
+      }
+      return () => {};
+    });
+    tauriMocks.getEngineEndpoint.mockImplementation(async () => {
+      await listenersReady;
+      return { status: 'ok', data: { port: 8001, token: 'dead-e0', pid: 400, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.5.0' } };
+    });
+    tauriMocks.restartEngine.mockImplementation(async () => {
+      e1Restarted = true;
+      return {
+        status: 'ok',
+        data: { port: 8001, token: 'e1-tok', pid: 401, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.5.0' },
+      };
+    });
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const { result, unmount } = renderHook(() => useEngine(), { wrapper });
+    await e1OpenStartedPromise;
+
+    await act(async () => {
+      onRestarted?.({
+        payload: { port: 8001, token: 'e2-tok', pid: 402, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.5.0' },
+      });
+    });
+
+    await waitFor(() => {
+      expect(result.current.status).toBe('online');
+      expect(result.current.endpoint?.token).toBe('e2-tok');
+      expect(result.current.endpoint?.pid).toBe(402);
+    });
+
+    releaseE1Open();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    expect(result.current.status).toBe('online');
+    expect(result.current.endpoint?.token).toBe('e2-tok');
+    expect(result.current.endpoint?.pid).toBe(402);
+    expect(useUIStore.getState().selectedProject).toBe('proj_crash');
+    unmount();
+  });
+});
+
+describe('EngineContext listener error logging & watchdog events (F-045)', () => {
+  beforeEach(resetAll);
+  afterEach(resetAll);
+
+  it('logs listener attach failures and handles typed engineWatchdogTripped events (F-045)', async () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    server.use(http.get('http://127.0.0.1:8001/api/v1/health', () => HttpResponse.json(buildHealthResponse())));
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.getEngineEndpoint.mockResolvedValue({
+      status: 'ok',
+      data: { port: 8001, token: 'tok-f045', pid: 500, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.5.0' },
+    });
+    tauriMocks.listen.mockRejectedValueOnce(new Error('ipc listen unavailable'));
+
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const { unmount } = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(errSpy).toHaveBeenCalledWith(
+        '[EngineContext] Failed to attach Tauri sidecar lifecycle listeners:',
+        expect.any(Error),
+      );
+    });
+    unmount();
+
+    let onTripped: ((ev: { payload: number }) => void) | undefined;
+    tauriMocks.listen.mockImplementation(async (evt, cb) => {
+      if (evt === 'engine-watchdog-tripped') {
+        onTripped = cb as (ev: { payload: number }) => void;
+      }
+      return () => {};
+    });
+    const { result, unmount: unmount2 } = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(result.current.status).toBe('online');
+      expect(onTripped).toBeTypeOf('function');
+    });
+    await act(async () => {
+      onTripped?.({ payload: 5 });
+    });
+    expect(result.current.status).toBe('error');
+    expect(result.current.error?.message).toContain('5 restart attempts');
+    unmount2();
+    errSpy.mockRestore();
+  });
+});
+
+describe('EngineContext query-param resolution, error states, and NaN watchdog payload', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    window.history.replaceState({}, '', '/');
+    resetAll();
+  });
+
+  it('resolves non-Tauri endpoint from ?port= and ?token= query params and falls into error on health failure', async () => {
+    window.history.replaceState({}, '', '/?port=8001&token=qp-tok');
+    let healthOk = true;
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/health', () =>
+        healthOk ? HttpResponse.json(buildHealthResponse()) : new HttpResponse(null, { status: 503 }),
+      ),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const { result, unmount } = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(result.current.status).toBe('online');
+      expect(result.current.endpoint?.port).toBe(8001);
+      expect(result.current.endpoint?.token).toBe('qp-tok');
+    });
+
+    // Retry while health fails -> transitions to error
+    healthOk = false;
+    await act(async () => {
+      await result.current.retryConnect();
+    });
+    expect(result.current.status).toBe('error');
+    expect(result.current.endpoint).toBeNull();
+    unmount();
+  });
+
+  it('handles ?engine_url= ending with /api/v1, Tauri getEngineEndpoint+restartEngine error, and NaN watchdog payload', async () => {
+    window.history.replaceState({}, '', '/?engine_url=http://127.0.0.1:8001/api/v1/');
+    server.use(http.get('http://127.0.0.1:8001/api/v1/health', () => HttpResponse.json(buildHealthResponse())));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const first = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(first.result.current.status).toBe('online');
+      expect(first.result.current.endpoint?.baseUrl).toBe('http://127.0.0.1:8001/api/v1');
+    });
+    first.unmount();
+
+    // Tauri mode: getEngineEndpoint returns error AND restartEngine returns error
+    let onTripped: ((ev: { payload: number }) => void) | undefined;
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.getEngineEndpoint.mockResolvedValue({ status: 'error', error: 'no sidecar' });
+    tauriMocks.restartEngine.mockResolvedValue({ status: 'error', error: 'spawn failed' });
+    tauriMocks.listen.mockImplementation(async (evt, cb) => {
+      if (evt === 'engine-watchdog-tripped') onTripped = cb as (ev: { payload: number }) => void;
+      return () => {};
+    });
+
+    const second = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(second.result.current.status).toBe('error');
+      expect(second.result.current.error?.message).toContain('spawn failed');
+      expect(onTripped).toBeTypeOf('function');
+    });
+
+    // NaN payload defaults to 5 attempts
+    await act(async () => {
+      onTripped?.({ payload: Number.NaN });
+    });
+    expect(second.result.current.error?.message).toContain('5 restart attempts');
+    second.unmount();
   });
 });

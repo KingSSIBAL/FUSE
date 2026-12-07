@@ -33,7 +33,11 @@ async def test_blocking_rules_crud_and_validation(client: AsyncClient, temp_proj
 @pytest.mark.asyncio
 async def test_comparisons_palette_templates_and_compile(client: AsyncClient, temp_project_store: ProjectStore) -> None:
     """Verify comparisons palette, templates, strict compile schema, and strict settings-json schema."""
-    from fused_engine.schemas.matching_models import BlockingAnalyseResponse, ComparisonCompileResponse, SplinkSettingsJsonResponse
+    from fused_engine.schemas.matching_models import (
+        BlockingAnalyseResponse,
+        ComparisonCompileResponse,
+        SplinkSettingsJsonResponse,
+    )
 
     r_pal = await client.get("/api/v1/comparisons/palette")
     assert r_pal.status_code == 200
@@ -44,7 +48,11 @@ async def test_comparisons_palette_templates_and_compile(client: AsyncClient, te
 
     comp_def = {
         "output_column_name": "first_name",
-        "comparison_levels": [{"sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL', "is_null_level": True}, {"sql_condition": '"first_name_l" = "first_name_r"'}, {"sql_condition": "ELSE"}],
+        "comparison_levels": [
+            {"sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"first_name_l" = "first_name_r"'},
+            {"sql_condition": "ELSE"},
+        ],
     }
     r_comp = await client.post("/api/v1/comparisons/compile", json={"comparison": comp_def})
     assert r_comp.status_code == 200
@@ -63,9 +71,15 @@ async def test_comparisons_palette_templates_and_compile(client: AsyncClient, te
     assert len(parsed_pop.comparisons) == 1
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_blk_schema (unique_id INT, first_name VARCHAR); INSERT INTO src_blk_schema VALUES (1, 'Alice'), (2, 'Alice'), (3, 'Bob')")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "blk_schema"}], "link_mode": "dedupe_only"})
-    r_ana = await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r_fn", "rule_sql": "l.first_name = r.first_name"}]})
+    con.execute(
+        "CREATE TABLE src_blk_schema (unique_id INT, first_name VARCHAR); INSERT INTO src_blk_schema VALUES (1, 'Alice'), (2, 'Alice'), (3, 'Bob')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "blk_schema"}], "link_mode": "dedupe_only"}
+    )
+    r_ana = await client.post(
+        "/api/v1/blocking/analyse", json={"rules": [{"id": "r_fn", "rule_sql": "l.first_name = r.first_name"}]}
+    )
     assert r_ana.status_code == 200
     ana_model = BlockingAnalyseResponse.model_validate(r_ana.json())
     assert ana_model.total_cartesian_pairs == 3
@@ -75,11 +89,16 @@ async def test_comparisons_palette_templates_and_compile(client: AsyncClient, te
 
 
 @pytest.mark.asyncio
-async def test_predict_pool_ready_scopes_to_active_blocking_hash(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_predict_pool_ready_scopes_to_active_blocking_hash(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify pool readiness scopes to active_blocking_hash when its pairs dir exists on disk."""
     pool_a = temp_project_store.project_dir / "pairs" / "hash_a" / "pool"
     pool_a.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_a / "review_pool_v0002.parquet")
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}),
+        pool_a / "review_pool_v0002.parquet",
+    )
     (temp_project_store.project_dir / "pairs" / "hash_b").mkdir(parents=True, exist_ok=True)
 
     cfg = temp_project_store.read_config()
@@ -96,4 +115,4 @@ async def test_predict_pool_ready_scopes_to_active_blocking_hash(client: AsyncCl
     temp_project_store.write_config({**cfg, "active_blocking_hash": "hash_missing", "active_model_version": "v0002"})
     r_missing = await client.get("/api/v1/predict/status")
     assert r_missing.status_code == 200
-    assert r_missing.json()["pool_ready"] is True
+    assert r_missing.json()["pool_ready"] is False

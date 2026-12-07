@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.6.0
  */
 import type { ComparisonCompileResponse } from './comparisonCompileResponse.ts';
 import type { SplinkBlockingRuleSpec } from './splinkBlockingRuleSpec.ts';

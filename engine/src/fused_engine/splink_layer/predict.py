@@ -14,7 +14,15 @@ import pyarrow.parquet as pq
 from splink import DuckDBAPI, SettingsCreator
 from splink import Linker as Linker
 
-from fused_engine.sqlutil import copy_parquet_atomic, drop_rel, escape_identifier, format_join_key_expr, project_select_sql, sql_str
+from fused_engine.sqlutil import canon_src_sql as canon_src_sql
+from fused_engine.sqlutil import (
+    copy_parquet_atomic,
+    drop_rel,
+    escape_identifier,
+    format_join_key_expr,
+    project_select_sql,
+    sql_str,
+)
 
 from . import _compat as _c
 from .settings import compile_settings
@@ -24,7 +32,9 @@ type _P = Path | str
 type _Chk = tuple[int, int] | None
 
 
-def _normalize_linker_inputs(input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str) -> dict[str, Any]:
+def _normalize_linker_inputs(
+    input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str,
+) -> dict[str, Any]:
     if isinstance(input_tables, str):
         tmap: dict[str, Any] = {input_tables: input_tables}
     elif isinstance(input_tables, Mapping):
@@ -54,12 +64,16 @@ def _prepare_linker_settings(settings: SettingsCreator | dict[str, Any]) -> Sett
     if not isinstance(settings, dict):
         return settings
     clean_settings = {k: v for k, v in settings.items() if not str(k).startswith("__fuse_")}
-    with contextlib.suppress(Exception):
-        return compile_settings(clean_settings)
-    return clean_settings
+    return compile_settings(clean_settings, allow_empty_comparisons=not clean_settings.get("comparisons"))
 
 
-def create_splink_linker(con: _Con, input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str, settings: SettingsCreator | dict[str, Any], temp_dir: _P | None = None, **kw: Any) -> Linker:
+def create_splink_linker(
+    con: _Con,
+    input_tables: Mapping[str, str | duckdb.DuckDBPyRelation] | Sequence[str] | str,
+    settings: SettingsCreator | dict[str, Any],
+    temp_dir: _P | None = None,
+    **kw: Any,
+) -> Linker:
     if temp_dir is not None:
         Path(temp_dir).resolve().mkdir(parents=True, exist_ok=True)
     db_api = DuckDBAPI(connection=getattr(con, "_raw", con))
@@ -87,7 +101,9 @@ def _check_pq_path(output_path: _P) -> Path:
     return Path(output_path).resolve()
 
 
-def compute_blocked_pairs_for_chunk(linker: Linker, left_chunk: _Chk, right_chunk: _Chk, output_path: _P, **kw: Any) -> Path:
+def compute_blocked_pairs_for_chunk(
+    linker: Linker, left_chunk: _Chk, right_chunk: _Chk, output_path: _P, **kw: Any
+) -> Path:
     del kw
     tgt = _check_pq_path(output_path)
     for nm, chk in (("left_chunk", left_chunk), ("right_chunk", right_chunk)):
@@ -143,12 +159,17 @@ def score_blocked_pairs_chunk(linker: Linker, blocked_pairs_path: _P, output_pat
         return _score_blocked_chunk_prior_only(con, linker, inp, tgt, tmw)
     rm = bool(kw.get("retain_matching_columns", False))
     ri = bool(kw.get("retain_intermediate_calculation_columns", False))
-    eff_lnk = _c.clone_linker_with_settings(linker, retain_matching_columns=rm, retain_intermediate_calculation_columns=ri)
+    eff_lnk = _c.clone_linker_with_settings(
+        linker, retain_matching_columns=rm, retain_intermediate_calculation_columns=ri
+    )
     sdf: _c.SplinkDataFrame | None = None
     scored: _c.SplinkDataFrame | None = None
     try:
         api = cast("Any", eff_lnk)._db_api
-        sdf = cast("_c.SplinkDataFrame", api.register(con.read_parquet(str(inp)), table_name=f"__splink__in_{uuid.uuid4().hex[:8]}"))
+        sdf = cast(
+            "_c.SplinkDataFrame",
+            api.register(con.read_parquet(str(inp)), table_name=f"__splink__in_{uuid.uuid4().hex[:8]}"),
+        )
         eff_lnk.table_management.register_blocked_pairs_for_predict(sdf)
         scored = eff_lnk.inference.predict(threshold_match_weight=tmw, warning_mode="never")
         copy_parquet_atomic(con, project_select_sql(con, scored.physical_name), tgt)
@@ -179,14 +200,6 @@ def _pool_rel(con: _Con, src: Any) -> duckdb.DuckDBPyRelation:
 def _pool_settings_cols(linker: Linker) -> tuple[str, str]:
     uc, sc = _c.linker_uid_and_src_cols(linker, default_src="source_dataset")
     return uc, sc or "source_dataset"
-
-
-def canon_src_sql(src_expr: str) -> str:
-    if src_expr.strip() == "'default'":
-        return "'default'"
-    trimmed = f"LOWER(TRIM(COALESCE(CAST({src_expr} AS VARCHAR), '')))"
-    stripped = f"regexp_replace({trimmed}, '^(?:norm_|src_|input_)+', '')"
-    return f"COALESCE(NULLIF({stripped}, ''), 'default')"
 
 
 def canonical_pair_id_sql(sl_expr: str, ul_expr: str, sr_expr: str, ur_expr: str) -> str:
@@ -243,14 +256,29 @@ def _build_scored_pool_select(sc: list[str], uc: str, sc_cfg: str, fallback_src_
     sl_e = _src_col_expr(_first_col((f"{sc_cfg}_l", "source_dataset_l"), sc_set), fallback_src_sql)
     sr_e = _src_col_expr(_first_col((f"{sc_cfg}_r", "source_dataset_r"), sc_set), fallback_src_sql)
     items = [escape_identifier(c) for c in sc if c != "pair_id"]
-    for name, expr in (("unique_id_l", ul), ("unique_id_r", ur), ("source_dataset_l", sl_e), ("source_dataset_r", sr_e)):
+    for name, expr in (
+        ("unique_id_l", ul),
+        ("unique_id_r", ur),
+        ("source_dataset_l", sl_e),
+        ("source_dataset_r", sr_e),
+    ):
         if name not in sc_set:
             items.append(f"{expr} AS {escape_identifier(name)}")
     pid = f"{canonical_pair_id_sql(sl_e, ul, sr_e, ur)} AS pair_id"
     return ", ".join([*items, pid]), ul, ur
 
 
-def _score_pool_prior_only(con: _Con, linker: Linker, adapted: duckdb.DuckDBPyRelation, uc: str, sc_cfg: str, fb_src: str, multi: bool, tmw: Any, tgt: Path) -> Path:
+def _score_pool_prior_only(
+    con: _Con,
+    linker: Linker,
+    adapted: duckdb.DuckDBPyRelation,
+    uc: str,
+    sc_cfg: str,
+    fb_src: str,
+    multi: bool,
+    tmw: Any,
+    tgt: Path,
+) -> Path:
     mw, mp = _c.linker_prior_mw_mp(linker)
     id_sql = _prior_side_id_exprs(set(), uc, sc_cfg, multi)
     tmp_in = f"_fuse_pool_in_{uuid.uuid4().hex[:8]}"
@@ -258,7 +286,9 @@ def _score_pool_prior_only(con: _Con, linker: Linker, adapted: duckdb.DuckDBPyRe
     con.register(tmp_in, adapted)
     try:
         where_sql = f" WHERE ({mw}::DOUBLE) >= ({float(tmw)}::DOUBLE)" if tmw is not None else ""
-        con.execute(f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp_sc)} AS SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, {id_sql}, match_key FROM {escape_identifier(tmp_in)}{where_sql}")  # noqa: S608
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp_sc)} AS SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, {id_sql}, match_key FROM {escape_identifier(tmp_in)}{where_sql}"  # noqa: S608
+        )
         sc = list(con.table(tmp_sc).columns)
         sel, ul, ur = _build_scored_pool_select(sc, uc, sc_cfg, fb_src)
         copy_parquet_atomic(con, f"SELECT {sel} FROM {escape_identifier(tmp_sc)} ORDER BY {ul}, {ur}", tgt)  # noqa: S608
@@ -284,11 +314,16 @@ def score_pool_pairs(linker: Linker, pool_pairs_table: Any, output_path: _P, **k
     tmw = kw.get("threshold_match_weight")
     if not _c.linker_has_comparisons(linker):
         return _score_pool_prior_only(con, linker, adapted, uc, sc_cfg, fb_src, multi, tmw, tgt)
-    eff_lnk = _c.clone_linker_with_settings(linker, retain_matching_columns=False, retain_intermediate_calculation_columns=False)
+    eff_lnk = _c.clone_linker_with_settings(
+        linker, retain_matching_columns=False, retain_intermediate_calculation_columns=False
+    )
     sdf: _c.SplinkDataFrame | None = None
     scored: _c.SplinkDataFrame | None = None
     try:
-        sdf = cast("_c.SplinkDataFrame", cast("Any", eff_lnk)._db_api.register(adapted, table_name=f"__splink__in_{uuid.uuid4().hex[:8]}"))
+        sdf = cast(
+            "_c.SplinkDataFrame",
+            cast("Any", eff_lnk)._db_api.register(adapted, table_name=f"__splink__in_{uuid.uuid4().hex[:8]}"),
+        )
         eff_lnk.table_management.register_blocked_pairs_for_predict(sdf)
         scored = eff_lnk.inference.predict(threshold_match_weight=tmw, warning_mode="never")
         sc = list(con.table(scored.physical_name).columns)
@@ -308,15 +343,63 @@ def _resolve_flip_id_col(cols: Sequence[str], side: str) -> str:
             return cand
     sfx = f"_{side}"
     for c in cols:
-        if c.endswith(sfx) and (base := c[:-2]) != "source_dataset" and f"{base}_{other}" in cset and base.lower().endswith(("_id", "id")):
+        if (
+            c.endswith(sfx)
+            and (base := c[:-2]) != "source_dataset"
+            and f"{base}_{other}" in cset
+            and base.lower().endswith(("_id", "id"))
+        ):
             return c
     for c in cols:
-        if c.endswith(sfx) and (base := c[:-2]) != "source_dataset" and f"{base}_{other}" in cset and not c.startswith(("tf_", "gamma_", "bf_", "mw_")):
+        if (
+            c.endswith(sfx)
+            and (base := c[:-2]) != "source_dataset"
+            and f"{base}_{other}" in cset
+            and not c.startswith(("tf_", "gamma_", "bf_", "mw_"))
+        ):
             return c
     return f"join_key_{side}"
 
 
-def compute_pool_flip_rate(con: _Con, pool_prev_path: _P, pool_curr_path: _P, threshold_weight: float = 0.0, prev_threshold_weight: float | None = None) -> tuple[int, float]:
+def _canon_pair_side_exprs(alias: str, ul_col: str, ur_col: str) -> tuple[str, str, str, str]:
+    sl = f"COALESCE(CAST({alias}.\"source_dataset_l\" AS VARCHAR), '')"
+    sr = f"COALESCE(CAST({alias}.\"source_dataset_r\" AS VARCHAR), '')"
+    ul = f"CAST({alias}.{ul_col} AS VARCHAR)"
+    ur = f"CAST({alias}.{ur_col} AS VARCHAR)"
+    cond = f"({sl} < {sr} OR ({sl} = {sr} AND {ul} <= {ur}))"
+    return (
+        f"CASE WHEN {cond} THEN {sl} ELSE {sr} END",
+        f"CASE WHEN {cond} THEN {ul} ELSE {ur} END",
+        f"CASE WHEN {cond} THEN {sr} ELSE {sl} END",
+        f"CASE WHEN {cond} THEN {ur} ELSE {ul} END",
+    )
+
+
+def _fallback_flip_join_clause(pc_list: list[str], cc_list: list[str], pc: set[str], cc: set[str]) -> str:
+    ulp, urp = (
+        escape_identifier(_resolve_flip_id_col(pc_list, "l")),
+        escape_identifier(_resolve_flip_id_col(pc_list, "r")),
+    )
+    ulc, urc = (
+        escape_identifier(_resolve_flip_id_col(cc_list, "l")),
+        escape_identifier(_resolve_flip_id_col(cc_list, "r")),
+    )
+    if {"source_dataset_l", "source_dataset_r"} <= pc and {"source_dataset_l", "source_dataset_r"} <= cc:
+        p0, p1, p2, p3 = _canon_pair_side_exprs("p", ulp, urp)
+        c0, c1, c2, c3 = _canon_pair_side_exprs("c", ulc, urc)
+        return f"({p0}) = ({c0}) AND ({p1}) = ({c1}) AND ({p2}) = ({c2}) AND ({p3}) = ({c3})"
+    pul, pur = f"CAST(p.{ulp} AS VARCHAR)", f"CAST(p.{urp} AS VARCHAR)"
+    cul, cur = f"CAST(c.{ulc} AS VARCHAR)", f"CAST(c.{urc} AS VARCHAR)"
+    return f"LEAST({pul}, {pur}) = LEAST({cul}, {cur}) AND GREATEST({pul}, {pur}) = GREATEST({cul}, {cur})"
+
+
+def compute_pool_flip_rate(
+    con: _Con,
+    pool_prev_path: _P,
+    pool_curr_path: _P,
+    threshold_weight: float = 0.0,
+    prev_threshold_weight: float | None = None,
+) -> tuple[int, float]:
     pp = Path(pool_prev_path).resolve()
     cp = Path(pool_curr_path).resolve()
     if not pp.is_file() or not cp.is_file():
@@ -325,18 +408,11 @@ def compute_pool_flip_rate(con: _Con, pool_prev_path: _P, pool_curr_path: _P, th
     cc_list = list(pq.read_schema(cp).names)
     pc = set(pc_list)
     cc = set(cc_list)
-    if "pair_id" in pc and "pair_id" in cc:
-        jc = 'p."pair_id" = c."pair_id"'
-    else:
-        ulp = escape_identifier(_resolve_flip_id_col(pc_list, "l"))
-        urp = escape_identifier(_resolve_flip_id_col(pc_list, "r"))
-        ulc = escape_identifier(_resolve_flip_id_col(cc_list, "l"))
-        urc = escape_identifier(_resolve_flip_id_col(cc_list, "r"))
-        jc = f"CAST(p.{ulp} AS VARCHAR) = CAST(c.{ulc} AS VARCHAR) AND CAST(p.{urp} AS VARCHAR) = CAST(c.{urc} AS VARCHAR)"
-        for s in ("source_dataset_l", "source_dataset_r"):
-            if s in pc and s in cc:
-                se = escape_identifier(s)
-                jc += f" AND p.{se} = c.{se}"
+    jc = (
+        'p."pair_id" = c."pair_id"'
+        if ("pair_id" in pc and "pair_id" in cc)
+        else _fallback_flip_join_clause(pc_list, cc_list, pc, cc)
+    )
     ctw = float(threshold_weight)
     ptw = ctw if prev_threshold_weight is None else float(prev_threshold_weight)
     ps = sql_str(pp.as_posix())

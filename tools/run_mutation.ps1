@@ -5,7 +5,8 @@ param(
     [string]$Test = $(if ($null -ne $env:test) { $env:test } else { "" }),
     [string]$Workers = $(if ($null -ne $env:workers) { $env:workers } else { "4" }),
     [string]$Diff = $(if ($null -ne $env:diff) { $env:diff } else { "" }),
-    [string]$Shard = $(if ($null -ne $env:shard) { $env:shard } else { "" })
+    [string]$Shard = $(if ($null -ne $env:shard) { $env:shard } else { "" }),
+    [switch]$DumpModuleMap = $false
 )
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
@@ -14,6 +15,189 @@ function Invoke-NativeAllowStderr([scriptblock]$Command) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try { & $Command } finally { $ErrorActionPreference = $prev }
+}
+
+# Compact domain/override test mapping; all module keys are derived dynamically from engine/src/fused_engine/.
+$domainTestMap = @{
+    "comparisons"             = "tests/unit/test_matching_rules.py tests/unit/test_comparisons.py"
+    "blocking"                = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py tests/unit/test_blocking_metablocking.py"
+    "cluster"                 = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_correlation.py tests/unit/test_cluster_ktruss_confidence.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_incremental_drift_online_em.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_sbl.py"
+    "cluster/correlation"     = "tests/unit/test_cluster_correlation.py tests/unit/test_cluster_ktruss_confidence.py"
+    "cluster/incremental"     = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py tests/unit/test_incremental_drift_online_em.py"
+    "cluster/metrics"         = "tests/unit/test_cluster_metrics.py tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_runner.py tests/unit/test_dashboard_metrics.py"
+    "cluster/persist"         = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_incremental.py tests/unit/api/test_outputs.py"
+    "review"                  = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py tests/unit/test_review_active_cleanlab.py"
+    "review/calibration"      = "tests/unit/test_review_active_cleanlab.py"
+    "review/oasis"            = "tests/unit/test_review_active_cleanlab.py"
+    "review/holdout"          = "tests/unit/test_review_holdout.py tests/unit/api/test_review.py"
+    "splink_layer"            = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py tests/unit/test_cluster_sbl.py"
+    "splink_layer/charts"     = "tests/unit/test_splink_training.py tests/unit/api/test_charts.py"
+    "splink_layer/cluster"    = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_sbl.py"
+    "splink_layer/predict"    = "tests/unit/test_splink_predict_tf.py tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_splink_and_hygiene.py"
+    "splink_layer/settings"   = "tests/unit/test_splink_settings.py tests/unit/test_matching_rules.py tests/unit/test_comparisons.py tests/unit/test_blocking_rules.py"
+    "splink_layer/slt_scoring"= "tests/unit/test_splink_slt.py tests/unit/test_review_slt.py"
+    "splink_layer/tf"         = "tests/unit/test_splink_predict_tf.py"
+    "splink_layer/_compat"    = "tests/unit/test_splink_and_hygiene.py tests/unit/test_splink_settings.py tests/unit/test_splink_slt.py tests/unit/test_splink_training.py tests/unit/test_cluster_metrics.py"
+    "training"                = "tests/unit/test_training.py tests/unit/test_training_retrain.py"
+    "predict"                 = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py"
+    "export"                  = "tests/unit/test_ingest_and_export.py tests/unit/test_export_fd_survivorship_mi.py tests/unit/test_export_security.py"
+    "ingest"                  = "tests/unit/test_ingest_and_export.py tests/unit/api/test_ingest.py"
+    "normalize"               = "tests/unit/test_normalize.py"
+    "profile"                 = "tests/unit/test_profile.py"
+    "sqlutil"                 = "tests/unit/test_sqlutil.py"
+    "governor"                = "tests/unit/test_core_runtime.py"
+    "storage"                 = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py tests/unit/test_storage_resilience.py"
+    "storage/database"        = "tests/unit/test_storage.py tests/unit/test_api_deps_and_unicode.py"
+    "storage/udfs"            = "tests/unit/test_storage.py tests/unit/test_normalize.py"
+    "jobs"                    = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_jobs_recovery.py tests/unit/test_observability.py"
+    "libraries"               = "tests/unit/test_libraries.py tests/unit/api/test_normalize_and_libraries.py"
+    "app"                     = "tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py tests/unit/test_api_deps_and_unicode.py tests/unit/test_splink_and_hygiene.py"
+    "cache"                   = "tests/unit/test_observability.py"
+    "errors"                  = "tests/unit/test_guards_and_schemas.py tests/unit/test_splink_and_hygiene.py"
+    "logging"                 = "tests/unit/test_core_runtime.py tests/unit/test_observability.py"
+    "presets"                 = "tests/unit/test_ingest_and_export.py tests/unit/test_matching_rules.py tests/unit/api/test_projects.py"
+    "api/deps"                = "tests/unit/test_api_deps_and_unicode.py tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py tests/unit/api/test_projects.py"
+    "api/export_openapi"      = "tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py"
+    "api/responses"           = "tests/unit/test_guards_and_schemas.py tests/unit/test_splink_and_hygiene.py"
+    "api/routers/blocking"    = "tests/unit/api/test_blocking_and_comparisons.py"
+    "api/routers/comparisons" = "tests/unit/api/test_blocking_and_comparisons.py tests/unit/test_comparisons.py"
+    "api/routers/dashboard"   = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
+    "api/routers/libraries"   = "tests/unit/api/test_normalize_and_libraries.py"
+    "api/routers/normalize"   = "tests/unit/api/test_normalize_and_libraries.py"
+    "api/routers/outputs"     = "tests/unit/api/test_outputs.py tests/unit/test_export_security.py"
+    "api/routers/review"      = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py"
+    "api/routers/system"      = "tests/unit/api/test_system.py tests/unit/test_observability.py"
+    "schemas"                 = "tests/unit/test_guards_and_schemas.py"
+}
+
+function Resolve-DynamicModuleMap([string]$RepoRoot) {
+    $srcRoot = Join-Path $RepoRoot "engine\src\fused_engine"
+    $engRoot = Join-Path $RepoRoot "engine"
+    $mods = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::Ordinal)
+    foreach ($dir in Get-ChildItem -LiteralPath $srcRoot -Directory -Recurse) {
+        if ($dir.Name -eq "__pycache__") { continue }
+        $rel = $dir.FullName.Substring($srcRoot.Length + 1).Replace('\', '/')
+        if ($rel -in @("api", "api/routers")) { continue }
+        [void]$mods.Add($rel)
+    }
+    foreach ($file in Get-ChildItem -LiteralPath $srcRoot -Filter "*.py" -File -Recurse) {
+        if ($file.Name -in @("__init__.py", "__main__.py")) { continue }
+        $rel = $file.FullName.Substring($srcRoot.Length + 1).Replace('\', '/') -replace '\.py$', ''
+        [void]$mods.Add($rel)
+    }
+    $resolved = [ordered]@{}
+    foreach ($m in $mods) {
+        if ($domainTestMap.ContainsKey($m)) {
+            $resolved[$m] = $domainTestMap[$m]
+            continue
+        }
+        $candidate = $null
+        if ($m -like "cluster/incremental*") {
+            $candidate = $domainTestMap["cluster/incremental"]
+        } elseif ($m -in @("splink_layer/em", "splink_layer/evaluation", "splink_layer/training", "splink_layer/type_align") -or $m -like "splink_layer/em/*" -or $m -like "splink_layer/evaluation/*") {
+            $candidate = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py"
+        } elseif ($m -like "api/routers/*") {
+            $leaf = $m.Substring("api/routers/".Length)
+            $rootPrefix = $leaf.Split('/')[0].Split('_')[0]
+            $routerKey = "api/routers/$rootPrefix"
+            if ($domainTestMap.ContainsKey($routerKey)) {
+                $candidate = $domainTestMap[$routerKey]
+            } else {
+                $apiTest = "tests/unit/api/test_$rootPrefix.py"
+                if (Test-Path -LiteralPath (Join-Path $engRoot $apiTest) -PathType Leaf) {
+                    $candidate = $apiTest
+                }
+            }
+        }
+        if (-not $candidate) {
+            $parts = $m.Split('/')
+            $topPkg = $parts[0]
+            $parentPkg = if ($parts.Count -ge 2) { "$($parts[0])/$($parts[1])" } else { $topPkg }
+            $directTest = "tests/unit/test_$($m -replace '/', '_').py"
+            if (Test-Path -LiteralPath (Join-Path $engRoot $directTest) -PathType Leaf) {
+                $candidate = $directTest
+            } elseif ($domainTestMap.ContainsKey($parentPkg)) {
+                $candidate = $domainTestMap[$parentPkg]
+            } elseif ($domainTestMap.ContainsKey($topPkg)) {
+                $candidate = $domainTestMap[$topPkg]
+            } else {
+                $candidate = "tests/unit"
+            }
+        }
+        $resolved[$m] = $candidate
+    }
+    return $resolved
+}
+
+function Start-HttpWorkerWithRetry(
+    [string]$CrExe,
+    [string]$WorkDir,
+    [System.Collections.Generic.HashSet[int]]$UsedPorts,
+    [int]$MaxAttempts = 3
+) {
+    $lastReason = "unknown"
+    for ($attempt = 1; $attempt -le $MaxAttempts; $attempt++) {
+        $port = 0
+        for ($pTry = 0; $pTry -lt 10; $pTry++) {
+            $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+            $l.Start()
+            $cand = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
+            $l.Stop()
+            if ($UsedPorts.Add($cand)) { $port = $cand; break }
+        }
+        if ($port -eq 0) { throw "Failed to allocate unique ephemeral port for cosmic-ray http-worker" }
+
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($CrExe, "http-worker --port $port")
+        $psi.WorkingDirectory = $WorkDir
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow = $true
+        $psi.Environment["PYTHONPATH"] = (Join-Path $WorkDir "src")
+        $psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1"
+        $psi.Environment["HYPOTHESIS_PROFILE"] = "mutate"
+        $proc = [System.Diagnostics.Process]::Start($psi)
+
+        $ready = $false
+        $exitedEarly = $false
+        for ($t = 0; $t -lt 300; $t++) {
+            if ($proc.HasExited) {
+                $exitedEarly = $true
+                $lastReason = "cosmic-ray http-worker exited early on port $port (code $($proc.ExitCode), attempt $attempt/$MaxAttempts)"
+                break
+            }
+            $c = [System.Net.Sockets.TcpClient]::new()
+            try {
+                $c.Connect([System.Net.IPAddress]::Loopback, $port)
+                $ready = $true
+                break
+            } catch {} finally {
+                $c.Dispose()
+            }
+            Start-Sleep -Milliseconds 50
+        }
+        if ($ready) {
+            return [PSCustomObject]@{ Process = $proc; Port = $port }
+        }
+        try {
+            if (-not $proc.HasExited) {
+                Invoke-NativeAllowStderr { & taskkill /PID $proc.Id /T /F *>$null }
+                $null = $proc.WaitForExit(2000)
+            }
+        } catch {} finally {
+            $proc.Dispose()
+        }
+        if (-not $exitedEarly) {
+            $lastReason = "Timed out waiting for cosmic-ray http-worker on port $port (attempt $attempt/$MaxAttempts)"
+        }
+    }
+    throw $lastReason
+}
+
+$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$modMap = Resolve-DynamicModuleMap -RepoRoot $repoRoot
+
+if ($DumpModuleMap) {
+    $modMap | ConvertTo-Json -Depth 3
+    exit 0
 }
 
 $rawMods = $Modules
@@ -42,101 +226,6 @@ if (-not [string]::IsNullOrWhiteSpace($rawShard)) {
     }
 }
 
-$modMap = @{
-    "comparisons" = "tests/unit/test_matching_rules.py tests/unit/test_comparisons.py"
-    "blocking" = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py tests/unit/test_blocking_metablocking.py"
-    "normalize" = "tests/unit/test_normalize.py"
-    "cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_correlation.py tests/unit/test_cluster_ktruss_confidence.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_incremental_drift_online_em.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_sbl.py"
-    "cluster/correlation" = "tests/unit/test_cluster_correlation.py tests/unit/test_cluster_ktruss_confidence.py"
-    "cluster/incremental" = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py tests/unit/test_incremental_drift_online_em.py"
-    "cluster/incremental_common" = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py"
-    "cluster/incremental_drift" = "tests/unit/test_incremental_drift_online_em.py tests/unit/test_cluster_incremental.py"
-    "cluster/incremental_persist" = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_runner.py"
-    "cluster/incremental_scoring" = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py"
-    "cluster/incremental_subgraph" = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py"
-    "cluster/metrics" = "tests/unit/test_cluster_metrics.py tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_runner.py tests/unit/test_dashboard_metrics.py"
-    "cluster/persist" = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_incremental.py tests/unit/api/test_outputs.py"
-    "cluster/runner" = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_correlation.py tests/unit/test_cluster_sbl.py"
-    "review" = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py tests/unit/test_review_active_cleanlab.py"
-    "review/calibration" = "tests/unit/test_review_active_cleanlab.py"
-    "review/holdout" = "tests/unit/test_review_holdout.py tests/unit/api/test_review.py"
-    "review/oasis" = "tests/unit/test_review_active_cleanlab.py"
-    "review/sampling" = "tests/unit/test_review_queue.py tests/unit/test_review_holdout.py tests/unit/test_review_labels.py tests/unit/test_review_slt.py"
-    "splink_layer" = "tests/unit/test_splink_settings.py tests/unit/test_splink_training.py tests/unit/test_splink_slt.py tests/unit/test_splink_predict_tf.py tests/unit/test_cluster_sbl.py"
-    "splink_layer/charts" = "tests/unit/test_splink_training.py tests/unit/api/test_charts.py"
-    "splink_layer/cluster" = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_sbl.py"
-    "splink_layer/em" = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py"
-    "splink_layer/evaluation" = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py"
-    "splink_layer/predict" = "tests/unit/test_splink_predict_tf.py tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_splink_and_hygiene.py"
-    "splink_layer/settings" = "tests/unit/test_splink_settings.py tests/unit/test_matching_rules.py tests/unit/test_comparisons.py tests/unit/test_blocking_rules.py"
-    "splink_layer/slt_scoring" = "tests/unit/test_splink_slt.py tests/unit/test_review_slt.py"
-    "splink_layer/tf" = "tests/unit/test_splink_predict_tf.py"
-    "splink_layer/training" = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py"
-    "splink_layer/type_align" = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py"
-    "splink_layer/_compat" = "tests/unit/test_splink_and_hygiene.py tests/unit/test_splink_settings.py tests/unit/test_splink_slt.py tests/unit/test_splink_training.py tests/unit/test_cluster_metrics.py"
-    "training" = "tests/unit/test_training.py tests/unit/test_training_retrain.py"
-    "training/model_registry" = "tests/unit/test_training.py tests/unit/test_training_retrain.py"
-    "training/retrain" = "tests/unit/test_training_retrain.py tests/unit/test_training.py"
-    "training/training_runner" = "tests/unit/test_training.py tests/unit/test_training_retrain.py"
-    "predict" = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py"
-    "export" = "tests/unit/test_ingest_and_export.py tests/unit/test_export_fd_survivorship_mi.py tests/unit/test_export_security.py"
-    "ingest" = "tests/unit/test_ingest_and_export.py tests/unit/api/test_ingest.py"
-    "profile" = "tests/unit/test_profile.py"
-    "governor" = "tests/unit/test_core_runtime.py"
-    "sqlutil" = "tests/unit/test_sqlutil.py"
-    "storage" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py"
-    "storage/database" = "tests/unit/test_storage.py tests/unit/test_api_deps_and_unicode.py"
-    "storage/models" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py"
-    "storage/store" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py tests/unit/test_storage_resilience.py"
-    "storage/duckdb_runtime" = "tests/unit/test_storage.py tests/unit/test_storage_hydration.py tests/unit/test_storage_resilience.py"
-    "storage/manifest" = "tests/unit/test_storage_resilience.py"
-    "storage/udfs" = "tests/unit/test_storage.py tests/unit/test_normalize.py"
-    "jobs" = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_jobs_recovery.py tests/unit/test_observability.py"
-    "jobs/context" = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_jobs_recovery.py"
-    "jobs/events" = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_observability.py"
-    "jobs/manager" = "tests/unit/test_jobs.py tests/unit/test_jobs_lifecycle.py tests/unit/test_jobs_recovery.py tests/unit/test_observability.py"
-    "libraries" = "tests/unit/test_libraries.py tests/unit/api/test_normalize_and_libraries.py"
-    "api/deps" = "tests/unit/test_api_deps_and_unicode.py tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py tests/unit/api/test_projects.py"
-    "app" = "tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py tests/unit/test_api_deps_and_unicode.py tests/unit/test_splink_and_hygiene.py"
-    "cache" = "tests/unit/test_observability.py"
-    "errors" = "tests/unit/test_guards_and_schemas.py tests/unit/test_splink_and_hygiene.py"
-    "logging" = "tests/unit/test_core_runtime.py tests/unit/test_observability.py"
-    "presets" = "tests/unit/test_ingest_and_export.py tests/unit/test_matching_rules.py tests/unit/api/test_projects.py"
-    "api/responses" = "tests/unit/test_guards_and_schemas.py tests/unit/test_splink_and_hygiene.py"
-    "api/routers/blocking" = "tests/unit/api/test_blocking_and_comparisons.py"
-    "api/routers/charts" = "tests/unit/api/test_charts.py"
-    "api/routers/comparisons" = "tests/unit/api/test_blocking_and_comparisons.py tests/unit/test_comparisons.py"
-    "api/routers/dashboard" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
-    "api/routers/dashboard_curves" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py"
-    "api/routers/dashboard_holdout" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
-    "api/routers/dashboard_holdout_context" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
-    "api/routers/dashboard_holdout_errors" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
-    "api/routers/dashboard_holdout_eval" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
-    "api/routers/dashboard_report" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
-    "api/routers/dashboard_stats" = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
-    "api/routers/ingest" = "tests/unit/api/test_ingest.py"
-    "api/routers/libraries" = "tests/unit/api/test_normalize_and_libraries.py"
-    "api/routers/normalize" = "tests/unit/api/test_normalize_and_libraries.py"
-    "api/routers/outputs" = "tests/unit/api/test_outputs.py tests/unit/test_export_security.py"
-    "api/routers/outputs_bridges" = "tests/unit/api/test_outputs.py"
-    "api/routers/outputs_clusters" = "tests/unit/api/test_outputs.py tests/unit/test_cluster_metrics.py"
-    "api/routers/outputs_export" = "tests/unit/api/test_outputs.py tests/unit/test_export_security.py"
-    "api/routers/predict" = "tests/unit/api/test_predict.py"
-    "api/routers/profile" = "tests/unit/api/test_profile.py"
-    "api/routers/projects" = "tests/unit/api/test_projects.py"
-    "api/routers/projects_crud" = "tests/unit/api/test_projects.py"
-    "api/routers/projects_query" = "tests/unit/api/test_projects.py"
-    "api/routers/review" = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py"
-    "api/routers/review_common" = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py"
-    "api/routers/review_labels" = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py"
-    "api/routers/review_oracle" = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py"
-    "api/routers/review_rounds" = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_holdout.py"
-    "api/routers/review_tickets" = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_slt.py"
-    "api/routers/system" = "tests/unit/api/test_system.py tests/unit/test_observability.py"
-    "api/routers/training" = "tests/unit/api/test_training.py"
-}
-
-$repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $tmpDiff = $null
 $diffFileArg = $null
 $prevHyp = $env:HYPOTHESIS_PROFILE
@@ -146,14 +235,14 @@ Push-Location $repoRoot
 try {
     $env:HYPOTHESIS_PROFILE = "mutate"
     if (-not [string]::IsNullOrWhiteSpace($rawDiff)) {
-        if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') {
-            [Console]::Error.WriteLine("Invalid diff ref or path: $rawDiff")
-            exit 1
-        }
         if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) {
             $diffFileArg = (Resolve-Path -LiteralPath $rawDiff).Path
         } else {
-            $tmpDiff = Join-Path $env:TEMP ("cr-diff-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".diff")
+            if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') {
+                [Console]::Error.WriteLine("Invalid diff ref or path: $rawDiff")
+                exit 1
+            }
+            $tmpDiff = Join-Path ([System.IO.Path]::GetTempPath()) ("cr-diff-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".diff")
             $diffLines = Invoke-NativeAllowStderr { & git diff -U0 $rawDiff }
             if ($LASTEXITCODE -ne 0) {
                 [Console]::Error.WriteLine("git diff failed for ref: $rawDiff")
@@ -188,14 +277,15 @@ try {
                 }
             }
             $testArg = $rawTest
-        } elseif ($modMap.ContainsKey($mod)) {
+        } elseif ($modMap.Contains($mod)) {
             $testArg = $modMap[$mod]
         } else {
             $testArg = "tests/unit"
         }
 
         $id = [guid]::NewGuid().ToString("N").Substring(0, 8)
-        $tmp = Join-Path $env:TEMP "cr-$id"
+        $tempRoot = [System.IO.Path]::GetTempPath()
+        $tmp = Join-Path $tempRoot "cr-$id"
         New-Item -ItemType Directory -Path $tmp -Force | Out-Null
         $procs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
         $wDirs = [System.Collections.Generic.List[string]]::new()
@@ -233,47 +323,17 @@ try {
                     $crExe = (Resolve-Path "engine/.venv/Scripts/cosmic-ray.exe").Path
                     $testAbs = (@($testArg.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { "'" + ((Resolve-Path "engine/$_").Path -replace '\\', '/') + "'" }) -join ' ')
                     $urls = [System.Collections.Generic.List[string]]::new()
+                    $usedPorts = [System.Collections.Generic.HashSet[int]]::new()
                     for ($i = 0; $i -lt $wCount; $i++) {
-                        $wDir = Join-Path $repoRoot ".cr-tmp-$id-w$i"
+                        $wDir = Join-Path $tempRoot "cr-tmp-$id-w$i"
                         New-Item -ItemType Directory -Path $wDir -Force | Out-Null
                         $wDirs.Add($wDir)
                         Copy-Item -LiteralPath "engine/src" -Destination (Join-Path $wDir "src") -Recurse -Force
                         Get-ChildItem -Path (Join-Path $wDir "src") -Directory -Filter "__pycache__" -Recurse | Remove-Item -Recurse -Force
                         Copy-Item -LiteralPath "engine/pyproject.toml" -Destination (Join-Path $wDir "pyproject.toml") -Force
-                        $l = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-                        $l.Start()
-                        $port = ([System.Net.IPEndPoint]$l.LocalEndpoint).Port
-                        $l.Stop()
-                        $psi = [System.Diagnostics.ProcessStartInfo]::new($crExe, "http-worker --port $port")
-                        $psi.WorkingDirectory = $wDir
-                        $psi.UseShellExecute = $false
-                        $psi.CreateNoWindow = $true
-                        $psi.Environment["PYTHONPATH"] = (Join-Path $wDir "src")
-                        $psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1"
-                        $psi.Environment["HYPOTHESIS_PROFILE"] = "mutate"
-                        $proc = [System.Diagnostics.Process]::Start($psi)
-                        $procs.Add($proc)
-                        $ready = $false
-                        for ($t = 0; $t -lt 300; $t++) {
-                            if ($proc.HasExited) {
-                                [Console]::Error.WriteLine("cosmic-ray http-worker exited early (code $($proc.ExitCode))")
-                                exit 1
-                            }
-                            $c = [System.Net.Sockets.TcpClient]::new()
-                            try {
-                                $c.Connect([System.Net.IPAddress]::Loopback, $port)
-                                $ready = $true
-                                break
-                            } catch {} finally {
-                                $c.Dispose()
-                            }
-                            Start-Sleep -Milliseconds 50
-                        }
-                        if (-not $ready) {
-                            [Console]::Error.WriteLine("Timed out waiting for cosmic-ray http-worker on port $port")
-                            exit 1
-                        }
-                        $urls.Add("`"http://127.0.0.1:$port`"")
+                        $worker = Start-HttpWorkerWithRetry -CrExe $crExe -WorkDir $wDir -UsedPorts $usedPorts
+                        $procs.Add($worker.Process)
+                        $urls.Add("`"http://127.0.0.1:$($worker.Port)`"")
                     }
                     $urlList = $urls -join ", "
                     $httpLines = @(

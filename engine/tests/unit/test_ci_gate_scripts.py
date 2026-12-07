@@ -38,12 +38,27 @@ def _load_tool(name: str, filename: str) -> Any:
     return mod
 
 
-def _parse_ps1_modmap(ps1_text: str) -> dict[str, list[str]]:
-    block_match = re.search(r"\$modMap\s*=\s*@\{(.*?)\n\}", ps1_text, flags=re.DOTALL)
-    assert block_match is not None
-    entries = re.findall(r'^\s*"([^"]+)"\s*=\s*"([^"]+)"\s*$', block_match.group(1), flags=re.MULTILINE)
-    assert entries
-    return {mod: tests.split() for mod, tests in entries}
+def _load_ps1_modmap() -> dict[str, list[str]]:
+    proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(_REPO_ROOT / "tools/run_mutation.ps1"),
+            "-DumpModuleMap",
+        ],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    raw: dict[str, str] = json.loads(proc.stdout)
+    assert raw
+    return {mod: tests.split() for mod, tests in raw.items()}
 
 
 def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: str = "2026-12-03") -> None:
@@ -52,23 +67,45 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     (root / "site/assets").mkdir(parents=True, exist_ok=True)
     (root / "package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
     (root / "apps/desktop/package.json").write_text(json.dumps({"version": version}), encoding="utf-8")
-    (root / "apps/desktop/src-tauri/Cargo.toml").write_text(f'[package]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8")
+    (root / "apps/desktop/src-tauri/Cargo.toml").write_text(
+        f'[package]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8"
+    )
     (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps({"version": version}), encoding="utf-8")
-    (root / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{version}.0" name="FUSE"/></assembly>', encoding="utf-8")
-    (root / "apps/desktop/src-tauri/src/supervisor.rs").write_text(f'fn default_version() -> String {{ "{version}".to_string() }}\n', encoding="utf-8")
-    (root / "engine/pyproject.toml").write_text(f'[project]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8")
+    (root / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(
+        f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{version}.0" name="FUSE"/></assembly>',
+        encoding="utf-8",
+    )
+    (root / "apps/desktop/src-tauri/src/supervisor.rs").write_text(
+        f'fn default_version() -> String {{ "{version}".to_string() }}\n', encoding="utf-8"
+    )
+    (root / "engine/pyproject.toml").write_text(
+        f'[project]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8"
+    )
     (root / "engine/src/fused_engine/__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
-    (root / "CITATION.cff").write_text(f'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "{version}"\ndate-released: "{rel_date}"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
-    (root / "site/cite.html").write_text(f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n', encoding="utf-8")
-    (root / "site/assets/citation-studio.js").write_text(f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8")
+    (root / "CITATION.cff").write_text(
+        f'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "{version}"\ndate-released: "{rel_date}"\nlicense: "GPL-3.0-or-later"\n',
+        encoding="utf-8",
+    )
+    (root / "site/cite.html").write_text(
+        f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n', encoding="utf-8"
+    )
+    (root / "site/assets/citation-studio.js").write_text(
+        f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8"
+    )
     major_minor = ".".join(version.split(".")[:2])
-    (root / "site/index.html").write_text(f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8")
+    (root / "site/index.html").write_text(
+        f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8"
+    )
     (root / "site/benchmarks.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
-    (root / "SECURITY.md").write_text(f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8")
+    (root / "SECURITY.md").write_text(
+        f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8"
+    )
     (root / "THIRD_PARTY_NOTICES.txt").write_text(f"FUSE — Version {version}\n", encoding="utf-8")
 
 
-def _html_page(filename: str, title: str, h1: str, *, lab_id: str | None = None, extra_body: str = "", extra_head: str = "") -> str:
+def _html_page(
+    filename: str, title: str, h1: str, *, lab_id: str | None = None, extra_body: str = "", extra_head: str = ""
+) -> str:
     lab_div = f'<div id="{lab_id}">lab</div>' if lab_id else ""
     nav_items = ("index.html", "methodology.html", "systems.html", "benchmarks.html", "cite.html")
     nav_links = "".join(f'<a href="{n}"{' aria-current="page"' if n == filename else ""}>{n}</a>' for n in nav_items)
@@ -94,14 +131,19 @@ def _write_synthetic_site(root: Path) -> None:
     ]
     for fname, title, h1, lab in pages:
         (root / "site" / fname).write_text(_html_page(fname, title, h1, lab_id=lab), encoding="utf-8")
-    (root / "CITATION.cff").write_text('cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
-    (root / ".github/workflows/pages.yml").write_text("permissions: {}\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n", encoding="utf-8")
+    (root / "CITATION.cff").write_text(
+        'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nlicense: "GPL-3.0-or-later"\n',
+        encoding="utf-8",
+    )
+    (root / ".github/workflows/pages.yml").write_text(
+        "permissions: {}\njobs:\n  deploy:\n    runs-on: ubuntu-latest\n", encoding="utf-8"
+    )
 
 
 def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
-    """Verify check_version_parity succeeds on the live v0.4.0 repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
+    """Verify check_version_parity succeeds on the live v0.6.0 repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
     drift = _load_tool("fuse_test_check_drift", "check_drift.py")
-    assert drift.check_version_parity(_REPO_ROOT) == "0.4.0"
+    assert drift.check_version_parity(_REPO_ROOT) == "0.6.0"
 
     _write_synthetic_version_tree(tmp_path, version="0.5.1", rel_date="2026-12-06")
     assert drift.check_version_parity(tmp_path) == "0.5.1"
@@ -109,7 +151,9 @@ def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
     _write_synthetic_version_tree(tmp_path, version="1.2.3", rel_date="2026-12-03")
     assert drift.check_version_parity(tmp_path) == "1.2.3"
 
-    (tmp_path / "apps/desktop/src-tauri/src/supervisor.rs").write_text('fn default_version() -> String {\n    env!("CARGO_PKG_VERSION").to_string()\n}\n', encoding="utf-8")
+    (tmp_path / "apps/desktop/src-tauri/src/supervisor.rs").write_text(
+        'fn default_version() -> String {\n    env!("CARGO_PKG_VERSION").to_string()\n}\n', encoding="utf-8"
+    )
     assert drift.check_version_parity(tmp_path) == "1.2.3"
 
 
@@ -118,7 +162,10 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
     drift = _load_tool("fuse_test_check_drift_fail", "check_drift.py")
     _write_synthetic_version_tree(tmp_path)
 
-    (tmp_path / "CITATION.cff").write_text('cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "0.2.9"\ndate-released: "2026-12-03"\nlicense: "GPL-3.0-or-later"\n', encoding="utf-8")
+    (tmp_path / "CITATION.cff").write_text(
+        'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "0.2.9"\ndate-released: "2026-12-03"\nlicense: "GPL-3.0-or-later"\n',
+        encoding="utf-8",
+    )
     with pytest.raises(RuntimeError, match=r"Version parity drift.*CITATION\.cff"):
         drift.check_version_parity(tmp_path)
 
@@ -133,7 +180,10 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
         drift.check_version_parity(tmp_path)
 
     _write_synthetic_version_tree(tmp_path)
-    (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text('<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><assemblyIdentity version="0.3.1.0" name="FUSE"/></assembly>', encoding="utf-8")
+    (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><assemblyIdentity version="0.3.1.0" name="FUSE"/></assembly>',
+        encoding="utf-8",
+    )
     with pytest.raises(RuntimeError, match="windows-app-manifest"):
         drift.check_version_parity(tmp_path)
 
@@ -143,7 +193,9 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
         drift.check_version_parity(tmp_path)
 
     _write_synthetic_version_tree(tmp_path)
-    (tmp_path / "SECURITY.md").write_text("| `0.2.x` | :white_check_mark: Yes |\n| `< 0.2.0` | :x: No |\n", encoding="utf-8")
+    (tmp_path / "SECURITY.md").write_text(
+        "| `0.2.x` | :white_check_mark: Yes |\n| `< 0.2.0` | :x: No |\n", encoding="utf-8"
+    )
     with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*SECURITY\.md"):
         drift.check_version_parity(tmp_path)
 
@@ -185,7 +237,9 @@ def test_check_academic_site_real_repo_and_case_insensitive_schemes(tmp_path: Pa
         site_mod.main(["--subset", "deep"])
 
     _write_synthetic_site(tmp_path)
-    (tmp_path / "site/assets/styles.css").write_text(".a{background:url('DATA:image/gif;base64,R0lGODlhAQABAAAAACw=');clip-path:url(#top);}\n", encoding="utf-8")
+    (tmp_path / "site/assets/styles.css").write_text(
+        ".a{background:url('DATA:image/gif;base64,R0lGODlhAQABAAAAACw=');clip-path:url(#top);}\n", encoding="utf-8"
+    )
     links = (
         '<a href="HTTPS://github.com/KingSSIBAL/FUSE">Repo</a>'
         '<a href="HTTP://example.org/doc">Http</a>'
@@ -194,7 +248,9 @@ def test_check_academic_site_real_repo_and_case_insensitive_schemes(tmp_path: Pa
         '<img src="DATA:image/gif;base64,R0lGODlhAQABAAAAACw=" alt="px">'
         '<img src="" alt="empty">'
     )
-    (tmp_path / "site/index.html").write_text(_html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=links), encoding="utf-8")
+    (tmp_path / "site/index.html").write_text(
+        _html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=links), encoding="utf-8"
+    )
     assert site_mod.check_academic_site(tmp_path) == []
 
 
@@ -203,7 +259,9 @@ def test_check_academic_site_blocks_javascript_traversal_and_broken_anchors(tmp_
     site_mod = _load_tool("fuse_test_site_links", "check_academic_site.py")
     _write_synthetic_site(tmp_path)
     (tmp_path / "outside.css").write_text("body{}", encoding="utf-8")
-    (tmp_path / "site/assets/styles.css").write_text(".x{background:url('../../outside.css');}.y{background:url('JavaScript:void');}\n", encoding="utf-8")
+    (tmp_path / "site/assets/styles.css").write_text(
+        ".x{background:url('../../outside.css');}.y{background:url('JavaScript:void');}\n", encoding="utf-8"
+    )
     bad_body = (
         '<a href="JavaScript:index.html">Bypass1</a>'
         '<a href="jAvAsCrIpT:alert(1)">Bypass2</a>'
@@ -213,7 +271,10 @@ def test_check_academic_site_blocks_javascript_traversal_and_broken_anchors(tmp_
         '<a href="cite.html#missing-frag">BrokenFrag</a>'
     )
     bad_head = '<script src="https://cdn.example.com/x.js"></script><script src="JavaScript:void"></script>'
-    (tmp_path / "site/index.html").write_text(_html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=bad_body, extra_head=bad_head), encoding="utf-8")
+    (tmp_path / "site/index.html").write_text(
+        _html_page("index.html", "FUSE Overview", "Overview Heading", extra_body=bad_body, extra_head=bad_head),
+        encoding="utf-8",
+    )
 
     errors = site_mod.check_academic_site(tmp_path)
     assert any("disallowed anchor href 'JavaScript:index.html'" in e for e in errors)
@@ -227,13 +288,17 @@ def test_check_academic_site_blocks_javascript_traversal_and_broken_anchors(tmp_
     assert any("external CSS URL is forbidden (JavaScript:void)" in e for e in errors)
 
 
-def test_check_academic_site_catches_malformed_yaml_banned_tokens_and_css(tmp_path: Path, capsys: CaptureFixture[str]) -> None:
+def test_check_academic_site_catches_malformed_yaml_banned_tokens_and_css(
+    tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
     """Verify malformed YAML, missing YAML keys, banned tokens, and external CSS URLs append structured errors."""
     site_mod = _load_tool("fuse_test_site_yaml", "check_academic_site.py")
     _write_synthetic_site(tmp_path)
     (tmp_path / "CITATION.cff").write_text("title: [unterminated\n", encoding="utf-8")
     (tmp_path / ".github/workflows/pages.yml").write_text("jobs: [\n", encoding="utf-8")
-    (tmp_path / "site/assets/styles.css").write_text(f"@import url('https://fonts.example.com/x.css'); /* {site_mod.BANNED_TOKENS[0]} */\n", encoding="utf-8")
+    (tmp_path / "site/assets/styles.css").write_text(
+        f"@import url('https://fonts.example.com/x.css'); /* {site_mod.BANNED_TOKENS[0]} */\n", encoding="utf-8"
+    )
 
     rc = site_mod.main(["--root", str(tmp_path)])
     stderr = capsys.readouterr().err
@@ -251,7 +316,9 @@ def test_check_academic_site_catches_malformed_yaml_banned_tokens_and_css(tmp_pa
     assert any("invalid GitHub Actions workflow structure" in e for e in key_errors)
 
 
-def test_cr_filter_preserves_runtime_fastapi_pydantic_sqlalchemy_and_dataclass_annotations(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+def test_cr_filter_preserves_runtime_fastapi_pydantic_sqlalchemy_and_dataclass_annotations(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
     """Verify multi-hop indirect Pydantic subclasses, multi-arg FastAPI DI, non-route @pkg.dec, and AST cache."""
     cr = _load_tool("fuse_test_cr_filter_w1", "cr_filter_annotations.py")
     src = (
@@ -322,10 +389,15 @@ def test_cr_filter_preserves_runtime_fastapi_pydantic_sqlalchemy_and_dataclass_a
         con.execute(
             "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
         )
-        con.execute("CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, output TEXT, test_outcome TEXT, diff TEXT)")
+        con.execute(
+            "CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, output TEXT, test_outcome TEXT, diff TEXT)"
+        )
         for idx in range(5):
             con.execute("INSERT INTO work_items VALUES (?)", (f"j{idx}",))
-            con.execute("INSERT INTO mutation_specs VALUES (?, ?, 'core/Add', '{}', 0, 26, 20, 26, 25, NULL)", (f"j{idx}", str(mod_file)))
+            con.execute(
+                "INSERT INTO mutation_specs VALUES (?, ?, 'core/Add', '{}', 0, 26, 20, 26, 25, NULL)",
+                (f"j{idx}", str(mod_file)),
+            )
         con.commit()
     parse_calls = 0
     orig_collect = cr.collect_unevaluated_spans
@@ -348,17 +420,27 @@ def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: 
 
     pinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=False)}
     unpinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=True)}
-    assert pinned_by_name["python-embed-amd64"]["hashes"] == [{"alg": "SHA-256", "content": "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"}]
+    assert pinned_by_name["python-embed-amd64"]["hashes"] == [
+        {"alg": "SHA-256", "content": "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"}
+    ]
     assert "hashes" not in unpinned_by_name["python-embed-amd64"]
-    assert pinned_by_name["resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension"]["version"] == "1.5.6"
+    assert (
+        pinned_by_name["resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension"]["version"] == "1.5.6"
+    )
 
     bad_sha_pins = tmp_path / "bad_sha_pins.toml"
-    bad_sha_pins.write_text(real_pins.replace("1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3", "not_a_sha256"), encoding="utf-8")
+    bad_sha_pins.write_text(
+        real_pins.replace("1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3", "not_a_sha256"),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="Invalid SHA-256 digest"):
         sbom._collect_pinned(bad_sha_pins)
 
     commented_pins = tmp_path / "commented_pins.toml"
-    commented_pins.write_text(real_pins.replace('"resources/datasets/fake_1000.parquet"', '# "resources/datasets/fake_1000.parquet"'), encoding="utf-8")
+    commented_pins.write_text(
+        real_pins.replace('"resources/datasets/fake_1000.parquet"', '# "resources/datasets/fake_1000.parquet"'),
+        encoding="utf-8",
+    )
     with pytest.raises(ValueError, match="Missing required resource pin"):
         sbom._collect_pinned(commented_pins)
 
@@ -369,12 +451,26 @@ def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: 
     for d, n, lic in ((pkg_a, "pkg-a", "MIT"), (pkg_b, "pkg-b", "ISC"), (pkg_c, "pkg-c", "0BSD")):
         d.mkdir()
         (d / "package.json").write_text(json.dumps({"name": n, "version": "1.0.0", "license": lic}), encoding="utf-8")
-    node_a_inner = {"version": "1.0.0", "path": str(pkg_a), "dependencies": {"pkg-b": {"version": "1.0.0", "path": str(pkg_b)}}}
+    node_a_inner = {
+        "version": "1.0.0",
+        "path": str(pkg_a),
+        "dependencies": {"pkg-b": {"version": "1.0.0", "path": str(pkg_b)}},
+    }
     cyclic_tree = [
         {
             "dependencies": {
                 "pkg-b": {"version": "1.0.0", "path": str(pkg_b)},
-                "pkg-a": {"version": "1.0.0", "path": str(pkg_a), "dependencies": {"pkg-b": {"version": "1.0.0", "path": str(pkg_b), "dependencies": {"pkg-c": {"version": "1.0.0", "path": str(pkg_c)}, "pkg-a": node_a_inner}}}},
+                "pkg-a": {
+                    "version": "1.0.0",
+                    "path": str(pkg_a),
+                    "dependencies": {
+                        "pkg-b": {
+                            "version": "1.0.0",
+                            "path": str(pkg_b),
+                            "dependencies": {"pkg-c": {"version": "1.0.0", "path": str(pkg_c)}, "pkg-a": node_a_inner},
+                        }
+                    },
+                },
             }
         }
     ]
@@ -417,8 +513,8 @@ def test_build_datasets_lf_seed_hashes_and_bench_poll_interval(tmp_path: Path) -
 
 
 def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
-    """Verify every tools/run_mutation.ps1 $modMap module/test exists on disk and includes PR #34 + Wave 2 files."""
-    modmap = _parse_ps1_modmap((_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8"))
+    """Verify dynamically derived tools/run_mutation.ps1 module map exists on disk and includes PR #34 + Wave 2 files."""
+    modmap = _load_ps1_modmap()
     src_root = _REPO_ROOT / "engine/src/fused_engine"
     eng_root = _REPO_ROOT / "engine"
 
@@ -477,8 +573,8 @@ def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
 
 
 def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
-    """Verify nightly-assurance.yml stays within <= 18 mutate-py shards, <= 25 Windows runners, and covers all split leaf modules."""
-    modmap = _parse_ps1_modmap((_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8"))
+    """Verify nightly-assurance.yml stays within <= 18 mutate-py shards, <= 25 Windows runners, and covers all runtime engine modules."""
+    modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
     ui_items: list[dict[str, str]] = wf["jobs"]["mutate-ui"]["strategy"]["matrix"]["include"]
@@ -526,11 +622,46 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
     }
     assert leaf_siblings.issubset(nightly_mods)
 
+    # F-043 completeness check: every runtime module under engine/src/fused_engine/ must be covered.
+    src_root = _REPO_ROOT / "engine/src/fused_engine"
+    covered_leaf: set[str] = set()
+    for mod in nightly_mods:
+        if (src_root / mod).is_dir():
+            covered_leaf |= {
+                p.relative_to(src_root).with_suffix("").as_posix()
+                for p in (src_root / mod).rglob("*.py")
+                if p.name not in ("__init__.py", "__main__.py")
+            }
+        else:
+            covered_leaf.add(mod)
+    exempt_non_runtime = {"api/export_openapi"}
+    all_runtime_leaf = {
+        p.relative_to(src_root).with_suffix("").as_posix()
+        for p in src_root.rglob("*.py")
+        if p.name not in ("__init__.py", "__main__.py") and p.relative_to(src_root).parts[0] != "schemas"
+    } - exempt_non_runtime
+    missing_from_nightly = sorted(all_runtime_leaf - covered_leaf)
+    assert not missing_from_nightly, f"Runtime modules missing from nightly-assurance.yml: {missing_from_nightly}"
+
 
 def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> None:
     """Verify THIRD_PARTY_NOTICES.txt, unconditional staging in build_portable.ps1, FUSED_APPDIR, and release.yml checks."""
     notices = (_REPO_ROOT / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
-    for required_token in ("GPL-3.0-or-later", "GPL-2.0-or-later", "3.12.8", "PSF-2.0", "MIT", "Apache-2.0", "ISC", "BSD-3-Clause", "OFL-1.1", "Corresponding Source", "https://github.com/KingSSIBAL/FUSE", "v0.4.0", "sbom.cdx.json"):
+    for required_token in (
+        "GPL-3.0-or-later",
+        "GPL-2.0-or-later",
+        "3.12.8",
+        "PSF-2.0",
+        "MIT",
+        "Apache-2.0",
+        "ISC",
+        "BSD-3-Clause",
+        "OFL-1.1",
+        "Corresponding Source",
+        "https://github.com/KingSSIBAL/FUSE",
+        "v0.6.0",
+        "sbom.cdx.json",
+    ):
         assert required_token in notices
 
     build_ps1 = (_REPO_ROOT / "tools/build_portable.ps1").read_text(encoding="utf-8")
@@ -552,20 +683,22 @@ def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> Non
         assert rel_artifact in release_yml
 
 
-def test_w3_s5_08_sbom_cargo_toml_fallback_and_040_version_defaults(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and 0.4.0 defaults hold."""
-    assert __version__ == "0.4.0"
-    assert HealthResponse().version == "0.4.0"
+def test_w3_s5_08_sbom_cargo_toml_fallback_and_050_version_defaults(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and 0.6.0 defaults hold."""
+    assert __version__ == "0.6.0"
+    assert HealthResponse().version == "0.6.0"
     col_default = Meta.__table__.c.fused_version.default
     assert col_default is not None
-    assert col_default.arg == "0.4.0"
+    assert col_default.arg == "0.6.0"
 
     sbom_src = (_REPO_ROOT / "tools/generate_sbom.py").read_text(encoding="utf-8")
     assert '"0.3.0"' not in sbom_src
 
     sbom = _load_tool("fuse_test_sbom_w3", "generate_sbom.py")
     (tmp_path / "apps/desktop/src-tauri").mkdir(parents=True)
-    (tmp_path / "apps/desktop/src-tauri/Cargo.toml").write_text('[package]\nname = "fuse-desktop"\nversion = "9.8.7"\n', encoding="utf-8")
+    (tmp_path / "apps/desktop/src-tauri/Cargo.toml").write_text(
+        '[package]\nname = "fuse-desktop"\nversion = "9.8.7"\n', encoding="utf-8"
+    )
     monkeypatch.setattr(sbom, "_run", lambda *_a, **_kw: json.dumps({"packages": []}))
     rust_comps, app_ver = sbom._collect_rust_components(tmp_path)
     assert rust_comps == []
@@ -573,17 +706,17 @@ def test_w3_s5_08_sbom_cargo_toml_fallback_and_040_version_defaults(tmp_path: Pa
 
     cargo_lock = tomllib.loads((_REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     fuse_lock_vers = [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"]
-    assert fuse_lock_vers == ["0.4.0"]
+    assert fuse_lock_vers == ["0.6.0"]
 
     uv_lock = tomllib.loads((_REPO_ROOT / "engine/uv.lock").read_text(encoding="utf-8"))
     eng_lock_vers = [p["version"] for p in uv_lock["package"] if p.get("name") == "fused-engine"]
-    assert eng_lock_vers == ["0.4.0"]
+    assert eng_lock_vers == ["0.6.0"]
 
     changelog = (_REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [0.4.0] - 2026-12-05" in changelog
+    assert "## [0.6.0] - 2026-12-07" in changelog
     security = (_REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    assert "`0.4.x`" in security
-    assert "`< 0.4.0`" in security
+    assert "`0.6.x`" in security
+    assert "`< 0.6.0`" in security
 
 
 def test_check_drift_bundle_only_runs_without_third_party_packages(tmp_path: Path) -> None:
@@ -640,7 +773,9 @@ def test_check_splink_compat_catches_aliased_settings_dict_setattr_and_private_c
         encoding="utf-8",
     )
     issues = mod.scan_splink_compat(pkg)
-    assert any("forbidden mutation of '_settings_obj' attribute 'probability_two_random_records_match'" in i for i in issues)
+    assert any(
+        "forbidden mutation of '_settings_obj' attribute 'probability_two_random_records_match'" in i for i in issues
+    )
     assert any("forbidden mutation of '_settings_obj' item" in i for i in issues)
     assert any("forbidden mutation of '__dict__'" in i for i in issues)
     assert any("forbidden mutation of '__dict__' via '.update()'" in i for i in issues)
@@ -657,3 +792,143 @@ def test_check_splink_compat_catches_aliased_settings_dict_setattr_and_private_c
     assert any(i.endswith("forbidden mutation of '_settings_obj'") for i in issues)
     assert sum("forbidden setattr on '_settings_obj'" in i for i in issues) >= 2
     assert any("forbidden mutation of '_settings_obj' attribute 'bad'" in i for i in issues)
+
+
+def test_f010_check_splink_compat_scans_decorators_defaults_and_class_bases(tmp_path: Path) -> None:
+    """Verify F-010: check_splink_compat inspects decorators, default args, kw-defaults, class bases, and class keywords."""
+    mod = _load_tool("fuse_test_splink_compat_f010", "check_splink_compat.py")
+    pkg = tmp_path / "pkg"
+    pkg.mkdir()
+    (pkg / "scope_headers.py").write_text(
+        "import splink\n"
+        "from splink import SettingsCreator\n"
+        "@splink.NonExistentDecorator99\n"
+        "def f_dec(x=SettingsCreator(bad_default_kw=1), *, y=splink.internals.misc):\n"
+        "    return (x, y)\n"
+        "async def f_async(z=splink.NonExistentAsyncDefault99):\n"
+        "    return z\n"
+        "class BadChild(splink.NonExistentBase99, metaclass=splink.NonExistentMeta99):\n"
+        "    pass\n",
+        encoding="utf-8",
+    )
+    issues = mod.scan_splink_compat(pkg)
+    assert any("NonExistentDecorator99" in i for i in issues)
+    assert any("bad_default_kw" in i for i in issues)
+    assert any("splink.internals.misc" in i for i in issues)
+    assert any("NonExistentAsyncDefault99" in i for i in issues)
+    assert any("NonExistentBase99" in i for i in issues)
+    assert any("NonExistentMeta99" in i for i in issues)
+
+
+def test_f011_f012_f022_f045_f105_tooling_and_sbom_regressions(tmp_path: Path) -> None:
+    """Verify F-011 pins/build_portable, F-012 Windows diff path order, F-022 dependabot, F-045 EngineContext parity, and F-105 SBOM."""
+    build_ps1 = (_REPO_ROOT / "tools/build_portable.ps1").read_text(encoding="utf-8")
+    assert "python-3.12.8-embed-amd64.zip" not in build_ps1
+    assert "[uri]$PythonEmbedUrl" in build_ps1
+
+    helpers_ps1 = (_REPO_ROOT / "tools/portable_helpers.ps1").read_text(encoding="utf-8")
+    assert "RequiredPinnedResourcePaths" not in helpers_ps1
+    assert "import json, re, sys, tomllib" in helpers_ps1
+
+    for rel in ("tools/run_mutation.ps1", "Justfile"):
+        txt = (_REPO_ROOT / rel).read_text(encoding="utf-8")
+        tp_idx = txt.index("Test-Path -LiteralPath $rawDiff -PathType Leaf")
+        rx_idx = txt.index("Invalid diff ref or path")
+        assert tp_idx < rx_idx, f"{rel} must check Test-Path before git-ref regex"
+
+    dep_yml = yaml.safe_load((_REPO_ROOT / ".github/dependabot.yml").read_text(encoding="utf-8"))
+    cargo_entries = [u for u in dep_yml["updates"] if u.get("package-ecosystem") == "cargo"]
+    assert cargo_entries
+    assert cargo_entries[0]["directory"] == "/"
+
+    drift = _load_tool("fuse_test_check_drift_f045", "check_drift.py")
+    _write_synthetic_version_tree(tmp_path, version="0.5.0", rel_date="2026-12-06")
+    ctx_file = tmp_path / "apps/desktop/src/context/EngineContext.tsx"
+    ctx_file.parent.mkdir(parents=True, exist_ok=True)
+    ctx_file.write_text("const v = '0.4.0-dev';\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Version parity drift.*EngineContext\.tsx"):
+        drift.check_version_parity(tmp_path)
+    ctx_file.write_text("import pkg from '../../package.json';\nconst v = `${pkg.version}-dev`;\n", encoding="utf-8")
+    assert drift.check_version_parity(tmp_path) == "0.5.0"
+
+    sbom_mod = _load_tool("fuse_test_sbom_f105", "generate_sbom.py")
+    rust_comps, _ = sbom_mod._collect_rust_components(_REPO_ROOT)
+    rust_names = {c["name"] for c in rust_comps}
+    assert "specta-typescript" not in rust_names
+
+
+def test_w4_f042_f043_f044_f049_f081_infra_and_lint_regressions() -> None:
+    """Verify F-042 SBOM pins SSoT, F-043 hook env & mutation script, F-044 splink.datasets ban, F-049 CSS split, F-081 TEMP sandbox."""
+    sbom_src = (_REPO_ROOT / "tools/generate_sbom.py").read_text(encoding="utf-8")
+    assert "_PINNED_RESOURCE_LICENSES" not in sbom_src
+    assert "v1.5.6" not in sbom_src
+
+    mut_ps1 = (_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8")
+    assert "Resolve-DynamicModuleMap" in mut_ps1
+    assert "Start-HttpWorkerWithRetry" in mut_ps1
+    assert "[System.IO.Path]::GetTempPath()" in mut_ps1
+    assert 'Join-Path $repoRoot ".cr-tmp-' not in mut_ps1
+
+    hook_env = (_REPO_ROOT / "scripts/_hook_env.sh").read_text(encoding="utf-8")
+    assert "_add_path_dir()" in hook_env
+    assert "_ensure_dist_stub()" in hook_env
+    for hook in ("scripts/pre-commit", "scripts/pre-push"):
+        txt = (_REPO_ROOT / hook).read_text(encoding="utf-8")
+        assert "_hook_env.sh" in txt
+        assert "_add_path_dir()" not in txt
+
+    pyproject = tomllib.loads((_REPO_ROOT / "engine/pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["tool"]["ruff"]["line-length"] == 120
+    banned_api = pyproject["tool"]["ruff"]["lint"]["flake8-tidy-imports"]["banned-api"]
+    assert "splink.datasets" in banned_api
+
+    for css_name in ("styles.css", "article.css", "labs.css", "responsive.css"):
+        css_lines = (_REPO_ROOT / "site/assets" / css_name).read_text(encoding="utf-8").splitlines()
+        assert 0 < len(css_lines) <= 550, f"site/assets/{css_name} has {len(css_lines)} lines"
+
+
+def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Path) -> None:
+    """Verify F-080 eager JS modulepreload ceiling, runtime footprint gate, and verify-py PR budget gates."""
+    drift = _load_tool("fuse_test_check_drift_f080", "check_drift.py")
+    dist = tmp_path / "apps/desktop/dist"
+    assets = dist / "assets"
+    assets.mkdir(parents=True)
+    (assets / "index-main.js").write_bytes(b"a" * (150 * 1024))
+    (assets / "vendor-ui.js").write_bytes(b"b" * (400 * 1024))
+    (dist / "index.html").write_text(
+        "<!doctype html><html><head>"
+        '<script type="module" src="/assets/index-main.js"></script>'
+        '<link rel="modulepreload" href="/assets/vendor-ui.js">'
+        '<link rel="stylesheet" href="/assets/index.css">'
+        "</head><body></body></html>",
+        encoding="utf-8",
+    )
+    drift.check_bundle_budget(tmp_path)
+
+    # Eager preload bloat (>= 900 KB) must fail even when index-*.js stays < 300 KB
+    (assets / "vendor-bloat.js").write_bytes(b"c" * (400 * 1024))
+    (dist / "index.html").write_text(
+        '<script type="module" src="/assets/index-main.js"></script>'
+        '<link rel="modulepreload" href="/assets/vendor-ui.js">'
+        '<link rel="modulepreload" href="/assets/vendor-bloat.js">',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"Total eager JS bundle.*>= 900 KB"):
+        drift.check_bundle_budget(tmp_path)
+
+    # Missing referenced eager JS asset must fail closed
+    (dist / "index.html").write_text('<link rel="modulepreload" href="/assets/missing.js">', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="Missing or invalid eager JS asset"):
+        drift.check_bundle_budget(tmp_path)
+
+    # Runtime dependency footprint gate passes on live repo and enforces ceiling
+    live_bytes = drift.check_runtime_footprint(_REPO_ROOT)
+    assert 0 < live_bytes <= drift.RUNTIME_FOOTPRINT_CEILING_BYTES
+    with pytest.raises(RuntimeError, match="Runtime dependency footprint"):
+        drift.check_runtime_footprint(_REPO_ROOT, ceiling_bytes=1024)
+
+    # verify-py PR workflow runs cold-start and runtime footprint gates
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    py_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py"]["steps"])
+    assert '-m "cold_start"' in py_runs
+    assert "check_drift.py --runtime-footprint" in py_runs

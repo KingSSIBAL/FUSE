@@ -9,7 +9,13 @@ from typing import TYPE_CHECKING, Any
 
 import duckdb
 
-from fused_engine.api.deps import fetch_records_by_uids, get_optional_store, read_config_models, save_config_models, set_active_store
+from fused_engine.api.deps import (
+    fetch_records_by_uids,
+    get_optional_store,
+    read_config_models,
+    save_config_models,
+    set_active_store,
+)
 from fused_engine.schemas import FuseBaseModel
 from fused_engine.storage.models import Label, LabelSet, ModelVersion
 from fused_engine.storage.store import ProjectStore
@@ -27,7 +33,9 @@ def seed_canary_duckdb_tables(store: ProjectStore) -> None:
     """Populate norm_canary and duplicate-prefix tables for SQL sandbox and schema resolution tests."""
     with contextlib.closing(store.get_duckdb_cursor()) as con:
         con.execute("CREATE TABLE norm_canary (unique_id INT, surname VARCHAR, city VARCHAR)")
-        con.execute("INSERT INTO norm_canary VALUES (1, 'Smith', 'London'), (2, 'Smith', 'Paris'), (3, 'Walker', 'London')")
+        con.execute(
+            "INSERT INTO norm_canary VALUES (1, 'Smith', 'London'), (2, 'Smith', 'Paris'), (3, 'Walker', 'London')"
+        )
         con.execute("CREATE TABLE dup_t (a VARCHAR)")
         con.execute("CREATE TABLE src_dup_t (b INT)")
 
@@ -39,16 +47,38 @@ def seed_link_only_two_source_project(store: ProjectStore) -> None:
         con.execute("INSERT INTO src_a VALUES ('1', 'John', 'src_a'), ('2', 'Jane', 'src_a')")
         con.execute("CREATE TABLE src_b (unique_id VARCHAR, fn VARCHAR, source_dataset VARCHAR)")
         con.execute("INSERT INTO src_b VALUES ('1', 'John', 'src_b'), ('2', 'Janet', 'src_b')")
-        con.execute("CREATE TABLE scored_pairs AS SELECT 'src_a' AS source_dataset_l, '1' AS unique_id_l, 'src_b' AS source_dataset_r, '1' AS unique_id_r, 4.5 AS match_weight, 0.9 AS match_probability")
+        con.execute(
+            "CREATE TABLE scored_pairs AS SELECT 'src_a' AS source_dataset_l, '1' AS unique_id_l, 'src_b' AS source_dataset_r, '1' AS unique_id_r, 4.5 AS match_weight, 0.9 AS match_probability"
+        )
     null_lvl = {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True, "label_for_charts": "N"}
     exact_lvl = {"sql_condition": '"fn_l" = "fn_r"', "label_for_charts": "E", "tf_adjustment_column": "fn"}
     else_lvl = {"sql_condition": "ELSE", "label_for_charts": "O"}
-    comparison = {"output_column_name": "fn", "column_name": "fn", "term_frequency_adjustments": True, "comparison_levels": [null_lvl, exact_lvl, else_lvl]}
-    settings_json = {"link_type": "link_only", "unique_id_column_name": "unique_id", "comparisons": [comparison], "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"']}
+    comparison = {
+        "output_column_name": "fn",
+        "column_name": "fn",
+        "term_frequency_adjustments": True,
+        "comparison_levels": [null_lvl, exact_lvl, else_lvl],
+    }
+    settings_json = {
+        "link_type": "link_only",
+        "unique_id_column_name": "unique_id",
+        "comparisons": [comparison],
+        "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'],
+    }
     base_cfg = store.read_config()
-    store.write_config({**base_cfg, "link_type": "link_only", "link_mode": "link_and_dedupe", "input_tables": {"src_a": "src_a", "src_b": "src_b"}, "sources": [{"name": "src_a", "truth_col": "fn"}, {"name": "src_b", "truth_col": "fn"}]})
+    store.write_config(
+        {
+            **base_cfg,
+            "link_type": "link_only",
+            "link_mode": "link_and_dedupe",
+            "input_tables": {"src_a": "src_a", "src_b": "src_b"},
+            "sources": [{"name": "src_a", "truth_col": "fn"}, {"name": "src_b", "truth_col": "fn"}],
+        }
+    )
     with store.get_sqlite_session() as session:
-        session.add(ModelVersion(version="v_lo", kind="em", blocking_hash="h", applied=True, settings_json=settings_json))
+        session.add(
+            ModelVersion(version="v_lo", kind="em", blocking_hash="h", applied=True, settings_json=settings_json)
+        )
         session.commit()
 
 
@@ -95,8 +125,19 @@ def verify_fetch_records_explicit_cfg_and_aliases() -> None:
         con.execute("INSERT INTO norm_people VALUES (999, 'P-42', 'Ada Lovelace')")
         con.execute("CREATE TABLE src_extra (id INT, person_ref VARCHAR, label VARCHAR)")
         con.execute("INSERT INTO src_extra VALUES (999, 'E-7', 'Grace Hopper')")
-        explicit_cfg: dict[str, Any] = {"sources": [{"name": "people", "alias": "people_alias", "unique_id_col": "person_ref", "columns": ["person_ref", "full_name"]}]}
-        by_key, by_uid, uid_col = fetch_records_by_uids(con, {"people_alias": "norm_people", "extra": "src_extra"}, ["P-42", "E-7"], cfg=explicit_cfg)
+        explicit_cfg: dict[str, Any] = {
+            "sources": [
+                {
+                    "name": "people",
+                    "alias": "people_alias",
+                    "unique_id_col": "person_ref",
+                    "columns": ["person_ref", "full_name"],
+                }
+            ]
+        }
+        by_key, by_uid, uid_col = fetch_records_by_uids(
+            con, {"people_alias": "norm_people", "extra": "src_extra"}, ["P-42", "E-7"], cfg=explicit_cfg
+        )
         assert uid_col == "person_ref"
         assert by_key[("people_alias", "P-42")]["full_name"] == "Ada Lovelace"
         assert by_uid["P-42"]["full_name"] == "Ada Lovelace"
@@ -112,5 +153,16 @@ def seed_isolated_label_sets(store: ProjectStore) -> None:
         session.add(LabelSet(id="ls_has_labels", name="LS With Labels", kind="human"))
         session.add(LabelSet(id="ls_empty", name="LS Empty", kind="human"))
         session.flush()
-        session.add(Label(label_set_id="ls_has_labels", uid_l="1", uid_r="2", src_l="src_iso", src_r="src_iso", clerical_match_score=1.0, reviewer="human", queue_source="manual"))
+        session.add(
+            Label(
+                label_set_id="ls_has_labels",
+                uid_l="1",
+                uid_r="2",
+                src_l="src_iso",
+                src_r="src_iso",
+                clerical_match_score=1.0,
+                reviewer="human",
+                queue_source="manual",
+            )
+        )
         session.commit()

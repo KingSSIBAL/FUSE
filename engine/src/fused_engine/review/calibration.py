@@ -6,7 +6,10 @@ import math
 import random
 from typing import TYPE_CHECKING
 
-from .oasis import _clip_prob, _finite_float, _non_bool_int, _sigmoid
+from fused_engine.sqlutil import clamp_prob as _clip_prob
+from fused_engine.sqlutil import finite_float as _finite_float
+from fused_engine.sqlutil import non_bool_int as _non_bool_int
+from fused_engine.sqlutil import sigmoid as _sigmoid
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,7 +37,9 @@ def _solve_linear_system(mat: list[list[float]], rhs: list[float]) -> list[float
     return sol
 
 
-def _logistic_grad_hess(xs: Sequence[Sequence[float]], ys: Sequence[int], theta: Sequence[float], reg: Sequence[float]) -> tuple[list[float], list[list[float]]]:
+def _logistic_grad_hess(
+    xs: Sequence[Sequence[float]], ys: Sequence[int], theta: Sequence[float], reg: Sequence[float]
+) -> tuple[list[float], list[list[float]]]:
     m = len(theta)
     grad = [reg[j] * theta[j] for j in range(m)]
     hess = [[reg[i] if i == j else 0.0 for j in range(m)] for i in range(m)]
@@ -93,7 +98,9 @@ def _clean_cl_inputs(features: Sequence[Sequence[float]], labels: Sequence[int])
     return clean_x, bin_y
 
 
-def detect_noisy_labels_confident_learning(features: Sequence[Sequence[float]], labels: Sequence[int], *, folds: int = 5, l2: float = 2.0) -> tuple[list[bool], list[float]]:
+def detect_noisy_labels_confident_learning(
+    features: Sequence[Sequence[float]], labels: Sequence[int], *, folds: int = 5, l2: float = 2.0
+) -> tuple[list[bool], list[float]]:
     folds_i = _non_bool_int(folds, "folds")
     l2_f = _finite_float(l2, "l2")
     if len(features) != len(labels) or folds_i < 2 or l2_f < 0.0:
@@ -119,7 +126,12 @@ def detect_noisy_labels_confident_learning(features: Sequence[Sequence[float]], 
     neg_scores = [1.0 - oof_p[i] for i in range(n) if bin_y[i] == 0]
     t_1, t_0 = sum(pos_scores) / len(pos_scores), sum(neg_scores) / len(neg_scores)
     self_conf = [oof_p[i] if bin_y[i] == 1 else 1.0 - oof_p[i] for i in range(n)]
-    keep_mask = [not ((1.0 - p) >= t_0 and (p < t_1 or (1.0 - p) > p)) if y == 1 else not (p >= t_1 and ((1.0 - p) < t_0 or p > (1.0 - p))) for p, y in zip(oof_p, bin_y, strict=True)]
+    keep_mask = [
+        not ((1.0 - p) >= t_0 and (p < t_1 or (1.0 - p) > p))
+        if y == 1
+        else not (p >= t_1 and ((1.0 - p) < t_0 or p > (1.0 - p)))
+        for p, y in zip(oof_p, bin_y, strict=True)
+    ]
     return keep_mask, self_conf
 
 
@@ -130,7 +142,9 @@ def apply_beta_calibration(raw_probs: Sequence[float], a: float, b: float, c: fl
     return [_sigmoid(a_f * math.log(cp := _clip_prob(p)) - b_f * math.log(1.0 - cp) + c_f) for p in raw_probs]
 
 
-def _beta_nll(params: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float) -> float:
+def _beta_nll(
+    params: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float
+) -> float:
     a, b, c, eta = params
     pen = (1e4 * a * a if a < 0.0 else 0.0) + (1e4 * b * b if b < 0.0 else 0.0)
     if eta < 0.0:
@@ -147,7 +161,13 @@ def _beta_nll(params: Sequence[float], lp: Sequence[float], l1p: Sequence[float]
     return nll / len(ys) + reg + pen
 
 
-def _nm_simplex_step(simplex: list[tuple[float, list[float]]], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float) -> list[tuple[float, list[float]]]:
+def _nm_simplex_step(
+    simplex: list[tuple[float, list[float]]],
+    lp: Sequence[float],
+    l1p: Sequence[float],
+    ys: Sequence[float],
+    max_eta: float,
+) -> list[tuple[float, list[float]]]:
     dim = len(simplex) - 1
     centroid = [sum(simplex[i][1][j] for i in range(dim)) / dim for j in range(dim)]
     worst_val, worst_pt = simplex[-1]
@@ -167,10 +187,20 @@ def _nm_simplex_step(simplex: list[tuple[float, list[float]]], lp: Sequence[floa
         simplex[-1] = (f_contr, contr)
         return simplex
     best_pt = simplex[0][1]
-    return [simplex[0]] + [(_beta_nll(pt := [best_pt[j] + 0.5 * (simplex[i][1][j] - best_pt[j]) for j in range(dim)], lp, l1p, ys, max_eta), pt) for i in range(1, dim + 1)]
+    return [simplex[0]] + [
+        (
+            _beta_nll(
+                pt := [best_pt[j] + 0.5 * (simplex[i][1][j] - best_pt[j]) for j in range(dim)], lp, l1p, ys, max_eta
+            ),
+            pt,
+        )
+        for i in range(1, dim + 1)
+    ]
 
 
-def _run_beta_nelder_mead(start: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float) -> tuple[float, list[float]]:
+def _run_beta_nelder_mead(
+    start: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float
+) -> tuple[float, list[float]]:
     steps = (0.5, 0.5, 0.5, max(0.05, 0.3 * max_eta))
     pts = [list(start)] + [[start[j] + (steps[j] if j == i else 0.0) for j in range(4)] for i in range(4)]
     simplex = [(_beta_nll(pt, lp, l1p, ys, max_eta), pt) for pt in pts]
@@ -183,7 +213,9 @@ def _run_beta_nelder_mead(start: Sequence[float], lp: Sequence[float], l1p: Sequ
     return simplex[0]
 
 
-def fit_noise_aware_beta_calibration(raw_probs: Sequence[float], labels: Sequence[int], *, max_eta: float = 0.30) -> tuple[float, float, float, float]:
+def fit_noise_aware_beta_calibration(
+    raw_probs: Sequence[float], labels: Sequence[int], *, max_eta: float = 0.30
+) -> tuple[float, float, float, float]:
     eta_f = _finite_float(max_eta, "max_eta")
     if len(raw_probs) != len(labels) or not (0.0 <= eta_f < 0.5):
         raise ValueError("raw_probs and labels must match in length and max_eta must lie in [0, 0.5)")
@@ -224,7 +256,9 @@ def _weighted_hoeffding_p_value(m: int, w_sum: float, w_err: float, w_max: float
     return min(1.0, math.exp(-m * _kl_bernoulli(w_err / denom, alpha * w_sum / denom)))
 
 
-def _resolve_ltt_grid(custom_grid: Sequence[float] | None, grid_steps: int, *, name: str = "upper_grid") -> tuple[float, ...]:
+def _resolve_ltt_grid(
+    custom_grid: Sequence[float] | None, grid_steps: int, *, name: str = "upper_grid"
+) -> tuple[float, ...]:
     steps = _non_bool_int(grid_steps, "grid_steps")
     if steps < 2:
         raise ValueError("grid_steps must be >= 2")
@@ -238,7 +272,9 @@ def _resolve_ltt_grid(custom_grid: Sequence[float] | None, grid_steps: int, *, n
     return tuple(vals)
 
 
-def _resolve_ltt_weights(weights: Sequence[float] | None, sample_weights: Sequence[float] | None, n_probs: int) -> tuple[list[float] | None, bool]:
+def _resolve_ltt_weights(
+    weights: Sequence[float] | None, sample_weights: Sequence[float] | None, n_probs: int
+) -> tuple[list[float] | None, bool]:
     if weights is not None and sample_weights is not None:
         raise ValueError("Specify only one of weights or sample_weights")
     raw = weights if weights is not None else sample_weights
@@ -270,7 +306,9 @@ def _region_stats(pairs: Sequence[tuple[float, int, float]], tau: float) -> tupl
     return m, k_err, w_sum, w_err, w_max
 
 
-def _fst_certify_upper(pairs: Sequence[tuple[float, int, float]], grid: Sequence[float], *, alpha: float, delta_half: float, uniform: bool) -> list[float]:
+def _fst_certify_upper(
+    pairs: Sequence[tuple[float, int, float]], grid: Sequence[float], *, alpha: float, delta_half: float, uniform: bool
+) -> list[float]:
     m_min = math.ceil(math.log(delta_half) / math.log(1.0 - alpha))
     certified: list[float] = []
     prev_m = 0
@@ -278,9 +316,13 @@ def _fst_certify_upper(pairs: Sequence[tuple[float, int, float]], grid: Sequence
         m, k_err, w_sum, w_err, w_max = _region_stats(pairs, tau)
         if m == 0:
             continue
-        if not certified and (m < m_min if uniform else _weighted_hoeffding_p_value(m, w_sum, 0.0, w_max, alpha) > delta_half):
+        if not certified and (
+            m < m_min if uniform else _weighted_hoeffding_p_value(m, w_sum, 0.0, w_max, alpha) > delta_half
+        ):
             continue
-        p_val = _binom_cdf_le(k_err, m, alpha) if uniform else _weighted_hoeffding_p_value(m, w_sum, w_err, w_max, alpha)
+        p_val = (
+            _binom_cdf_le(k_err, m, alpha) if uniform else _weighted_hoeffding_p_value(m, w_sum, w_err, w_max, alpha)
+        )
         if p_val > delta_half:
             break
         if m > prev_m:
@@ -294,7 +336,9 @@ def _select_non_crossing_pair(lo_prefix: Sequence[float], hi_prefix: Sequence[fl
     return min(valid, key=lambda pair: pair[1] - pair[0]) if valid else None
 
 
-def _validate_ltt_args(n_probs: int, n_labels: int, alpha_fdr: float, alpha_fnr: float, delta: float) -> tuple[float, float, float]:
+def _validate_ltt_args(
+    n_probs: int, n_labels: int, alpha_fdr: float, alpha_fnr: float, delta: float
+) -> tuple[float, float, float]:
     a_fdr = _finite_float(alpha_fdr, "alpha_fdr")
     a_fnr = _finite_float(alpha_fnr, "alpha_fnr")
     d_val = _finite_float(delta, "delta")
@@ -322,20 +366,31 @@ def certify_ltt_3zone_thresholds(
     a_fdr, a_fnr, d_val = _validate_ltt_args(len(cal_probs), len(labels), alpha_fdr, alpha_fnr, delta)
     up_grid = _resolve_ltt_grid(upper_grid, grid_steps, name="upper_grid")
     if lower_grid is not None:
-        lo_dual_grid = tuple(sorted({1.0 - g for g in _resolve_ltt_grid(lower_grid, grid_steps, name="lower_grid")}, reverse=True))
+        lo_dual_grid = tuple(
+            sorted({1.0 - g for g in _resolve_ltt_grid(lower_grid, grid_steps, name="lower_grid")}, reverse=True)
+        )
     elif upper_grid is not None:
         lo_dual_grid = up_grid
     else:
         lo_dual_grid = tuple(sorted({1.0 - g for g in up_grid}, reverse=True))
     ws, is_uniform = _resolve_ltt_weights(weights, sample_weights, len(cal_probs))
-    pairs = [(min(1.0, max(0.0, _finite_float(p, "cal_probs"))), 1 if int(_finite_float(y, "labels")) else 0, 1.0 if ws is None else ws[i]) for i, (p, y) in enumerate(zip(cal_probs, labels, strict=True))]
+    pairs = [
+        (
+            min(1.0, max(0.0, _finite_float(p, "cal_probs"))),
+            1 if int(_finite_float(y, "labels")) else 0,
+            1.0 if ws is None else ws[i],
+        )
+        for i, (p, y) in enumerate(zip(cal_probs, labels, strict=True))
+    ]
     if not pairs or ((a_fdr < 0.05 or a_fnr < 0.05) and len(pairs) < 1000):
         return None
     hi_prefix = _fst_certify_upper(pairs, up_grid, alpha=a_fdr, delta_half=d_val / 2.0, uniform=is_uniform)
     if not hi_prefix:
         return None
     dual_pairs = [(1.0 - p, 1 - y, w) for p, y, w in pairs]
-    lo_dual_prefix = _fst_certify_upper(dual_pairs, lo_dual_grid, alpha=a_fnr, delta_half=d_val / 2.0, uniform=is_uniform)
+    lo_dual_prefix = _fst_certify_upper(
+        dual_pairs, lo_dual_grid, alpha=a_fnr, delta_half=d_val / 2.0, uniform=is_uniform
+    )
     if not lo_dual_prefix:
         return None
     digits = 2 if (upper_grid is None and lower_grid is None and grid_steps == 100) else 12

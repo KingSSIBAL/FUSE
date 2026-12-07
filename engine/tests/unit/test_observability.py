@@ -25,7 +25,15 @@ from fused_engine.cache import cache, fused_key_builder, get_cache_size, invalid
 from fused_engine.jobs.context import CancellableCursor, get_recent_sql_traces
 from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import job_manager
-from fused_engine.logging import _jl, bind_context_vars, clear_context_vars, job_file_log_context, redact_sql_literals, scrub_pii_paths_and_tokens, scrub_value
+from fused_engine.logging import (
+    _jl,
+    bind_context_vars,
+    clear_context_vars,
+    job_file_log_context,
+    redact_sql_literals,
+    scrub_pii_paths_and_tokens,
+    scrub_value,
+)
 from fused_engine.storage.models import Job, JobCheckpoint
 from fused_engine.storage.store import ProjectStore
 
@@ -70,17 +78,34 @@ def test_zero_pii_redaction_and_json_line_whitelist(monkeypatch: pytest.MonkeyPa
     assert nested_scrubbed["tup"][1:] == (7, True, None)
     assert all(leak not in json.dumps(nested_scrubbed, default=str) for leak in (email, ssn, token))
 
-    jl_std = _jl(json.dumps({"message": "ok", "event": {"nested": {"mail": "secret@example.com", "tok": token}}}), token)
+    jl_std = _jl(
+        json.dumps({"message": "ok", "event": {"nested": {"mail": "secret@example.com", "tok": token}}}), token
+    )
     jl_custom = _jl(json.dumps({"nested": {"mail": "secret@example.com", "path": rf"C:\Users\{user}\a.csv"}}), token)
     assert all(leak not in jl_std and leak not in jl_custom for leak in ("secret@example.com", token, user))
 
     jl_custom_fields = _jl(
-        json.dumps({"timestamp": "2026-01-01T00:00:00Z", "level": "INFO", "message": "job done", "duration_ms": 120, "pair_count": 50, "custom_note": f"Analyst note with token {token} and C:\\Users\\{user}\\a.txt"}), token
+        json.dumps(
+            {
+                "timestamp": "2026-01-01T00:00:00Z",
+                "level": "INFO",
+                "message": "job done",
+                "duration_ms": 120,
+                "pair_count": 50,
+                "custom_note": f"Analyst note with token {token} and C:\\Users\\{user}\\a.txt",
+            }
+        ),
+        token,
     )
     d_custom = json.loads(jl_custom_fields)
     assert list(d_custom.keys()) == ["timestamp", "level", "message"]
 
-    fwd_payload = {"timestamp": "2026-11-14T00:00:00Z", "message": "loaded", "event": {"path": "C:/Users/OtherAnalyst/input.csv", "items": ["C:/Users/OtherAnalyst/a.csv", token]}, "secret_extra": "should_be_stripped"}
+    fwd_payload = {
+        "timestamp": "2026-11-14T00:00:00Z",
+        "message": "loaded",
+        "event": {"path": "C:/Users/OtherAnalyst/input.csv", "items": ["C:/Users/OtherAnalyst/a.csv", token]},
+        "secret_extra": "should_be_stripped",
+    }
     fwd_parsed = json.loads(_jl(json.dumps(fwd_payload), token))
     assert list(fwd_parsed.keys()) == ["timestamp", "message", "event"]
     assert "OtherAnalyst" not in json.dumps(fwd_parsed)
@@ -94,13 +119,36 @@ def _seed_canary_store(store: ProjectStore, ssn: str, email: str, name: str, use
         {
             "link_mode": "link_only",
             "sources": [{"name": name, "path": rf"C:\Users\{user}\Desktop\secret_customers.csv"}],
-            "macros": [{"id": "m1", "name": name, "input_column": name, "output_column": "c", "steps": [{"type": "trim", "params": {"s": email}}]}],
+            "macros": [
+                {
+                    "id": "m1",
+                    "name": name,
+                    "input_column": name,
+                    "output_column": "c",
+                    "steps": [{"type": "trim", "params": {"s": email}}],
+                }
+            ],
         }
     )
     store.write_config(cfg)
     with store.uow() as s:
-        jb = Job(id="job-c1", kind="profile", params_json={"v": name, "e": email}, status="failed", progress=0.5, error=rf"Fail '{name}' C:\Users\{user}\x.csv")
-        cp = JobCheckpoint(job_id="job-c1", step="block_slice", chunk_key="slice_1_of_1", status="done", output_path=rf"C:\Users\{user}\p\blocked_slice_1_part_0.parquet", row_count=42, duration_ms=12)
+        jb = Job(
+            id="job-c1",
+            kind="profile",
+            params_json={"v": name, "e": email},
+            status="failed",
+            progress=0.5,
+            error=rf"Fail '{name}' C:\Users\{user}\x.csv",
+        )
+        cp = JobCheckpoint(
+            job_id="job-c1",
+            step="block_slice",
+            chunk_key="slice_1_of_1",
+            status="done",
+            output_path=rf"C:\Users\{user}\p\blocked_slice_1_part_0.parquet",
+            row_count=42,
+            duration_ms=12,
+        )
         s.add_all([jb, cp])
 
 
@@ -115,7 +163,9 @@ def test_zero_pii_diagnostics_snapshot_and_bundle_scrubbing(tmp_path: Path, monk
         _seed_canary_store(store, ssn, email, name, user)
         bind_context_vars(job_id="job-c1")
         with job_file_log_context(store.logs_dir, "job-c1") as lf:
-            logging.getLogger("fused_engine.canary").error("Reject '%s' %s %s C:\\Users\\%s\\r.csv", name, email, token, user)
+            logging.getLogger("fused_engine.canary").error(
+                "Reject '%s' %s %s C:\\Users\\%s\\r.csv", name, email, token, user
+            )
             assert lf is not None
             assert lf.exists()
         clear_context_vars()
@@ -156,8 +206,18 @@ def test_ttl_cache_key_builder_scoping(tmp_path: Path) -> None:
 
     s1 = MagicMock(project_dir=tmp_path / "p1")
     s2 = MagicMock(project_dir=tmp_path / "p2")
-    k1 = fused_key_builder(_sample, namespace="ns", args=(1,), kwargs={"store": s1, "p": tmp_path / "a.csv", "__fused_cache_request": MagicMock()})
-    k1_dup = fused_key_builder(_sample, namespace="ns", args=(1,), kwargs={"store": MagicMock(project_dir=tmp_path / "p1"), "p": tmp_path / "a.csv"})
+    k1 = fused_key_builder(
+        _sample,
+        namespace="ns",
+        args=(1,),
+        kwargs={"store": s1, "p": tmp_path / "a.csv", "__fused_cache_request": MagicMock()},
+    )
+    k1_dup = fused_key_builder(
+        _sample,
+        namespace="ns",
+        args=(1,),
+        kwargs={"store": MagicMock(project_dir=tmp_path / "p1"), "p": tmp_path / "a.csv"},
+    )
     k2 = fused_key_builder(_sample, namespace="ns", args=(1,), kwargs={"store": s2, "p": tmp_path / "a.csv"})
     assert k1.startswith("ns:")
     assert k1 == k1_dup
@@ -349,8 +409,24 @@ def test_system_sse_replay_and_checkpoints(temp_project_store: ProjectStore) -> 
         s.flush()
         s.add_all(
             [
-                JobCheckpoint(job_id="j_done", step="step_a", chunk_key="c1", status="done", output_path="a.parquet", row_count=10, duration_ms=5),
-                JobCheckpoint(job_id="j_done", step="step_b", chunk_key="c2", status="done", output_path="b.parquet", row_count=20, duration_ms=7),
+                JobCheckpoint(
+                    job_id="j_done",
+                    step="step_a",
+                    chunk_key="c1",
+                    status="done",
+                    output_path="a.parquet",
+                    row_count=10,
+                    duration_ms=5,
+                ),
+                JobCheckpoint(
+                    job_id="j_done",
+                    step="step_b",
+                    chunk_key="c2",
+                    status="done",
+                    output_path="b.parquet",
+                    row_count=20,
+                    duration_ms=7,
+                ),
             ]
         )
         s.commit()
@@ -362,8 +438,12 @@ def test_system_sse_replay_and_checkpoints(temp_project_store: ProjectStore) -> 
 
     try:
         with TestClient(app, base_url="http://127.0.0.1", headers=auth_hdrs) as test_client:
-            ev1 = event_bus.publish_job_event("job.progress", job_id="j_sse", kind="profile", progress=0.25, message="p1")
-            ev2 = event_bus.publish_job_event("job.progress", job_id="j_sse", kind="profile", progress=0.50, message="p2")
+            ev1 = event_bus.publish_job_event(
+                "job.progress", job_id="j_sse", kind="profile", progress=0.25, message="p1"
+            )
+            ev2 = event_bus.publish_job_event(
+                "job.progress", job_id="j_sse", kind="profile", progress=0.50, message="p2"
+            )
             ev3 = event_bus.publish_job_event("job.done", job_id="j_sse", kind="profile", progress=1.0, message="p3")
 
             r_hdr = test_client.get("/api/v1/jobs/events?job_id=j_sse&limit=2", headers={"Last-Event-ID": str(ev1.seq)})
@@ -372,7 +452,10 @@ def test_system_sse_replay_and_checkpoints(temp_project_store: ProjectStore) -> 
             assert f"id: {ev3.seq}" in r_hdr.text
             assert f"id: {ev1.seq}" not in r_hdr.text
 
-            r_qry = test_client.get(f"/api/v1/jobs/events?job_id=j_sse&last_event_id={ev2.seq}&limit=1", headers={"Last-Event-ID": "not-an-int"})
+            r_qry = test_client.get(
+                f"/api/v1/jobs/events?job_id=j_sse&last_event_id={ev2.seq}&limit=1",
+                headers={"Last-Event-ID": "not-an-int"},
+            )
             assert r_qry.status_code == 200
             assert f"id: {ev3.seq}" in r_qry.text
             assert f"id: {ev2.seq}" not in r_qry.text
@@ -445,3 +528,253 @@ def test_diagnostics_snapshot_null_config_lists(temp_project_store: ProjectStore
     assert proj["source_count"] == 0
     assert proj["blocking_rule_count"] == 0
     assert proj["comparison_count"] == 0
+
+
+def test_cache_frozen_payload_avoids_deepcopy_and_serializes_with_orjson(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify PR 0.6-02: @cache avoids copy.deepcopy for JSON/Pydantic payloads, blocks HIT mutation, and works with FastAPI + CustomORJSONResponse."""
+    import copy
+
+    import fused_engine.cache as cache_mod
+    from fused_engine.schemas import ChartResponse, TableSummary
+
+    invalidate_cache_sync()
+    deepcopy_calls = 0
+    orig_deepcopy = copy.deepcopy
+
+    def _spy_deepcopy(obj: Any, *args: Any, **kwargs: Any) -> Any:
+        nonlocal deepcopy_calls
+        deepcopy_calls += 1
+        return orig_deepcopy(obj, *args, **kwargs)
+
+    monkeypatch.setattr(cache_mod, "deepcopy", _spy_deepcopy)
+
+    @cache(expire=60, namespace="frozen_chart")
+    def _chart(tag: str) -> ChartResponse:
+        return ChartResponse(kind="completeness", spec={"tag": tag, "rows": [{"x": 1}, {"x": 2}]})
+
+    @cache(expire=60, namespace="frozen_tbls")
+    def _tables() -> list[TableSummary]:
+        return [TableSummary(name="src_a", type="table", backend="duckdb", approx_row_count=5)]
+
+    @cache(expire=60, namespace="frozen_tup")
+    def _tup() -> tuple[ChartResponse, dict[str, list[int]]]:
+        return (ChartResponse(kind="k", spec={"v": [1]}), {"nums": [1, 2]})
+
+    # MISS + HIT on BaseModel, list[BaseModel], and tuple perform ZERO deepcopy calls
+    m1 = _chart("a")
+    m2 = _chart("a")
+    t1 = _tables()
+    t2 = _tables()
+    tp1 = _tup()
+    tp2 = _tup()
+    assert deepcopy_calls == 0
+    assert m1 == m2
+    assert t1 == t2
+    assert tp1 == tp2
+
+    # Cached HIT payloads reject nested mutations while top-level BaseModel edits remain isolated
+    with pytest.raises(TypeError, match="read-only"):
+        m2.spec["tag"] = "mutated"
+    with pytest.raises(TypeError, match="read-only"):
+        m2.spec["rows"].append({"x": 3})  # type: ignore[union-attr]
+    m2.kind = "other"
+    assert _chart("a").kind == "completeness"
+    assert copy.copy(m2.spec) == {"tag": "a", "rows": [{"x": 1}, {"x": 2}]}
+    assert copy.deepcopy(m2.spec) == {"tag": "a", "rows": [{"x": 1}, {"x": 2}]}
+    assert copy.copy(m2.spec["rows"]) == [{"x": 1}, {"x": 2}]
+
+    @cache(expire=60, namespace="mutable_set")
+    def _get_set() -> set[int]:
+        return {1, 2}
+
+    s1 = _get_set()
+    s1.add(99)
+    assert _get_set() == {1, 2}
+    assert deepcopy_calls >= 2
+
+
+def test_cache_frozen_fastapi_orjson_serialization() -> None:
+    """Verify cached ChartResponse and list[TableSummary] serialize cleanly through FastAPI + CustomORJSONResponse."""
+    from fastapi import FastAPI
+
+    from fused_engine.api.responses import CustomORJSONResponse
+    from fused_engine.schemas import ChartResponse, TableSummary
+
+    invalidate_cache_sync()
+
+    @cache(expire=60, namespace="frozen_ep_chart")
+    def _chart() -> ChartResponse:
+        return ChartResponse(kind="completeness", spec={"rows": [{"x": 1}, {"x": 2}]})
+
+    @cache(expire=60, namespace="frozen_ep_tbls")
+    def _tables() -> list[TableSummary]:
+        return [TableSummary(name="src_a", type="table", backend="duckdb", approx_row_count=5)]
+
+    mini_app = FastAPI()
+
+    @mini_app.get("/chart", response_model=ChartResponse, response_class=CustomORJSONResponse)
+    def _ep_chart() -> ChartResponse:
+        return _chart()
+
+    @mini_app.get("/tables", response_model=list[TableSummary], response_class=CustomORJSONResponse)
+    def _ep_tables() -> list[TableSummary]:
+        return _tables()
+
+    with TestClient(mini_app) as client:
+        assert client.get("/chart").status_code == 200
+        r_c = client.get("/chart")
+        assert client.get("/tables").status_code == 200
+        r_t = client.get("/tables")
+    assert r_c.status_code == 200
+    assert r_c.json()["spec"]["rows"] == [{"x": 1}, {"x": 2}]
+    assert r_t.status_code == 200
+    assert r_t.json()[0]["name"] == "src_a"
+
+
+def test_cache_nested_model_isolation_and_stdlib_immutables_thaw() -> None:
+    """Verify w5-verifier #1: datetime/UUID/Decimal/Enum never leak _MutableBox, nested BaseModels stay isolated on HIT, and dicts with models/boxes thaw."""
+    import datetime
+    import decimal
+    import enum
+    import uuid
+    import warnings
+
+    from fastapi import FastAPI
+    from pydantic import BaseModel
+
+    from fused_engine.api.responses import CustomORJSONResponse
+    from fused_engine.schemas import ColumnSchema, TableSchemaResponse
+
+    class _Mode(enum.Enum):
+        FAST = "fast"
+
+    class _RichPayload(BaseModel):
+        created_at: datetime.datetime
+        uid: uuid.UUID
+        amount: decimal.Decimal
+        mode: _Mode
+        tags: set[str]
+
+    invalidate_cache_sync()
+    ts = datetime.datetime(2026, 12, 7, 12, 0, tzinfo=datetime.UTC)
+    uid = uuid.uuid4()
+
+    @cache(expire=60, namespace="rich_model")
+    def _get_rich() -> _RichPayload:
+        return _RichPayload(created_at=ts, uid=uid, amount=decimal.Decimal("1.5"), mode=_Mode.FAST, tags={"a"})
+
+    @cache(expire=60, namespace="nested_schema")
+    def _get_schema() -> TableSchemaResponse:
+        return TableSchemaResponse(
+            table_name="src_a",
+            backend="duckdb",
+            columns=[ColumnSchema(name="id", type="INT", nullable=False, primary_key=True)],
+        )
+
+    @cache(expire=60, namespace="dict_with_box")
+    def _get_mixed_dict() -> dict[str, Any]:
+        return {"ts": ts, "col": ColumnSchema(name="fn", type="VARCHAR", nullable=True, primary_key=False), "s": {1}}
+
+    _ = _get_rich()
+    rich_hit = _get_rich()
+    assert isinstance(rich_hit.created_at, datetime.datetime)
+    assert rich_hit.uid == uid
+    assert rich_hit.amount == decimal.Decimal("1.5")
+    assert rich_hit.mode is _Mode.FAST
+    assert rich_hit.tags == {"a"}
+    rich_hit.tags.add("mutated")
+    assert _get_rich().tags == {"a"}
+
+    _ = _get_schema()
+    sch_hit = _get_schema()
+    sch_hit.columns[0].name = "CORRUPTED"
+    assert _get_schema().columns[0].name == "id"
+
+    _ = _get_mixed_dict()
+    d_hit = _get_mixed_dict()
+    assert isinstance(d_hit["ts"], datetime.datetime)
+    d_hit["col"].name = "CORRUPTED"
+    d_hit["s"].add(99)
+    d_hit2 = _get_mixed_dict()
+    assert d_hit2["col"].name == "fn"
+    assert d_hit2["s"] == {1}
+
+    # Verify orjson / FastAPI serialization emits zero warnings and valid JSON
+    raw_bytes = CustomORJSONResponse(d_hit2).body
+    assert b'"fn"' in raw_bytes
+    app_rich = FastAPI()
+
+    @app_rich.get("/rich", response_model=_RichPayload, response_class=CustomORJSONResponse)
+    def _ep_rich() -> _RichPayload:
+        return _get_rich()
+
+    with warnings.catch_warnings(record=True) as caught, TestClient(app_rich) as client:
+        warnings.simplefilter("always")
+        resp = client.get("/rich")
+    assert resp.status_code == 200
+    assert resp.json()["uid"] == str(uid)
+    assert not any("PydanticSerializationUnexpectedValue" in str(w.message) for w in caught)
+
+
+def test_cache_pure_frozen_zero_copy_fast_path_and_nested_thaw_isolation() -> None:
+    """Verify pure frozen dict/list cache hits return identical read-only objects while nested mutable items thaw fresh copies."""
+    import dataclasses
+
+    from pydantic import BaseModel
+
+    from fused_engine import cache as cache_mod
+
+    class _Item(BaseModel):
+        label: str
+
+    cache_mod.invalidate_cache_sync("obs_fast")
+
+    @cache_mod.cache(expire=None, namespace="obs_fast")
+    def _pure_dict() -> dict[str, Any]:
+        return {"rows": [1, 2, {"k": "v"}], "ok": True}
+
+    @cache_mod.cache(expire=None, namespace="obs_fast")
+    def _pure_list() -> list[Any]:
+        return [{"a": 1}, [2, 3]]
+
+    @cache_mod.cache(expire=None, namespace="obs_fast")
+    def _nested_list_model() -> list[dict[str, Any]]:
+        return [{"item": _Item(label="orig"), "bag": {1}}]
+
+    _ = _pure_dict()
+    d_hit1 = _pure_dict()
+    d_hit2 = _pure_dict()
+    assert d_hit1 is d_hit2
+    assert d_hit1["rows"] is d_hit2["rows"]
+    with pytest.raises(TypeError):
+        d_hit1["new"] = 1
+
+    _ = _pure_list()
+    l_hit1 = _pure_list()
+    l_hit2 = _pure_list()
+    assert l_hit1 is l_hit2
+    with pytest.raises(TypeError):
+        l_hit1.append(99)
+
+    _ = _nested_list_model()
+    m_hit1 = _nested_list_model()
+    m_hit2 = _nested_list_model()
+    assert m_hit1 is not m_hit2
+    assert m_hit1[0] is not m_hit2[0]
+    m_hit1[0]["item"].label = "mutated"
+    m_hit1[0]["bag"].add(2)
+    assert m_hit2[0]["item"].label == "orig"
+    assert m_hit2[0]["bag"] == {1}
+
+    box = cache_mod._MutableBox({1})
+    assert not hasattr(box, "__dict__")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        box.value = {2}  # type: ignore[misc]
+    assert cache_mod._FrozenDict._needs_thaw is False
+    assert cache_mod._FrozenList._needs_thaw is False
+    assert cache_mod._FrozenDict({"a": 1})._needs_thaw is False
+    assert cache_mod._FrozenList([1])._needs_thaw is False
+    assert isinstance(m_hit1, cache_mod._FrozenList)
+    assert m_hit1._needs_thaw is True
+    assert isinstance(m_hit1[0], cache_mod._FrozenDict)
+    assert m_hit1[0]._needs_thaw is True

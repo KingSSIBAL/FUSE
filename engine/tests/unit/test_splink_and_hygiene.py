@@ -61,7 +61,19 @@ def _load_tool_module(name: str, filename: str) -> Any:
 
 def _ruff_stdin_codes(rel_path: str, src: str) -> set[str]:
     proc = subprocess.run(
-        [sys.executable, "-m", "ruff", "check", "--config", str(_ENGINE_ROOT / "pyproject.toml"), "--output-format", "json", "--stdin-filename", f"src/fused_engine/{rel_path}", "-"],
+        [
+            sys.executable,
+            "-m",
+            "ruff",
+            "check",
+            "--config",
+            str(_ENGINE_ROOT / "pyproject.toml"),
+            "--output-format",
+            "json",
+            "--stdin-filename",
+            f"src/fused_engine/{rel_path}",
+            "-",
+        ],
         input=src,
         text=True,
         capture_output=True,
@@ -103,9 +115,16 @@ def test_pandas_numpy_network_and_architecture_quarantine(tmp_path: Path) -> Non
         "logging",
     ):
         (pkg / f"{mod}.py").write_text("", encoding="utf-8")
-    (pkg / "blocking.py").write_text("import pandas\nimport fused_engine.api\nimport splink.internals\n", encoding="utf-8")
+    (pkg / "blocking.py").write_text(
+        "import pandas\nimport fused_engine.api\nimport splink.internals\n", encoding="utf-8"
+    )
     proc = subprocess.run(
-        [sys.executable, "-c", "import sys; from importlinter.cli import lint_imports; sys.exit(lint_imports(config_filename=sys.argv[1], no_cache=True, no_logo=True))", str(_ENGINE_ROOT / ".importlinter")],
+        [
+            sys.executable,
+            "-c",
+            "import sys; from importlinter.cli import lint_imports; sys.exit(lint_imports(config_filename=sys.argv[1], no_cache=True, no_logo=True))",
+            str(_ENGINE_ROOT / ".importlinter"),
+        ],
         cwd=str(tmp_path),
         text=True,
         capture_output=True,
@@ -136,7 +155,11 @@ def test_duckdb_offline_extensions_and_v4_relation_registration(tmp_path: Path) 
     """Enforce NFR-S1 offline DuckDB settings (including allow_community_extensions=false post-load) and V4 relation registration."""
     with ProjectStore.open_project(tmp_path / "offline_proj") as store:
         con = store.get_duckdb_connection()
-        flags = dict(con.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions', 'allow_community_extensions')").fetchall())
+        flags = dict(
+            con.execute(
+                "SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions', 'allow_community_extensions')"
+            ).fetchall()
+        )
         assert flags.get("autoinstall_known_extensions") == "false"
         assert flags.get("autoload_known_extensions") == "false"
         assert flags.get("allow_community_extensions") == "false"
@@ -152,7 +175,9 @@ def test_duckdb_offline_extensions_and_v4_relation_registration(tmp_path: Path) 
             registered_inputs.append(table)
             return orig_register(self_api, table, *args, **kwargs)  # type: ignore[arg-type]
 
-        settings_dict = compile_settings_dict({"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("first_name")]})
+        settings_dict = compile_settings_dict(
+            {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("first_name")]}
+        )
         with patch.object(DuckDBAPI, "register", _spy_register):
             linker = create_splink_linker(con, "src_people", settings_dict)
             _ = linker.inference.predict()
@@ -163,7 +188,19 @@ def test_duckdb_offline_extensions_and_v4_relation_registration(tmp_path: Path) 
         with store.uow() as sess:
             sess.add(LabelSet(id="ls_v4", name="V4", kind="human"))
             sess.flush()
-            sess.add(Label(id="l_v4", label_set_id="ls_v4", uid_l="1", src_l="people", uid_r="2", src_r="people", clerical_match_score=1.0, reviewer="qa", queue_source="manual"))
+            sess.add(
+                Label(
+                    id="l_v4",
+                    label_set_id="ls_v4",
+                    uid_l="1",
+                    src_l="people",
+                    uid_r="2",
+                    src_r="people",
+                    clerical_match_score=1.0,
+                    reviewer="qa",
+                    queue_source="manual",
+                )
+            )
 
         con_reg_calls: list[object] = []
         orig_con_register = con.register
@@ -184,7 +221,10 @@ def test_duckdb_offline_extensions_and_v4_relation_registration(tmp_path: Path) 
 
 
 def _select_has_star(select_node: exp.Select) -> bool:
-    return any(isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star)) for e in select_node.expressions)
+    return any(
+        isinstance(e, exp.Star) or (isinstance(e, exp.Column) and isinstance(e.this, exp.Star))
+        for e in select_node.expressions
+    )
 
 
 def test_c06_dynamic_identifier_quoting_and_c07_compiled_sql_ast_checks(tmp_path: Path) -> None:
@@ -213,13 +253,21 @@ def test_c06_dynamic_identifier_quoting_and_c07_compiled_sql_ast_checks(tmp_path
         assert not _select_has_star(proj_ast)
         assert [col.name for col in proj_ast.expressions] == ["__row", "unique_id", "raw_name"]
 
-        macro = MacroDefinition(id="m_c07", name="Norm", input_column="raw_name", output_column="clean_name", steps=[MacroStep(type="soundex")])
+        macro = MacroDefinition(
+            id="m_c07",
+            name="Norm",
+            input_column="raw_name",
+            output_column="clean_name",
+            steps=[MacroStep(type="soundex")],
+        )
         norm_sql = MacroCompiler.compile_table_materialization_sql("crm", [macro], ["__row", "unique_id", "raw_name"])
         for stmt in sqlglot.parse(norm_sql, read="duckdb"):
             if stmt is not None:
                 assert not any(_select_has_star(sel) for sel in stmt.find_all(exp.Select))
 
-        view_ddls = con.execute("SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main' AND NOT internal").fetchall()
+        view_ddls = con.execute(
+            "SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main' AND NOT internal"
+        ).fetchall()
         assert len(view_ddls) >= 2
         for view_name, ddl in view_ddls:
             create_ast = sqlglot.parse_one(str(ddl), read="duckdb")
@@ -235,33 +283,64 @@ def test_c06_dynamic_identifier_quoting_and_c07_compiled_sql_ast_checks(tmp_path
 
 def test_non_spillable_sql_operator_ban_outside_distinct_values() -> None:
     """Enforce ban on non-spillable aggregate/list operators in blocking rules and ensure heavy ops route via @distinct_values."""
-    for non_spillable_rule in ("array_agg(l.a) = array_agg(r.a)", "list(l.a) = list(r.a)", "string_agg(l.a, ',') = string_agg(r.a, ',')"):
+    for non_spillable_rule in (
+        "array_agg(l.a) = array_agg(r.a)",
+        "list(l.a) = list(r.a)",
+        "string_agg(l.a, ',') = string_agg(r.a, ',')",
+    ):
         with pytest.raises(ValueError, match="forbidden in blocking rules"):
             validate_blocking_sql(non_spillable_rule)
 
     assert NON_SPILLABLE_FUNCS
     assert {"double_metaphone", "soundex", "token_sort", "phone_e164"} <= set(DISTINCT_EVAL_OPS)
-    macro = MacroDefinition(id="m1", name="Phonetic", input_column="name", output_column="name_dm", steps=[MacroStep(type="double_metaphone")])
-    compiled = MacroCompiler.compile_table_materialization_sql("cust", [macro], ["__row", "name"], distinct_ratios={"name": 0.9})
+    macro = MacroDefinition(
+        id="m1",
+        name="Phonetic",
+        input_column="name",
+        output_column="name_dm",
+        steps=[MacroStep(type="double_metaphone")],
+    )
+    compiled = MacroCompiler.compile_table_materialization_sql(
+        "cust", [macro], ["__row", "name"], distinct_ratios={"name": 0.9}
+    )
     assert compiled
     assert "__dict_" in compiled
 
 
 def test_resolve_pair_id_col_priority_tiers() -> None:
     """Verify resolve_pair_id_col priority tiers across preferred_uid, unique_id/id/uid, *_id, pk/key, join_key, and fallback."""
-    assert su.resolve_pair_id_col(["Unique_ID_L", "Custom_UID_L", "Custom_UID_R"], "l", preferred_uid="custom_uid") == "Custom_UID_L"
+    assert (
+        su.resolve_pair_id_col(["Unique_ID_L", "Custom_UID_L", "Custom_UID_R"], "l", preferred_uid="custom_uid")
+        == "Custom_UID_L"
+    )
     assert su.resolve_pair_id_col(["uid_r", "id_r", "unique_id_r"], "r") == "unique_id_r"
     assert su.resolve_pair_id_col(["uid_l", "id_l"], "l") == "id_l"
     assert su.resolve_pair_id_col(["uid_l", "person_id_l", "person_id_r"], "l") == "uid_l"
-    cols_c = ["gamma_person_id_l", "gamma_person_id_r", "tf_rec_id_l", "tf_rec_id_r", "unpaired_id_l", "Person_ID_L", "Person_ID_R", "pk_l", "pk_r"]
+    cols_c = [
+        "gamma_person_id_l",
+        "gamma_person_id_r",
+        "tf_rec_id_l",
+        "tf_rec_id_r",
+        "unpaired_id_l",
+        "Person_ID_L",
+        "Person_ID_R",
+        "pk_l",
+        "pk_r",
+    ]
     assert su.resolve_pair_id_col(cols_c, "r") == "Person_ID_R"
     assert su.resolve_pair_id_col(["mid_l", "mid_r", "valid_l", "valid_r", "pk_l", "pk_r"], "l") == "pk_l"
     assert su.resolve_pair_id_col(["mid_l", "mid_r", "valid_l", "valid_r", "key_l", "key_r"], "r") == "key_r"
-    assert su.resolve_pair_id_col(["mid_l", "mid_r", "valid_l", "valid_r", "join_key_l", "join_key_r"], "l") == "join_key_l"
+    assert (
+        su.resolve_pair_id_col(["mid_l", "mid_r", "valid_l", "valid_r", "join_key_l", "join_key_r"], "l")
+        == "join_key_l"
+    )
     assert su.resolve_pair_id_col(["join_key_l", "join_key_r", "pk_l", "pk_r"], "l") == "pk_l"
     assert su.resolve_pair_id_col(["join_key_r", "key_l", "key_r"], "r") == "key_r"
     assert su.resolve_pair_id_col(["join_key_l", "other_l", "other_r"], "l") == "join_key_l"
-    assert su.resolve_pair_id_col(["source_dataset_l", "source_dataset_r", "mw_x_l", "mw_x_r", "rec_l", "rec_r"], "l") == "rec_l"
+    assert (
+        su.resolve_pair_id_col(["source_dataset_l", "source_dataset_r", "mw_x_l", "mw_x_r", "rec_l", "rec_r"], "l")
+        == "rec_l"
+    )
     assert su.resolve_pair_id_col(["unpaired_l"], "l", default="fallback_l") == "fallback_l"
 
 
@@ -269,16 +348,34 @@ def test_resolve_unique_id_col_cfg_and_resolve_input_tables() -> None:
     """Verify resolve_unique_id_col cfg/fallback behavior and resolve_input_tables link_mode handling."""
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE src_people (person_id INT, unique_id INT, name VARCHAR); CREATE TABLE src_b (unique_id INT, cust_id INT)")
+        con.execute(
+            "CREATE TABLE src_people (person_id INT, unique_id INT, name VARCHAR); CREATE TABLE src_b (unique_id INT, cust_id INT)"
+        )
         assert su.resolve_unique_id_col(con, "src_people") == "unique_id"
-        cfg_alias = {"sources": [{"name": "cust", "alias": "people", "unique_id_col": "person_id"}], "unique_id_column_name": "name"}
+        cfg_alias = {
+            "sources": [{"name": "cust", "alias": "people", "unique_id_col": "person_id"}],
+            "unique_id_column_name": "name",
+        }
         assert su.resolve_unique_id_col(con, "src_people", cfg_alias) == "person_id"
-        cfg_agree = {"sources": [{"name": "other1", "unique_id_col": "person_id"}, {"name": "other2", "unique_id_col": "person_id"}]}
+        cfg_agree = {
+            "sources": [
+                {"name": "other1", "unique_id_col": "person_id"},
+                {"name": "other2", "unique_id_col": "person_id"},
+            ]
+        }
         assert su.resolve_unique_id_col(con, "src_people", cfg_agree) == "person_id"
         cfg_partial = {"sources": [{"name": "src_a", "unique_id_col": "cust_id"}, {"name": "src_b"}]}
         assert su.resolve_unique_id_col(con, "src_b", cfg_partial) == "unique_id"
-        assert su.resolve_unique_id_col(con, "src_people", {"sources": [{"name": "a", "unique_id_col": "person_id"}, {"name": "b"}]}) == "unique_id"
-        cfg_disagree = {"sources": [{"name": "a", "unique_id_col": "person_id"}, {"name": "b", "unique_id_col": "name"}], "unique_id_column_name": "person_id"}
+        assert (
+            su.resolve_unique_id_col(
+                con, "src_people", {"sources": [{"name": "a", "unique_id_col": "person_id"}, {"name": "b"}]}
+            )
+            == "unique_id"
+        )
+        cfg_disagree = {
+            "sources": [{"name": "a", "unique_id_col": "person_id"}, {"name": "b", "unique_id_col": "name"}],
+            "unique_id_column_name": "person_id",
+        }
         assert su.resolve_unique_id_col(con, "src_people", cfg_disagree) == "person_id"
         assert su.resolve_unique_id_col(con, "missing_tbl", {"unique_id_column_name": "person_id"}) == "person_id"
         assert su.resolve_unique_id_col(con, "missing_tbl") == "unique_id"
@@ -291,17 +388,28 @@ def test_resolve_unique_id_col_cfg_and_resolve_input_tables() -> None:
         srcs = [{"name": "lm_a"}, {"name": "lm_b"}]
         assert su.resolve_input_tables(con, {"link_mode": " DEDUPE ", "sources": srcs}) == {"lm_a": "src_lm_a"}
         assert su.resolve_input_tables(con, {"link_mode": " dedupe_only ", "sources": srcs}) == {"lm_a": "src_lm_a"}
-        assert su.resolve_input_tables(con, {"link_mode": " LINK_DEDUPE ", "sources": srcs}) == {"lm_a": "src_lm_a", "lm_b": "src_lm_b"}
+        assert su.resolve_input_tables(con, {"link_mode": " LINK_DEDUPE ", "sources": srcs}) == {
+            "lm_a": "src_lm_a",
+            "lm_b": "src_lm_b",
+        }
     finally:
         con.close()
 
     con_fb = duckdb.connect(":memory:")
     try:
-        con_fb.execute("CREATE TABLE norm_alpha (unique_id INT); CREATE TABLE src_alpha (unique_id INT); CREATE TABLE src_beta (unique_id INT)")
-        assert su.resolve_input_tables(con_fb, {"link_mode": "link_and_dedupe"}) == {"alpha": "src_alpha", "beta": "src_beta"}
+        con_fb.execute(
+            "CREATE TABLE norm_alpha (unique_id INT); CREATE TABLE src_alpha (unique_id INT); CREATE TABLE src_beta (unique_id INT)"
+        )
+        assert su.resolve_input_tables(con_fb, {"link_mode": "link_and_dedupe"}) == {
+            "alpha": "src_alpha",
+            "beta": "src_beta",
+        }
         assert su.resolve_input_tables(con_fb, {"link_mode": "dedupe_only"}) == {"alpha": "norm_alpha"}
         con_fb.execute("CREATE TABLE norm_beta (unique_id INT)")
-        assert su.resolve_input_tables(con_fb, {"link_mode": "link_only"}) == {"alpha": "norm_alpha", "beta": "norm_beta"}
+        assert su.resolve_input_tables(con_fb, {"link_mode": "link_only"}) == {
+            "alpha": "norm_alpha",
+            "beta": "norm_beta",
+        }
     finally:
         con_fb.close()
 
@@ -410,9 +518,16 @@ def test_json_scalar_coercion_and_request_nan_rejection() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_project_config_preserves_blocking_variants_and_reads_config_once(client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_get_project_config_preserves_blocking_variants_and_reads_config_once(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """GET /api/v1/projects/config normalizes string/sql blocking rules, skips invalid drafts, and reads config once."""
-    temp_project_store.write_config({**temp_project_store.read_config(), "blocking": ["l.first_name = r.first_name", {"id": "custom_sql", "sql": "l.surname = r.surname"}, {}]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "blocking": ["l.first_name = r.first_name", {"id": "custom_sql", "sql": "l.surname = r.surname"}, {}],
+        }
+    )
     read_calls = 0
     orig_read = temp_project_store.read_config
 
@@ -425,7 +540,10 @@ async def test_get_project_config_preserves_blocking_variants_and_reads_config_o
     resp = await client.get("/api/v1/projects/config")
     assert resp.status_code == 200
     assert read_calls == 1
-    assert [(r["id"], r["rule_sql"]) for r in resp.json()["blocking"]] == [("rule_1", "l.first_name = r.first_name"), ("custom_sql", "l.surname = r.surname")]
+    assert [(r["id"], r["rule_sql"]) for r in resp.json()["blocking"]] == [
+        ("rule_1", "l.first_name = r.first_name"),
+        ("custom_sql", "l.surname = r.surname"),
+    ]
 
 
 def test_unhandled_exception_handler_omits_raw_pii_and_maps_ingest_error() -> None:
@@ -513,14 +631,20 @@ def test_cluster_standalone_table_and_sdf_leak_prevention() -> None:
             orig_drop_sdfs(*sdfs, **kw)
 
         with patch.object(_c, "drop_sdfs", side_effect=tracking_drop_sdfs):
-            cluster_active_nodes_standalone(con, active_nodes_table="n", active_edges_table="e", output_table_name="c_out")
+            cluster_active_nodes_standalone(
+                con, active_nodes_table="n", active_edges_table="e", output_table_name="c_out"
+            )
 
         assert len(drop_calls) >= 1
         active_tbls = [r[0] for r in con.execute("SHOW TABLES").fetchall()]
         assert not any(t.startswith(("__splink__", "_fused_active_")) for t in active_tbls)
 
-        con.execute("CREATE TABLE tn (unique_id VARCHAR, source_dataset VARCHAR); INSERT INTO tn VALUES ('n1', 's1'), ('n2', 's1'), ('n3', 's2')")
-        con.execute("CREATE TABLE te (unique_id_l VARCHAR, unique_id_r VARCHAR, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); INSERT INTO te VALUES ('n1', 'n2', 's1', 's1', 5.0)")
+        con.execute(
+            "CREATE TABLE tn (unique_id VARCHAR, source_dataset VARCHAR); INSERT INTO tn VALUES ('n1', 's1'), ('n2', 's1'), ('n3', 's2')"
+        )
+        con.execute(
+            "CREATE TABLE te (unique_id_l VARCHAR, unique_id_r VARCHAR, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); INSERT INTO te VALUES ('n1', 'n2', 's1', 's1', 5.0)"
+        )
 
         drop_calls.clear()
         with patch.object(_c, "drop_sdfs", side_effect=tracking_drop_sdfs):
@@ -555,11 +679,21 @@ def test_drop_created_tables_unwraps_raw_duckdb_cursor() -> None:
                 return self._raw.table(name)
 
         wrapped: Any = _StrictWrapperCursor(con)
-        lnk = create_splink_linker(wrapped, "raw_src", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False)
+        lnk = create_splink_linker(
+            wrapped,
+            "raw_src",
+            {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]},
+            validate_settings=False,
+        )
         _c.drop_created_tables(wrapped, lnk)
 
         assert wrapper_errors == []
-        remaining = [r[0] for r in con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'").fetchall()]
+        remaining = [
+            r[0]
+            for r in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'"
+            ).fetchall()
+        ]
         assert remaining == []
     finally:
         con.close()

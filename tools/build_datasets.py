@@ -11,7 +11,7 @@ from pathlib import Path
 import duckdb
 import pyarrow as pa
 import pyarrow.parquet as pq
-import splink.datasets as ds
+import splink.datasets as ds  # noqa: TID251  # Build-time dataset generator only (never imported at runtime).
 
 logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s")
 logger = logging.getLogger("build_datasets")

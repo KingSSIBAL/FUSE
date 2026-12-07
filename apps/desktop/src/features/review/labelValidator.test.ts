@@ -40,6 +40,7 @@ describe('validateLabelPayload', () => {
       {
         type: 'label_decision',
         nonce: VALID_NONCE_22,
+        scores_visible: false,
         uid_l: 0,
         unique_id_r: true,
         source_dataset_l: 'ds_a',
@@ -57,7 +58,7 @@ describe('validateLabelPayload', () => {
       valid: true,
       type: 'FUSE.labels',
       nonce: VALID_NONCE_22,
-      scores_visible: undefined,
+      scores_visible: false,
       rows: [
         {
           uid_l: '0',
@@ -67,15 +68,21 @@ describe('validateLabelPayload', () => {
           clerical_match_score: 1.0,
           reviewer: 'alice',
           queue_source: 'holdout',
-          scores_visible: undefined,
+          scores_visible: false,
           note: 'fallback note',
           confidence: 0.75,
         },
       ],
     });
 
+    const missingSv = validateLabelPayload(
+      { type: 'FUSE.labels', nonce: VALID_NONCE_22, rows: [{ uid_l: '1', uid_r: '2', label: 'match' }] },
+      VALID_NONCE_22,
+    );
+    expect(missingSv).toEqual({ valid: false, error: 'Missing scores_visible flag' });
+
     const missingLeft = validateLabelPayload(
-      { type: 'FUSE.labels', nonce: VALID_NONCE_22, rows: [{ uid_l: '   ', uid_r: '2' }] },
+      { type: 'FUSE.labels', nonce: VALID_NONCE_22, scores_visible: true, rows: [{ uid_l: '   ', uid_r: '2' }] },
       VALID_NONCE_22,
     );
     expect(missingLeft.valid).toBe(false);
@@ -85,7 +92,7 @@ describe('validateLabelPayload', () => {
     }
 
     const missingRight = validateLabelPayload(
-      { type: 'FUSE.labels', nonce: VALID_NONCE_22, rows: [{ uid_l: '1', uid_r: {}, unique_id_r: null }] },
+      { type: 'FUSE.labels', nonce: VALID_NONCE_22, scores_visible: true, rows: [{ uid_l: '1', uid_r: {}, unique_id_r: null }] },
       VALID_NONCE_22,
     );
     expect(missingRight.valid).toBe(false);
@@ -101,6 +108,7 @@ describe('validateLabelPayload score, reviewer, queue_source, note, and confiden
       {
         type: 'FUSE.labels',
         nonce: VALID_NONCE_22,
+        scores_visible: true,
         rows: [
           { uid_l: '1', uid_r: '2', clerical_match_score: true },
           { uid_l: '1', uid_r: '2', clerical_match_score: false },
@@ -207,7 +215,7 @@ describe('validateLabelPayload metadata, visibility, note, and confidence normal
       });
     }
 
-    const rowOnlyVis = validateLabelPayload(
+    const invalidRowOnlyVis = validateLabelPayload(
       {
         type: 'FUSE.labels',
         nonce: VALID_NONCE_22,
@@ -218,11 +226,24 @@ describe('validateLabelPayload metadata, visibility, note, and confidence normal
       },
       VALID_NONCE_22,
     );
+    expect(invalidRowOnlyVis).toEqual({ valid: false, error: 'Missing scores_visible flag' });
+
+    const rowOnlyVis = validateLabelPayload(
+      {
+        type: 'FUSE.labels',
+        nonce: VALID_NONCE_22,
+        rows: [
+          { uid_l: '1', uid_r: '2', scores_visible: true },
+          { uid_l: '3', uid_r: '4', scores_visible: false },
+        ],
+      },
+      VALID_NONCE_22,
+    );
     expect(rowOnlyVis.valid).toBe(true);
     if (rowOnlyVis.valid) {
-      expect(rowOnlyVis.scores_visible).toBeUndefined();
+      expect(rowOnlyVis.scores_visible).toBe(true);
       expect(rowOnlyVis.rows[0]?.scores_visible).toBe(true);
-      expect(rowOnlyVis.rows[1]?.scores_visible).toBeUndefined();
+      expect(rowOnlyVis.rows[1]?.scores_visible).toBe(false);
     }
   });
 });
@@ -309,16 +330,47 @@ describe('validateLabelPayload fast-check hostile postMessage properties: nonces
 });
 
 describe('validateLabelPayload fast-check hostile postMessage properties: pollution, scores & valid payloads', () => {
-  it('neutralizes prototype-pollution keys (__proto__/constructor/prototype) and strips invalid scores_visible types', () => {
-    const invalidSvArb = fc.oneof(fc.string(), fc.integer(), fc.constant(null), fc.array(fc.boolean()), fc.record({ ok: fc.boolean() }));
+  it('neutralizes prototype-pollution keys (__proto__/constructor/prototype) and rejects non-boolean scores_visible types (F-023)', () => {
+    const invalidSvArb = fc.oneof(
+      fc.string(),
+      fc.integer(),
+      fc.constant(null),
+      fc.constant(undefined),
+      fc.array(fc.boolean()),
+      fc.record({ ok: fc.boolean() }),
+    );
     fc.assert(
-      fc.property(NONCE_ARB, NON_EMPTY_ID_ARB, NON_EMPTY_ID_ARB, invalidSvArb, invalidSvArb, (nonce, uidL, uidR, topSv, rowSv) => {
+      fc.property(
+        NONCE_ARB,
+        NON_EMPTY_ID_ARB,
+        NON_EMPTY_ID_ARB,
+        invalidSvArb,
+        invalidSvArb,
+        (nonce, uidL, uidR, topSv, rowSv) => {
+          const rejected = validateLabelPayload(
+            {
+              type: 'FUSE.labels',
+              nonce,
+              ...(topSv !== undefined ? { scores_visible: topSv } : {}),
+              rows: [
+                {
+                  uid_l: uidL,
+                  uid_r: uidR,
+                  clerical_match_score: 1,
+                  ...(rowSv !== undefined ? { scores_visible: rowSv } : {}),
+                },
+              ],
+            },
+            nonce,
+          );
+        expect(rejected.valid).toBe(false);
+
         const parsedPayload = JSON.parse(
           JSON.stringify({
             type: 'FUSE.labels',
             nonce,
-            scores_visible: topSv,
-            rows: [{ uid_l: uidL, uid_r: uidR, clerical_match_score: 1, scores_visible: rowSv }],
+            scores_visible: false,
+            rows: [{ uid_l: uidL, uid_r: uidR, clerical_match_score: 1 }],
           }),
         ) as Record<string, unknown>;
         Object.defineProperty(parsedPayload, '__proto__', { value: { polluted: true }, enumerable: true, configurable: true });
@@ -330,26 +382,42 @@ describe('validateLabelPayload fast-check hostile postMessage properties: pollut
         expect('polluted' in ({} as Record<string, unknown>)).toBe(false);
         expect(res.valid).toBe(true);
         if (res.valid) {
-          expect(res.scores_visible).toBeUndefined();
-          expect(res.rows[0]?.scores_visible).toBeUndefined();
+          expect(res.scores_visible).toBe(false);
+          expect(res.rows[0]?.scores_visible).toBe(false);
           expect(Object.prototype.hasOwnProperty.call(res.rows[0], '__proto__')).toBe(false);
           expect(Object.prototype.hasOwnProperty.call(res.rows[0], 'constructor')).toBe(false);
         }
 
-        const onlyProto = JSON.parse(`{"type":"FUSE.labels","nonce":${JSON.stringify(nonce)},"rows":[{"__proto__":{"uid_l":"1"},"constructor":{"uid_r":"2"}}]}`) as unknown;
+        const onlyProto = JSON.parse(`{"type":"FUSE.labels","nonce":${JSON.stringify(nonce)},"scores_visible":true,"rows":[{"__proto__":{"uid_l":"1"},"constructor":{"uid_r":"2"}}]}`) as unknown;
         expect(validateLabelPayload(onlyProto, nonce).valid).toBe(false);
       }),
     );
   });
+});
 
+describe('validateLabelPayload fast-check non-finite & valid numeric properties', () => {
   it('never promotes non-finite scores (NaN, Infinity, -Infinity) or non-finite confidence into valid numeric labels', () => {
-    const nonFiniteArb = fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, '1e999', '-1e999');
+    const nonFiniteArb = fc.constantFrom(
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      '1e999',
+      '-1e999',
+    );
+    const badConfArb = fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY);
     fc.assert(
-      fc.property(NONCE_ARB, NON_EMPTY_ID_ARB, NON_EMPTY_ID_ARB, nonFiniteArb, fc.constantFrom(Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY), (nonce, uidL, uidR, badScore, badConf) => {
+      fc.property(
+        NONCE_ARB,
+        NON_EMPTY_ID_ARB,
+        NON_EMPTY_ID_ARB,
+        nonFiniteArb,
+        badConfArb,
+        (nonce, uidL, uidR, badScore, badConf) => {
         const res = validateLabelPayload(
           {
             type: 'FUSE.labels',
             nonce,
+            scores_visible: false,
             rows: [{ uid_l: uidL, uid_r: uidR, clerical_match_score: badScore, confidence: badConf }],
           },
           nonce,
@@ -387,6 +455,10 @@ describe('validateLabelPayload fast-check hostile postMessage properties: pollut
             { type: 'FUSE.labels', nonce, ...(topVis !== undefined ? { scores_visible: topVis } : {}), rows },
             nonce,
           );
+          if (topVis === undefined) {
+            expect(res.valid).toBe(false);
+            return;
+          }
           expect(res.valid).toBe(true);
           if (res.valid) {
             expect(res.rows).toHaveLength(rows.length);
@@ -399,9 +471,7 @@ describe('validateLabelPayload fast-check hostile postMessage properties: pollut
                 expect(entry.confidence).toBeGreaterThanOrEqual(0);
                 expect(entry.confidence).toBeLessThanOrEqual(1);
               }
-              if (topVis !== undefined) {
-                expect(entry.scores_visible).toBe(topVis);
-              }
+              expect(entry.scores_visible).toBe(topVis);
             }
           }
         },

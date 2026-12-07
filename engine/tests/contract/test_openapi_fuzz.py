@@ -33,7 +33,14 @@ _FUZZ_TOKEN = "contract-fuzz-secret-token"
 _LOOPBACK_HOST_HEADERS: dict[str, str] = {"Host": "127.0.0.1"}
 _AUTH_HEADERS: dict[str, str] = {"Authorization": f"Bearer {_FUZZ_TOKEN}", "Host": "127.0.0.1"}
 _JAIL_COUNTER = itertools.count(1)
-_BUNDLED_PRESET_IDS: tuple[str, ...] = ("fake_1000", "febrl3", "febrl3_link_and_dedupe", "febrl4", "historical_50k", "transactions_origin_destination")
+_BUNDLED_PRESET_IDS: tuple[str, ...] = (
+    "fake_1000",
+    "febrl3",
+    "febrl3_link_and_dedupe",
+    "febrl4",
+    "historical_50k",
+    "transactions_origin_destination",
+)
 _HTTP_METHODS: frozenset[str] = frozenset({"get", "post", "put", "delete", "patch", "options", "head"})
 _SANDBOX_STATE: dict[str, Path] = {}
 
@@ -46,7 +53,10 @@ def _overlay_rfc9457_and_stream_contracts(raw_spec: dict[str, Any]) -> dict[str,
     schemas = spec.setdefault("components", {}).setdefault("schemas", {})
     schemas.update(nested_defs)
     schemas["ProblemDetails"] = problem_schema
-    problem_response = {"description": "RFC 9457 Problem Details", "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/ProblemDetails"}}}}
+    problem_response = {
+        "description": "RFC 9457 Problem Details",
+        "content": {"application/problem+json": {"schema": {"$ref": "#/components/schemas/ProblemDetails"}}},
+    }
     for path_key, path_item in spec.get("paths", {}).items():
         if not isinstance(path_item, dict):
             continue
@@ -69,13 +79,24 @@ def _build_contract_schema(app: FastAPI) -> OpenApiSchema:
     loaded = schemathesis.openapi.from_dict(spec)
     loaded.app = app
     # Exclude request-heuristic/hidden-alias checks while keeping all status, Content-Type, JSON schema, auth, and 5xx checks active.
-    loaded.config.checks.update(excluded_check_names=["positive_data_acceptance", "negative_data_rejection", "unsupported_method", "allow_header_conformance"])
+    loaded.config.checks.update(
+        excluded_check_names=[
+            "positive_data_acceptance",
+            "negative_data_rejection",
+            "unsupported_method",
+            "allow_header_conformance",
+        ]
+    )
     return loaded
 
 
 _fuzz_app = create_app(defer_warmup=False)
 full_schema = _build_contract_schema(_fuzz_app)
-schema = full_schema.exclude(path="/api/v1/system/shutdown").exclude(path="/api/v1/projects/datasets/{dataset_id}/load").exclude(path="/api/v1/jobs/events")
+schema = (
+    full_schema.exclude(path="/api/v1/system/shutdown")
+    .exclude(path="/api/v1/projects/datasets/{dataset_id}/load")
+    .exclude(path="/api/v1/jobs/events")
+)
 
 
 def _close_active_store() -> None:
@@ -186,7 +207,9 @@ def _extract_content_type(raw_ct: Any) -> str:
 
 
 def _assert_rfc9457_problem_details(status_code: int, content_type: str, body_json: Any, ctx: str) -> None:
-    assert content_type.startswith("application/problem+json"), f"Expected application/problem+json on {status_code} ({ctx}), got {content_type!r}"
+    assert content_type.startswith("application/problem+json"), (
+        f"Expected application/problem+json on {status_code} ({ctx}), got {content_type!r}"
+    )
     assert isinstance(body_json, dict), f"ProblemDetails body must be a JSON object ({ctx})"
     for field in ("title", "remediation", "request_id"):
         value = body_json.get(field)
@@ -241,7 +264,9 @@ def _workflow_get_call_kwargs(_machine: Any, case: schemathesis.Case[Any]) -> di
     return {"headers": dict(_AUTH_HEADERS)}
 
 
-def _workflow_validate_response(_machine: Any, response: Any, case: schemathesis.Case[Any], additional_checks: Any = None, **kwargs: Any) -> None:
+def _workflow_validate_response(
+    _machine: Any, response: Any, case: schemathesis.Case[Any], additional_checks: Any = None, **kwargs: Any
+) -> None:
     ctx = f"stateful {case.method} {case.path}"
     assert response.status_code < 500, f"Unhandled 5xx ({response.status_code}) on {ctx}: {response.text[:500]}"
     if response.status_code >= 400:
@@ -249,7 +274,9 @@ def _workflow_validate_response(_machine: Any, response: Any, case: schemathesis
         _assert_rfc9457_problem_details(response.status_code, ct_str, response.json(), ctx)
     call_headers = None if _is_negative_auth_case(case) else dict(_AUTH_HEADERS)
     transport_kw = {"headers": call_headers} if call_headers is not None else None
-    case.validate_response(response, additional_checks=additional_checks, headers=call_headers, transport_kwargs=transport_kw)
+    case.validate_response(
+        response, additional_checks=additional_checks, headers=call_headers, transport_kwargs=transport_kw
+    )
 
 
 def _workflow_teardown(machine: Any) -> None:
@@ -276,7 +303,11 @@ def test_load_bundled_dataset_preset_contract(dataset_id: str, fuzz_sandbox: Pat
     # Arrange
     target_dir = fuzz_sandbox / f"preset_contract_{dataset_id}_{next(_JAIL_COUNTER)}"
     operation = full_schema["/api/v1/projects/datasets/{dataset_id}/load"]["POST"]
-    case = operation.Case(path_parameters={"dataset_id": dataset_id}, body={"create_or_switch": True, "path": str(target_dir)}, headers=dict(_AUTH_HEADERS))
+    case = operation.Case(
+        path_parameters={"dataset_id": dataset_id},
+        body={"create_or_switch": True, "path": str(target_dir)},
+        headers=dict(_AUTH_HEADERS),
+    )
     case._has_explicit_auth = True
 
     try:
@@ -309,7 +340,12 @@ async def test_sse_unauthenticated_returns_rfc9457_401() -> None:
 
     # Assert
     assert response.status_code == 401
-    _assert_rfc9457_problem_details(response.status_code, response.headers.get("content-type", ""), response.json(), f"unauthenticated GET {sse_path}")
+    _assert_rfc9457_problem_details(
+        response.status_code,
+        response.headers.get("content-type", ""),
+        response.json(),
+        f"unauthenticated GET {sse_path}",
+    )
 
 
 @pytest.mark.asyncio

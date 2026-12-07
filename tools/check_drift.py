@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import re
 import shutil
@@ -10,24 +11,121 @@ import sys
 import tempfile
 import tomllib
 import xml.etree.ElementTree as ET
+from html.parser import HTMLParser
 from pathlib import Path
 
 _TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = _TOOLS.parent
 BUNDLE_CEILING_BYTES = 300 * 1024
+EAGER_JS_CEILING_BYTES = 900 * 1024
+RUNTIME_FOOTPRINT_CEILING_BYTES = 200 * 1024 * 1024
+
+
+class _EagerJsParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.refs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        amap = {k.lower(): (v or "").strip() for k, v in attrs}
+        if tag == "script" and (src := amap.get("src")):
+            self.refs.append(src)
+        elif tag == "link":
+            rels = {tok.lower() for tok in amap.get("rel", "").split()}
+            if "modulepreload" in rels and (href := amap.get("href")):
+                self.refs.append(href)
 
 
 def _norm_text(path: Path) -> str:
     return path.read_text(encoding="utf-8").replace("\r\n", "\n").rstrip()
 
 
+def _resolve_eager_js_assets(dist_dir: Path, index_html: Path) -> list[Path]:
+    parser = _EagerJsParser()
+    parser.feed(index_html.read_text(encoding="utf-8"))
+    dist_root = dist_dir.resolve()
+    resolved: dict[Path, None] = {}
+    for raw_ref in parser.refs:
+        clean = raw_ref.split("?", 1)[0].split("#", 1)[0].strip()
+        if not clean or re.match(r"^(?:[a-zA-Z][a-zA-Z0-9+.-]*:|//)", clean):
+            continue
+        if not clean.lower().endswith((".js", ".mjs")):
+            continue
+        cand = (dist_root / clean.lstrip("/")).resolve()
+        if not cand.is_relative_to(dist_root) or not cand.is_file():
+            raise RuntimeError(f"Missing or invalid eager JS asset referenced by dist/index.html: {raw_ref!r}")
+        resolved[cand] = None
+    return list(resolved)
+
+
 def check_bundle_budget(repo_root: Path = REPO_ROOT) -> None:
-    chunks = sorted((repo_root / "apps/desktop/dist/assets").glob("index-*.js"))
+    dist_dir = repo_root / "apps/desktop/dist"
+    chunks = sorted((dist_dir / "assets").glob("index-*.js"))
     if not chunks:
         raise RuntimeError("No dist/assets/index-*.js entry chunk produced by Vite build.")
     for chunk in chunks:
         if (size := chunk.stat().st_size) >= BUNDLE_CEILING_BYTES:
             raise RuntimeError(f"Entry bundle {chunk.name} is {size / 1024:.2f} KB (>= 300 KB).")
+    index_html = dist_dir / "index.html"
+    if index_html.is_file():
+        eager_files = _resolve_eager_js_assets(dist_dir, index_html)
+        total_eager = sum(p.stat().st_size for p in eager_files)
+        if total_eager >= EAGER_JS_CEILING_BYTES:
+            limit_kb = EAGER_JS_CEILING_BYTES // 1024
+            raise RuntimeError(
+                f"Total eager JS bundle is {total_eager / 1024:.2f} KB (>= {limit_kb} KB across {len(eager_files)} files)."
+            )
+
+
+def _norm_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
+
+
+def _runtime_dep_names_from_lock(lock_path: Path, root_pkg: str = "fused-engine") -> set[str]:
+    lock = tomllib.loads(lock_path.read_text(encoding="utf-8"))
+    pkgs = {_norm_pkg_name(str(p["name"])): p for p in lock.get("package", []) if "name" in p}
+    root = pkgs.get(_norm_pkg_name(root_pkg))
+    if root is None:
+        raise RuntimeError(f"Root package {root_pkg!r} not found in {lock_path}")
+    runtime: set[str] = set()
+    stack = [_norm_pkg_name(str(d["name"])) for d in root.get("dependencies", []) if "name" in d]
+    while stack:
+        cur = stack.pop()
+        if cur in runtime:
+            continue
+        runtime.add(cur)
+        if (pkg := pkgs.get(cur)) is not None:
+            stack.extend(_norm_pkg_name(str(d["name"])) for d in pkg.get("dependencies", []) if "name" in d)
+    return runtime
+
+
+def check_runtime_footprint(
+    repo_root: Path = REPO_ROOT, *, ceiling_bytes: int = RUNTIME_FOOTPRINT_CEILING_BYTES
+) -> int:
+    """Enforce non-dev Python runtime dependency footprint ceiling against engine/uv.lock."""
+    runtime_pkgs = _runtime_dep_names_from_lock(repo_root / "engine/uv.lock")
+    total_bytes = 0
+    matched_pkgs = 0
+    seen_files: set[Path] = set()
+    for name in sorted(runtime_pkgs):
+        try:
+            dist = importlib.metadata.distribution(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        matched_pkgs += 1
+        for rel in dist.files or ():
+            fp = Path(str(dist.locate_file(rel)))
+            if fp not in seen_files and fp.is_file():
+                seen_files.add(fp)
+                total_bytes += fp.stat().st_size
+    if matched_pkgs == 0 or total_bytes <= 0:
+        raise RuntimeError("Runtime footprint gate measured zero installed runtime packages.")
+    if total_bytes > ceiling_bytes:
+        raise RuntimeError(
+            f"Runtime dependency footprint is {total_bytes / (1024 * 1024):.2f} MiB "
+            f"(> {ceiling_bytes / (1024 * 1024):.0f} MiB across {matched_pkgs} packages)."
+        )
+    return total_bytes
 
 
 def _norm_tree(root: Path) -> dict[Path, str]:
@@ -46,7 +144,23 @@ def _extract_supervisor_version(path: Path, cargo_ver: str, repo_root: Path = RE
     txt = path.read_text(encoding="utf-8")
     if re.search(r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*env!\("CARGO_PKG_VERSION"\)\.to_string\(\)\s*\}', txt):
         return cargo_ver
-    return _extract_regex_version(path, r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*"([^"]+)"\.to_string\(\)\s*\}', repo_root)
+    return _extract_regex_version(
+        path, r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*"([^"]+)"\.to_string\(\)\s*\}', repo_root
+    )
+
+
+def _check_engine_context_version(repo_root: Path, desktop_pkg_ver: str) -> str:
+    ctx_path = repo_root / "apps/desktop/src/context/EngineContext.tsx"
+    if not ctx_path.is_file():
+        return desktop_pkg_ver
+    txt = ctx_path.read_text(encoding="utf-8")
+    hardcoded = re.findall(r"""['"](\d+\.\d+\.\d+(?:-dev)?)['"]""", txt)
+    if hardcoded:
+        mismatched = [v for v in hardcoded if v not in {desktop_pkg_ver, f"{desktop_pkg_ver}-dev"}]
+        return mismatched[0] if mismatched else desktop_pkg_ver
+    if re.search(r"""from\s+['"]\.\./\.\./package\.json['"]""", txt):
+        return desktop_pkg_ver
+    raise RuntimeError("Could not verify version source in apps/desktop/src/context/EngineContext.tsx")
 
 
 def _extract_manifest_version(manifest_path: Path) -> str:
@@ -106,15 +220,29 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
 
 def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
     cff_ver, cff_date = _load_cff_metadata(repo_root)
-    cargo_ver = str(tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"]["version"])
+    cargo_ver = str(
+        tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"][
+            "version"
+        ]
+    )
+    desktop_ver = str(json.loads((repo_root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"])
     versions: dict[str, str] = {
         "package.json": str(json.loads((repo_root / "package.json").read_text(encoding="utf-8"))["version"]),
-        "apps/desktop/package.json": str(json.loads((repo_root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"]),
+        "apps/desktop/package.json": desktop_ver,
+        "apps/desktop/src/context/EngineContext.tsx": _check_engine_context_version(repo_root, desktop_ver),
         "apps/desktop/src-tauri/Cargo.toml": cargo_ver,
-        "apps/desktop/src-tauri/tauri.conf.json": str(json.loads((repo_root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]),
-        "engine/pyproject.toml": str(tomllib.loads((repo_root / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]),
-        "engine/src/fused_engine/__init__.py": _extract_regex_version(repo_root / "engine/src/fused_engine/__init__.py", r'^__version__\s*=\s*"([^"]+)"', repo_root),
-        "apps/desktop/src-tauri/src/supervisor.rs": _extract_supervisor_version(repo_root / "apps/desktop/src-tauri/src/supervisor.rs", cargo_ver, repo_root),
+        "apps/desktop/src-tauri/tauri.conf.json": str(
+            json.loads((repo_root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
+        ),
+        "engine/pyproject.toml": str(
+            tomllib.loads((repo_root / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
+        ),
+        "engine/src/fused_engine/__init__.py": _extract_regex_version(
+            repo_root / "engine/src/fused_engine/__init__.py", r'^__version__\s*=\s*"([^"]+)"', repo_root
+        ),
+        "apps/desktop/src-tauri/src/supervisor.rs": _extract_supervisor_version(
+            repo_root / "apps/desktop/src-tauri/src/supervisor.rs", cargo_ver, repo_root
+        ),
         "CITATION.cff": cff_ver,
     }
     canon = versions["package.json"]
@@ -159,7 +287,9 @@ def check_contracts_and_sbom() -> None:
     with tempfile.TemporaryDirectory() as td:
         tmp = Path(td)
         tmp_openapi = tmp / "openapi.json"
-        subprocess.run([sys.executable, "-m", "fused_engine.api.export_openapi", "--output", str(tmp_openapi)], check=True)  # noqa: S603
+        subprocess.run(  # noqa: S603
+            [sys.executable, "-m", "fused_engine.api.export_openapi", "--output", str(tmp_openapi)], check=True
+        )
         if _norm_text(tmp_openapi) != _norm_text(repo_openapi):
             raise RuntimeError("Contract drift: openapi.json out of sync with FastAPI models.")
         shutil.copy2(desktop_dir / "src/api/client.ts", tmp / "client.ts")
@@ -176,5 +306,18 @@ def check_contracts_and_sbom() -> None:
     json.dumps(build_sbom(REPO_ROOT))
 
 
+def _main(argv: list[str]) -> None:
+    if "--bundle-only" in argv:
+        check_bundle_budget()
+    elif "--runtime-footprint" in argv:
+        total = check_runtime_footprint()
+        print(
+            f"Runtime dependency footprint OK: {total / (1024 * 1024):.2f} MiB "
+            f"(ceiling {RUNTIME_FOOTPRINT_CEILING_BYTES / (1024 * 1024):.0f} MiB)"
+        )
+    else:
+        check_contracts_and_sbom()
+
+
 if __name__ == "__main__":
-    check_bundle_budget() if "--bundle-only" in sys.argv else check_contracts_and_sbom()
+    _main(sys.argv[1:])

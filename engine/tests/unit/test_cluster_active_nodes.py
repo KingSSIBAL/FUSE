@@ -143,7 +143,9 @@ def test_sbl_2src_colon_single_source_hs_and_gm_zero_edge_density_fast(monkeypat
         assert z_nodens == {}
 
         # 4) n_cliques==1 with cand_edges <= GM_BATCH_EDGE_LIMIT must skip clique in Splink linker call
-        con.execute("INSERT INTO z_cl VALUES ('nc3','k1'),('nc3','k2'),('nc3','k3'); INSERT INTO z_ed VALUES ('k1','k2',5.0),('k2','k3',5.0);")
+        con.execute(
+            "INSERT INTO z_cl VALUES ('nc3','k1'),('nc3','k2'),('nc3','k3'); INSERT INTO z_ed VALUES ('k1','k2',5.0),('k2','k3',5.0);"
+        )
         seen: list[set[str]] = []
 
         def _spy(c: duckdb.DuckDBPyConnection, tbl: str, *args: object, **kwargs: object) -> object:
@@ -181,50 +183,91 @@ def test_bipartite_sbl_ties_threshold_none_and_fallback_keys_fast(monkeypatch: p
             "INSERT INTO t2_star VALUES ('a','1','b','1',5.0),('a','1','b','2',5.0),('a','1','b','3',5.0),('a','1','b','4',5.0);"
         )
         splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_tie", "o_low", ties_method="lowest_id")
-        m_low = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_low").fetchall()}
+        m_low = {
+            (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_low").fetchall()
+        }
         assert m_low[("a", "1")] == m_low[("b", "1")] == "a:1"
         assert m_low[("b", "2")] == "b:2"
 
-        splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_tie", "o_hw", ties_method="".join(["highest_", "weight"]))
-        m_hw = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_hw").fetchall()}
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "t2_n", "t2_tie", "o_hw", ties_method="".join(["highest_", "weight"])
+        )
+        m_hw = {
+            (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_hw").fetchall()
+        }
         assert m_hw[("a", "1")] == m_hw[("b", "2")] == "a:1"
 
-        splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_tie", "o_drp", ties_method="".join(["dr", "op"]))
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "t2_n", "t2_tie", "o_drp", ties_method="".join(["dr", "op"])
+        )
         assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_drp").fetchall()}) == 6
 
         # threshold_match_weight=None on all-negative weights must use min(0, -1.0) so -0.5 middle edge beats -1.0 + -1.0
         splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_neg", "o_neg_none")
-        m_nn = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_neg_none").fetchall()}
+        m_nn = {
+            (s, u): c
+            for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_neg_none").fetchall()
+        }
         assert m_nn[("a", "2")] == m_nn[("b", "1")]
         assert m_nn[("a", "1")] != m_nn[("b", "1")]
 
         # w == tau gets +1e-6 excess so (2.0000004 + 2.0) beats 2.0000006
         splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_eps", "o_eps", threshold_match_weight=2.0)
-        m_eps = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_eps").fetchall()}
+        m_eps = {
+            (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_eps").fetchall()
+        }
         assert m_eps[("a", "1")] == m_eps[("b", "1")]
         assert m_eps[("a", "2")] == m_eps[("b", "2")]
 
         # threshold_match_weight=None on small positive weights must use tau=min(0.0, 0.4)=0.0 (not 1.0)
         splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_pos_none", "o_pn")
-        m_pn = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_pn").fetchall()}
+        m_pn = {
+            (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_pn").fetchall()
+        }
         assert m_pn[("a", "1")] == m_pn[("b", "1")]
         assert m_pn[("a", "2")] == m_pn[("b", "2")]
 
         with monkeypatch.context() as mp:
             mp.setattr(splink_cluster, "_SBL_BIPARTITE_MAX_COMP_EDGES", 1)
-            splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_rev", "o_fb_rev", ties_method="lowest_id")
-            m_fr = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb_rev").fetchall()}
+            splink_cluster.cluster_single_best_links_standalone(
+                con, "t2_n", "t2_rev", "o_fb_rev", ties_method="lowest_id"
+            )
+            m_fr = {
+                (s, u): c
+                for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb_rev").fetchall()
+            }
             assert m_fr[("a", "1")] == m_fr[("b", "2")] != m_fr[("b", "3")]
 
-            splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_sq", "o_fb_low", ties_method="lowest_id")
-            m_fl = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb_low").fetchall()}
+            splink_cluster.cluster_single_best_links_standalone(
+                con, "t2_n", "t2_sq", "o_fb_low", ties_method="lowest_id"
+            )
+            m_fl = {
+                (s, u): c
+                for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb_low").fetchall()
+            }
             assert m_fl[("a", "1")] == m_fl[("b", "1")] == "a:1"
             assert m_fl[("a", "2")] == m_fl[("b", "2")] == "a:2"
 
-            splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_star", "o_fb_r1", ties_method="".join(["ran", "dom"]), seed=1)
-            splink_cluster.cluster_single_best_links_standalone(con, "t2_n", "t2_star", "o_fb_r7", ties_method="".join(["ran", "dom"]), seed=7)
-            r1 = [u for _, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb_r1 WHERE cluster_id = 'a:1'").fetchall() if s == "b"]
-            r7 = [u for _, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb_r7 WHERE cluster_id = 'a:1'").fetchall() if s == "b"]
+            splink_cluster.cluster_single_best_links_standalone(
+                con, "t2_n", "t2_star", "o_fb_r1", ties_method="".join(["ran", "dom"]), seed=1
+            )
+            splink_cluster.cluster_single_best_links_standalone(
+                con, "t2_n", "t2_star", "o_fb_r7", ties_method="".join(["ran", "dom"]), seed=7
+            )
+            r1 = [
+                u
+                for _, s, u in con.execute(
+                    "SELECT cluster_id, source_dataset, unique_id FROM o_fb_r1 WHERE cluster_id = 'a:1'"
+                ).fetchall()
+                if s == "b"
+            ]
+            r7 = [
+                u
+                for _, s, u in con.execute(
+                    "SELECT cluster_id, source_dataset, unique_id FROM o_fb_r7 WHERE cluster_id = 'a:1'"
+                ).fetchall()
+                if s == "b"
+            ]
             assert r1 != r7
     finally:
         con.close()
@@ -243,14 +286,23 @@ def test_bipartite_fdiv_excess_and_unequal_fallback_fast(monkeypatch: pytest.Mon
             "INSERT INTO bf_uneq VALUES ('a','1','b','1',3.0),('a','1','b','2',7.0);"
         )
         # +1e-6: (0.5e-6+1e-6)*2 = 3.0e-6 > 2.2e-6 => pairs a1-b1 & a2-b2; //1e-6 gives 0+0 < 1 => pairs b1-a2 instead.
-        splink_cluster.cluster_single_best_links_standalone(con, "bf_n", "bf_fdiv", "o_fdiv", threshold_match_weight=2.0)
-        mf = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fdiv").fetchall()}
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "bf_n", "bf_fdiv", "o_fdiv", threshold_match_weight=2.0
+        )
+        mf = {
+            (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fdiv").fetchall()
+        }
         assert mf[("a", "1")] == mf[("b", "1")] != mf[("a", "2")] == mf[("b", "2")]
 
         with monkeypatch.context() as mp:
             mp.setattr(splink_cluster, "_SBL_BIPARTITE_MAX_COMP_EDGES", 1)
-            splink_cluster.cluster_single_best_links_standalone(con, "bf_n", "bf_uneq", "o_uneq", ties_method="lowest_id")
-            mu = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_uneq").fetchall()}
+            splink_cluster.cluster_single_best_links_standalone(
+                con, "bf_n", "bf_uneq", "o_uneq", ties_method="lowest_id"
+            )
+            mu = {
+                (s, u): c
+                for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_uneq").fetchall()
+            }
             assert mu[("a", "1")] == mu[("b", "2")] != mu[("b", "1")]
     finally:
         con.close()
@@ -270,8 +322,16 @@ def test_p12_a05_active_node_clustering_singletons_1to1_and_s02_metrics() -> Non
             "CREATE TABLE tn (unique_id VARCHAR); INSERT INTO tn VALUES ('n1'),('n2'),('n3'); "
             "CREATE TABLE te (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO te VALUES ('n1','n2',5.0),('n1','n3',5.0);"
         )
-        sm = runner.cluster_predictions(con, "scored", threshold_match_weight=0.0, output_table="c_cc", input_tables=["people"])
-        assert (sm.total_clusters, sm.singletons, sm.multi_record_clusters, sm.max_cluster_size, sm.total_records) == (5, 3, 2, 3, 8)
+        sm = runner.cluster_predictions(
+            con, "scored", threshold_match_weight=0.0, output_table="c_cc", input_tables=["people"]
+        )
+        assert (sm.total_clusters, sm.singletons, sm.multi_record_clusters, sm.max_cluster_size, sm.total_records) == (
+            5,
+            3,
+            2,
+            3,
+            8,
+        )
         rows = con.execute("SELECT unique_id, cluster_id FROM c_cc").fetchall()
         assert len(rows) == 8
         assert len({r[0] for r in rows}) == 8
@@ -285,7 +345,9 @@ def test_p12_a05_active_node_clustering_singletons_1to1_and_s02_metrics() -> Non
         sm_emp = runner.cluster_predictions(con, "emp_sc", output_table="c_emp", input_tables=["people"])
         assert (sm_emp.total_clusters, sm_emp.singletons) == (8, 8)
 
-        s11 = runner.cluster_predictions(con, "s3", threshold_match_weight=0.0, single_best_links=True, output_table="c11", input_tables=["p3"])
+        s11 = runner.cluster_predictions(
+            con, "s3", threshold_match_weight=0.0, single_best_links=True, output_table="c11", input_tables=["p3"]
+        )
         m11 = dict(con.execute("SELECT unique_id, cluster_id FROM c11").fetchall())
         assert s11.total_clusters == 2
         assert m11[1] == m11[2]
@@ -304,7 +366,9 @@ def test_p12_a05_active_node_clustering_singletons_1to1_and_s02_metrics() -> Non
         )
         bm = runner.compute_bcubed_metrics(con, "cl_b", "tr_b", "cluster")
         assert (bm["b3_precision"], bm["b3_recall"], bm["b3_f1"]) == (1.0, 1.0, 1.0)
-        pm = runner.compute_pairwise_truth_metrics(con, "sm_p", "tm", "cluster", threshold_weight=0.0, link_type="link_and_dedupe")
+        pm = runner.compute_pairwise_truth_metrics(
+            con, "sm_p", "tm", "cluster", threshold_weight=0.0, link_type="link_and_dedupe"
+        )
         assert (pm["precision"], pm["recall"]) == (1.0, 1.0)
     finally:
         con.close()
@@ -318,13 +382,25 @@ def test_run_cluster_job_apostrophe_project_directory_safety(tmp_path: Path) -> 
             s.add(Job(id="ja", kind="cluster", status="running"))
             s.commit()
         ac = st.get_duckdb_cursor()
-        ac.execute("CREATE TABLE src_a (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_a VALUES ('1','t1'),('2','t1'),('3','t2')")
+        ac.execute(
+            "CREATE TABLE src_a (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_a VALUES ('1','t1'),('2','t1'),('3','t2')"
+        )
         sd = st.project_dir / "scored_O'Connor"
         sd.mkdir()
         spq = (sd / "p.parquet").as_posix().replace("'", "''")
-        ac.execute(f"COPY (SELECT '1' AS unique_id_l,'2' AS unique_id_r,6.0::DOUBLE AS match_weight,0.98::DOUBLE AS match_probability) TO '{spq}'")
+        ac.execute(
+            f"COPY (SELECT '1' AS unique_id_l,'2' AS unique_id_r,6.0::DOUBLE AS match_weight,0.98::DOUBLE AS match_probability) TO '{spq}'"
+        )
         st.write_config({**st.read_config(), "sources": [{"name": "a"}], "truth_column": "cluster"})
-        runner.run_cluster_job(JobContext("ja", "cluster", {"scored_dir": str(sd), "auto_threshold": True, "model_version": "v0001"}, st, threading.Event()))
+        runner.run_cluster_job(
+            JobContext(
+                "ja",
+                "cluster",
+                {"scored_dir": str(sd), "auto_threshold": True, "model_version": "v0001"},
+                st,
+                threading.Event(),
+            )
+        )
         assert ac.execute("SELECT COUNT(*) FROM clusters").fetchone() == (3,)
 
 
@@ -360,26 +436,48 @@ def test_clustering_and_truth_metrics_with_id_l_r_scored_inputs(tmp_path: Path) 
             "CREATE TABLE sc_multi (source_dataset_l VARCHAR, id_l BIGINT, source_dataset_r VARCHAR, id_r BIGINT, join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO sc_multi VALUES ('a',1,'a',2,'a-__-1','a-__-2',6.0),('a',1,'b',1,'a-__-1','b-__-1',6.0),('a',2,'b',1,'a-__-2','b-__-1',6.0);"
         )
-        st.write_config({**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b", "truth_col": "cluster"}]})
+        st.write_config(
+            {
+                **st.read_config(),
+                "link_mode": "link_and_dedupe",
+                "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b", "truth_col": "cluster"}],
+            }
+        )
 
-        sm1 = runner.cluster_predictions(con, scored_table="sc_single", threshold_match_weight=0.0, output_table="cl_single", input_tables=["src_a"])
+        sm1 = runner.cluster_predictions(
+            con, scored_table="sc_single", threshold_match_weight=0.0, output_table="cl_single", input_tables=["src_a"]
+        )
         assert (sm1.total_clusters, sm1.singletons) == (2, 1)
-        sm2 = runner.cluster_predictions(con, scored_table="sc_single", threshold_match_weight=0.0, output_table="cl_edge_only", input_tables=[])
+        sm2 = runner.cluster_predictions(
+            con, scored_table="sc_single", threshold_match_weight=0.0, output_table="cl_edge_only", input_tables=[]
+        )
         assert sm2.total_records == 3
         assert sm2.total_clusters == 2
 
-        gm_s = runner.compute_cluster_graph_metrics(con, "cl_single", scored_table="sc_single", threshold_match_weight=0.0)
+        gm_s = runner.compute_cluster_graph_metrics(
+            con, "cl_single", scored_table="sc_single", threshold_match_weight=0.0
+        )
         assert gm_s.total_clusters == 2
         assert gm_s.density_summary["min_density"] == 1.0
 
         t_tbl, _, t_col = runner.resolve_truth_table_and_col(con, st) or ("", "", "")
         assert t_tbl == "_fuse_multi_truth"
-        pm = runner.compute_pairwise_truth_metrics(con, "sc_multi", t_tbl, t_col, threshold_weight=0.0, link_type="link_and_dedupe")
+        pm = runner.compute_pairwise_truth_metrics(
+            con, "sc_multi", t_tbl, t_col, threshold_weight=0.0, link_type="link_and_dedupe"
+        )
         assert (pm["precision"], pm["recall"]) == (1.0, 1.0)
 
-        sm_ms = runner.cluster_predictions(con, scored_table="sc_multi", threshold_match_weight=0.0, output_table="cl_multi", input_tables=["src_a", "src_b"])
+        sm_ms = runner.cluster_predictions(
+            con,
+            scored_table="sc_multi",
+            threshold_match_weight=0.0,
+            output_table="cl_multi",
+            input_tables=["src_a", "src_b"],
+        )
         assert (sm_ms.total_clusters, sm_ms.total_records) == (3, 5)
-        gm_ms = runner.compute_cluster_graph_metrics(con, "cl_multi", scored_table="sc_multi", threshold_match_weight=0.0)
+        gm_ms = runner.compute_cluster_graph_metrics(
+            con, "cl_multi", scored_table="sc_multi", threshold_match_weight=0.0
+        )
         assert gm_ms.total_clusters == 3
         assert gm_ms.multi_record_clusters == 1
 
@@ -397,9 +495,21 @@ def test_pk_non_id_key_with_join_key_decoy_across_cluster_and_truth(tmp_path: Pa
             "CREATE TABLE sc_pk_multi (source_dataset_l VARCHAR, join_key_l VARCHAR, pk_l BIGINT, source_dataset_r VARCHAR, join_key_r VARCHAR, pk_r BIGINT, match_weight DOUBLE); "
             "INSERT INTO sc_pk_multi VALUES ('pa','pa-__-1',1,'pa','pa-__-2',2,6.0),('pa','pa-__-1',1,'pb','pb-__-1',1,6.0),('pa','pa-__-2',2,'pb','pb-__-1',1,6.0);"
         )
-        st.write_config({**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "pa", "truth_col": "cluster"}, {"name": "pb", "truth_col": "cluster"}]})
+        st.write_config(
+            {
+                **st.read_config(),
+                "link_mode": "link_and_dedupe",
+                "sources": [{"name": "pa", "truth_col": "cluster"}, {"name": "pb", "truth_col": "cluster"}],
+            }
+        )
 
-        sm_s = runner.cluster_predictions(con, scored_table="sc_pk_single", threshold_match_weight=0.0, output_table="cl_pk_single", input_tables=["src_pa"])
+        sm_s = runner.cluster_predictions(
+            con,
+            scored_table="sc_pk_single",
+            threshold_match_weight=0.0,
+            output_table="cl_pk_single",
+            input_tables=["src_pa"],
+        )
         assert (sm_s.total_clusters, sm_s.singletons, sm_s.total_records) == (2, 1, 3)
         pm_s = runner.compute_pairwise_truth_metrics(con, "sc_pk_single", "src_pa", "cluster", threshold_weight=0.0)
         assert (pm_s["precision"], pm_s["recall"]) == (1.0, 1.0)
@@ -408,9 +518,17 @@ def test_pk_non_id_key_with_join_key_decoy_across_cluster_and_truth(tmp_path: Pa
 
         t_tbl, _, t_col = runner.resolve_truth_table_and_col(con, st) or ("", "", "")
         assert t_tbl == "_fuse_multi_truth"
-        sm_m = runner.cluster_predictions(con, scored_table="sc_pk_multi", threshold_match_weight=0.0, output_table="cl_pk_multi", input_tables=["src_pa", "src_pb"])
+        sm_m = runner.cluster_predictions(
+            con,
+            scored_table="sc_pk_multi",
+            threshold_match_weight=0.0,
+            output_table="cl_pk_multi",
+            input_tables=["src_pa", "src_pb"],
+        )
         assert (sm_m.total_clusters, sm_m.total_records) == (3, 5)
-        pm_m = runner.compute_pairwise_truth_metrics(con, "sc_pk_multi", t_tbl, t_col, threshold_weight=0.0, link_type="link_and_dedupe")
+        pm_m = runner.compute_pairwise_truth_metrics(
+            con, "sc_pk_multi", t_tbl, t_col, threshold_weight=0.0, link_type="link_and_dedupe"
+        )
         assert (pm_m["precision"], pm_m["recall"]) == (1.0, 1.0)
         bm_m = runner.compute_bcubed_metrics(con, "cl_pk_multi", t_tbl, t_col)
         assert (bm_m["b3_precision"], bm_m["b3_recall"], bm_m["b3_f1"]) == (1.0, 1.0, 1.0)
@@ -435,7 +553,14 @@ def test_custom_uid_cfg_threading_and_join_key_beats_attr_pairs(tmp_path: Path) 
         ctx = JobContext("j_cust", "cluster", {}, st, threading.Event())
 
         assert runner.resolve_all_truth_tables(con, st) == [("src_cust", "cust_key", "cluster")]
-        sm = runner.cluster_predictions(con, scored_table="sc_uid", threshold_match_weight=0.0, output_table="cl_cust", input_tables=["src_cust"], ctx=ctx)
+        sm = runner.cluster_predictions(
+            con,
+            scored_table="sc_uid",
+            threshold_match_weight=0.0,
+            output_table="cl_cust",
+            input_tables=["src_cust"],
+            ctx=ctx,
+        )
         assert (sm.total_clusters, sm.singletons, sm.total_records) == (2, 1, 3)
         cl_uids = {r[0] for r in con.execute("SELECT unique_id FROM cl_cust").fetchall()}
         assert cl_uids == {"ck_1", "ck_2", "ck_3"}
@@ -445,7 +570,9 @@ def test_custom_uid_cfg_threading_and_join_key_beats_attr_pairs(tmp_path: Path) 
         bm = runner.compute_bcubed_metrics(con, "cl_cust", "src_cust", "cluster", cfg=cfg)
         assert (bm["b3_precision"], bm["b3_recall"], bm["b3_f1"]) == (1.0, 1.0, 1.0)
 
-        sm_jk = runner.cluster_predictions(con, scored_table="sc_attr", threshold_match_weight=0.0, output_table="cl_jk", input_tables=[])
+        sm_jk = runner.cluster_predictions(
+            con, scored_table="sc_attr", threshold_match_weight=0.0, output_table="cl_jk", input_tables=[]
+        )
         assert (sm_jk.total_clusters, sm_jk.total_records) == (2, 3)
         assert {r[0] for r in con.execute("SELECT unique_id FROM cl_jk").fetchall()} == {"jk_1", "jk_2", "jk_3"}
         gm_jk = runner.compute_cluster_graph_metrics(con, "cl_jk", scored_table="sc_attr", threshold_match_weight=0.0)
@@ -460,11 +587,18 @@ def test_custom_uid_cfg_threading_and_join_key_beats_attr_pairs(tmp_path: Path) 
             "CREATE TABLE sc_ref (join_key_l VARCHAR, join_key_r VARCHAR, dept_id_l VARCHAR, dept_id_r VARCHAR, cust_ref_l VARCHAR, cust_ref_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO sc_ref VALUES ('ref-__-1', 'ref-__-2', 'd1', 'd2', 'cr_1', 'cr_2', 6.0);"
         )
-        cfg_ref = {"link_mode": "dedupe_only", "sources": [{"name": "ref", "unique_id_col": "cust_ref", "truth_col": "cluster"}]}
-        sm_ref = runner.cluster_predictions(con, scored_table="sc_ref", threshold_match_weight=0.0, output_table="cl_ref", cfg=cfg_ref)
+        cfg_ref = {
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "ref", "unique_id_col": "cust_ref", "truth_col": "cluster"}],
+        }
+        sm_ref = runner.cluster_predictions(
+            con, scored_table="sc_ref", threshold_match_weight=0.0, output_table="cl_ref", cfg=cfg_ref
+        )
         assert (sm_ref.total_clusters, sm_ref.multi_record_clusters, sm_ref.total_records) == (2, 1, 3)
         assert {r[0] for r in con.execute("SELECT unique_id FROM cl_ref").fetchall()} == {"cr_1", "cr_2", "cr_3"}
-        gm_ref = runner.compute_cluster_graph_metrics(con, "cl_ref", scored_table="sc_ref", threshold_match_weight=0.0, cfg=cfg_ref)
+        gm_ref = runner.compute_cluster_graph_metrics(
+            con, "cl_ref", scored_table="sc_ref", threshold_match_weight=0.0, cfg=cfg_ref
+        )
         assert gm_ref.multi_record_clusters == 1
         assert gm_ref.density_summary["min_density"] == 1.0
 
@@ -479,14 +613,22 @@ def test_multisource_colon_uid_prefix_in_clustering_and_graph_metrics() -> None:
             "CREATE TABLE sc_colon (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO sc_colon VALUES ('src_a', 'ns:1', 'a', 'ns:2', 6.0), ('a', 'a:ns:2', 'src_b', 'urn:10', 6.0);"
         )
-        sm = runner.cluster_predictions(con, scored_table="sc_colon", threshold_match_weight=0.0, output_table="cl_colon", input_tables=["src_a", "src_b"])
+        sm = runner.cluster_predictions(
+            con,
+            scored_table="sc_colon",
+            threshold_match_weight=0.0,
+            output_table="cl_colon",
+            input_tables=["src_a", "src_b"],
+        )
         assert (sm.total_records, sm.total_clusters, sm.multi_record_clusters) == (3, 1, 1)
         uids = {r[0] for r in con.execute("SELECT unique_id FROM cl_colon").fetchall()}
         assert uids == {"a:ns:1", "a:ns:2", "b:urn:10"}
 
         nodes_sql, has_ms, edge_has_src = runner._build_all_nodes_sql(con, [], "SELECT * FROM sc_colon")
         assert has_ms is False or edge_has_src is True
-        edge_nodes = {r[0] for r in con.execute(f"SELECT unique_id FROM ({nodes_sql})").fetchall()} if nodes_sql else set()
+        edge_nodes = (
+            {r[0] for r in con.execute(f"SELECT unique_id FROM ({nodes_sql})").fetchall()} if nodes_sql else set()
+        )
         assert {"ns:1", "a:ns:2", "urn:10"} <= edge_nodes
 
         nodes_ms_sql, ms_flag, _ = runner._build_all_nodes_sql(con, ["", ""], "SELECT * FROM sc_colon")
@@ -516,7 +658,13 @@ def test_build_all_nodes_sql_and_cluster_predictions_no_double_prefix() -> None:
         assert has_ms is True
         assert nodes_sql is not None
         assert {r[0] for r in con.execute(nodes_sql).fetchall()} == {"a:ns:1", "a:ns:2", "a:ns:3", "b:urn:4"}
-        sm_pfx = runner.cluster_predictions(con, scored_table="ed_ms_pfx", threshold_match_weight=0.0, output_table="cl_ms_nopfx", input_tables=["src_a", "src_b"])
+        sm_pfx = runner.cluster_predictions(
+            con,
+            scored_table="ed_ms_pfx",
+            threshold_match_weight=0.0,
+            output_table="cl_ms_nopfx",
+            input_tables=["src_a", "src_b"],
+        )
         assert (sm_pfx.total_records, sm_pfx.total_clusters, sm_pfx.singletons) == (4, 2, 1)
     finally:
         con.close()
@@ -531,11 +679,25 @@ def test_normalized_link_mode_helpers_and_detect_multisource(tmp_path: Path) -> 
             assert runner._is_explicit_single_dedupe({"link_mode": mode, "sources": [{"name": "a"}]}) is True
         assert runner._is_explicit_single_dedupe({"link_mode": "LINK", "sources": [{"name": "a"}]}) is False
 
-        assert runner._extra_known_sources(con, {"link_mode": "DEDUPE", "sources": [{"name": "a"}, {"name": "b"}]}) == (["a"], False)
-        assert runner._extra_known_sources(con, {"link_mode": " dedupe_only ", "sources": [{"name": "a"}, {"name": "b"}]}) == (["a"], False)
-        assert runner._extra_known_sources(con, {"sources": [{"name": "a"}, {"name": "b"}]}) == (["a", "b", "delta"], True)
-        assert runner._extra_known_sources(con, {"link_mode": None, "sources": [{"name": "a"}, {"name": "b"}]}) == (["a", "b", "delta"], True)
-        assert runner._extra_known_sources(con, {"link_mode": "LINK", "sources": [{"name": "a"}, {"name": "b"}]}) == (["a", "b", "delta"], True)
+        assert runner._extra_known_sources(con, {"link_mode": "DEDUPE", "sources": [{"name": "a"}, {"name": "b"}]}) == (
+            ["a"],
+            False,
+        )
+        assert runner._extra_known_sources(
+            con, {"link_mode": " dedupe_only ", "sources": [{"name": "a"}, {"name": "b"}]}
+        ) == (["a"], False)
+        assert runner._extra_known_sources(con, {"sources": [{"name": "a"}, {"name": "b"}]}) == (
+            ["a", "b", "delta"],
+            True,
+        )
+        assert runner._extra_known_sources(con, {"link_mode": None, "sources": [{"name": "a"}, {"name": "b"}]}) == (
+            ["a", "b", "delta"],
+            True,
+        )
+        assert runner._extra_known_sources(con, {"link_mode": "LINK", "sources": [{"name": "a"}, {"name": "b"}]}) == (
+            ["a", "b", "delta"],
+            True,
+        )
     finally:
         con.close()
 
@@ -580,7 +742,11 @@ def test_run_cluster_job_normalizes_link_mode_to_single_best_links(tmp_path: Pat
         finally:
             con.close()
 
-        runner.run_cluster_job(JobContext("j_link_norm", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event()))
+        runner.run_cluster_job(
+            JobContext(
+                "j_link_norm", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event()
+            )
+        )
 
         chk = st.get_duckdb_cursor()
         try:
@@ -591,7 +757,9 @@ def test_run_cluster_job_normalizes_link_mode_to_single_best_links(tmp_path: Pat
             chk.close()
 
 
-def test_maybe_cache_edges_above_min_cancellation_and_v_tag_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_maybe_cache_edges_above_min_cancellation_and_v_tag_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _maybe_cache_edges_above_min re-raises cancellation/interrupts and isolates custom scored_dir keys from ancestor v* dirs."""
     with ProjectStore(tmp_path / "cache_iso") as st:
         st.initialize_layout("CacheIso")
@@ -601,11 +769,19 @@ def test_maybe_cache_edges_above_min_cancellation_and_v_tag_isolation(tmp_path: 
             run_b = tmp_path / "v99" / "run_b" / "scored.parquet"
             run_a.parent.mkdir(parents=True)
             run_b.parent.mkdir(parents=True)
-            con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 3.0 AS match_weight) TO '{run_a.as_posix()}'")
-            con.execute(f"COPY (SELECT '1' AS unique_id_l, '3' AS unique_id_r, 4.0 AS match_weight) TO '{run_b.as_posix()}'")
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 3.0 AS match_weight) TO '{run_a.as_posix()}'"
+            )
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '3' AS unique_id_r, 4.0 AS match_weight) TO '{run_b.as_posix()}'"
+            )
             ctx = JobContext("j_iso", "cluster", {"blocking_hash": "bh1", "model_version": "v1"}, st, threading.Event())
-            sql_a = runner._maybe_cache_edges_above_min(con, f"SELECT * FROM read_parquet('{run_a.as_posix()}')", [run_a], 0.0, ctx)
-            sql_b = runner._maybe_cache_edges_above_min(con, f"SELECT * FROM read_parquet('{run_b.as_posix()}')", [run_b], 0.0, ctx)
+            sql_a = runner._maybe_cache_edges_above_min(
+                con, f"SELECT * FROM read_parquet('{run_a.as_posix()}')", [run_a], 0.0, ctx
+            )
+            sql_b = runner._maybe_cache_edges_above_min(
+                con, f"SELECT * FROM read_parquet('{run_b.as_posix()}')", [run_b], 0.0, ctx
+            )
             assert con.execute(f"SELECT unique_id_r FROM ({sql_a})").fetchall() == [("2",)]
             assert con.execute(f"SELECT unique_id_r FROM ({sql_b})").fetchall() == [("3",)]
             assert not any("v99" in p.name for p in st.cache_dir.glob("edges_*_above_min.parquet"))
@@ -613,18 +789,30 @@ def test_maybe_cache_edges_above_min_cancellation_and_v_tag_isolation(tmp_path: 
 
             std_pq = tmp_path / "v99" / "proj" / "pairs" / "bh_std" / "scored" / "v2" / "part.parquet"
             std_pq.parent.mkdir(parents=True)
-            con.execute(f"COPY (SELECT '1' AS unique_id_l, '4' AS unique_id_r, 5.0 AS match_weight) TO '{std_pq.as_posix()}'")
-            sql_std = runner._maybe_cache_edges_above_min(con, f"SELECT * FROM read_parquet('{std_pq.as_posix()}')", [std_pq], 0.0, None)
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '4' AS unique_id_r, 5.0 AS match_weight) TO '{std_pq.as_posix()}'"
+            )
+            sql_std = runner._maybe_cache_edges_above_min(
+                con, f"SELECT * FROM read_parquet('{std_pq.as_posix()}')", [std_pq], 0.0, None
+            )
             assert "edges_bh_std_v2_above_min.parquet" in sql_std
 
             uncached_pq = tmp_path / "v99" / "uncached" / "part.parquet"
             uncached_pq.parent.mkdir(parents=True)
-            con.execute(f"COPY (SELECT '1' AS unique_id_l, '5' AS unique_id_r, 5.0 AS match_weight) TO '{uncached_pq.as_posix()}'")
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '5' AS unique_id_r, 5.0 AS match_weight) TO '{uncached_pq.as_posix()}'"
+            )
             for exc_cls, msg in ((JobCancelledException, "cancelled"), (duckdb.InterruptException, "interrupted")):
                 with monkeypatch.context() as mp:
-                    mp.setattr(sqlutil, "copy_parquet_atomic", lambda *_a, _c=exc_cls, _m=msg, **_kw: (_ for _ in ()).throw(_c(_m)))
+                    mp.setattr(
+                        sqlutil,
+                        "copy_parquet_atomic",
+                        lambda *_a, _c=exc_cls, _m=msg, **_kw: (_ for _ in ()).throw(_c(_m)),
+                    )
                     with pytest.raises(exc_cls, match=msg):
-                        runner._maybe_cache_edges_above_min(con, f"SELECT * FROM read_parquet('{uncached_pq.as_posix()}')", [uncached_pq], 0.0, ctx)
+                        runner._maybe_cache_edges_above_min(
+                            con, f"SELECT * FROM read_parquet('{uncached_pq.as_posix()}')", [uncached_pq], 0.0, ctx
+                        )
         finally:
             con.close()
 
@@ -648,7 +836,9 @@ def test_one_to_one_clustering_all_ties_methods() -> None:
         assert low[1] == low[2]
         assert low[3] != low[1]
 
-        splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_sat", "out_hw", ties_method="highest_weight")
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "sbl_n", "sbl_sat", "out_hw", ties_method="highest_weight"
+        )
         hw = dict(con.execute("SELECT unique_id, cluster_id FROM out_hw").fetchall())
         assert hw[1] == hw[3]
         assert hw[2] == hw[4]
@@ -672,7 +862,9 @@ def test_one_to_one_clustering_all_ties_methods() -> None:
         assert len(set(rnd.values())) == 3
 
         with pytest.raises(ValueError, match="Unsupported ties_method"):
-            splink_cluster.cluster_single_best_links_standalone(con, "sbl_n", "sbl_eq", "out_bad", ties_method="unknown_mode")
+            splink_cluster.cluster_single_best_links_standalone(
+                con, "sbl_n", "sbl_eq", "out_bad", ties_method="unknown_mode"
+            )
     finally:
         con.close()
 
@@ -686,8 +878,12 @@ def test_sbl_seed_sensitive_random_and_highest_weight_vs_lowest_id() -> None:
             "CREATE TABLE sbl_tie_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
             "INSERT INTO sbl_tie_e SELECT 1, range, 5.0 FROM range(2, 11);"
         )
-        splink_cluster.cluster_single_best_links_standalone(con, "sbl_tie_n", "sbl_tie_e", "out_low", ties_method="lowest_id")
-        splink_cluster.cluster_single_best_links_standalone(con, "sbl_tie_n", "sbl_tie_e", "out_hw", ties_method="highest_weight")
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "sbl_tie_n", "sbl_tie_e", "out_low", ties_method="lowest_id"
+        )
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "sbl_tie_n", "sbl_tie_e", "out_hw", ties_method="highest_weight"
+        )
         low_map = dict(con.execute("SELECT unique_id, cluster_id FROM out_low").fetchall())
         hw_map = dict(con.execute("SELECT unique_id, cluster_id FROM out_hw").fetchall())
         assert [u for u, c in low_map.items() if c == low_map[1] and u != 1] == [2]
@@ -695,16 +891,29 @@ def test_sbl_seed_sensitive_random_and_highest_weight_vs_lowest_id() -> None:
 
         partners_by_seed: dict[int, int] = {}
         for s in (1, 2, 7, 42):
-            splink_cluster.cluster_single_best_links_standalone(con, "sbl_tie_n", "sbl_tie_e", f"out_r_{s}", ties_method="random", seed=s)
+            splink_cluster.cluster_single_best_links_standalone(
+                con, "sbl_tie_n", "sbl_tie_e", f"out_r_{s}", ties_method="random", seed=s
+            )
             rmap = dict(con.execute(f"SELECT unique_id, cluster_id FROM out_r_{s}").fetchall())
             partners_by_seed[s] = next(u for u, c in rmap.items() if c == rmap[1] and u != 1)
         assert len(set(partners_by_seed.values())) >= 2
 
-        splink_cluster.cluster_single_best_links_standalone(con, "sbl_tie_n", "sbl_tie_e", "out_r_42_b", ties_method="random", seed=42)
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "sbl_tie_n", "sbl_tie_e", "out_r_42_b", ties_method="random", seed=42
+        )
         rmap_b = dict(con.execute("SELECT unique_id, cluster_id FROM out_r_42_b").fetchall())
         assert next(u for u, c in rmap_b.items() if c == rmap_b[1] and u != 1) == partners_by_seed[42]
 
-        runner.cluster_predictions(con, scored_table="sbl_tie_e", threshold_match_weight=0.0, output_table="out_run_s", single_best_links=True, input_tables=["sbl_tie_n"], ties_method="random", cfg={"seed": 7})
+        runner.cluster_predictions(
+            con,
+            scored_table="sbl_tie_e",
+            threshold_match_weight=0.0,
+            output_table="out_run_s",
+            single_best_links=True,
+            input_tables=["sbl_tie_n"],
+            ties_method="random",
+            cfg={"seed": 7},
+        )
         run_map = dict(con.execute("SELECT unique_id, cluster_id FROM out_run_s").fetchall())
         assert next(u for u, c in run_map.items() if c == run_map[1] and u != 1) == partners_by_seed[7]
     finally:
@@ -722,7 +931,14 @@ def test_multisource_sbl_ignores_within_source_edges_and_preserves_3source_links
             "CREATE TABLE sc_lad (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO sc_lad VALUES ('a', '1', 'a', '2', 9.0), ('a', '1', 'b', '1', 8.0), ('b', '1', 'c', '1', 8.0);"
         )
-        sm = runner.cluster_predictions(con, scored_table="sc_lad", threshold_match_weight=0.0, output_table="cl_lad_sbl", single_best_links=True, input_tables=["src_a", "src_b", "src_c"])
+        sm = runner.cluster_predictions(
+            con,
+            scored_table="sc_lad",
+            threshold_match_weight=0.0,
+            output_table="cl_lad_sbl",
+            single_best_links=True,
+            input_tables=["src_a", "src_b", "src_c"],
+        )
         cmap = dict(con.execute("SELECT unique_id, cluster_id FROM cl_lad_sbl").fetchall())
         assert sm.total_records == 4
         assert cmap["a:1"] == cmap["b:1"] == cmap["c:1"]
@@ -741,7 +957,9 @@ def test_multisource_sbl_ignores_within_source_edges_and_preserves_3source_links
         con.close()
 
 
-def _bruteforce_bipartite_max_excess(n_left: int, adj: dict[int, list[tuple[int, float]]], idx: int, used_mask: int, memo: dict[tuple[int, int], float]) -> float:
+def _bruteforce_bipartite_max_excess(
+    n_left: int, adj: dict[int, list[tuple[int, float]]], idx: int, used_mask: int, memo: dict[tuple[int, int], float]
+) -> float:
     if idx >= n_left:
         return 0.0
     key = (idx, used_mask)
@@ -765,7 +983,10 @@ def _bipartite_graph_case(draw: st.DrawFn) -> tuple[int, int, float, list[tuple[
     tau = draw(st.floats(min_value=-5.0, max_value=5.0, allow_nan=False, allow_infinity=False, width=32))
     pairs = [(i, j) for i in range(n_l) for j in range(n_r)]
     chosen = draw(st.lists(st.sampled_from(pairs), min_size=1, max_size=min(len(pairs), 12), unique=True))
-    edges = [(i, j, tau + draw(st.floats(min_value=0.0, max_value=15.0, allow_nan=False, allow_infinity=False, width=32))) for i, j in chosen]
+    edges = [
+        (i, j, tau + draw(st.floats(min_value=0.0, max_value=15.0, allow_nan=False, allow_infinity=False, width=32)))
+        for i, j in chosen
+    ]
     return n_l, n_r, tau, edges
 
 
@@ -783,26 +1004,37 @@ def test_bipartite_sbl_augmenting_path_counterexamples_and_hairball_fallback(mon
             "INSERT INTO bp_neg VALUES ('a','1','b','1',-1.0),('b','1','a','2',-0.5),('a','2','b','2',-1.0);"
         )
         splink_cluster.cluster_single_best_links_standalone(con, "bp_n", "bp_aug", "o_aug", threshold_match_weight=0.0)
-        m_aug = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_aug").fetchall()}
+        m_aug = {
+            (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_aug").fetchall()
+        }
         assert m_aug[("a", "1")] == m_aug[("b", "1")]
         assert m_aug[("a", "2")] == m_aug[("b", "2")]
         assert m_aug[("a", "1")] != m_aug[("a", "2")]
 
-        splink_cluster.cluster_single_best_links_standalone(con, "bp_n", "bp_strong", "o_strong", threshold_match_weight=0.0)
-        m_str = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_strong").fetchall()}
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "bp_n", "bp_strong", "o_strong", threshold_match_weight=0.0
+        )
+        m_str = {
+            (s, u): c
+            for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_strong").fetchall()
+        }
         assert m_str[("a", "2")] == m_str[("b", "1")]
         assert m_str[("a", "1")] != m_str[("b", "1")]
         assert m_str[("b", "2")] != m_str[("a", "2")]
 
         splink_cluster.cluster_single_best_links_standalone(con, "bp_n", "bp_neg", "o_neg", threshold_match_weight=-2.0)
-        m_neg = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_neg").fetchall()}
+        m_neg = {
+            (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_neg").fetchall()
+        }
         assert m_neg[("a", "1")] == m_neg[("b", "1")]
         assert m_neg[("a", "2")] == m_neg[("b", "2")]
         assert m_neg[("a", "1")] != m_neg[("a", "2")]
 
         monkeypatch.setattr(splink_cluster, "_SBL_BIPARTITE_MAX_COMP_EDGES", 2)
         splink_cluster.cluster_single_best_links_standalone(con, "bp_n", "bp_aug", "o_fb", threshold_match_weight=0.0)
-        m_fb = {(s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb").fetchall()}
+        m_fb = {
+            (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb").fetchall()
+        }
         assert m_fb[("a", "2")] == m_fb[("b", "1")]
         assert m_fb[("a", "1")] != m_fb[("b", "1")]
     finally:
@@ -811,7 +1043,9 @@ def test_bipartite_sbl_augmenting_path_counterexamples_and_hairball_fallback(mon
 
 @given(case=_bipartite_graph_case())
 @settings(max_examples=40, deadline=None)
-def test_bipartite_sbl_exact_matches_bruteforce_property(case: tuple[int, int, float, list[tuple[int, int, float]]]) -> None:
+def test_bipartite_sbl_exact_matches_bruteforce_property(
+    case: tuple[int, int, float, list[tuple[int, int, float]]],
+) -> None:
     """Verify exact 2-source igraph bipartite matching matches brute-force optimal total excess weight on random 6x6 graphs."""
     n_l, n_r, tau, edges = case
     adj: dict[int, list[tuple[int, float]]] = {}
@@ -824,10 +1058,16 @@ def test_bipartite_sbl_exact_matches_bruteforce_property(case: tuple[int, int, f
 
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE bn (source_dataset VARCHAR, unique_id VARCHAR); CREATE TABLE be (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
-        con.executemany("INSERT INTO bn VALUES (?, ?)", [("a", str(i)) for i in range(n_l)] + [("b", str(j)) for j in range(n_r)])
+        con.execute(
+            "CREATE TABLE bn (source_dataset VARCHAR, unique_id VARCHAR); CREATE TABLE be (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+        )
+        con.executemany(
+            "INSERT INTO bn VALUES (?, ?)", [("a", str(i)) for i in range(n_l)] + [("b", str(j)) for j in range(n_r)]
+        )
         con.executemany("INSERT INTO be VALUES (?, ?, ?, ?, ?)", [("a", str(i), "b", str(j), w) for i, j, w in edges])
-        splink_cluster.cluster_single_best_links_standalone(con, "bn", "be", "b_out", ties_method="lowest_id", threshold_match_weight=tau)
+        splink_cluster.cluster_single_best_links_standalone(
+            con, "bn", "be", "b_out", ties_method="lowest_id", threshold_match_weight=tau
+        )
         groups: dict[str, list[tuple[str, str]]] = {}
         for cid, src, uid in con.execute("SELECT cluster_id, source_dataset, unique_id FROM b_out").fetchall():
             groups.setdefault(str(cid), []).append((str(src), str(uid)))

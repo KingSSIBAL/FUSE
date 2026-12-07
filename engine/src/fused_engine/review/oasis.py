@@ -8,42 +8,13 @@ import uuid
 from typing import TYPE_CHECKING, Any
 
 from fused_engine import sqlutil as su
+from fused_engine.sqlutil import finite_float as _finite_float
+from fused_engine.sqlutil import non_bool_int as _non_bool_int
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 _OASIS_CHUNK_SIZE: int = 65_536
-
-
-def _finite_float(val: object, name: str = "value") -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"Invalid non-real {name}")
-    f = float(val)
-    if not math.isfinite(f):
-        raise ValueError(f"Invalid non-finite {name}")
-    return f
-
-
-def _non_bool_int(val: object, name: str = "value") -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"Invalid non-integer {name}")
-    return val
-
-
-def _clip_prob(p: float, eps: float = 1e-6) -> float:
-    pf = _finite_float(p, "probability")
-    ef = _finite_float(eps, "eps")
-    if not (0.0 < ef < 0.5):
-        raise ValueError("Invalid eps outside (0, 0.5)")
-    return min(1.0 - ef, max(ef, pf))
-
-
-def _sigmoid(z: float) -> float:
-    zf = _finite_float(z, "z")
-    if zf >= 0.0:
-        return 1.0 / (1.0 + math.exp(-min(zf, 500.0)))
-    ez = math.exp(max(zf, -500.0))
-    return ez / (1.0 + ez)
 
 
 def _oasis_f1_baseline(probs: Sequence[float], thr: float) -> float:
@@ -58,7 +29,13 @@ def _oasis_f1_baseline(probs: Sequence[float], thr: float) -> float:
     return (2.0 * e_tp / f1_den) if f1_den > 0.0 else 0.0
 
 
-def compute_oasis_f1_propensities(probs: Sequence[float], threshold_p: float = 0.5, *, exploration_floor: float = 0.15, max_population: int = 1_000_000) -> list[float]:
+def compute_oasis_f1_propensities(
+    probs: Sequence[float],
+    threshold_p: float = 0.5,
+    *,
+    exploration_floor: float = 0.15,
+    max_population: int = 1_000_000,
+) -> list[float]:
     thr = _finite_float(threshold_p, "threshold_p")
     flr = _finite_float(exploration_floor, "exploration_floor")
     cap = _non_bool_int(max_population, "max_population")
@@ -88,7 +65,15 @@ def compute_oasis_f1_propensities(probs: Sequence[float], threshold_p: float = 0
     return u_buf.tolist()
 
 
-def compute_oasis_f1_propensities_duckdb(con: Any, source_sql: str, *, prob_col: str = "match_probability", threshold_p: float = 0.5, exploration_floor: float = 0.15, output_table: str | None = None) -> tuple[str, int]:
+def compute_oasis_f1_propensities_duckdb(
+    con: Any,
+    source_sql: str,
+    *,
+    prob_col: str = "match_probability",
+    threshold_p: float = 0.5,
+    exploration_floor: float = 0.15,
+    output_table: str | None = None,
+) -> tuple[str, int]:
     """Compute OASIS F1 propensities inside DuckDB with O(1) Python memory."""
     thr = _finite_float(threshold_p, "threshold_p")
     flr = _finite_float(exploration_floor, "exploration_floor")
@@ -104,7 +89,9 @@ def compute_oasis_f1_propensities_duckdb(con: Any, source_sql: str, *, prob_col:
     row = con.execute(stats_sql, [thr, thr]).fetchone()
     n = int(row[0]) if row and row[0] is not None else 0
     if n == 0:
-        con.execute(f"CREATE OR REPLACE TEMP TABLE {q_out} AS SELECT CAST(0 AS BIGINT) AS row_idx, CAST(0.0 AS DOUBLE) AS propensity WHERE 1=0")
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {q_out} AS SELECT CAST(0 AS BIGINT) AS row_idx, CAST(0.0 AS DOUBLE) AS propensity WHERE 1=0"
+        )
         return target, 0
     e_tp, sum_yh, sum_p = float(row[1]), float(row[2]), float(row[3])
     f1_den = sum_yh + sum_p
@@ -153,14 +140,26 @@ def _sample_row_corrections(sample_rows: Sequence[tuple[float, float, float]], t
     return corr_tp, corr_fn
 
 
-def _active_inference_corrections(pop_probs: Sequence[float], thr: float, sample_indices: Sequence[int], sample_labels: Sequence[int], sample_probs: Sequence[float]) -> tuple[float, float]:
+def _active_inference_corrections(
+    pop_probs: Sequence[float],
+    thr: float,
+    sample_indices: Sequence[int],
+    sample_labels: Sequence[int],
+    sample_probs: Sequence[float],
+) -> tuple[float, float]:
     n_pop = len(pop_probs)
     rows: list[tuple[float, float, float]] = []
     for idx_raw, y_raw, prob_raw in zip(sample_indices, sample_labels, sample_probs, strict=True):
         idx = _non_bool_int(idx_raw, "sample index")
         if not (0 <= idx < n_pop):
             raise ValueError("Invalid sample index or non-positive sampling probability")
-        rows.append((float(pop_probs[idx]), float(_finite_float(y_raw, "sample_labels")), float(_finite_float(prob_raw, "sample_probs"))))
+        rows.append(
+            (
+                float(pop_probs[idx]),
+                float(_finite_float(y_raw, "sample_labels")),
+                float(_finite_float(prob_raw, "sample_probs")),
+            )
+        )
     return _sample_row_corrections(rows, thr)
 
 
@@ -173,7 +172,9 @@ def _classification_ratios(tp: float, fp: float, fn: float) -> tuple[float, floa
     return precision, recall, f1
 
 
-def _finalize_active_metrics(tp: float, fp: float, fn: float, total_matches: float, sample_rows: Sequence[tuple[float, float, float]], thr: float) -> dict[str, float]:
+def _finalize_active_metrics(
+    tp: float, fp: float, fn: float, total_matches: float, sample_rows: Sequence[tuple[float, float, float]], thr: float
+) -> dict[str, float]:
     if sample_rows:
         corr_tp, corr_fn = _sample_row_corrections(sample_rows, thr)
         tp += corr_tp
@@ -181,10 +182,23 @@ def _finalize_active_metrics(tp: float, fp: float, fn: float, total_matches: flo
         fn += corr_fn
         total_matches += corr_tp + corr_fn
     precision, recall, f1 = _classification_ratios(tp, fp, fn)
-    return {"tp": tp, "fp": fp, "fn": fn, "total_matches": total_matches, "precision": precision, "recall": recall, "f1": f1}
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "total_matches": total_matches,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }
 
 
-def estimate_active_inference_metrics_chunked(pop_prob_chunks: Iterable[Sequence[float]], sample_rows: Sequence[tuple[float, float, float]], *, threshold_p: float = 0.5) -> dict[str, float]:
+def estimate_active_inference_metrics_chunked(
+    pop_prob_chunks: Iterable[Sequence[float]],
+    sample_rows: Sequence[tuple[float, float, float]],
+    *,
+    threshold_p: float = 0.5,
+) -> dict[str, float]:
     """Stream population probability chunks in O(1) memory and apply active-inference sample corrections."""
     thr = _finite_float(threshold_p, "threshold_p")
     if not (0.0 <= thr <= 1.0):
@@ -205,7 +219,14 @@ def estimate_active_inference_metrics_chunked(pop_prob_chunks: Iterable[Sequence
     return _finalize_active_metrics(tp, fp, fn, total_matches, sample_rows, thr)
 
 
-def estimate_active_inference_metrics_duckdb(con: Any, source_sql: str, sample_rows: Sequence[tuple[float, float, float]], *, prob_col: str = "match_probability", threshold_p: float = 0.5) -> dict[str, float]:
+def estimate_active_inference_metrics_duckdb(
+    con: Any,
+    source_sql: str,
+    sample_rows: Sequence[tuple[float, float, float]],
+    *,
+    prob_col: str = "match_probability",
+    threshold_p: float = 0.5,
+) -> dict[str, float]:
     """Compute OASIS active-inference metrics by streaming population plug-in totals inside DuckDB."""
     thr = _finite_float(threshold_p, "threshold_p")
     if not (0.0 <= thr <= 1.0):
@@ -221,14 +242,32 @@ def estimate_active_inference_metrics_duckdb(con: Any, source_sql: str, sample_r
     if n_pop == 0:
         if sample_rows:
             raise ValueError("Invalid sample index on empty population")
-        return {"tp": 0.0, "fp": 0.0, "fn": 0.0, "total_matches": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0, "population_size": 0.0, "sample_size": 0.0}
+        return {
+            "tp": 0.0,
+            "fp": 0.0,
+            "fn": 0.0,
+            "total_matches": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "population_size": 0.0,
+            "sample_size": 0.0,
+        }
     res = _finalize_active_metrics(float(row[1]), float(row[2]), float(row[3]), float(row[4]), sample_rows, thr)
     res["population_size"] = float(n_pop)
     res["sample_size"] = float(len(sample_rows))
     return res
 
 
-def estimate_active_inference_metrics(pop_probs: Sequence[float], sample_indices: Sequence[int], sample_labels: Sequence[int], sample_probs: Sequence[float], *, threshold_p: float = 0.5, max_population: int = 1_000_000) -> dict[str, float]:
+def estimate_active_inference_metrics(
+    pop_probs: Sequence[float],
+    sample_indices: Sequence[int],
+    sample_labels: Sequence[int],
+    sample_probs: Sequence[float],
+    *,
+    threshold_p: float = 0.5,
+    max_population: int = 1_000_000,
+) -> dict[str, float]:
     thr = _finite_float(threshold_p, "threshold_p")
     cap = _non_bool_int(max_population, "max_population")
     if not (0.0 <= thr <= 1.0) or cap < 1:
@@ -249,4 +288,12 @@ def estimate_active_inference_metrics(pop_probs: Sequence[float], sample_indices
         fn += corr_fn
         total_matches += corr_tp + corr_fn
     precision, recall, f1 = _classification_ratios(tp, fp, fn)
-    return {"tp": tp, "fp": fp, "fn": fn, "total_matches": total_matches, "precision": precision, "recall": recall, "f1": f1}
+    return {
+        "tp": tp,
+        "fp": fp,
+        "fn": fn,
+        "total_matches": total_matches,
+        "precision": precision,
+        "recall": recall,
+        "f1": f1,
+    }

@@ -16,13 +16,55 @@ import pyarrow.parquet as pq
 import sqlglot
 from sqlglot import exp
 
-from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, copy_parquet_atomic, drop_rel, escape_identifier, is_valid_parquet, project_select_sql, replace_atomic, sql_str, table_exists, unquote_identifier
+from fused_engine.sqlutil import (
+    SAFE_IDENTIFIER_REGEX,
+    copy_parquet_atomic,
+    drop_rel,
+    escape_identifier,
+    is_valid_parquet,
+    project_select_sql,
+    replace_atomic,
+    sql_str,
+    table_exists,
+    unquote_identifier,
+)
 
 from . import _compat as _c
 
 type _Con = duckdb.DuckDBPyConnection
 _INMEM_TF_SIGS: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
+_TABLE_MUTATION_GEN: weakref.WeakKeyDictionary[Any, dict[str, int]] = weakref.WeakKeyDictionary()
 _SELECT_MODS = ("joins", "where", "group", "having", "limit", "offset", "sample", "distinct")
+
+
+def track_table_mutation(con: _Con, table_name: str) -> int:
+    """Bump the per-connection metadata version for `table_name` so cached TF signatures invalidate in O(1)."""
+    raw = getattr(con, "_raw", con)
+    key = unquote_identifier(table_name).lower()
+    with contextlib.suppress(TypeError):
+        gens = _TABLE_MUTATION_GEN.setdefault(raw, {})
+        gens[key] = gens.get(key, 0) + 1
+        return gens[key]
+    return 0
+
+
+def invalidate_tf_cache(con: _Con, table_name: str | None = None) -> None:
+    """Invalidate cached TF signatures on `con` for one table or globally in O(1)."""
+    raw = getattr(con, "_raw", con)
+    with contextlib.suppress(TypeError):
+        if cached := _INMEM_TF_SIGS.get(raw):
+            cached.clear()
+        gens = _TABLE_MUTATION_GEN.setdefault(raw, {})
+        key = "*" if table_name is None else unquote_identifier(table_name).lower()
+        gens[key] = gens.get(key, 0) + 1
+
+
+def _table_mutation_gen(con: _Con, tbl_low: str) -> tuple[int, int]:
+    raw = getattr(con, "_raw", con)
+    with contextlib.suppress(TypeError):
+        gens = _TABLE_MUTATION_GEN.get(raw) or {}
+        return gens.get("*", 0), gens.get(tbl_low, 0)
+    return 0, 0
 
 
 def tf_table_name(column: str) -> str:
@@ -86,11 +128,15 @@ def _set_inmem_sig(con: _Con, tf_view: str, sig: str) -> None:
 
 def _extract_parquet_paths(from_expr: Any) -> list[str] | None:
     node = from_expr.this if isinstance(from_expr, exp.Table) else from_expr
-    if not isinstance(node, exp.ReadParquet) and not (isinstance(node, exp.Anonymous) and node.name.lower() == "read_parquet"):
+    if not isinstance(node, exp.ReadParquet) and not (
+        isinstance(node, exp.Anonymous) and node.name.lower() == "read_parquet"
+    ):
         return None
     first = node.expressions[0] if node.expressions else node.this
     inner = first.expression if isinstance(first, exp.Dot) else first
-    is_list = isinstance(inner, (exp.Array, exp.Tuple)) or (isinstance(inner, exp.Anonymous) and inner.name.lower() in {"list_value", "array_value"})
+    is_list = isinstance(inner, (exp.Array, exp.Tuple)) or (
+        isinstance(inner, exp.Anonymous) and inner.name.lower() in {"list_value", "array_value"}
+    )
     lits = list(inner.expressions) if is_list and inner is not None else ([first] if first is not None else [])
     paths = [str(lit.this) for lit in lits if isinstance(lit, exp.Literal) and lit.is_string]
     return paths if paths and len(paths) == len(lits) else None
@@ -126,7 +172,9 @@ def _parse_simple_view_select(ddl: str) -> tuple[exp.Select, exp.From] | None:
     return (sel, from_clause) if isinstance(from_clause, exp.From) else None
 
 
-def _step_parquet_view(ddl: str, cur_col: str, cast_chain: list[str]) -> tuple[str | None, str | None, list[str] | None]:
+def _step_parquet_view(
+    ddl: str, cur_col: str, cast_chain: list[str]
+) -> tuple[str | None, str | None, list[str] | None]:
     parsed = _parse_simple_view_select(ddl)
     if parsed is None:
         return None, None, None
@@ -145,7 +193,9 @@ def _step_parquet_view(ddl: str, cur_col: str, cast_chain: list[str]) -> tuple[s
     return None, None, None
 
 
-def _resolve_parquet_view_target(tbl: str, col: str, view_sqls: Mapping[str, str]) -> tuple[list[str] | None, str | None, str | None]:
+def _resolve_parquet_view_target(
+    tbl: str, col: str, view_sqls: Mapping[str, str]
+) -> tuple[list[str] | None, str | None, str | None]:
     cur_tbl = unquote_identifier(tbl)
     cur_col = col
     cast_chain: list[str] = []
@@ -171,7 +221,14 @@ def _parquet_file_col_meta(pq_path: Path, col_low: str) -> tuple[Any, ...]:
         for i in range(meta.num_row_groups):
             cc = meta.row_group(i).column(col_idx)
             nc = getattr(cc.statistics, "null_count", None) if cc.is_stats_set else None
-            chunks.append((int(cc.num_values), int(cc.total_compressed_size), int(cc.total_uncompressed_size), int(nc) if nc is not None else None))
+            chunks.append(
+                (
+                    int(cc.num_values),
+                    int(cc.total_compressed_size),
+                    int(cc.total_uncompressed_size),
+                    int(nc) if nc is not None else None,
+                )
+            )
     return pq_path.as_posix(), int(st.st_mtime_ns), int(st.st_size), int(meta.num_rows), chunks
 
 
@@ -194,31 +251,124 @@ def _parquet_view_fingerprint(tbl: str, col: str, view_sqls: Mapping[str, str]) 
     return None
 
 
-def _table_col_fingerprint(con: _Con, tbl: str, col: str, qc: str, view_sqls: Mapping[str, str]) -> tuple[int, int, str]:
-    if (pq_fp := _parquet_view_fingerprint(tbl, col, view_sqls)) is not None:
+def _load_table_meta(con: _Con) -> dict[str, tuple[int, int, str]]:
+    with contextlib.suppress(Exception):
+        rows = con.execute(
+            "SELECT table_name, table_oid, estimated_size, sql FROM duckdb_tables() WHERE NOT internal"
+        ).fetchall()
+        return {str(n).lower(): (int(oid or 0), int(est or 0), str(sql or "")) for n, oid, est, sql in rows if n}
+    return {}
+
+
+def _storage_col_meta(con: _Con, tbl: str, col_low: str) -> tuple[list[tuple[int, int, str, str, bool]], bool]:
+    with contextlib.suppress(Exception):
+        rows = con.execute(
+            "SELECT row_group_id, count, compression, stats, has_updates FROM pragma_storage_info(?) WHERE lower(column_name) = ?",
+            [tbl, col_low],
+        ).fetchall()
+        rg = [(int(rg_id), int(cnt), str(comp), str(stats), bool(upd)) for rg_id, cnt, comp, stats, upd in rows]
+        return rg, any(upd for _, _, _, _, upd in rg)
+    return [], False
+
+
+def _base_table_col_fingerprint(
+    con: _Con, tbl: str, col: str, meta: tuple[int, int, str], gen: tuple[int, int]
+) -> tuple[int, int, str]:
+    table_oid, est_size, ddl_sql = meta
+    rg_meta, has_updates = _storage_col_meta(con, tbl, col.lower())
+    if has_updates:
+        # DuckDB pragma_storage_info only exposes a boolean has_updates flag (not an update counter),
+        # so bypass TF caching on in-place UPDATED/DELETED tables rather than risking stale TF weights.
+        return est_size, est_size, f"dirty:{uuid.uuid4().hex}"
+    payload = json.dumps(
+        {"oid": table_oid, "est": est_size, "sql": ddl_sql, "rg": rg_meta, "gen": list(gen)}, sort_keys=True
+    )
+    return est_size, est_size, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _extract_view_ref_tables(ddl: str) -> list[str]:
+    with contextlib.suppress(Exception):
+        ast = sqlglot.parse_one(ddl, read="duckdb")
+        ctes = {cte.alias_or_name.lower() for cte in ast.find_all(exp.CTE) if cte.alias_or_name}
+        refs = {t.name for t in ast.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
+        return sorted(refs)
+    return []
+
+
+def _relation_describe_sig(con: _Con, tbl: str) -> list[tuple[str, str]]:
+    with contextlib.suppress(Exception):
+        qt = escape_identifier(tbl)
+        return [(str(r[0]).lower(), str(r[1])) for r in con.execute(f"DESCRIBE {qt}").fetchall()]
+    return []
+
+
+def _complex_view_fingerprint(
+    con: _Con,
+    tbl: str,
+    col: str,
+    qc: str,
+    view_sqls: Mapping[str, str],
+    table_meta: Mapping[str, tuple[int, int, str]],
+    gen: tuple[int, int],
+    visited: frozenset[str],
+) -> tuple[int, int, str]:
+    tbl_low = unquote_identifier(tbl).lower()
+    ddl = view_sqls[tbl_low]
+    next_seen = visited | {tbl_low}
+    ref_fps = [
+        [ref.lower(), list(_table_col_fingerprint(con, ref, col, qc, view_sqls, table_meta, next_seen))]
+        for ref in _extract_view_ref_tables(ddl)
+        if ref.lower() not in next_seen
+    ]
+    payload = json.dumps(
+        {"view": tbl_low, "sql": ddl, "schema": _relation_describe_sig(con, tbl), "refs": ref_fps, "gen": list(gen)},
+        sort_keys=True,
+    )
+    return 0, 0, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _table_col_fingerprint(
+    con: _Con,
+    tbl: str,
+    col: str,
+    qc: str,
+    view_sqls: Mapping[str, str],
+    table_meta: Mapping[str, tuple[int, int, str]] | None = None,
+    visited: frozenset[str] = frozenset(),
+) -> tuple[int, int, str]:
+    tbl_clean = unquote_identifier(tbl)
+    tbl_low = tbl_clean.lower()
+    gen = _table_mutation_gen(con, tbl_low)
+    if (pq_fp := _parquet_view_fingerprint(tbl_clean, col, view_sqls)) is not None:
+        if any(gen):
+            n_total, n_non_null, digest = pq_fp
+            g_glob, g_tbl = gen
+            return n_total, n_non_null, f"{digest}:{g_glob}:{g_tbl}"
         return pq_fp
-    qt = escape_identifier(tbl)
-    try:
-        row = con.execute(f"SELECT COUNT(*), COUNT({qc}), COALESCE(SUM(CAST(hash({qc}) AS HUGEINT)), 0)::VARCHAR FROM {qt}").fetchone()  # noqa: S608
-        if row is not None:
-            return int(row[0] or 0), int(row[1] or 0), str(row[2] or "0")
-    except Exception:
-        row = con.execute(f"SELECT COUNT(*), COUNT({qc}) FROM {qt}").fetchone()  # noqa: S608
-        if row is not None:
-            return int(row[0] or 0), int(row[1] or 0), tbl
-    return 0, 0, tbl
+    tmeta = _load_table_meta(con) if table_meta is None else table_meta
+    if (meta := tmeta.get(tbl_low)) is not None:
+        return _base_table_col_fingerprint(con, tbl_clean, col, meta, gen)
+    if tbl_low in view_sqls:
+        return _complex_view_fingerprint(con, tbl_clean, col, qc, view_sqls, tmeta, gen, visited)
+    # Ephemeral registered relations (con.register) have no catalog OID/storage metadata; bypass cache safely.
+    return 0, 0, f"unregistered:{uuid.uuid4().hex}"
 
 
 def _load_view_sqls(con: _Con) -> dict[str, str]:
     with contextlib.suppress(Exception):
-        return {str(v).lower(): str(s) for v, s in con.execute("SELECT view_name, sql FROM duckdb_views() WHERE NOT internal").fetchall() if v and s}
+        return {
+            str(v).lower(): str(s)
+            for v, s in con.execute("SELECT view_name, sql FROM duckdb_views() WHERE NOT internal").fetchall()
+            if v and s
+        }
     return {}
 
 
 def _compute_tf_signature(con: _Con, tbl_list: Sequence[str], col: str) -> str:
     qc = escape_identifier(col)
     view_sqls = _load_view_sqls(con)
-    fps = sorted(_table_col_fingerprint(con, t, col, qc, view_sqls) for t in tbl_list)
+    table_meta = _load_table_meta(con)
+    fps = sorted(_table_col_fingerprint(con, t, col, qc, view_sqls, table_meta) for t in tbl_list)
     raw = json.dumps({"col": col.lower(), "n": len(tbl_list), "fps": fps}, sort_keys=True)
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
@@ -230,7 +380,9 @@ def _mount_cached_tf_parquet(con: _Con, tf_view: str, qtf: str, cache_dir: Path 
     if not (tf_pq.is_file() and is_valid_parquet(tf_pq)):
         return False
     drop_rel(con, tf_view)
-    con.execute(f"CREATE OR REPLACE VIEW {qtf} AS {project_select_sql(con, f'read_parquet({sql_str(tf_pq.resolve())})', is_table=False)}")
+    con.execute(
+        f"CREATE OR REPLACE VIEW {qtf} AS {project_select_sql(con, f'read_parquet({sql_str(tf_pq.resolve())})', is_table=False)}"
+    )
     return True
 
 
@@ -245,7 +397,14 @@ def _can_reuse_existing_tf(con: _Con, tf_view: str, qtf: str, cache_dir: Path | 
     return table_exists(con, tf_view) or _mount_cached_tf_parquet(con, tf_view, qtf, cache_dir)
 
 
-def compute_tf_table(con: _Con, tables: Mapping[str, str] | Sequence[str] | str, column: str, cache_dir: Path | str | None = None, *, force: bool = False) -> str:
+def compute_tf_table(
+    con: _Con,
+    tables: Mapping[str, str] | Sequence[str] | str,
+    column: str,
+    cache_dir: Path | str | None = None,
+    *,
+    force: bool = False,
+) -> str:
     """Compute a population term-frequency table `tf_<col>`, persisting to `cache/tf_<col>.parquet` when `cache_dir` is set."""
     col = unquote_identifier(column)
     tf_view = tf_table_name(col)
@@ -256,14 +415,20 @@ def compute_tf_table(con: _Con, tables: Mapping[str, str] | Sequence[str] | str,
     if not force and _can_reuse_existing_tf(con, tf_view, qtf, cdir, sig):
         return tf_view
     qc = escape_identifier(col)
-    src_sql = escape_identifier(tbl_list[0]) if len(tbl_list) == 1 else f"({' UNION ALL '.join(f'SELECT {qc} FROM {escape_identifier(t)}' for t in tbl_list)})"  # noqa: S608
+    src_sql = (
+        escape_identifier(tbl_list[0])
+        if len(tbl_list) == 1
+        else f"({' UNION ALL '.join(f'SELECT {qc} FROM {escape_identifier(t)}' for t in tbl_list)})"  # noqa: S608
+    )
     tf_sql = f"SELECT {qc}, CAST(COUNT(*) AS DOUBLE) / NULLIF(CAST(SUM(COUNT(*)) OVER () AS DOUBLE), 0.0) AS {qtf} FROM {src_sql} WHERE {qc} IS NOT NULL GROUP BY {qc}"  # noqa: S608
     if cdir is not None:
         tf_pq = cdir / f"{tf_view}.parquet"
         copy_parquet_atomic(con, tf_sql, tf_pq)
         _write_tf_meta(_tf_meta_path(cdir, tf_view), col, len(tbl_list), sig)
         drop_rel(con, tf_view)
-        con.execute(f"CREATE OR REPLACE VIEW {qtf} AS {project_select_sql(con, f'read_parquet({sql_str(tf_pq.resolve())})', is_table=False)}")
+        con.execute(
+            f"CREATE OR REPLACE VIEW {qtf} AS {project_select_sql(con, f'read_parquet({sql_str(tf_pq.resolve())})', is_table=False)}"
+        )
     else:
         drop_rel(con, tf_view)
         con.execute(f"CREATE OR REPLACE TABLE {qtf} AS {tf_sql}")
@@ -271,7 +436,9 @@ def compute_tf_table(con: _Con, tables: Mapping[str, str] | Sequence[str] | str,
     return tf_view
 
 
-def register_term_frequency_lookup(linker: Any, con: _Con, source: str | Path | duckdb.DuckDBPyRelation, col_name: str) -> Any:
+def register_term_frequency_lookup(
+    linker: Any, con: _Con, source: str | Path | duckdb.DuckDBPyRelation, col_name: str
+) -> Any:
     """Register a DuckDB table/view, Parquet file, or DuckDB relation as a Splink term-frequency lookup."""
     col = unquote_identifier(col_name)
     raw_con = getattr(con, "_raw", con)
@@ -288,10 +455,19 @@ def register_term_frequency_lookup(linker: Any, con: _Con, source: str | Path | 
 
 
 def materialize_tf_tables(
-    con: _Con, linker: Any | None, tables: Mapping[str, str] | Sequence[str] | str, cache_dir: Path | str | None = None, *, columns: Sequence[str] | None = None, register: bool = True, force: bool = False
+    con: _Con,
+    linker: Any | None,
+    tables: Mapping[str, str] | Sequence[str] | str,
+    cache_dir: Path | str | None = None,
+    *,
+    columns: Sequence[str] | None = None,
+    register: bool = True,
+    force: bool = False,
 ) -> list[Any]:
     """Compute/mount `tf_<col>` population tables for all TF columns and optionally register them on `linker`."""
-    raw_cols = list(columns) if columns is not None else (_c.linker_tf_column_names(linker) if linker is not None else [])
+    raw_cols = (
+        list(columns) if columns is not None else (_c.linker_tf_column_names(linker) if linker is not None else [])
+    )
     seen: set[str] = set()
     results: list[Any] = []
     for raw_col in raw_cols:

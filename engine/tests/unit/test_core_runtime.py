@@ -37,7 +37,14 @@ from fused_engine.__main__ import SidecarServer, build_parser, parse_host, parse
 from fused_engine.api import responses as api_responses
 from fused_engine.api.deps import get_optional_store, set_active_store
 from fused_engine.app import create_app
-from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES, MIN_DUCKDB_MEMORY_BYTES, CalibrationResult, MemoryGovernor, MemoryInfo, SystemResources
+from fused_engine.governor import (
+    LOW_MEMORY_THRESHOLD_BYTES,
+    MIN_DUCKDB_MEMORY_BYTES,
+    CalibrationResult,
+    MemoryGovernor,
+    MemoryInfo,
+    SystemResources,
+)
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -59,9 +66,22 @@ def _boot_and_shutdown_sidecar(tmp_path: Path) -> tuple[float, dict[str, object]
     """Spawn real sidecar on --port 0, measure FUSED_READY latency, await full warmup, measure RSS, and shut down."""
     token = "p15-cold-boot-test-token"
     base_env = {k: v for k, v in os.environ.items() if not k.startswith("COV_CORE_")}
-    env = {**base_env, "PYTHONUTF8": "1", "FUSED_TOKEN": token, "FUSED_DATA_DIR": str(tmp_path / "boot_data"), "FUSE_LOG_DIR": str(tmp_path / "boot_logs")}
+    env = {
+        **base_env,
+        "PYTHONUTF8": "1",
+        "FUSED_TOKEN": token,
+        "FUSED_DATA_DIR": str(tmp_path / "boot_data"),
+        "FUSE_LOG_DIR": str(tmp_path / "boot_logs"),
+    }
     t_boot = time.perf_counter()
-    sidecar = subprocess.Popen([sys.executable, "-m", "fused_engine", "--port", "0", "--log-level", "warning"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", env=env)
+    sidecar = subprocess.Popen(
+        [sys.executable, "-m", "fused_engine", "--port", "0", "--log-level", "warning"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        env=env,
+    )
     watchdog = threading.Timer(20.0, sidecar.kill)
     watchdog.daemon = True
     watchdog.start()
@@ -80,7 +100,9 @@ def _boot_and_shutdown_sidecar(tmp_path: Path) -> tuple[float, dict[str, object]
         port = int(str(payload["port"]))
         pid = int(str(payload.get("pid") or sidecar.pid))
         auth_headers = {"Authorization": f"Bearer {token}"}
-        warmup_resp = httpx.get(f"http://127.0.0.1:{port}/api/v1/comparisons/palette", headers=auth_headers, timeout=10.0)
+        warmup_resp = httpx.get(
+            f"http://127.0.0.1:{port}/api/v1/comparisons/palette", headers=auth_headers, timeout=10.0
+        )
         assert warmup_resp.status_code == 200
         warmed_rss = psutil.Process(pid).memory_info().rss
         resp = httpx.post(f"http://127.0.0.1:{port}/api/v1/system/shutdown", headers=auth_headers, timeout=5.0)
@@ -247,7 +269,9 @@ def test_p15_cold_start_fast_boot_deferred_warmup_and_rss_cap(tmp_path: Path) ->
 
 
 @pytest.mark.asyncio
-async def test_s19_utc_z_correlation_stdout_purity_and_middleware(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+async def test_s19_utc_z_correlation_stdout_purity_and_middleware(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Verify S-19 UTC Z timestamps, [job_id=...] formatting, stdout purity for FUSED_READY, and LogContextMiddleware."""
     flog.bind_context_vars(job_id="job-abc", step="block")
     assert flog.get_context_vars() == {"job_id": "job-abc", "step": "block"}
@@ -330,14 +354,40 @@ def test_s19_sql_and_structured_pii_scrubbing(monkeypatch: pytest.MonkeyPatch) -
         "SELECT \"col_42\" FROM 'secret_customers.parquet'",
     ):
         r_sql = flog.redact_sql_literals(q_sql)
-        assert all(s not in r_sql for s in ("Alice", "BobSecret", "CarolSecret", "DaveSecret", "999-88-7777", "secret_ext", "SuperSecretKey", "1.5e5", "secret_customers"))
+        assert all(
+            s not in r_sql
+            for s in (
+                "Alice",
+                "BobSecret",
+                "CarolSecret",
+                "DaveSecret",
+                "999-88-7777",
+                "secret_ext",
+                "SuperSecretKey",
+                "1.5e5",
+                "secret_customers",
+            )
+        )
     assert '"col_42"' in flog.redact_sql_literals("SELECT \"col_42\" FROM 'secret_customers.parquet'")
     win_sql = r"SELECT x FROM t WHERE dir = 'C:\temp\' AND n = N'D:\nat\' AND e = E'Alice\'s\\' AND s = 'BobSecret'"
     assert flog.redact_sql_literals(win_sql) == "SELECT x FROM t WHERE dir = '?' AND n = '?' AND e = '?' AND s = '?'"
 
     flog.bind_context_vars(ctx_path=r"C:\Users\AliceUser\ctx.csv", ctx_tok="Bearer tok_secret_99")
     rec_pii = logging.getLogger("fused.t").makeRecord(
-        "fused.t", logging.WARNING, __file__, 12, "op ok", (), None, extra={"structured_data": {"sd_email": "alice@b.com", "sd_nested": [r"C:\Users\AliceUser\sd.csv", "tok_secret_99"], "cnt": 3}}
+        "fused.t",
+        logging.WARNING,
+        __file__,
+        12,
+        "op ok",
+        (),
+        None,
+        extra={
+            "structured_data": {
+                "sd_email": "alice@b.com",
+                "sd_nested": [r"C:\Users\AliceUser\sd.csv", "tok_secret_99"],
+                "cnt": 3,
+            }
+        },
     )
     flog.JobContextFilter().filter(rec_pii)
     j_line = flog.JSONLogFormatter().format(rec_pii)
@@ -387,8 +437,16 @@ def test_sqlutil_readonly_guards_and_where_clauses() -> None:
     assert su.is_explain_analyze("EXPLAIN SELECT 1") is False
     assert su.is_explain_analyze("SELECT 1") is False
     with su.open_ephemeral_duckdb() as eph:
-        eph_flags = dict(eph.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions', 'allow_community_extensions')").fetchall())
-        assert eph_flags == {"autoinstall_known_extensions": "false", "autoload_known_extensions": "false", "allow_community_extensions": "false"}
+        eph_flags = dict(
+            eph.execute(
+                "SELECT name, value FROM duckdb_settings() WHERE name IN ('autoinstall_known_extensions', 'autoload_known_extensions', 'allow_community_extensions')"
+            ).fetchall()
+        )
+        assert eph_flags == {
+            "autoinstall_known_extensions": "false",
+            "autoload_known_extensions": "false",
+            "allow_community_extensions": "false",
+        }
     for bad_id in ("", "   ", "a\x00b"):
         with pytest.raises(ValueError, match="Invalid SQL identifier"):
             su.escape_identifier(bad_id)
@@ -487,7 +545,13 @@ def test_sqlutil_readonly_guards_and_where_clauses() -> None:
         with pytest.raises(su.ReadOnlySQLViolationError):
             su.validate_read_only_sql(bad_q)
 
-    for ok_w in ("age >= 18 AND status = 'active'", "(age >= 18 OR vip = true) AND status IS NOT NULL", "x = $$--$$", "x = $tag$; --$tag$", r"x = E'a;b' AND y = e'c--d'"):
+    for ok_w in (
+        "age >= 18 AND status = 'active'",
+        "(age >= 18 OR vip = true) AND status IS NOT NULL",
+        "x = $$--$$",
+        "x = $tag$; --$tag$",
+        r"x = E'a;b' AND y = e'c--d'",
+    ):
         su.validate_where_clause(ok_w)
     for bad_w in (
         "",
@@ -528,12 +592,17 @@ def test_sqlutil_arrow_paging_provenance_and_or_split() -> None:
 
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE it (id BIGINT, d0 DECIMAL(18,0), d2 DECIMAL(18,2)); INSERT INTO it VALUES (1, 99, 12.34)")
+        con.execute(
+            "CREATE TABLE it (id BIGINT, d0 DECIMAL(18,0), d2 DECIMAL(18,2)); INSERT INTO it VALUES (1, 99, 12.34)"
+        )
         cols, rows = su.fetch_arrow_page(con, "SELECT id, d0, d2 FROM it")
         assert cols == ["id", "d0", "d2"]
         assert rows[0]["d0"] == 99
         assert isinstance(rows[0]["d0"], int)
-        h_cols, h_rows = su.fetch_arrow_page(con, "SELECT 170141183460469231731687303715884105727::HUGEINT AS h, 12345678901234567890123456789::DECIMAL(38,0) AS d38")
+        h_cols, h_rows = su.fetch_arrow_page(
+            con,
+            "SELECT 170141183460469231731687303715884105727::HUGEINT AS h, 12345678901234567890123456789::DECIMAL(38,0) AS d38",
+        )
         assert h_cols == ["h", "d38"]
         assert h_rows[0]["h"] == "170141183460469231731687303715884105727"
         assert isinstance(h_rows[0]["h"], str)
@@ -545,7 +614,9 @@ def test_sqlutil_arrow_paging_provenance_and_or_split() -> None:
         )
         iv_cols, iv_rows = su.fetch_arrow_page(con, iv_q)
         assert iv_cols == ["a", "z", "neg", "nl"]
-        assert json.loads(resp_cls(content=None).render(iv_rows)) == [{"a": "1 year 2 months 3 days 04:05:06.789", "z": "00:00:00", "neg": "-1 day -02:00:00", "nl": None}]
+        assert json.loads(resp_cls(content=None).render(iv_rows)) == [
+            {"a": "1 year 2 months 3 days 04:05:06.789", "z": "00:00:00", "neg": "-1 day -02:00:00", "nl": None}
+        ]
         assert su.project_select_sql(con, "it") == 'SELECT "id", "d0", "d2" FROM "it"'
         with patch.object(su, "describe_cols", return_value=[]), pytest.raises(ValueError, match="no columns"):
             su.project_select_sql(con, "it")
@@ -556,12 +627,28 @@ def test_sqlutil_arrow_paging_provenance_and_or_split() -> None:
         con.close()
     assert su.resolve_resources_dir().name == "resources"
     assert len(su.build_uk_rap_provenance({"seed": 42})["settings_hash16"]) == 16
-    assert su.split_top_level_or_rules("((l.a = r.a) OR (l.b = r.b OR (l.c = r.c)))") == ["l.a = r.a", "l.b = r.b", "l.c = r.c"]
-    assert su.split_top_level_or_rules("(l.a = r.a AND (l.b = r.b OR l.c = r.c))") == ["(l.a = r.a AND (l.b = r.b OR l.c = r.c))"]
+    assert su.split_top_level_or_rules("((l.a = r.a) OR (l.b = r.b OR (l.c = r.c)))") == [
+        "l.a = r.a",
+        "l.b = r.b",
+        "l.c = r.c",
+    ]
+    assert su.split_top_level_or_rules("(l.a = r.a AND (l.b = r.b OR l.c = r.c))") == [
+        "(l.a = r.a AND (l.b = r.b OR l.c = r.c))"
+    ]
 
 
-@pytest.mark.parametrize(("tot_gb", "av_gb", "exp"), [(128.0, 96.0, int(0.45 * 96 * 1024**3)), (16.0, 8.0, int(0.45 * 8 * 1024**3)), (4.0, 500 / 1024, 256 * 1024**2), (1.2, 0.8, 256 * 1024**2)])
-def test_memory_governor_limits_low_memory_and_temp_spill(tot_gb: float, av_gb: float, exp: int, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("tot_gb", "av_gb", "exp"),
+    [
+        (128.0, 96.0, int(0.45 * 96 * 1024**3)),
+        (16.0, 8.0, int(0.45 * 8 * 1024**3)),
+        (4.0, 500 / 1024, 256 * 1024**2),
+        (1.2, 0.8, 256 * 1024**2),
+    ],
+)
+def test_memory_governor_limits_low_memory_and_temp_spill(
+    tot_gb: float, av_gb: float, exp: int, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify MemoryGovernor DuckDB memory clamping, low-memory threshold, thread scaling, and temp spill routing."""
     gov = MemoryGovernor()
     with patch.object(gov, "get_memory_info", return_value=MemoryInfo(int(tot_gb * 1024**3), int(av_gb * 1024**3))):
@@ -594,7 +681,11 @@ def test_memory_governor_limits_low_memory_and_temp_spill(tot_gb: float, av_gb: 
 
     con = temp_project_store.get_duckdb_connection()
     temp_project_store.apply_governor_limits(con)
-    cfg = dict(con.execute("SELECT name, value FROM duckdb_settings() WHERE name IN ('max_memory','threads','preserve_insertion_order')").fetchall())
+    cfg = dict(
+        con.execute(
+            "SELECT name, value FROM duckdb_settings() WHERE name IN ('max_memory','threads','preserve_insertion_order')"
+        ).fetchall()
+    )
     assert cfg["preserve_insertion_order"] == "false"
     assert "max_memory" in cfg
     assert gov.format_bytes_for_duckdb(256 << 20) == "256MiB"
@@ -603,7 +694,9 @@ def test_memory_governor_limits_low_memory_and_temp_spill(tot_gb: float, av_gb: 
 
 
 @pytest.mark.asyncio
-async def test_sidecar_handshake_signals_and_faulthandler(tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_sidecar_handshake_signals_and_faulthandler(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify SidecarServer.startup FUSED_READY handshake, capture_signals, and _enable_native_faulthandler."""
     monkeypatch.setattr(main_mod, "_FAULT_LOG_HANDLE", None)
     monkeypatch.setenv("FUSE_LOG_DIR", str(tmp_path / "flogs"))
@@ -621,7 +714,10 @@ async def test_sidecar_handshake_signals_and_faulthandler(tmp_path: Path, capsys
         monkeypatch.setattr(main_mod, "_FAULT_LOG_HANDLE", None)
 
     enabled_calls.clear()
-    with patch.object(main_mod, "resolve_logs_dir", side_effect=OSError("ro")), patch.object(faulthandler, "enable", side_effect=lambda **kw: enabled_calls.append(kw)):
+    with (
+        patch.object(main_mod, "resolve_logs_dir", side_effect=OSError("ro")),
+        patch.object(faulthandler, "enable", side_effect=lambda **kw: enabled_calls.append(kw)),
+    ):
         main_mod._enable_native_faulthandler()
         assert enabled_calls == [{"all_threads": True}]
 
@@ -646,7 +742,10 @@ async def test_sidecar_handshake_signals_and_faulthandler(tmp_path: Path, capsys
         srv.started = True
         srv.servers = []
 
-    with patch.object(uvicorn.Server, "startup", autospec=True, side_effect=_empty_startup), pytest.raises(RuntimeError, match="bound port"):
+    with (
+        patch.object(uvicorn.Server, "startup", autospec=True, side_effect=_empty_startup),
+        pytest.raises(RuntimeError, match="bound port"),
+    ):
         await srv.startup()
 
     orig_sigint = signal.getsignal(signal.SIGINT)
@@ -673,13 +772,18 @@ def test_premount_projects_and_warmup_import_error_gate(tmp_path: Path) -> None:
     assert proj_resp.json()[0]["name"] == "Override Proj"
 
     null_app = create_app(defer_warmup=True)
-    null_app.dependency_overrides[get_optional_store] = lambda: SimpleNamespace(project_dir=tmp_path / "null_proj", read_config=lambda: {"name": None})
+    null_app.dependency_overrides[get_optional_store] = lambda: SimpleNamespace(
+        project_dir=tmp_path / "null_proj", read_config=lambda: {"name": None}
+    )
     null_resp = TestClient(null_app, base_url="http://127.0.0.1", headers=auth_hdrs).get("/api/v1/projects")
     assert null_resp.status_code == 200
     assert null_resp.json()[0]["name"] == "Active Project"
 
     fail_app = create_app(defer_warmup=True)
-    with patch.object(app_mod, "_warmup_heavy_imports", side_effect=ImportError("broken igraph")), TestClient(fail_app, base_url="http://127.0.0.1", headers=auth_hdrs) as test_client:
+    with (
+        patch.object(app_mod, "_warmup_heavy_imports", side_effect=ImportError("broken igraph")),
+        TestClient(fail_app, base_url="http://127.0.0.1", headers=auth_hdrs) as test_client,
+    ):
         assert test_client.get("/health").status_code == 200
         err_resp = test_client.get("/api/v1/sources")
         assert err_resp.status_code == 500
@@ -694,7 +798,14 @@ def test_premount_projects_and_warmup_import_error_gate(tmp_path: Path) -> None:
 def test_main_exit_codes_and_lifespan_active_store_teardown(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify fused_engine.__main__.main exit codes (including missing FUSED_TOKEN -> 2) and lifespan active-store close."""
     monkeypatch.setenv("FUSE_LOG_DIR", str(tmp_path / "main_logs"))
-    outcomes: list[tuple[BaseException | None, int]] = [(None, 0), (KeyboardInterrupt(), 0), (SystemExit(None), 0), (SystemExit(0), 0), (SystemExit(2), 2), (SystemExit("fatal startup error"), 1)]
+    outcomes: list[tuple[BaseException | None, int]] = [
+        (None, 0),
+        (KeyboardInterrupt(), 0),
+        (SystemExit(None), 0),
+        (SystemExit(0), 0),
+        (SystemExit(2), 2),
+        (SystemExit("fatal startup error"), 1),
+    ]
     try:
         with patch.object(main_mod, "_enable_native_faulthandler"), patch.object(main_mod, "_check_vc_redistributable"):
             for exc, expected_rc in outcomes:
@@ -715,7 +826,10 @@ def test_main_exit_codes_and_lifespan_active_store_teardown(tmp_path: Path, monk
     try:
         eager_app = create_app(defer_warmup=False)
         eager_ev = eager_app.state.warmup_complete
-        with patch.object(app_mod, "_warmup_heavy_imports") as warmup_spy, TestClient(eager_app, base_url="http://127.0.0.1") as test_client:
+        with (
+            patch.object(app_mod, "_warmup_heavy_imports") as warmup_spy,
+            TestClient(eager_app, base_url="http://127.0.0.1") as test_client,
+        ):
             assert test_client.get("/health").status_code == 200
             assert eager_app.state.warmup_complete is eager_ev
             assert eager_ev.is_set() is True
@@ -738,7 +852,10 @@ def test_scrub_pii_paths_and_tokens_prefix_boundaries(monkeypatch: pytest.Monkey
     assert flog.scrub_pii_paths_and_tokens(r"C:\Users\alice\s.csv") == r"C:\Users\alice\s.csv"
     assert flog.scrub_pii_paths_and_tokens("/home/alice/s.csv") == "/home/alice/s.csv"
     assert flog.scrub_pii_paths_and_tokens(r"C:\Users\al: denied") == "<REDACTED_USER_HOME>: denied"
-    assert flog.scrub_pii_paths_and_tokens(r"Users\al: denied, Users\al, ok") == r"Users\<REDACTED_USER>: denied, Users\<REDACTED_USER>, ok"
+    assert (
+        flog.scrub_pii_paths_and_tokens(r"Users\al: denied, Users\al, ok")
+        == r"Users\<REDACTED_USER>: denied, Users\<REDACTED_USER>, ok"
+    )
     assert flog.scrub_pii_paths_and_tokens(r"Users\alice: denied") == r"Users\alice: denied"
     hits_before = flog._compiled_env_scrubbers.cache_info().hits
     with patch.object(Path, "home", side_effect=AssertionError("Path.home() must not be called per log line")):
@@ -761,7 +878,9 @@ def test_custom_orjson_default_drops_pydantic_v1_dict_fallback() -> None:
     assert sorted(api_responses.custom_orjson_default({"a", "b"})) == ["a", "b"]
 
 
-def test_check_vc_redistributable_win32_and_non_win32(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+def test_check_vc_redistributable_win32_and_non_win32(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
     """Verify _check_vc_redistributable is a no-op off win32 and warns only for missing DLLs on win32."""
     monkeypatch.setattr(sys, "platform", "linux")
     main_mod._check_vc_redistributable()
@@ -782,3 +901,31 @@ def test_check_vc_redistributable_win32_and_non_win32(monkeypatch: pytest.Monkey
     err = capsys.readouterr().err
     assert "WARNING: Missing msvcp140.dll" in err
     assert "vcruntime140.dll" not in err
+
+
+def test_f058_f113_lifespan_permanent_job_shutdown_and_closed_store_409(tmp_path: Path) -> None:
+    """Verify F-113 (lifespan shuts down job_manager permanently until next startup reset) and F-058 (ProjectStoreClosedError -> 409)."""
+    from fused_engine.errors import FuseProblemError
+    from fused_engine.jobs.manager import job_manager
+    from fused_engine.storage.store import ProjectStoreClosedError
+
+    app = create_app(defer_warmup=False)
+
+    @app.get("/closed-store-probe")
+    async def _closed_probe() -> None:
+        raise ProjectStoreClosedError("ProjectStore is closed")
+
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        r_409 = client.get("/closed-store-probe")
+        assert r_409.status_code == 409
+        assert r_409.json()["code"] == "PROJECT_CLOSED"
+
+    with ProjectStore.open_project(tmp_path / "f113_post_life") as st:
+        with pytest.raises(FuseProblemError) as post_exc:
+            job_manager.submit_job(st, "predict", {}, lambda _c: None, job_id="j_after_lifespan")
+        assert post_exc.value.code == "JOB_WORKER_SHUTTING_DOWN"
+
+        with TestClient(create_app(defer_warmup=False), base_url="http://127.0.0.1"):
+            jid = job_manager.submit_job(st, "predict", {}, lambda _c: None, job_id="j_restarted_lifespan")
+            assert job_manager.wait_for_job_idle(jid, timeout=5.0)
+        job_manager.reset()

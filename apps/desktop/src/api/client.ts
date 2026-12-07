@@ -23,15 +23,20 @@ export interface ProblemDetails {
 }
 
 export class ApiError extends Error {
+  public code?: string | undefined;
   public remediation?: string | undefined;
   public requestId?: string | undefined;
   public jobId?: string | undefined;
 
   constructor(public status: number, public problem: ProblemDetails | null, message?: string) {
     const remediation = problem?.remediation;
-    const baseMessage = message || problem?.title || problem?.detail || `HTTP Error ${status}`;
+    const title = typeof problem?.title === 'string' ? problem.title.trim() : '';
+    const detail = typeof problem?.detail === 'string' ? problem.detail.trim() : '';
+    const problemMessage = title && detail && detail !== title ? `${title}: ${detail}` : title || detail;
+    const baseMessage = message || problemMessage || `HTTP Error ${status}`;
     super(remediation ? `${baseMessage}\nRemediation: ${remediation}` : baseMessage);
     this.name = 'ApiError';
+    this.code = typeof problem?.code === 'string' ? problem.code : undefined;
     this.remediation = remediation;
     this.requestId = typeof problem?.request_id === 'string' ? problem.request_id : undefined;
     this.jobId = typeof problem?.job_id === 'string' ? problem.job_id : undefined;
@@ -53,29 +58,61 @@ export function setActiveApiClient(client: ApiClient | null): void {
   activeClient = client;
 }
 
-type JobStateSnap = { status?: string | undefined; error?: string | null | undefined; data?: Record<string, unknown> | undefined };
+type JobStateSnap = {
+  status?: string |
+  undefined;
+  error?: string |
+  null |
+  undefined;
+  data?: Record<string, unknown> |
+  undefined;
+  cleared?: boolean |
+  undefined
+};
 let watchJobStores: ((jobId: string, onUpdate: (snap: JobStateSnap) => void) => () => void) | null = null;
-export function registerJobWatcher(fn: ((jobId: string, onUpdate: (snap: JobStateSnap) => void) => () => void) | null): void {
+export function registerJobWatcher(fn: ((jobId: string, onUpdate: (snap: JobStateSnap) => void) => () => void) |
+  null): void {
   watchJobStores = fn;
 }
 
 const DISCONNECTED_POLL_FALLBACK_MS = 1500;
+const CANCEL_CHECK_INTERVAL_MS = 100;
 
-export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => boolean = () => false, pollMs?: number): Promise<Record<string, unknown> | undefined> {
+export function waitForJob(
+  client: ApiClient,
+  jobId: string,
+  isCancelled: () => boolean = () => false,
+  pollMs?: number
+): Promise<Record<string, unknown> |
+  undefined> {
   const TERM = new Set(['done', 'completed', 'failed', 'cancelled', 'interrupted']);
   const intervalMs = pollMs ?? DISCONNECTED_POLL_FALLBACK_MS;
   return new Promise((resolve, reject) => {
-    let settled = false, inFlight = false, rerunAfterFlight = false, errors = 0, timer: ReturnType<typeof setInterval> | null = null, unsub: (() => void) | null = null, unsubSse: (() => void) | null = null;
+    let settled = false, inFlight = false, rerunAfterFlight = false, errors = 0;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let cancelTimer: ReturnType<typeof setInterval> | null = null;
+    let sseCatchupTimer: ReturnType<typeof setTimeout> | null = null;
+    let unsub: (() => void) | null = null, unsubSse: (() => void) | null = null;
     const stopPolling = () => { if (timer) { clearInterval(timer); timer = null; } };
-    const done = (fn: () => void) => { if (settled) return; settled = true; stopPolling(); unsubSse?.(); unsub?.(); fn(); };
-    const check = (status?: string, err?: string | null, data?: Record<string, unknown>) => {
-      if (isCancelled()) { done(() => resolve(undefined)); return; }
+    const stopCatchup = () => { if (sseCatchupTimer) { clearTimeout(sseCatchupTimer); sseCatchupTimer = null; } };
+    const done = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      stopPolling();
+      stopCatchup();
+      if (cancelTimer) { clearInterval(cancelTimer); cancelTimer = null; }
+      unsubSse?.();
+      unsub?.();
+      fn();
+    };
+    const check = (status?: string, err?: string | null, data?: Record<string, unknown>, cleared?: boolean) => {
+      if (isCancelled() || cleared) { done(() => resolve(undefined)); return; }
       const st = status?.toLowerCase();
       if (!st || !TERM.has(st)) return;
       if (st === 'done' || st === 'completed') done(() => resolve(data));
       else done(() => reject(Object.assign(new Error(err || `Job ${jobId} ${st}`), { status: st })));
     };
-    const unsubFn = watchJobStores?.(jobId, (s) => check(s.status, s.error, s.data)) ?? null;
+    const unsubFn = watchJobStores?.(jobId, (s) => check(s.status, s.error, s.data, s.cleared)) ?? null;
     if (settled) {
       unsubFn?.();
       return;
@@ -95,12 +132,36 @@ export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => 
       }
       inFlight = true;
       void client.requestRaw<Record<string, unknown>>(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { method: 'GET' })
-        .then(({ data: r }) => { errors = 0; check(typeof r?.status === 'string' ? r.status : undefined, typeof (r?.error ?? r?.detail) === 'string' ? String(r?.error ?? r?.detail) : null, r); })
+        .then(({ data: r }) => {
+          errors = 0;
+          check(
+            typeof r?.status === 'string'
+              ? r.status
+              : undefined,
+            typeof (r?.error ??
+              r?.detail) === 'string'
+              ? String(r?.error ??
+                r?.detail)
+              : null,
+            r
+          );
+        })
         .catch((err: unknown) => {
           if (settled) return;
           if (isCancelled()) { done(() => resolve(undefined)); return; }
-          if (err instanceof ApiError && err.status >= 400 && err.status < 500 && err.status !== 404) { done(() => reject(new Error(err.problem?.detail || err.message))); return; }
-          if (++errors >= 10) done(() => reject(new Error(err instanceof ApiError ? (err.problem?.detail || err.message) : `Engine unreachable after ${errors} polling attempts for job ${jobId}`)));
+          if (err instanceof ApiError &&
+            err.status >= 400 &&
+            err.status < 500 &&
+            err.status !== 404) {
+            done(() => reject(new Error(err.problem?.detail ||
+              err.message)));
+            return;
+          }
+          if (++errors >= 10)
+            done(() => reject(new Error(err instanceof ApiError
+              ? (err.problem?.detail ||
+                err.message)
+              : `Engine unreachable after ${errors} polling attempts for job ${jobId}`)));
         })
         .finally(() => {
           inFlight = false;
@@ -112,13 +173,25 @@ export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => 
     };
     const startPolling = () => {
       if (settled || timer !== null) return;
+      stopCatchup();
       timer = setInterval(() => { poll(); }, intervalMs);
       poll();
     };
+    const scheduleSseCatchup = () => {
+      if (settled || sseCatchupTimer !== null || timer !== null) return;
+      sseCatchupTimer = setTimeout(() => {
+        sseCatchupTimer = null;
+        if (!settled && timer === null) poll();
+      }, intervalMs);
+    };
+    cancelTimer = setInterval(() => {
+      if (isCancelled()) done(() => resolve(undefined));
+    }, Math.min(intervalMs, CANCEL_CHECK_INTERVAL_MS));
     if (unsub !== null) {
       unsubSse = subscribeSSEStatus((connected) => {
         if (connected) {
           stopPolling();
+          stopCatchup();
           poll(true);
         } else {
           startPolling();
@@ -127,6 +200,8 @@ export function waitForJob(client: ApiClient, jobId: string, isCancelled: () => 
     }
     if (unsub === null || !isSSEConnected()) {
       startPolling();
+    } else {
+      scheduleSseCatchup();
     }
   });
 }
@@ -139,8 +214,8 @@ export async function orvalFetch<T>(url: string, options?: RequestOptions): Prom
 
 type UnwrappedData<R extends { status: number; data: unknown }> =
   Extract<R, { status: 200 | 201 | 202 | 204 }> extends never
-    ? R['data']
-    : Extract<R, { status: 200 | 201 | 202 | 204 }>['data'];
+  ? R['data']
+  : Extract<R, { status: 200 | 201 | 202 | 204 }>['data'];
 
 export function unwrap<R extends { status: number; data: unknown }>(resp: R): UnwrappedData<R> {
   // eslint-disable-next-line @typescript-eslint/no-unnecessary-type-assertion
@@ -150,9 +225,18 @@ export function unwrap<R extends { status: number; data: unknown }>(resp: R): Un
 async function parseErrorResponse(response: Response): Promise<never> {
   let problem: ProblemDetails | null = null;
   try {
-    if ((response.headers.get('content-type') || '').includes('json')) problem = (await response.json()) as ProblemDetails;
+    if ((response.headers.get('content-type') ||
+      '').includes('json'))
+      problem = (await response.json()) as ProblemDetails;
   } catch { /* non-JSON error body */ }
-  throw new ApiError(response.status, problem, problem ? undefined : response.statusText || `HTTP Error ${response.status}`);
+  throw new ApiError(
+    response.status,
+    problem,
+    problem
+      ? undefined
+      : response.statusText ||
+      `HTTP Error ${response.status}`
+  );
 }
 
 export class ApiClient {
@@ -166,10 +250,21 @@ export class ApiClient {
 
   public buildUrl(path: string, params?: Record<string, string | number | boolean | undefined | null>): string {
     const clean = path.startsWith('/') ? path : `/${path}`;
-    let target = this.baseUrl.endsWith('/api/v1') && clean.startsWith('/api/v1') ? clean.slice('/api/v1'.length) || '/' : clean;
+    let target = this.baseUrl.endsWith('/api/v1') &&
+      clean.startsWith('/api/v1')
+      ? clean.slice('/api/v1'.length) ||
+      '/'
+      : clean;
     if (!target.startsWith('/')) target = `/${target}`;
     const url = new URL(`${this.baseUrl}${target}`);
-    for (const [k, v] of Object.entries(params ?? {})) if (v !== undefined && v !== null) url.searchParams.set(k, String(v));
+    for (const [k, v] of Object.entries(params ??
+      {}))
+      if (v !== undefined &&
+        v !== null)
+        url.searchParams.set(
+          k,
+          String(v)
+        );
     return url.toString();
   }
 
@@ -184,7 +279,13 @@ export class ApiClient {
     const headers = new Headers(customHeaders);
     if (!headers.has('Accept')) headers.set('Accept', 'application/json');
     if (!skipAuth && this.token && !headers.has('Authorization')) headers.set('Authorization', `Bearer ${this.token}`);
-    if (fetchInit.body && typeof fetchInit.body === 'string' && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+    if (fetchInit.body &&
+      typeof fetchInit.body === 'string' &&
+      !headers.has('Content-Type'))
+      headers.set(
+        'Content-Type',
+        'application/json'
+      );
     const response = await globalThis.fetch(this.buildUrl(path, params), { ...fetchInit, headers });
     if (!response.ok) return parseErrorResponse(response);
     const { status, headers: resHeaders } = response;

@@ -1,0 +1,128 @@
+"""Touched-subgraph incremental record matching and bridge resolution coordinator (P-14)."""
+
+from fused_engine.cluster.incremental_common import _META_RECORD_COLS as _META_RECORD_COLS
+from fused_engine.cluster.incremental_common import _bare_from_qualified as _bare_from_qualified
+from fused_engine.cluster.incremental_common import _bridge_src_and_bare_uid as _bridge_src_and_bare_uid
+from fused_engine.cluster.incremental_common import _check_con_cancelled as _check_con_cancelled
+from fused_engine.cluster.incremental_common import _ci_get as _ci_get
+from fused_engine.cluster.incremental_common import _clusters_uid_sql as _clusters_uid_sql
+from fused_engine.cluster.incremental_common import _configured_source_canon_map as _configured_source_canon_map
+from fused_engine.cluster.incremental_common import _configured_source_uid_map as _configured_source_uid_map
+from fused_engine.cluster.incremental_common import _configured_uid_cols as _configured_uid_cols
+from fused_engine.cluster.incremental_common import _detect_multisource as _detect_multisource
+from fused_engine.cluster.incremental_common import _discover_existing_entity_tables as _discover_existing_entity_tables
+from fused_engine.cluster.incremental_common import _effective_source_canon_map as _effective_source_canon_map
+from fused_engine.cluster.incremental_common import _extract_uid as _extract_uid
+from fused_engine.cluster.incremental_common import _is_cross_source_pair as _is_cross_source_pair
+from fused_engine.cluster.incremental_common import _lower_pfx as _lower_pfx
+from fused_engine.cluster.incremental_common import _normalize_uid_col_sql as _normalize_uid_col_sql
+from fused_engine.cluster.incremental_common import _qualify_uid as _qualify_uid
+from fused_engine.cluster.incremental_common import _qualify_uid_sql as _qualify_uid_sql
+from fused_engine.cluster.incremental_common import _record_uid_order as _record_uid_order
+from fused_engine.cluster.incremental_common import _register_arrow_temp_table as _register_arrow_temp_table
+from fused_engine.cluster.incremental_common import _resolve_active_model_version as _resolve_active_model_version
+from fused_engine.cluster.incremental_common import _resolved_target_uid as _resolved_target_uid
+from fused_engine.cluster.incremental_common import _should_mount_active_clusters as _should_mount_active_clusters
+from fused_engine.cluster.incremental_common import _strip_src_pfx as _strip_src_pfx
+from fused_engine.cluster.incremental_common import _table_exists as _table_exists
+from fused_engine.cluster.incremental_common import _uid_cmp_key as _uid_cmp_key
+from fused_engine.cluster.incremental_drift import DriftMonitorStep as DriftMonitorStep
+from fused_engine.cluster.incremental_drift import SequentialEC2STMonitor as SequentialEC2STMonitor
+from fused_engine.cluster.incremental_drift import _binomial_e_value as _binomial_e_value
+from fused_engine.cluster.incremental_drift import _logistic_step as _logistic_step
+from fused_engine.cluster.incremental_drift import _ref_moments as _ref_moments
+from fused_engine.cluster.incremental_drift import compute_prior_shift_bits as compute_prior_shift_bits
+from fused_engine.cluster.incremental_drift import match_cluster_ids_hungarian as match_cluster_ids_hungarian
+from fused_engine.cluster.incremental_drift import update_online_em_m_gated as update_online_em_m_gated
+from fused_engine.cluster.incremental_persist import _append_edges_to_physical_table as _append_edges_to_physical_table
+from fused_engine.cluster.incremental_persist import _edge_overlay_col_expr as _edge_overlay_col_expr
+from fused_engine.cluster.incremental_persist import _mount_version_scored_views as _mount_version_scored_views
+from fused_engine.cluster.incremental_persist import _parse_bridge_candidates as _parse_bridge_candidates
+from fused_engine.cluster.incremental_persist import _persist_bridge_resolutions as _persist_bridge_resolutions
+from fused_engine.cluster.incremental_persist import (
+    _persist_incremental_cluster_assignments as _persist_incremental_cluster_assignments,
+)
+from fused_engine.cluster.incremental_persist import (
+    _persist_incremental_scored_edges as _persist_incremental_scored_edges,
+)
+from fused_engine.cluster.incremental_persist import _PersistBackupState as _PersistBackupState
+from fused_engine.cluster.incremental_persist import _serialize_bridge_candidates as _serialize_bridge_candidates
+from fused_engine.cluster.incremental_persist import (
+    _stage_incremental_edges_overlay as _stage_incremental_edges_overlay,
+)
+from fused_engine.cluster.incremental_persist import _stage_incremental_overlay as _stage_incremental_overlay
+from fused_engine.cluster.incremental_persist import _stage_rescored_uids as _stage_rescored_uids
+from fused_engine.cluster.incremental_persist import (
+    _write_incremental_edges_parquet as _write_incremental_edges_parquet,
+)
+from fused_engine.cluster.incremental_persist import persist_incremental_results as persist_incremental_results
+from fused_engine.cluster.incremental_persist import rollback_incremental_staging as rollback_incremental_staging
+from fused_engine.cluster.incremental_scoring import _build_existing_splink_views as _build_existing_splink_views
+from fused_engine.cluster.incremental_scoring import _build_new_splink_view as _build_new_splink_view
+from fused_engine.cluster.incremental_scoring import _ci_record_val as _ci_record_val
+from fused_engine.cluster.incremental_scoring import _create_inc_tf_temp_table as _create_inc_tf_temp_table
+from fused_engine.cluster.incremental_scoring import _ensure_incremental_tf_lookups as _ensure_incremental_tf_lookups
+from fused_engine.cluster.incremental_scoring import _find_missing_link_edges as _find_missing_link_edges
+from fused_engine.cluster.incremental_scoring import (
+    _load_incremental_model_settings as _load_incremental_model_settings,
+)
+from fused_engine.cluster.incremental_scoring import _lookup_existing_scored_edges as _lookup_existing_scored_edges
+from fused_engine.cluster.incremental_scoring import _lookup_staged_overlay_edges as _lookup_staged_overlay_edges
+from fused_engine.cluster.incremental_scoring import _record_scored_sdf_edges as _record_scored_sdf_edges
+from fused_engine.cluster.incremental_scoring import _resolve_incremental_link_type as _resolve_incremental_link_type
+from fused_engine.cluster.incremental_scoring import _score_unscored_with_splink as _score_unscored_with_splink
+from fused_engine.cluster.incremental_scoring import _upsert_edge_link as _upsert_edge_link
+from fused_engine.cluster.incremental_subgraph import _assign_subgraph_components as _assign_subgraph_components
+from fused_engine.cluster.incremental_subgraph import _assign_subgraph_sbl as _assign_subgraph_sbl
+from fused_engine.cluster.incremental_subgraph import (
+    _fetch_touched_cluster_nodes_and_edges as _fetch_touched_cluster_nodes_and_edges,
+)
+from fused_engine.cluster.incremental_subgraph import _make_cid_exists_checker as _make_cid_exists_checker
+from fused_engine.cluster.incremental_subgraph import _map_components_to_cids as _map_components_to_cids
+from fused_engine.cluster.incremental_subgraph import _next_available_cid as _next_available_cid
+from fused_engine.cluster.incremental_subgraph import _recluster_induced_subgraph as _recluster_induced_subgraph
+from fused_engine.cluster.incremental_subgraph import (
+    _resolve_incremental_clustering_method as _resolve_incremental_clustering_method,
+)
+from fused_engine.sqlutil import sigmoid
+
+from .coordinator import _fetch_prior_clusters_for_uids as _fetch_prior_clusters_for_uids
+from .coordinator import _is_incremental_link_only as _is_incremental_link_only
+from .coordinator import _refresh_bridges_after_rescore as _refresh_bridges_after_rescore
+from .coordinator import _resolve_non_subgraph_cid_collisions as _resolve_non_subgraph_cid_collisions
+from .coordinator import _validate_explicit_incremental_model_version as _validate_explicit_incremental_model_version
+from .coordinator import match_incremental_subgraph as match_incremental_subgraph
+from .partition import _build_batch_adj as _build_batch_adj
+from .partition import _build_bridge_item as _build_bridge_item
+from .partition import _collect_batch_component as _collect_batch_component
+from .partition import _collect_in_batch_targets as _collect_in_batch_targets
+from .partition import _fetch_existing_clusters_for_targets as _fetch_existing_clusters_for_targets
+from .partition import _find_batch_bridge_components as _find_batch_bridge_components
+from .partition import _is_bridge_target_link as _is_bridge_target_link
+from .partition import _link_cluster_id as _link_cluster_id
+from .partition import _link_shared_new_cids as _link_shared_new_cids
+from .partition import _matched_cluster_weights_for_links as _matched_cluster_weights_for_links
+from .partition import _partition_incremental_records as _partition_incremental_records
+from .partition import _prepare_records as _prepare_records
+from .partition import _qualifying_record_links as _qualifying_record_links
+from .partition import _stage_partition_inputs as _stage_partition_inputs
+from .partition import _subthreshold_record_links as _subthreshold_record_links
+from .staging_state import _load_in_job_new_cids as _load_in_job_new_cids
+from .staging_state import _load_pending_bridge_uids as _load_pending_bridge_uids
+from .staging_state import _sqlite_bridge_matches_version as _sqlite_bridge_matches_version
+from .staging_state import _stage_in_job_new_cids as _stage_in_job_new_cids
+from .staging_state import _stage_pending_bridge_uids as _stage_pending_bridge_uids
+from .staging_state import _stage_unpersisted_incremental as _stage_unpersisted_incremental
+
+_sigmoid = sigmoid
+
+__all__ = [
+    "DriftMonitorStep",
+    "SequentialEC2STMonitor",
+    "compute_prior_shift_bits",
+    "match_cluster_ids_hungarian",
+    "match_incremental_subgraph",
+    "persist_incremental_results",
+    "rollback_incremental_staging",
+    "update_online_em_m_gated",
+]

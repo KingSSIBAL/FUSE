@@ -1,6 +1,6 @@
 [package]
 name = "fuse-desktop"
-version = "0.4.0"
+version = "0.6.0"
 description = "FUSE Desktop Shell: Tauri 2 Process Lifecycle & Windows Job Object Supervisor"
 authors = ["Reijel C. Agub"]
 license = "GPL-3.0-or-later"
@@ -20,6 +20,7 @@ tauri-build = { version = "2", features = [] }
 # Enable custom-protocol by default so `cargo build --release` always embeds `../dist` instead of pointing to `devUrl` (http://localhost:5173)
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
+ts-export = ["dep:specta-typescript", "tauri-specta/typescript"]
 
 [dependencies]
 dirs = "7"
@@ -38,8 +39,8 @@ thiserror = "2"
 wait-timeout = "0.2"
 ureq = { version = "3", default-features = false, features = ["json"] }
 specta = { version = "=2.0.0-rc.26", features = ["derive", "function"] }
-specta-typescript = "0.0.13"
-tauri-specta = { version = "=2.0.0-rc.26", features = ["derive", "typescript"] }
+specta-typescript = { version = "0.0.13", optional = true }
+tauri-specta = { version = "=2.0.0-rc.26", features = ["derive"] }
 
 [target.'cfg(windows)'.dependencies]
 win32job = "2"

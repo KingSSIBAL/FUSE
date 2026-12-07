@@ -37,33 +37,47 @@ def test_hairball_filter_multi_source_ids_overlapping(con: duckdb.DuckDBPyConnec
         "b.i::BIGINT AS unique_id_r, 'b' AS source_dataset_r, 5.0 AS match_weight "
         "FROM range(1,81) a(i), range(1,81) b(i)"
     )
-    cs, _es, dens, drop = splink_cluster._filter_hairball_subtables(con, "cl", "ed")
+    cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "cl", "ed")
     assert "c1" in dens
-    assert drop
-    assert con.execute(f'SELECT COUNT(*) FROM "{cs}"').fetchone() == (0,)
+    assert cent == {}
+    assert bridges == []
+    assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith("_fused_gm_")] == []
 
 
 @pytest.mark.parametrize("cluster_has_src", [True, False])
 def test_hairball_filter_source_dataset_only_on_one_side(con: duckdb.DuckDBPyConnection, cluster_has_src: bool) -> None:
     if cluster_has_src:
-        con.execute("CREATE TABLE cl AS SELECT 'c1' AS cluster_id, 'a' AS source_dataset, i::BIGINT AS unique_id FROM range(1,111) t(i)")
-        con.execute(f"CREATE TABLE ed AS SELECT i::BIGINT AS unique_id_l, j::BIGINT AS unique_id_r, 5.0 AS match_weight FROM ({_DENSE})")
+        con.execute(
+            "CREATE TABLE cl AS SELECT 'c1' AS cluster_id, 'a' AS source_dataset, i::BIGINT AS unique_id FROM range(1,111) t(i)"
+        )
+        con.execute(
+            f"CREATE TABLE ed AS SELECT i::BIGINT AS unique_id_l, j::BIGINT AS unique_id_r, 5.0 AS match_weight FROM ({_DENSE})"
+        )
     else:
         con.execute("CREATE TABLE cl AS SELECT 'c1' AS cluster_id, i::BIGINT AS unique_id FROM range(1,111) t(i)")
-        con.execute(f"CREATE TABLE ed AS SELECT i::BIGINT AS unique_id_l, 'a' AS source_dataset_l, j::BIGINT AS unique_id_r, 'a' AS source_dataset_r, 5.0 AS match_weight FROM ({_DENSE})")
-    _cs, _es, dens, _drop = splink_cluster._filter_hairball_subtables(con, "cl", "ed")
+        con.execute(
+            f"CREATE TABLE ed AS SELECT i::BIGINT AS unique_id_l, 'a' AS source_dataset_l, j::BIGINT AS unique_id_r, 'a' AS source_dataset_r, 5.0 AS match_weight FROM ({_DENSE})"
+        )
+    cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "cl", "ed")
     assert "c1" in dens
+    assert cent == {}
+    assert bridges == []
 
 
 def test_cluster_active_nodes_bigint_nodes_vs_varchar_edges(con: duckdb.DuckDBPyConnection) -> None:
-    con.execute("CREATE TABLE nodes AS SELECT i::BIGINT AS unique_id FROM range(1,5) t(i); CREATE TABLE edges (unique_id_l VARCHAR, unique_id_r VARCHAR); INSERT INTO edges VALUES ('1','2'),('2','3');")
+    con.execute(
+        "CREATE TABLE nodes AS SELECT i::BIGINT AS unique_id FROM range(1,5) t(i); CREATE TABLE edges (unique_id_l VARCHAR, unique_id_r VARCHAR); INSERT INTO edges VALUES ('1','2'),('2','3');"
+    )
     splink_cluster.cluster_active_nodes_standalone(con, "nodes", "edges", "out")
     rows = {str(r[0]): str(r[1]) for r in con.execute("SELECT node_id, cluster_id FROM out").fetchall()}
     assert {rows["1"], rows["2"], rows["3"]} == {rows["1"]}
 
 
 def test_truth_space_zero_p_row_keeps_auc_and_optimal_threshold() -> None:
-    recs = [{"truth_threshold": 0.0, "p": 0.0, "tp": 0.0, "fp": 0.0, "recall": 0.0, "precision": 0.0, "f1": 0.0}, {"truth_threshold": 5.0, "p": 1.0, "tp": 1.0, "fp": 0.0, "recall": 0.5, "precision": 1.0, "f1": 0.66}]
+    recs = [
+        {"truth_threshold": 0.0, "p": 0.0, "tp": 0.0, "fp": 0.0, "recall": 0.0, "precision": 0.0, "f1": 0.0},
+        {"truth_threshold": 5.0, "p": 1.0, "tp": 1.0, "fp": 0.0, "recall": 0.5, "precision": 1.0, "f1": 0.66},
+    ]
     out = extract_truth_space_metrics_at_threshold(recs, 0.0)
     assert out["max_f1"] == 0.66
     assert out["optimal_threshold_weight"] == 5.0
@@ -102,10 +116,27 @@ def test_run_cluster_job_single_source_link_only_uses_connected_components(tmp_p
             "INSERT INTO scored_pairs VALUES (1,2,5.0,0.95),(2,3,5.0,0.95)"
         )
         with st.uow() as s:
-            s.add_all([Job(id="j_ss_lo", kind="cluster", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"})])
+            s.add_all(
+                [
+                    Job(id="j_ss_lo", kind="cluster", status="running"),
+                    ModelVersion(
+                        version="v1",
+                        kind="em",
+                        applied=True,
+                        threshold_weight=0.0,
+                        settings_json={"link_type": "dedupe_only"},
+                    ),
+                ]
+            )
 
-        runner.run_cluster_job(JobContext("j_ss_lo", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event()))
-        cmap = dict(con.execute("SELECT CAST(unique_id AS BIGINT), CAST(cluster_id AS VARCHAR) FROM clusters_v1").fetchall())
+        runner.run_cluster_job(
+            JobContext(
+                "j_ss_lo", "cluster", {"threshold_match_weight": 0.0, "model_version": "v1"}, st, threading.Event()
+            )
+        )
+        cmap = dict(
+            con.execute("SELECT CAST(unique_id AS BIGINT), CAST(cluster_id AS VARCHAR) FROM clusters_v1").fetchall()
+        )
         assert len({cmap[1], cmap[2], cmap[3]}) == 1
         assert cmap[4] != cmap[1]
 
@@ -114,7 +145,11 @@ def test_multisource_single_truth_col_bcubed_and_auto_tune(tmp_path: Path) -> No
     """Verify multisource project with truth_col on 1 of 2 sources wraps _fuse_multi_truth so B-Cubed and auto-tuning succeed."""
     with ProjectStore(tmp_path / "ms_single_truth") as st:
         st.initialize_layout("MsSingleTruth")
-        cfg = {**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "a", "truth_col": "truth_a"}, {"name": "b"}]}
+        cfg = {
+            **st.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [{"name": "a", "truth_col": "truth_a"}, {"name": "b"}],
+        }
         st.write_config(cfg)
         con = st.get_duckdb_connection()
         con.execute(
@@ -126,9 +161,13 @@ def test_multisource_single_truth_col_bcubed_and_auto_tune(tmp_path: Path) -> No
         ctx = JobContext("j_tune_ms", "cluster", {}, st, threading.Event())
 
         truth_res = runner.resolve_truth_table_and_col(con, st, cfg=cfg)
-        summ_direct = runner.cluster_predictions(con, scored_table="scored_pairs", threshold_match_weight=0.0, output_table="cl_ms", cfg=cfg)
+        summ_direct = runner.cluster_predictions(
+            con, scored_table="scored_pairs", threshold_match_weight=0.0, output_table="cl_ms", cfg=cfg
+        )
         bm = runner.compute_bcubed_metrics(con, "cl_ms", truth_res[0], truth_res[2], cfg=cfg) if truth_res else {}
-        tuned_tw, tuned_summ = runner._auto_tune_cluster_threshold(con, ctx, None, 0.0, "connected_components", "lowest_id", ["norm_a", "norm_b"], False)
+        tuned_tw, tuned_summ = runner._auto_tune_cluster_threshold(
+            con, ctx, None, 0.0, "connected_components", "lowest_id", ["norm_a", "norm_b"], False
+        )
 
         assert truth_res == ("_fuse_multi_truth", "unique_id", "cluster")
         assert summ_direct.total_clusters == 4
@@ -142,11 +181,17 @@ def test_multisource_single_truth_col_bcubed_and_auto_tune(tmp_path: Path) -> No
             "CREATE TABLE sc_overlap (source_dataset_l VARCHAR, unique_id_l BIGINT, source_dataset_r VARCHAR, unique_id_r BIGINT, match_weight DOUBLE); "
             "INSERT INTO sc_overlap VALUES ('a',1,'a',2,6.0),('a',1,'a',3,-2.0),('b',3,'b',4,8.0),('a',1,'b',2,-4.0),('a',1,'b',10,5.0)"
         )
-        pm = runner.compute_pairwise_truth_metrics(con, "sc_overlap", truth_res[0], truth_res[2], threshold_weight=0.0, cfg=cfg)
+        pm = runner.compute_pairwise_truth_metrics(
+            con, "sc_overlap", truth_res[0], truth_res[2], threshold_weight=0.0, cfg=cfg
+        )
         assert (pm["precision"], pm["recall"], pm["f1"]) == (1.0, 1.0, 1.0)
         assert pm["optimal_threshold_weight"] > 0.0
-        con.execute("CREATE OR REPLACE TABLE scored_pairs AS SELECT 'a' AS source_dataset_l, 1::BIGINT AS unique_id_l, 'b' AS source_dataset_r, 10::BIGINT AS unique_id_r, 5.0 AS match_weight")
-        tw_lo, _ = runner._auto_tune_cluster_threshold(con, ctx, None, 2.5, "single_best_links", "lowest_id", ["norm_a", "norm_b"], True)
+        con.execute(
+            "CREATE OR REPLACE TABLE scored_pairs AS SELECT 'a' AS source_dataset_l, 1::BIGINT AS unique_id_l, 'b' AS source_dataset_r, 10::BIGINT AS unique_id_r, 5.0 AS match_weight"
+        )
+        tw_lo, _ = runner._auto_tune_cluster_threshold(
+            con, ctx, None, 2.5, "single_best_links", "lowest_id", ["norm_a", "norm_b"], True
+        )
         assert tw_lo == 2.5
 
 
@@ -163,7 +208,11 @@ def test_pairwise_truth_metrics_honors_cfg_link_mode(tmp_path: Path) -> None:
             "CREATE TABLE sc_stale (source_dataset_l VARCHAR, unique_id_l BIGINT, source_dataset_r VARCHAR, unique_id_r BIGINT, match_weight DOUBLE); "
             "INSERT INTO sc_stale VALUES ('a',1,'b',10,5.0),('a',2,'b',10,5.0),('a',1,'a',2,-3.0);"
         )
-        cfg_ld = {**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b", "truth_col": "cluster"}]}
+        cfg_ld = {
+            **st.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b", "truth_col": "cluster"}],
+        }
         cfg_lo = {**cfg_ld, "link_mode": "link_only"}
         st.write_config(cfg_ld)
         t_tbl, _, t_col = runner.resolve_truth_table_and_col(con, st, cfg=cfg_ld) or ("", "", "")
@@ -177,7 +226,9 @@ def test_pairwise_truth_metrics_honors_cfg_link_mode(tmp_path: Path) -> None:
 
         con.execute("CREATE OR REPLACE TABLE scored_pairs AS SELECT * FROM sc_cross")
         ctx = JobContext("j_cfg_lt", "cluster", {}, st, threading.Event())
-        tuned_tw, tuned_summ = runner._auto_tune_cluster_threshold(con, ctx, None, 0.0, "connected_components", "lowest_id", ["norm_a", "norm_b"], False)
+        tuned_tw, tuned_summ = runner._auto_tune_cluster_threshold(
+            con, ctx, None, 0.0, "connected_components", "lowest_id", ["norm_a", "norm_b"], False
+        )
         assert tuned_summ is not None
         assert tuned_tw >= 0.0
 
@@ -198,7 +249,16 @@ def test_truth_resolution_maps_physical_tables_to_logical_sources(tmp_path: Path
         cfg = {
             **st.read_config(),
             "link_mode": "link_and_dedupe",
-            "sources": [{"name": "CRM", "alias": "crm_alias", "table": "customers_v2", "unique_id_col": "cust_id", "truth_col": "gt_cluster"}, {"name": "ERP", "table": "orders_v2", "unique_id_col": "ord_id", "truth_col": "GT_CLUSTER"}],
+            "sources": [
+                {
+                    "name": "CRM",
+                    "alias": "crm_alias",
+                    "table": "customers_v2",
+                    "unique_id_col": "cust_id",
+                    "truth_col": "gt_cluster",
+                },
+                {"name": "ERP", "table": "orders_v2", "unique_id_col": "ord_id", "truth_col": "GT_CLUSTER"},
+            ],
         }
         st.write_config(cfg)
 
@@ -235,24 +295,42 @@ def test_mixed_case_source_dataset_metrics_and_clustering(tmp_path: Path) -> Non
             "CREATE TABLE cl_ms (cluster_id VARCHAR, unique_id BIGINT, source_dataset VARCHAR); "
             "INSERT INTO cl_ms VALUES ('c1', 1, 'SRC_Sales_A'), ('c1', 2, 'sales_a'), ('c1', 10, 'NORM_sales_b'), ('c2', 3, 'Sales_A'), ('c3', 20, 'Sales_B');"
         )
-        cfg = {**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "Sales_A", "alias": "sa", "truth_col": "cluster"}, {"name": "Sales_B", "alias": "sb", "truth_col": "cluster"}]}
+        cfg = {
+            **st.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [
+                {"name": "Sales_A", "alias": "sa", "truth_col": "cluster"},
+                {"name": "Sales_B", "alias": "sb", "truth_col": "cluster"},
+            ],
+        }
 
         con.execute(
             "CREATE OR REPLACE TABLE sc_alias AS SELECT CASE WHEN source_dataset_l = 'sales_a' THEN 'sa' ELSE source_dataset_l END AS source_dataset_l, unique_id_l, CASE WHEN source_dataset_r = 'NORM_sales_b' THEN 'SRC_sb' ELSE source_dataset_r END AS source_dataset_r, unique_id_r, match_weight FROM sc_mixed"
         )
-        pw_cfg = runner.compute_pairwise_truth_metrics(con, "sc_alias", "truth_ms", "cluster", threshold_weight=0.0, cfg=cfg)
+        pw_cfg = runner.compute_pairwise_truth_metrics(
+            con, "sc_alias", "truth_ms", "cluster", threshold_weight=0.0, cfg=cfg
+        )
         assert (pw_cfg["precision"], pw_cfg["recall"], pw_cfg["f1"]) == (1.0, 1.0, 1.0)
 
         for cl_tbl in ("cl_colon", "cl_ms"):
             for eff_cfg in (None, cfg):
                 b3 = runner.compute_bcubed_metrics(con, cl_tbl, "truth_ms", "cluster", cfg=eff_cfg)
                 assert (b3["b3_precision"], b3["b3_recall"], b3["b3_f1"]) == (1.0, 1.0, 1.0)
-                gm = runner.compute_cluster_graph_metrics(con, cl_tbl, scored_table="sc_line", threshold_match_weight=0.0, cfg=eff_cfg)
+                gm = runner.compute_cluster_graph_metrics(
+                    con, cl_tbl, scored_table="sc_line", threshold_match_weight=0.0, cfg=eff_cfg
+                )
                 assert (gm.total_clusters, gm.multi_record_clusters, gm.singletons) == (3, 1, 2)
                 assert gm.density_summary["min_density"] == pytest.approx(2.0 / 3.0, abs=1e-4)
                 assert gm.density_summary["mean_density"] == pytest.approx(8.0 / 9.0, abs=1e-4)
 
-        summ = runner.cluster_predictions(con, scored_table="sc_line", threshold_match_weight=0.0, output_table="cl_out_mixed", input_tables=["norm_Sales_A", "norm_Sales_B"], cfg=None)
+        summ = runner.cluster_predictions(
+            con,
+            scored_table="sc_line",
+            threshold_match_weight=0.0,
+            output_table="cl_out_mixed",
+            input_tables=["norm_Sales_A", "norm_Sales_B"],
+            cfg=None,
+        )
         assert (summ.total_records, summ.total_clusters, summ.multi_record_clusters, summ.singletons) == (5, 3, 1, 2)
 
 
@@ -271,7 +349,14 @@ def test_mixed_norm_and_custom_table_resolution_ignores_unrelated_tables(tmp_pat
             "CREATE TABLE sc_mixed_tbl (source_dataset_l VARCHAR, unique_id_l BIGINT, source_dataset_r VARCHAR, unique_id_r BIGINT, match_weight DOUBLE); "
             "INSERT INTO sc_mixed_tbl VALUES ('crm', 1, 'erp', 10, 6.0);"
         )
-        cfg = {**st.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "CRM"}, {"name": "ERP", "table": "orders_v2", "unique_id_col": "ord_id", "truth_col": "gt_col"}]}
+        cfg = {
+            **st.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [
+                {"name": "CRM"},
+                {"name": "ERP", "table": "orders_v2", "unique_id_col": "ord_id", "truth_col": "gt_col"},
+            ],
+        }
         st.write_config(cfg)
 
         resolved_tbls = runner._resolve_cfg_input_tables(con, cfg)
@@ -281,10 +366,22 @@ def test_mixed_norm_and_custom_table_resolution_ignores_unrelated_tables(tmp_pat
         truth_srcs = {r[0] for r in con.execute(f"SELECT DISTINCT source_dataset FROM {t_tbl}").fetchall()}
         pw = runner.compute_pairwise_truth_metrics(con, "sc_mixed_tbl", t_tbl, t_col, threshold_weight=0.0, cfg=cfg)
         disc_tbls = runner._discover_entity_input_tables(con, None, cfg=cfg)
-        cl_summ = runner.cluster_predictions(con, scored_table="sc_mixed_tbl", threshold_match_weight=0.0, output_table="cl_mixed_tbl", input_tables=None, cfg=cfg)
+        cl_summ = runner.cluster_predictions(
+            con,
+            scored_table="sc_mixed_tbl",
+            threshold_match_weight=0.0,
+            output_table="cl_mixed_tbl",
+            input_tables=None,
+            cfg=cfg,
+        )
 
         assert resolved_tbls == {"CRM": "NORM_CRM", "ERP": "orders_v2"}
         assert truth_srcs == {"CRM", "ERP"}
         assert (pw["precision"], pw["recall"], pw["f1"]) == (1.0, 1.0, 1.0)
         assert disc_tbls == ["NORM_CRM", "orders_v2"]
-        assert (cl_summ.total_records, cl_summ.total_clusters, cl_summ.multi_record_clusters, cl_summ.singletons) == (4, 3, 1, 2)
+        assert (cl_summ.total_records, cl_summ.total_clusters, cl_summ.multi_record_clusters, cl_summ.singletons) == (
+            4,
+            3,
+            1,
+            2,
+        )

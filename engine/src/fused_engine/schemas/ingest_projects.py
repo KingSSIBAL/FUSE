@@ -362,7 +362,9 @@ class SourceCatalogEntry(SourceConfigEntry):
     parquet_path: str | None = None
     format: str | None = None
     column_count: int | None = Field(default=None, ge=0)
-    column_schema: dict[str, str] | None = Field(default=None, validation_alias=AliasChoices("column_schema", "schema"), serialization_alias="schema")
+    column_schema: dict[str, str] | None = Field(
+        default=None, validation_alias=AliasChoices("column_schema", "schema"), serialization_alias="schema"
+    )
     ground_truth_columns: list[str] | None = None
     file_size_bytes: int | None = Field(default=None, ge=0)
     ingested_at: str | None = None

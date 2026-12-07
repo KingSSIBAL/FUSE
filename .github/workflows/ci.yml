@@ -105,6 +105,13 @@ jobs:
       - name: Run contract drift and SBOM gate
         run: uv run --frozen --directory engine just --justfile ../Justfile drift
 
+      - name: Run PR cold-start and runtime footprint budget gate
+        run: |
+          uv run --frozen --directory engine pytest tests/unit -m "cold_start" --tb=short -q
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --frozen --directory engine python ../tools/check_drift.py --runtime-footprint
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   verify-ui:
     name: Verify UI (Windows x64)
     runs-on: windows-latest

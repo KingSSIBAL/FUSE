@@ -13,7 +13,13 @@ from fastapi import HTTPException
 from sqlalchemy.orm.attributes import flag_modified
 
 import fused_engine.ingest as ing_mod
-from fused_engine.api.routers.ingest import preview_source, refresh_mapped_source_views, update_source_mapping, update_source_truth_column, update_source_unique_id
+from fused_engine.api.routers.ingest import (
+    preview_source,
+    refresh_mapped_source_views,
+    update_source_mapping,
+    update_source_truth_column,
+    update_source_unique_id,
+)
 from fused_engine.errors import FuseProblemError
 from fused_engine.schemas import SourceMappingRequest, SourceTruthColumnRequest, SourceUniqueIdRequest
 from fused_engine.sqlutil import drop_rel
@@ -43,13 +49,19 @@ def test_unique_id_prefers_duckdb_mapped_columns(temp_project_store: ProjectStor
 
 def test_preview_source_preserves_fuse_problem_error_and_http_exception(temp_project_store: ProjectStore) -> None:
     """Verify preview_source preserves FuseProblemError and HTTPException instead of masking with 500."""
-    with patch("fused_engine.api.routers.ingest.get_source_preview", side_effect=FuseProblemError(404, "Source not found", code="SOURCE_NOT_FOUND")):
+    with patch(
+        "fused_engine.api.routers.ingest.get_source_preview",
+        side_effect=FuseProblemError(404, "Source not found", code="SOURCE_NOT_FOUND"),
+    ):
         with pytest.raises(FuseProblemError) as exc:
             preview_source("missing_src", store=temp_project_store)
         assert exc.value.status_code == 404
         assert exc.value.code == "SOURCE_NOT_FOUND"
 
-    with patch("fused_engine.api.routers.ingest.get_source_preview", side_effect=HTTPException(status_code=400, detail="Invalid request")):
+    with patch(
+        "fused_engine.api.routers.ingest.get_source_preview",
+        side_effect=HTTPException(status_code=400, detail="Invalid request"),
+    ):
         with pytest.raises(HTTPException) as exc_http:
             preview_source("bad_src", store=temp_project_store)
         assert exc_http.value.status_code == 400
@@ -75,7 +87,9 @@ def test_update_source_truth_column_empty_string_returns_none(temp_project_store
 
 
 @pytest.mark.asyncio
-async def test_refresh_mapped_source_views_overwrites_existing_table(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_refresh_mapped_source_views_overwrites_existing_table(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify mapping update successfully replaces pre-existing Table without DuckDB catalog error."""
     eff_dir = temp_project_store.sources_dir
     eff_dir.mkdir(parents=True, exist_ok=True)
@@ -117,7 +131,9 @@ def test_unique_id_case_insensitive_fallback(temp_project_store: ProjectStore) -
 
 
 @pytest.mark.asyncio
-async def test_mapping_rejects_row_or_duplicate_targets_and_unique_id_invalidates_caches(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_mapping_rejects_row_or_duplicate_targets_and_unique_id_invalidates_caches(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify update_source_mapping rejects __row and duplicate targets with 400 and unique-id invalidates charts/comparisons."""
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE OR REPLACE VIEW src_people AS SELECT 1 AS __row, 'u1' AS uid, 'A' AS a, 'B' AS b")
@@ -129,12 +145,16 @@ async def test_mapping_rejects_row_or_duplicate_targets_and_unique_id_invalidate
     assert r_row.status_code == 400
     assert r_row.json()["code"] == "INVALID_COLUMN_MAPPING"
 
-    r_dup = await client.put("/api/v1/sources/mapping", json={"source_name": "people", "mapping": {"a": "full_name", "b": "FULL_NAME"}})
+    r_dup = await client.put(
+        "/api/v1/sources/mapping", json={"source_name": "people", "mapping": {"a": "full_name", "b": "FULL_NAME"}}
+    )
     assert r_dup.status_code == 400
     assert r_dup.json()["code"] == "INVALID_COLUMN_MAPPING"
 
     for col_target in ("b", "B"):
-        r_col = await client.put("/api/v1/sources/mapping", json={"source_name": "people", "mapping": {"a": col_target}})
+        r_col = await client.put(
+            "/api/v1/sources/mapping", json={"source_name": "people", "mapping": {"a": col_target}}
+        )
         assert r_col.status_code == 400
         assert r_col.json()["code"] == "INVALID_COLUMN_MAPPING"
 
@@ -163,7 +183,10 @@ def test_update_source_unique_id_syncs_top_level_key(temp_project_store: Project
     con.execute("CREATE OR REPLACE VIEW src_a AS SELECT 1 AS __row, 'a1' AS person_id, 'Alice' AS name")
     con.execute("CREATE OR REPLACE VIEW src_b AS SELECT 1 AS __row, 'b1' AS person_id, 'b2' AS cust_id, 'Bob' AS name")
     cfg = temp_project_store.read_config()
-    cfg["sources"] = [{"name": "a", "columns": ["person_id", "name"]}, {"name": "b", "columns": ["person_id", "cust_id", "name"]}]
+    cfg["sources"] = [
+        {"name": "a", "columns": ["person_id", "name"]},
+        {"name": "b", "columns": ["person_id", "cust_id", "name"]},
+    ]
     temp_project_store.write_config(cfg)
 
     update_source_unique_id(SourceUniqueIdRequest(source_name="a", unique_id_col="person_id"), store=temp_project_store)
@@ -179,38 +202,57 @@ def test_update_source_unique_id_syncs_top_level_key(temp_project_store: Project
 def test_update_source_mapping_remaps_uid_truth_and_surfaces_view_errors(temp_project_store: ProjectStore) -> None:
     """Verify update_source_mapping remaps unique_id_col/truth_col, re-syncs unique_id_column_name, and surfaces view errors."""
     temp_project_store.sources_dir.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"raw_id": ["1"], "raw_truth": ["c1"], "name": ["Ada"]}), temp_project_store.sources_dir / "a.parquet")
+    pq.write_table(
+        pa.table({"raw_id": ["1"], "raw_truth": ["c1"], "name": ["Ada"]}), temp_project_store.sources_dir / "a.parquet"
+    )
     pq.write_table(pa.table({"alt_id": ["2"], "name": ["Bob"]}), temp_project_store.sources_dir / "b.parquet")
     cfg = temp_project_store.read_config()
-    cfg["sources"] = [{"name": "a", "unique_id_col": "raw_id", "truth_col": "raw_truth", "columns": ["raw_id", "raw_truth", "name"]}, {"name": "b", "unique_id_col": "alt_id", "columns": ["alt_id", "name"]}]
+    cfg["sources"] = [
+        {"name": "a", "unique_id_col": "raw_id", "truth_col": "raw_truth", "columns": ["raw_id", "raw_truth", "name"]},
+        {"name": "b", "unique_id_col": "alt_id", "columns": ["alt_id", "name"]},
+    ]
     temp_project_store.write_config(cfg)
 
-    update_source_mapping(SourceMappingRequest(source_name="a", mapping={"raw_id": "person_id", "raw_truth": "cluster"}), store=temp_project_store)
+    update_source_mapping(
+        SourceMappingRequest(source_name="a", mapping={"raw_id": "person_id", "raw_truth": "cluster"}),
+        store=temp_project_store,
+    )
     cfg_after_a = temp_project_store.read_config()
     assert cfg_after_a["sources"][0]["unique_id_col"] == "person_id"
     assert cfg_after_a["sources"][0]["truth_col"] == "cluster"
     assert "unique_id_column_name" not in cfg_after_a
 
-    update_source_mapping(SourceMappingRequest(source_name="b", mapping={"alt_id": "person_id"}), store=temp_project_store)
+    update_source_mapping(
+        SourceMappingRequest(source_name="b", mapping={"alt_id": "person_id"}), store=temp_project_store
+    )
     cfg_after_b = temp_project_store.read_config()
     assert cfg_after_b["sources"][1]["unique_id_col"] == "person_id"
     assert cfg_after_b.get("unique_id_column_name") == "person_id"
 
-    update_source_mapping(SourceMappingRequest(source_name="a", mapping={"raw_id": "entity_id", "raw_truth": "cluster"}), store=temp_project_store)
+    update_source_mapping(
+        SourceMappingRequest(source_name="a", mapping={"raw_id": "entity_id", "raw_truth": "cluster"}),
+        store=temp_project_store,
+    )
     cfg_remapped = temp_project_store.read_config()
     assert cfg_remapped["sources"][0]["unique_id_col"] == "entity_id"
     assert "unique_id_column_name" not in cfg_remapped
 
     (temp_project_store.sources_dir / "a.parquet").write_bytes(b"not-a-parquet")
     with pytest.raises(duckdb.Error):
-        update_source_mapping(SourceMappingRequest(source_name="a", mapping={"raw_id": "entity_id"}), store=temp_project_store)
+        update_source_mapping(
+            SourceMappingRequest(source_name="a", mapping={"raw_id": "entity_id"}), store=temp_project_store
+        )
 
 
 @pytest.mark.asyncio
-async def test_truth_column_and_unique_id_validation_and_staleness(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_truth_column_and_unique_id_validation_and_staleness(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify PUT /sources/truth-column and PUT /sources/unique-id schema validation, case resolution, 400/404 guards, and review staleness."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE VIEW src_customers AS SELECT 1 AS __row, 'c1' AS uid, 'grp1' AS cluster_id, 'Alice' AS name")
+    con.execute(
+        "CREATE OR REPLACE VIEW src_customers AS SELECT 1 AS __row, 'c1' AS uid, 'grp1' AS cluster_id, 'Alice' AS name"
+    )
     cfg = temp_project_store.read_config()
     cfg["sources"] = [{"name": "customers", "columns": ["uid", "cluster_id", "name"]}]
     temp_project_store.write_config(cfg)
@@ -219,12 +261,18 @@ async def test_truth_column_and_unique_id_validation_and_staleness(client: Async
     with temp_project_store.get_sqlite_session() as sess:
         meta = sess.get(Meta, 1)
         assert meta is not None
-        meta.stage_state_json = {**dict(meta.stage_state_json or {}), "dashboard": {"status": "done", "stale_reason": None, "stale_since": None}, "review": {"status": "done", "stale_reason": None, "stale_since": None}}
+        meta.stage_state_json = {
+            **dict(meta.stage_state_json or {}),
+            "dashboard": {"status": "done", "stale_reason": None, "stale_since": None},
+            "review": {"status": "done", "stale_reason": None, "stale_since": None},
+        }
         flag_modified(meta, "stage_state_json")
         sess.add(meta)
         sess.commit()
 
-    r_ok = await client.put("/api/v1/sources/truth-column", json={"source_name": "customers", "truth_col": "cluster_id"})
+    r_ok = await client.put(
+        "/api/v1/sources/truth-column", json={"source_name": "customers", "truth_col": "cluster_id"}
+    )
     assert r_ok.status_code == 200
     assert r_ok.json()["truth_col"] == "cluster_id"
     state = temp_project_store.get_stage_state()
@@ -234,30 +282,42 @@ async def test_truth_column_and_unique_id_validation_and_staleness(client: Async
     assert state["normalize"]["status"] == "done"
     assert state["training"]["status"] == "done"
 
-    r_case = await client.put("/api/v1/sources/truth-column", json={"source_name": "customers", "truth_col": "CLUSTER_ID"})
+    r_case = await client.put(
+        "/api/v1/sources/truth-column", json={"source_name": "customers", "truth_col": "CLUSTER_ID"}
+    )
     assert r_case.status_code == 200
     assert r_case.json()["truth_col"] == "cluster_id"
     assert temp_project_store.read_config()["sources"][0]["truth_col"] == "cluster_id"
 
-    r_bad_col = await client.put("/api/v1/sources/truth-column", json={"source_name": "customers", "truth_col": "no_such_col"})
+    r_bad_col = await client.put(
+        "/api/v1/sources/truth-column", json={"source_name": "customers", "truth_col": "no_such_col"}
+    )
     assert r_bad_col.status_code == 400
     assert r_bad_col.json()["code"] == "COLUMN_NOT_FOUND"
 
-    r_bad_src = await client.put("/api/v1/sources/truth-column", json={"source_name": "missing_src", "truth_col": "cluster_id"})
+    r_bad_src = await client.put(
+        "/api/v1/sources/truth-column", json={"source_name": "missing_src", "truth_col": "cluster_id"}
+    )
     assert r_bad_src.status_code == 404
     assert r_bad_src.json()["code"] == "SOURCE_NOT_FOUND"
 
-    r_uid_col = await client.put("/api/v1/sources/unique-id", json={"source_name": "customers", "unique_id_col": "no_such_uid"})
+    r_uid_col = await client.put(
+        "/api/v1/sources/unique-id", json={"source_name": "customers", "unique_id_col": "no_such_uid"}
+    )
     assert r_uid_col.status_code == 400
     assert r_uid_col.json()["code"] == "COLUMN_NOT_FOUND"
 
-    r_uid_src = await client.put("/api/v1/sources/unique-id", json={"source_name": "missing_src", "unique_id_col": "uid"})
+    r_uid_src = await client.put(
+        "/api/v1/sources/unique-id", json={"source_name": "missing_src", "unique_id_col": "uid"}
+    )
     assert r_uid_src.status_code == 404
     assert r_uid_src.json()["code"] == "SOURCE_NOT_FOUND"
 
 
 @pytest.mark.asyncio
-async def test_preview_source_post_requires_file_path_and_handles_exceptions(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_preview_source_post_requires_file_path_and_handles_exceptions(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify POST /sources/preview requires file_path (rejects dead source_name branch) and handles preview errors."""
     for missing_payload in ({"limit": 10}, {"source_name": "customers", "limit": 5}, {"file_path": "   ", "limit": 5}):
         r_missing = await client.post("/api/v1/sources/preview", json=missing_payload)
@@ -276,7 +336,9 @@ async def test_preview_source_post_requires_file_path_and_handles_exceptions(cli
 
 
 @pytest.mark.asyncio
-async def test_mapping_refresh_uses_file_row_number_pushdown_and_colliding_fallback(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_mapping_refresh_uses_file_row_number_pushdown_and_colliding_fallback(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify refresh_mapped_source_views builds file_row_number+1 views without leaking file_row_number and falls back when raw Parquet has file_row_number."""
     eff_dir = temp_project_store.sources_dir
     eff_dir.mkdir(parents=True, exist_ok=True)
@@ -284,52 +346,79 @@ async def test_mapping_refresh_uses_file_row_number_pushdown_and_colliding_fallb
     pq.write_table(pa.table({"file_row_number": [50, 60], "raw_name": ["x", "y"]}), eff_dir / "frn_ds.parquet")
 
     cfg = temp_project_store.read_config()
-    cfg["sources"] = [{"name": "mapped_ds", "columns": ["raw_id", "raw_name"], "mapping": {}}, {"name": "frn_ds", "columns": ["file_row_number", "raw_name"], "mapping": {}}]
+    cfg["sources"] = [
+        {"name": "mapped_ds", "columns": ["raw_id", "raw_name"], "mapping": {}},
+        {"name": "frn_ds", "columns": ["file_row_number", "raw_name"], "mapping": {}},
+    ]
     temp_project_store.write_config(cfg)
 
-    r1 = await client.put("/api/v1/sources/mapping", json={"source_name": "mapped_ds", "mapping": {"raw_id": "uid", "raw_name": "full_name"}})
+    r1 = await client.put(
+        "/api/v1/sources/mapping",
+        json={"source_name": "mapped_ds", "mapping": {"raw_id": "uid", "raw_name": "full_name"}},
+    )
     assert r1.status_code == 200
     con = temp_project_store.get_duckdb_connection()
     desc1 = [(str(r[0]), str(r[1])) for r in con.execute('DESCRIBE "src_mapped_ds"').fetchall()]
     assert desc1 == [("__row", "BIGINT"), ("uid", "BIGINT"), ("full_name", "VARCHAR")]
-    assert con.execute('SELECT __row, uid, full_name FROM "src_mapped_ds" ORDER BY __row').fetchall() == [(1, 10, "a"), (2, 20, "b"), (3, 30, "c")]
+    assert con.execute('SELECT __row, uid, full_name FROM "src_mapped_ds" ORDER BY __row').fetchall() == [
+        (1, 10, "a"),
+        (2, 20, "b"),
+        (3, 30, "c"),
+    ]
     plan = str(con.execute('EXPLAIN SELECT * FROM "src_mapped_ds" WHERE uid = 20').fetchall()[0][1])
     assert "READ_PARQUET" in plan
     assert "WINDOW" not in plan
     assert "raw_id=20" in plan
 
-    r2 = await client.put("/api/v1/sources/mapping", json={"source_name": "frn_ds", "mapping": {"raw_name": "full_name"}})
+    r2 = await client.put(
+        "/api/v1/sources/mapping", json={"source_name": "frn_ds", "mapping": {"raw_name": "full_name"}}
+    )
     assert r2.status_code == 200
     desc2 = [(str(r[0]), str(r[1])) for r in con.execute('DESCRIBE "src_frn_ds"').fetchall()]
     assert desc2 == [("__row", "BIGINT"), ("file_row_number", "BIGINT"), ("full_name", "VARCHAR")]
-    assert con.execute('SELECT __row, file_row_number, full_name FROM "src_frn_ds" ORDER BY __row').fetchall() == [(1, 50, "x"), (2, 60, "y")]
+    assert con.execute('SELECT __row, file_row_number, full_name FROM "src_frn_ds" ORDER BY __row').fetchall() == [
+        (1, 50, "x"),
+        (2, 60, "y"),
+    ]
 
 
 @pytest.mark.asyncio
-async def test_ingest_source_endpoint_and_preview_default_resolution_guards(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_ingest_source_endpoint_and_preview_default_resolution_guards(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify POST /sources validation/submission and GET /sources/{name}/preview default resolution & 500 fallback."""
     csv_file = tmp_path / "sample.csv"
     csv_file.write_text("uid,fn,cluster\n1,Ada,c1\n", encoding="utf-8")
 
     with patch("fused_engine.api.routers.ingest.job_manager.submit_job", return_value="job_ing_1") as mock_sub:
-        r_with_tc = await client.post("/api/v1/sources", json={"name": "ds1", "file_path": str(csv_file), "unique_id_col": "uid", "truth_col": "cluster"})
+        r_with_tc = await client.post(
+            "/api/v1/sources",
+            json={"name": "ds1", "file_path": str(csv_file), "unique_id_col": "uid", "truth_col": "cluster"},
+        )
         assert r_with_tc.status_code == 202
         assert r_with_tc.json()["job_id"] == "job_ing_1"
         assert "ds1" in r_with_tc.json()["message"]
         assert mock_sub.call_args.kwargs["kind"] == "import"
         assert mock_sub.call_args.kwargs["params"]["truth_col"] == "cluster"
 
-        r_no_tc = await client.post("/api/v1/sources", json={"name": "ds2", "file_path": str(csv_file), "unique_id_col": "uid"})
+        r_no_tc = await client.post(
+            "/api/v1/sources", json={"name": "ds2", "file_path": str(csv_file), "unique_id_col": "uid"}
+        )
         assert r_no_tc.status_code == 202
         assert mock_sub.call_args.kwargs["params"]["truth_col"] is None
 
-        r_bad_tc = await client.post("/api/v1/sources", json={"name": "ds1", "file_path": str(csv_file), "unique_id_col": "uid", "truth_col": "   "})
+        r_bad_tc = await client.post(
+            "/api/v1/sources",
+            json={"name": "ds1", "file_path": str(csv_file), "unique_id_col": "uid", "truth_col": "   "},
+        )
         assert r_bad_tc.status_code == 400
         assert r_bad_tc.json()["code"] == "INVALID_COLUMN_NAME"
 
 
 @pytest.mark.asyncio
-async def test_preview_source_default_resolution_and_error_guards(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_preview_source_default_resolution_and_error_guards(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify GET /sources/{name}/preview default resolution, limit=50 default, and 500 error fallback."""
     con = temp_project_store.get_duckdb_connection()
     temp_project_store.write_config({**temp_project_store.read_config(), "sources": []})
@@ -340,13 +429,17 @@ async def test_preview_source_default_resolution_and_error_guards(client: AsyncC
 
     con.execute("CREATE OR REPLACE VIEW src_zebra AS SELECT 1 AS __row, 'z1' AS uid, 'Z' AS fn")
     con.execute("CREATE OR REPLACE VIEW src_beta AS SELECT 1 AS __row, 'b1' AS uid, 'B' AS fn")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "zebra", "columns": ["uid", "fn"]}]})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "zebra", "columns": ["uid", "fn"]}]}
+    )
     r_alpha = await client.get("/api/v1/sources/alpha/preview")
     assert r_alpha.status_code == 200
     assert r_alpha.json()["name"] == "alpha"
     assert r_alpha.json()["total_rows"] == 0
 
-    with patch("fused_engine.api.routers.ingest.get_source_preview", side_effect=RuntimeError("disk_io_fail")) as mock_err:
+    with patch(
+        "fused_engine.api.routers.ingest.get_source_preview", side_effect=RuntimeError("disk_io_fail")
+    ) as mock_err:
         r_500 = await client.get("/api/v1/sources/zebra/preview?limit=7&offset=2")
         assert r_500.status_code == 500
         assert r_500.json()["code"] == "PREVIEW_FAILED"
@@ -371,7 +464,9 @@ async def test_preview_source_default_resolution_and_error_guards(client: AsyncC
     assert r_no_name.json()["name"] == "default"
     assert r_no_name.json()["total_rows"] == 0
 
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "zebra"}, {"name": "beta"}]})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "zebra"}, {"name": "beta"}]}
+    )
     r_two = await client.get("/api/v1/sources/default/preview")
     assert r_two.status_code == 200
     assert r_two.json()["name"] == "default"
@@ -379,7 +474,9 @@ async def test_preview_source_default_resolution_and_error_guards(client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_default_source_lookup_mapping_cleanup_and_reverse_collision(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_default_source_lookup_mapping_cleanup_and_reverse_collision(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify default single-source resolution, norm parquet cleanup, uppercase cols, reverse mapping collision, and view skip."""
     eff_dir = temp_project_store.sources_dir
     eff_dir.mkdir(parents=True, exist_ok=True)
@@ -401,12 +498,24 @@ async def test_default_source_lookup_mapping_cleanup_and_reverse_collision(clien
     assert r_rev_col.status_code == 400
     assert r_rev_col.json()["code"] == "INVALID_COLUMN_MAPPING"
 
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": ""}, {"name": "missing_pq"}, {"name": "only_row"}, {"name": "main_ds", "unique_id_col": "ID", "columns": ["ID", "z", "a"]}]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [
+                {"name": ""},
+                {"name": "missing_pq"},
+                {"name": "only_row"},
+                {"name": "main_ds", "unique_id_col": "ID", "columns": ["ID", "z", "a"]},
+            ],
+        }
+    )
     r_def_two = await client.put("/api/v1/sources/unique-id", json={"source_name": "default", "unique_id_col": "ID"})
     assert r_def_two.status_code == 404
 
     with patch("fused_engine.api.routers.ingest.invalidate_cache_sync") as mock_inv:
-        r_map = await client.put("/api/v1/sources/mapping", json={"source_name": "main_ds", "mapping": {"ID": "person_id"}})
+        r_map = await client.put(
+            "/api/v1/sources/mapping", json={"source_name": "main_ds", "mapping": {"ID": "person_id"}}
+        )
         assert r_map.status_code == 200
         for ns in ("profile", "tables", "charts", "comparisons"):
             mock_inv.assert_any_call(ns)
@@ -415,7 +524,9 @@ async def test_default_source_lookup_mapping_cleanup_and_reverse_collision(clien
     assert updated_src["unique_id_col"] == "person_id"
     assert "truth_col" not in updated_src
 
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "main_ds", "mapping": {"ID": "person_id"}}]})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "main_ds", "mapping": {"ID": "person_id"}}]}
+    )
     with patch("fused_engine.api.routers.ingest.invalidate_cache_sync") as mock_skip:
         refresh_mapped_source_views(temp_project_store, [{"name": "main_ds", "mapping": {"ID": "person_id"}}])
         mock_skip.assert_called()
@@ -423,11 +534,19 @@ async def test_default_source_lookup_mapping_cleanup_and_reverse_collision(clien
     pq.write_table(pa.table({"ID": ["u1"], "z": ["zv"]}), eff_dir / "plain_ds.parquet")
     pq.write_table(pa.table({"raw_a": ["1"]}), eff_dir / "mapped_too.parquet")
     refresh_mapped_source_views(temp_project_store, [{"name": "plain_ds"}])
-    assert [c[0] for c in temp_project_store.get_duckdb_connection().execute('DESCRIBE "src_plain_ds"').fetchall()] == ["__row", "ID", "z"]
+    assert [c[0] for c in temp_project_store.get_duckdb_connection().execute('DESCRIBE "src_plain_ds"').fetchall()] == [
+        "__row",
+        "ID",
+        "z",
+    ]
     with patch("fused_engine.api.routers.ingest.invalidate_cache_sync") as mock_noop:
-        refresh_mapped_source_views(temp_project_store, [{"name": "plain_ds"}, {"name": "mapped_too", "mapping": {"raw_a": "canon_a"}}])
+        refresh_mapped_source_views(
+            temp_project_store, [{"name": "plain_ds"}, {"name": "mapped_too", "mapping": {"raw_a": "canon_a"}}]
+        )
         mock_noop.assert_called()
-    assert [c[0] for c in temp_project_store.get_duckdb_connection().execute('DESCRIBE "src_mapped_too"').fetchall()] == ["__row", "canon_a"]
+    assert [
+        c[0] for c in temp_project_store.get_duckdb_connection().execute('DESCRIBE "src_mapped_too"').fetchall()
+    ] == ["__row", "canon_a"]
 
     with patch("fused_engine.api.routers.ingest.invalidate_cache_sync") as mock_noop2:
         refresh_mapped_source_views(temp_project_store, [{"name": "plain_ds"}])
@@ -438,27 +557,39 @@ async def test_default_source_lookup_mapping_cleanup_and_reverse_collision(clien
         mock_only_row.assert_not_called()
 
     with patch("fused_engine.sqlutil.invalidate_tf_cache") as mock_tf:
-        r_tf = await client.put("/api/v1/sources/mapping", json={"source_name": "main_ds", "mapping": {"z": "_id", "a": "z_new"}})
+        r_tf = await client.put(
+            "/api/v1/sources/mapping", json={"source_name": "main_ds", "mapping": {"z": "_id", "a": "z_new"}}
+        )
         assert r_tf.status_code == 200
         assert mock_tf.call_args.args[1] == temp_project_store.cache_dir
 
 
 @pytest.mark.asyncio
-async def test_ingest_mutation_guards_find_collision_resolve_and_staleness(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_ingest_mutation_guards_find_collision_resolve_and_staleness(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify _find_source_or_404 guards, unmapped/truth collisions, prefer_duckdb scoping, parquet fallback, and staleness boundaries."""
     eff_dir = temp_project_store.sources_dir
     eff_dir.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table({"ID": ["1"], "z": ["zv"], "a": ["av"]}), eff_dir / "main_ds.parquet")
 
     temp_project_store.write_config({**temp_project_store.read_config(), "sources": []})
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "default", "unique_id_col": "ID"})).status_code == 404
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "default", "unique_id_col": "ID"})
+    ).status_code == 404
 
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "zebra", "columns": ["ID"]}]})
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "alpha", "unique_id_col": "ID"})).status_code == 404
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "zebra", "columns": ["ID"]}]}
+    )
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "alpha", "unique_id_col": "ID"})
+    ).status_code == 404
 
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE OR REPLACE VIEW src_split_src AS SELECT 1 AS __row, 'a1' AS raw_a, 'b1' AS raw_b")
-    con.execute("CREATE OR REPLACE VIEW norm_split_src AS SELECT 1 AS __row, 'a1' AS raw_a, 'b1' AS raw_b, 'na' AS norm_a")
+    con.execute(
+        "CREATE OR REPLACE VIEW norm_split_src AS SELECT 1 AS __row, 'a1' AS raw_a, 'b1' AS raw_b, 'na' AS norm_a"
+    )
     con.execute("CREATE OR REPLACE VIEW src_duck_only AS SELECT 1 AS __row, 'a1' AS raw_a, 'b1' AS raw_b")
     con.execute("CREATE OR REPLACE TABLE duck_only (raw_a VARCHAR, raw_b VARCHAR, extra_c VARCHAR)")
     temp_project_store.write_config(
@@ -481,11 +612,15 @@ async def test_ingest_mutation_guards_find_collision_resolve_and_staleness(clien
     assert r_col_nopq.status_code == 400
     assert "on source 'no_pq_src'" in r_col_nopq.json()["detail"]
 
-    r_swap = await client.put("/api/v1/sources/mapping", json={"source_name": "main_ds", "mapping": {"z": "a", "a": "z_new"}})
+    r_swap = await client.put(
+        "/api/v1/sources/mapping", json={"source_name": "main_ds", "mapping": {"z": "a", "a": "z_new"}}
+    )
     assert r_swap.status_code == 200
 
     with patch("fused_engine.api.routers.ingest.invalidate_cache_sync") as mock_inv:
-        r_nopq_ok = await client.put("/api/v1/sources/mapping", json={"source_name": "no_pq_src", "mapping": {"Cluster": "truth_lbl"}})
+        r_nopq_ok = await client.put(
+            "/api/v1/sources/mapping", json={"source_name": "no_pq_src", "mapping": {"Cluster": "truth_lbl"}}
+        )
         assert r_nopq_ok.status_code == 200
         for ns in ("profile", "tables", "charts", "comparisons"):
             mock_inv.assert_any_call(ns)
@@ -493,40 +628,64 @@ async def test_ingest_mutation_guards_find_collision_resolve_and_staleness(clien
     assert nopq_cfg["truth_col"] == "truth_lbl"
     assert "unique_id_col" not in nopq_cfg
 
-    assert (await client.put("/api/v1/sources/mapping", json={"source_name": "split_src", "mapping": {"raw_a": "norm_a"}})).status_code == 200
-    assert (await client.put("/api/v1/sources/mapping", json={"source_name": "duck_only", "mapping": {"raw_a": "extra_c"}})).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/mapping", json={"source_name": "split_src", "mapping": {"raw_a": "norm_a"}})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/mapping", json={"source_name": "duck_only", "mapping": {"raw_a": "extra_c"}})
+    ).status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_ingest_default_uid_truth_empty_schema_and_review_completed(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_ingest_default_uid_truth_empty_schema_and_review_completed(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify default source resolution for unique-id/truth-column, empty-schema pass-through, Cluster casing, and completed review preservation."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE VIEW src_customers AS SELECT 1 AS __row, 'c1' AS uid, 'c2' AS alt_uid, 'grp' AS cluster_id")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "customers", "columns": ["wrong_col"]}]})
+    con.execute(
+        "CREATE OR REPLACE VIEW src_customers AS SELECT 1 AS __row, 'c1' AS uid, 'c2' AS alt_uid, 'grp' AS cluster_id"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "customers", "columns": ["wrong_col"]}]}
+    )
 
     for st_done in ("ingest", "normalize", "training"):
         temp_project_store.mark_stage_done(st_done)
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "default", "unique_id_col": "uid"})).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "default", "unique_id_col": "uid"})
+    ).status_code == 200
     assert temp_project_store.get_stage_state()["training"]["status"] == "stale"
 
     with temp_project_store.get_sqlite_session() as sess:
         meta = sess.get(Meta, 1)
         assert meta is not None
-        meta.stage_state_json = {**dict(meta.stage_state_json or {}), "dashboard": {"status": "done", "stale_reason": None, "stale_since": None}, "review": {"status": "completed", "stale_reason": None, "stale_since": None}}
+        meta.stage_state_json = {
+            **dict(meta.stage_state_json or {}),
+            "dashboard": {"status": "done", "stale_reason": None, "stale_since": None},
+            "review": {"status": "completed", "stale_reason": None, "stale_since": None},
+        }
         flag_modified(meta, "stage_state_json")
         sess.add(meta)
         sess.commit()
 
     with patch("fused_engine.api.routers.ingest.invalidate_cache_sync") as mock_tc_inv:
-        r_def_tc = await client.put("/api/v1/sources/truth-column", json={"source_name": "default", "truth_col": "cluster_id"})
+        r_def_tc = await client.put(
+            "/api/v1/sources/truth-column", json={"source_name": "default", "truth_col": "cluster_id"}
+        )
         assert r_def_tc.status_code == 200
         mock_tc_inv.assert_any_call("charts")
         mock_tc_inv.assert_any_call("dashboard")
     assert temp_project_store.get_stage_state()["review"]["status"] == "completed"
 
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "empty_schema", "columns": []}]})
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "empty_schema", "unique_id_col": "any_uid"})).status_code == 200
-    r_up_tc = await client.put("/api/v1/sources/truth-column", json={"source_name": "empty_schema", "truth_col": "Cluster"})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "empty_schema", "columns": []}]}
+    )
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "empty_schema", "unique_id_col": "any_uid"})
+    ).status_code == 200
+    r_up_tc = await client.put(
+        "/api/v1/sources/truth-column", json={"source_name": "empty_schema", "truth_col": "Cluster"}
+    )
     assert r_up_tc.status_code == 200
     assert r_up_tc.json()["truth_col"] == "Cluster"
     assert temp_project_store.read_config()["sources"][0]["truth_col"] == "Cluster"
@@ -538,7 +697,9 @@ async def test_ingest_default_uid_truth_empty_schema_and_review_completed(client
 
 
 @pytest.mark.asyncio
-async def test_resolve_cols_fallback_same_uid_noop_and_truth_column_edge_cases(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_resolve_cols_fallback_same_uid_noop_and_truth_column_edge_cases(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify norm_* & parquet schema fallback, unchanged unique_id staleness guard, JSON __none__, and missing Meta safety."""
     eff_dir = temp_project_store.sources_dir
     eff_dir.mkdir(parents=True, exist_ok=True)
@@ -550,16 +711,31 @@ async def test_resolve_cols_fallback_same_uid_noop_and_truth_column_edge_cases(c
     temp_project_store.write_config(
         {
             **temp_project_store.read_config(),
-            "sources": [{"name": "", "columns": []}, {"name": "pq_only", "columns": []}, {"name": "cfg_only", "columns": ["cfg_uid"]}, {"name": "duck_src", "unique_id_col": "ID", "truth_col": "__none__", "columns": []}],
+            "sources": [
+                {"name": "", "columns": []},
+                {"name": "pq_only", "columns": []},
+                {"name": "cfg_only", "columns": ["cfg_uid"]},
+                {"name": "duck_src", "unique_id_col": "ID", "truth_col": "__none__", "columns": []},
+            ],
         }
     )
 
     con.execute('DROP VIEW IF EXISTS "src_pq_only"')
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "pq_only", "unique_id_col": "bad_uid"})).status_code == 400
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "pq_only", "unique_id_col": "pq_uid"})).status_code == 200
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "cfg_only", "unique_id_col": "cfg_uid"})).status_code == 200
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "duck_src", "unique_id_col": "fn_norm"})).status_code == 200
-    assert (await client.put("/api/v1/sources/mapping", json={"source_name": "duck_src", "mapping": {"ID": "entity_id"}})).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "pq_only", "unique_id_col": "bad_uid"})
+    ).status_code == 400
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "pq_only", "unique_id_col": "pq_uid"})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "cfg_only", "unique_id_col": "cfg_uid"})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "duck_src", "unique_id_col": "fn_norm"})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/mapping", json={"source_name": "duck_src", "mapping": {"ID": "entity_id"}})
+    ).status_code == 200
     duck_cfg = next(s for s in temp_project_store.read_config()["sources"] if s.get("name") == "duck_src")
     assert duck_cfg["truth_col"] == "__none__"
 
@@ -573,12 +749,18 @@ async def test_resolve_cols_fallback_same_uid_noop_and_truth_column_edge_cases(c
     with temp_project_store.get_sqlite_session() as sess:
         meta = sess.get(Meta, 1)
         assert meta is not None
-        meta.stage_state_json = {**dict(meta.stage_state_json or {}), "dashboard": {"status": "done", "stale_reason": None, "stale_since": None}, "review": {"status": "in_progress", "stale_reason": None, "stale_since": None}}
+        meta.stage_state_json = {
+            **dict(meta.stage_state_json or {}),
+            "dashboard": {"status": "done", "stale_reason": None, "stale_since": None},
+            "review": {"status": "in_progress", "stale_reason": None, "stale_since": None},
+        }
         flag_modified(meta, "stage_state_json")
         sess.add(meta)
         sess.commit()
 
-    r_none = await client.put("/api/v1/sources/truth-column", json={"source_name": "duck_src", "truth_col": "__" + "none__"})
+    r_none = await client.put(
+        "/api/v1/sources/truth-column", json={"source_name": "duck_src", "truth_col": "__" + "none__"}
+    )
     assert r_none.status_code == 200
     assert r_none.json()["truth_col"] is None
     st_after = temp_project_store.get_stage_state()
@@ -590,11 +772,15 @@ async def test_resolve_cols_fallback_same_uid_noop_and_truth_column_edge_cases(c
         if meta_del is not None:
             sess.delete(meta_del)
             sess.commit()
-    assert (await client.put("/api/v1/sources/truth-column", json={"source_name": "pq_only", "truth_col": "pq_truth"})).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/truth-column", json={"source_name": "pq_only", "truth_col": "pq_truth"})
+    ).status_code == 200
 
 
 @pytest.mark.asyncio
-async def test_ingest_utf32_bom_preview_past_10k_and_trimmed_path(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_ingest_utf32_bom_preview_past_10k_and_trimmed_path(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify T3-02 (resolved file_path), T3-05 (UTF-32LE/BE BOM), and PA2-A3-01 (offset > 10000)."""
     from typing import Any
 
@@ -610,7 +796,9 @@ async def test_ingest_utf32_bom_preview_past_10k_and_trimmed_path(client: AsyncC
 
     res_u32 = IngestPipeline(temp_project_store).ingest_source("u32_src", f"  {u32_le}  ", unique_id_col="id")
     assert res_u32.row_count == 2
-    assert temp_project_store.get_duckdb_connection().execute('SELECT id, name FROM "src_u32_src" ORDER BY id').fetchall() == [(1, "Ada"), (2, "Grace")]
+    assert temp_project_store.get_duckdb_connection().execute(
+        'SELECT id, name FROM "src_u32_src" ORDER BY id'
+    ).fetchall() == [(1, "Ada"), (2, "Grace")]
 
     captured_params: list[dict[str, Any]] = []
 
@@ -619,7 +807,9 @@ async def test_ingest_utf32_bom_preview_past_10k_and_trimmed_path(client: AsyncC
         return "j_mock_ing"
 
     monkeypatch.setattr("fused_engine.api.routers.ingest.job_manager.submit_job", _fake_submit)
-    r_sub = await client.post("/api/v1/sources", json={"name": "ws_src", "file_path": f"   {u32_le}   ", "unique_id_col": "id"})
+    r_sub = await client.post(
+        "/api/v1/sources", json={"name": "ws_src", "file_path": f"   {u32_le}   ", "unique_id_col": "id"}
+    )
     assert r_sub.status_code == 202
     assert captured_params[0]["file_path"] == str(u32_le.resolve())
     monkeypatch.undo()
@@ -633,7 +823,9 @@ async def test_ingest_utf32_bom_preview_past_10k_and_trimmed_path(client: AsyncC
 
 
 @pytest.mark.asyncio
-async def test_ingest_locked_dashboard_stage_and_precatalog_cancel_rollback(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_ingest_locked_dashboard_stage_and_precatalog_cancel_rollback(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify P2-A3-03 (locked dashboard stage preserved) and P2-A3-02 (pre-catalog cancel rollback)."""
     import threading
     from typing import Any
@@ -649,11 +841,16 @@ async def test_ingest_locked_dashboard_stage_and_precatalog_cancel_rollback(clie
     with temp_project_store.get_sqlite_session() as sess:
         meta = sess.get(Meta, 1)
         assert meta is not None
-        meta.stage_state_json = {**dict(meta.stage_state_json or {}), "dashboard": {"status": "locked", "stale_reason": None, "stale_since": None}}
+        meta.stage_state_json = {
+            **dict(meta.stage_state_json or {}),
+            "dashboard": {"status": "locked", "stale_reason": None, "stale_since": None},
+        }
         flag_modified(meta, "stage_state_json")
         sess.add(meta)
         sess.commit()
-    assert (await client.put("/api/v1/sources/truth-column", json={"source_name": "lock_src", "truth_col": "name"})).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/truth-column", json={"source_name": "lock_src", "truth_col": "name"})
+    ).status_code == 200
     assert temp_project_store.get_stage_state()["dashboard"]["status"] == "locked"
 
     with temp_project_store.get_sqlite_session() as sess:
@@ -676,7 +873,9 @@ async def test_ingest_locked_dashboard_stage_and_precatalog_cancel_rollback(clie
 
 
 @pytest.mark.asyncio
-async def test_source_preview_post_and_resolve_target_source_fallbacks(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_source_preview_post_and_resolve_target_source_fallbacks(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify POST /api/v1/sources/preview and resolve_target_source profile_ fallback."""
     from fused_engine.ingest import resolve_target_source
 
@@ -693,7 +892,9 @@ async def test_source_preview_post_and_resolve_target_source_fallbacks(client: A
 
 
 @pytest.mark.asyncio
-async def test_update_source_mapping_rolls_back_config_on_view_refresh_failure(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_update_source_mapping_rolls_back_config_on_view_refresh_failure(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify PUT /api/v1/sources/mapping runs refresh_mapped_source_views inside store.update_config so SQLite config rolls back on view error."""
     from fused_engine.ingest import IngestPipeline
 
@@ -705,22 +906,36 @@ async def test_update_source_mapping_rolls_back_config_on_view_refresh_failure(c
         raise RuntimeError("duckdb view refresh failed")
 
     monkeypatch.setattr("fused_engine.api.routers.ingest.refresh_mapped_source_views", _boom_refresh)
-    r_err = await client.put("/api/v1/sources/mapping", json={"source_name": "map_atomic", "mapping": {"raw_name": "full_name"}})
+    r_err = await client.put(
+        "/api/v1/sources/mapping", json={"source_name": "map_atomic", "mapping": {"raw_name": "full_name"}}
+    )
     assert r_err.status_code == 500
     src_entry = next(s for s in temp_project_store.read_config()["sources"] if s["name"] == "map_atomic")
     assert src_entry.get("mapping") is None
 
 
 @pytest.mark.asyncio
-async def test_h05_unique_id_and_mapping_reject_duplicate_or_null_ids(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_h05_unique_id_and_mapping_reject_duplicate_or_null_ids(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify H-05: PUT /sources/unique-id and PUT /sources/mapping reject duplicate or NULL unique_id columns with 422 DUPLICATE_UNIQUE_ID."""
     eff_dir = temp_project_store.sources_dir
     eff_dir.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"good_id": ["u1", "u2"], "dup_id": ["x", "x"], "null_id": ["u1", None]}), eff_dir / "h05_ds.parquet")
+    pq.write_table(
+        pa.table({"good_id": ["u1", "u2"], "dup_id": ["x", "x"], "null_id": ["u1", None]}), eff_dir / "h05_ds.parquet"
+    )
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE OR REPLACE VIEW src_view_dup AS SELECT 1 AS __row, 'v1' AS ok_uid, 'same' AS bad_uid UNION ALL SELECT 2, 'v2', 'same'")
+    con.execute(
+        "CREATE OR REPLACE VIEW src_view_dup AS SELECT 1 AS __row, 'v1' AS ok_uid, 'same' AS bad_uid UNION ALL SELECT 2, 'v2', 'same'"
+    )
     temp_project_store.write_config(
-        {**temp_project_store.read_config(), "sources": [{"name": "h05_ds", "unique_id_col": "good_id", "columns": ["good_id", "dup_id", "null_id"]}, {"name": "view_dup", "unique_id_col": "ok_uid", "columns": ["ok_uid", "bad_uid"]}]}
+        {
+            **temp_project_store.read_config(),
+            "sources": [
+                {"name": "h05_ds", "unique_id_col": "good_id", "columns": ["good_id", "dup_id", "null_id"]},
+                {"name": "view_dup", "unique_id_col": "ok_uid", "columns": ["ok_uid", "bad_uid"]},
+            ],
+        }
     )
 
     for bad_col in ("dup_id", "null_id"):
@@ -728,16 +943,29 @@ async def test_h05_unique_id_and_mapping_reject_duplicate_or_null_ids(client: As
         assert r_bad.status_code == 422
         assert r_bad.json()["code"] == "DUPLICATE_UNIQUE_ID"
 
-    r_view_bad = await client.put("/api/v1/sources/unique-id", json={"source_name": "view_dup", "unique_id_col": "bad_uid"})
+    r_view_bad = await client.put(
+        "/api/v1/sources/unique-id", json={"source_name": "view_dup", "unique_id_col": "bad_uid"}
+    )
     assert r_view_bad.status_code == 422
     assert r_view_bad.json()["code"] == "DUPLICATE_UNIQUE_ID"
 
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "h05_ds", "unique_id_col": "__row"})).status_code == 200
-    assert (await client.put("/api/v1/sources/unique-id", json={"source_name": "h05_ds", "unique_id_col": "good_id"})).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "h05_ds", "unique_id_col": "__row"})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/unique-id", json={"source_name": "h05_ds", "unique_id_col": "good_id"})
+    ).status_code == 200
 
     # If legacy config had unique_id_col='dup_id', PUT /sources/mapping validates the mapped unique_id_col and rolls back with 422.
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "h05_ds", "unique_id_col": "dup_id", "columns": ["good_id", "dup_id", "null_id"]}]})
-    r_map_dup = await client.put("/api/v1/sources/mapping", json={"source_name": "h05_ds", "mapping": {"dup_id": "canon_uid"}})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "h05_ds", "unique_id_col": "dup_id", "columns": ["good_id", "dup_id", "null_id"]}],
+        }
+    )
+    r_map_dup = await client.put(
+        "/api/v1/sources/mapping", json={"source_name": "h05_ds", "mapping": {"dup_id": "canon_uid"}}
+    )
     assert r_map_dup.status_code == 422
     assert r_map_dup.json()["code"] == "DUPLICATE_UNIQUE_ID"
     assert temp_project_store.read_config()["sources"][0].get("mapping") is None

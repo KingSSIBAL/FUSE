@@ -65,13 +65,31 @@ export function useProjectColumns(
     queryFn: async () => {
       if (!client) return EMPTY_COLS;
       const cols = new Set<string>();
-      const add = (c: string | undefined) => { if (c && (includeInternal || !isGroundTruthOrInternalColumn(c))) cols.add(c); };
+      const add = (c: string |
+        undefined) => {
+        if (c &&
+          (includeInternal ||
+            !isGroundTruthOrInternalColumn(c)))
+          cols.add(c);
+      };
       let anyOk = false, lastErr: unknown = null;
       const runOpt = <T>(p: Promise<T>): Promise<T | null> =>
         p.then((r) => { anyOk = true; return r; }, (e: unknown) => { lastErr = e; return null; });
       const [cfg, tblRes] = await Promise.all([
         runOpt(getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap)),
-        runOpt(listTablesApiV1TablesGet(undefined, { client }).then(unwrap) as Promise<Array<{ name?: string; table_name?: string }> | { tables?: Array<{ name?: string; table_name?: string }> }>),
+        runOpt(listTablesApiV1TablesGet(
+          undefined,
+          { client }
+        ).then(unwrap) as Promise<Array<{
+          name?: string;
+          table_name?: string
+        }> |
+        {
+          tables?: Array<{
+            name?: string;
+            table_name?: string
+          }>
+        }>),
       ]);
       const discoveryFailed = !anyOk;
       const srcNames = new Set<string>();
@@ -81,8 +99,18 @@ export function useProjectColumns(
         for (const [raw, canon] of Object.entries(s.mapping ?? {})) { add(raw); add(canon); }
       }
       const tblList = Array.isArray(tblRes) ? tblRes : (tblRes?.tables ?? []);
-      for (const t of tblList) { const n = t.name ?? t.table_name; if (n && !INTERNAL_VIEW_RE.test(n)) srcNames.add(n); }
-      for (const n of Array.from(srcNames)) { if (n.startsWith('src_') && srcNames.has(n.slice(4))) srcNames.delete(n.slice(4)); }
+      for (const t of tblList) {
+        const n = t.name ??
+          t.table_name;
+        if (n &&
+          !INTERNAL_VIEW_RE.test(n))
+          srcNames.add(n);
+      }
+      for (const n of Array.from(srcNames)) {
+        if (n.startsWith('src_') &&
+          srcNames.has(n.slice(4)))
+          srcNames.delete(n.slice(4));
+      }
       if (srcNames.size === 0 && discoveryFailed) srcNames.add('default');
       await Promise.all(Array.from(srcNames).map(async (src) => {
         const sch = await runOpt(getTableSchemaApiV1TablesTableNameSchemaGet(src, { client }).then(unwrap));

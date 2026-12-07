@@ -3,47 +3,17 @@ import { Alert, Badge, Button, Group, Paper, SegmentedControl, Stack, Table, Tex
 import { Activity, AlertTriangle, CheckCircle2, History, RefreshCw } from 'lucide-react';
 import { unwrap } from '@/api/client';
 import { listTombstonesApiV1OutputsTombstonesGet } from '@/api/generated/endpoints';
+import type {
+  ClusterTombstoneItem,
+  ClusterTombstoneItemEventType,
+  DriftTelemetrySummary,
+} from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 
-export interface ClusterTombstoneItem {
-  id: number;
-  old_cluster_id: string;
-  new_cluster_id: string | null;
-  event_type: 'merge' | 'split' | 'retire';
-  batch_id: string;
-  created_at: string;
-}
+type EventFilter = 'all' | ClusterTombstoneItemEventType;
 
-export interface DriftFeatureScore {
-  feature: string;
-  weight: number;
-}
-
-export interface DriftTelemetrySummary {
-  steps: number;
-  e_value: number;
-  wealth: number;
-  log_wealth: number;
-  alarm_threshold: number;
-  accuracy: number;
-  alarmed: boolean;
-  online_em_m_hat: number | null;
-  online_em_accepted: boolean | null;
-  prior_shift_bits: number;
-  top_drift_features: DriftFeatureScore[];
-  updated_at: string | null;
-}
-
-export interface TombstonesResponse {
-  items: ClusterTombstoneItem[];
-  total: number;
-  drift_telemetry: DriftTelemetrySummary | null;
-}
-
-type EventFilter = 'all' | 'merge' | 'split' | 'retire';
-
-const EVENT_COLORS: Record<'merge' | 'split' | 'retire', 'blue' | 'orange' | 'grape'> = {
+const EVENT_COLORS: Record<ClusterTombstoneItemEventType, 'blue' | 'orange' | 'grape'> = {
   merge: 'blue',
   split: 'orange',
   retire: 'grape',
@@ -83,7 +53,7 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
             filter === 'all' ? { limit: 100 } : { limit: 100, event_type: filter },
             { client, ...(signal ? { signal } : {}) },
           ),
-        ) as unknown as TombstonesResponse;
+        );
         if (isStale()) return;
         setItems(Array.isArray(payload.items) ? payload.items : []);
         setTotal(typeof payload.total === 'number' ? payload.total : 0);
@@ -114,33 +84,59 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
         <Alert
           variant="light"
           color={drift.alarmed ? 'orange' : 'blue'}
-          icon={drift.alarmed ? <AlertTriangle size={16} aria-hidden="true" style={{ color: 'var(--mantine-color-orange-text)' }} /> : <CheckCircle2 size={16} aria-hidden="true" style={{ color: 'var(--mantine-color-teal-text)' }} />}
-          title={drift.alarmed ? 'Sequential E-C2ST Drift Alarm Triggered' : 'Sequential E-C2ST Drift Monitor: Stationary'}
+          icon={drift.alarmed
+            ? <AlertTriangle
+              size={16}
+              aria-hidden="true"
+              style={{ color: 'var(--mantine-color-orange-text)' }}
+            />
+            : <CheckCircle2
+              size={16}
+              aria-hidden="true"
+              style={{ color: 'var(--mantine-color-teal-text)' }}
+            />}
+          title={drift.alarmed
+            ? 'Sequential E-C2ST Drift Alarm Triggered'
+            : 'Sequential E-C2ST Drift Monitor: Stationary'}
           data-testid="ec2st-drift-banner"
         >
           <Group gap="xs" wrap="wrap" mt={4}>
             <Badge variant="outline" size="xs" ff="monospace" color={drift.alarmed ? 'orange' : 'blue'}>
-              log-wealth: {drift.log_wealth.toFixed(3)} (W={drift.wealth.toFixed(2)} / {drift.alarm_threshold.toFixed(1)})
+              log-wealth: {(drift.log_wealth ?? 0).toFixed(3)} (W={(drift.wealth ?? 0).toFixed(2)} /{' '}
+              {(drift.alarm_threshold ?? 0).toFixed(1)})
             </Badge>
             <Badge variant="light" size="xs" ff="monospace" color="blue">
-              E-C2ST acc: {(drift.accuracy * 100).toFixed(1)}% ({drift.steps} step{drift.steps === 1 ? '' : 's'})
+              E-C2ST acc: {((drift.accuracy ?? 0) * 100).toFixed(1)}% ({drift.steps ?? 0}{' '}
+              step{(drift.steps ?? 0) === 1 ? '' : 's'})
             </Badge>
-            {drift.online_em_accepted !== null && (
+            {drift.online_em_accepted !== null && drift.online_em_accepted !== undefined && (
               <Badge
                 variant="light"
                 size="xs"
                 ff="monospace"
                 color={drift.online_em_accepted ? 'teal' : 'yellow'}
+                leftSection={drift.online_em_accepted
+                  ? <CheckCircle2
+                    size={11}
+                    aria-hidden="true"
+                  />
+                  : <AlertTriangle
+                    size={11}
+                    aria-hidden="true"
+                  />}
                 data-testid="online-em-gate-badge"
               >
                 Online EM: {drift.online_em_accepted ? 'Accepted' : 'Shock-Gated'}
-                {drift.online_em_m_hat !== null ? ` (m=${drift.online_em_m_hat.toFixed(3)})` : ''}
+                {drift.online_em_m_hat !== null && drift.online_em_m_hat !== undefined
+                  ? ` (m=${drift.online_em_m_hat.toFixed(3)})`
+                  : ''}
               </Badge>
             )}
             <Badge variant="outline" size="xs" ff="monospace" color="grape">
-              Prior shift: {drift.prior_shift_bits >= 0 ? '+' : ''}{drift.prior_shift_bits.toFixed(2)} bits
+              Prior shift: {(drift.prior_shift_bits ?? 0) >= 0 ? '+' : ''}
+              {(drift.prior_shift_bits ?? 0).toFixed(2)} bits
             </Badge>
-            {drift.top_drift_features.map((f) => (
+            {(drift.top_drift_features ?? []).map((f) => (
               <Badge key={f.feature} variant="dot" size="xs" ff="monospace">
                 {f.feature} ({f.weight.toFixed(2)})
               </Badge>
@@ -172,7 +168,18 @@ export function DriftTombstonePanel({ refreshNonce = 0 }: { refreshNonce?: numbe
                 { value: 'retire', label: 'Retire' },
               ]}
             />
-            <Button size="compact-xs" variant="default" loading={loading} leftSection={<RefreshCw size={12} aria-hidden="true" />} onClick={() => { void loadLedger(eventFilter); }}>
+            <Button
+              size="compact-xs"
+              variant="default"
+              loading={loading}
+              leftSection={<RefreshCw
+                size={12}
+                aria-hidden="true"
+              />}
+              onClick={() => {
+                void loadLedger(eventFilter);
+              }}
+            >
               Refresh
             </Button>
           </Group>

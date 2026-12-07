@@ -278,7 +278,13 @@ describe('RoundSummaryCard 2-consecutive-round stabilization gate', () => {
     rerender(
       <RoundSummaryCard
         isHoldout={true}
-        summary={{ ...baseSummary, roundNumber: 3, currentF1: 0.889, f1Ci95: null, ci95: { lower: 0.3826, upper: 0.9139 } }}
+        summary={{
+          ...baseSummary,
+          roundNumber: 3,
+          currentF1: 0.889,
+          f1Ci95: null,
+          ci95: { lower: 0.3826, upper: 0.9139 },
+        }}
         onNextRound={() => {}}
         onApplyModel={() => {}}
         onFinishReview={() => {}}

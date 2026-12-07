@@ -7,26 +7,15 @@ import {
   previewMetablockingApiV1BlockingMetablockingPreviewPost,
   saveMetablockingConfigApiV1BlockingMetablockingPut,
 } from '@/api/generated/endpoints';
+import type {
+  MetablockingConfig,
+  MetablockingConfigMethod,
+  MetablockingPreviewResponse,
+} from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { markDownstreamStale } from '@/lib/columnUtils';
 import { showToast } from '@/lib/toast';
-
-export interface MetablockingPreviewResult {
-  edge_reduction_pct: number;
-  raw_pairs: number;
-  kept_pairs: number;
-  method: 'arcs_rcnp' | 'cbs_cnp';
-  k: number;
-  max_block_size: number;
-}
-
-interface MetablockingConfigDto {
-  enabled: boolean;
-  method: 'arcs_rcnp' | 'cbs_cnp';
-  k: number;
-  max_block_size: number;
-}
 
 export interface MetablockingRuleRef {
   id: string;
@@ -45,17 +34,18 @@ export function MetablockingPanel({
 }): React.JSX.Element {
   const { client } = useEngine();
   const [enabled, setEnabled] = useState(false);
-  const [method, setMethod] = useState<'arcs_rcnp' | 'cbs_cnp'>('arcs_rcnp');
+  const [method, setMethod] = useState<MetablockingConfigMethod>('arcs_rcnp');
   const [k, setK] = useState<number>(15);
   const [maxBlockSize, setMaxBlockSize] = useState<number>(400);
   const [loading, setLoading] = useState(false);
-  const [preview, setPreview] = useState<MetablockingPreviewResult | null>(null);
+  const [preview, setPreview] = useState<MetablockingPreviewResponse | null>(null);
 
   const { selectedProject, captureGuard } = useProjectGuard(() => {
     setEnabled(false);
     setMethod('arcs_rcnp');
     setK(15);
     setMaxBlockSize(400);
+    setLoading(false);
     setPreview(null);
   });
 
@@ -70,13 +60,15 @@ export function MetablockingPanel({
         setEnabled(Boolean(data.enabled));
         setMethod(data.method === 'cbs_cnp' ? 'cbs_cnp' : 'arcs_rcnp');
         if (typeof data.k === 'number' && Number.isFinite(data.k)) setK(data.k);
-        if (typeof data.max_block_size === 'number' && Number.isFinite(data.max_block_size)) setMaxBlockSize(data.max_block_size);
+        if (typeof data.max_block_size === 'number' &&
+          Number.isFinite(data.max_block_size))
+          setMaxBlockSize(data.max_block_size);
       })
       .catch(() => { /* keep defaults if config endpoint unavailable */ });
     return () => { cancelled = true; };
   }, [captureGuard, client, selectedProject]);
 
-  const persistConfig = useCallback((next: MetablockingConfigDto) => {
+  const persistConfig = useCallback((next: MetablockingConfig) => {
     if (!client) return;
     const isProjectStale = captureGuard();
     markDownstreamStale('blocking', 'Meta-blocking config modified');
@@ -126,7 +118,8 @@ export function MetablockingPanel({
                 color={preview.edge_reduction_pct > 0 ? 'teal' : 'gray'}
                 data-testid="metablocking-reduction-badge"
               >
-                -{preview.edge_reduction_pct.toFixed(1)}% edges ({preview.kept_pairs.toLocaleString()} / {preview.raw_pairs.toLocaleString()} pairs)
+                -{preview.edge_reduction_pct.toFixed(1)}% edges ({preview.kept_pairs.toLocaleString()} /{' '}
+                {preview.raw_pairs.toLocaleString()} pairs)
               </Badge>
             ) : null}
           </Group>
@@ -140,7 +133,18 @@ export function MetablockingPanel({
               onChange={(e) => {
                 const nextEnabled = e.currentTarget.checked;
                 setEnabled(nextEnabled);
-                persistConfig({ enabled: nextEnabled, method, k: Math.max(1, Math.round(k)), max_block_size: Math.max(2, Math.round(maxBlockSize)) });
+                persistConfig({
+                  enabled: nextEnabled,
+                  method,
+                  k: Math.max(
+                    1,
+                    Math.round(k)
+                  ),
+                  max_block_size: Math.max(
+                    2,
+                    Math.round(maxBlockSize)
+                  )
+                });
               }}
             />
             <Button
@@ -171,7 +175,18 @@ export function MetablockingPanel({
               onChange={(e) => {
                 const nextMethod = e.currentTarget.value === 'cbs_cnp' ? 'cbs_cnp' : 'arcs_rcnp';
                 setMethod(nextMethod);
-                persistConfig({ enabled, method: nextMethod, k: Math.max(1, Math.round(k)), max_block_size: Math.max(2, Math.round(maxBlockSize)) });
+                persistConfig({
+                  enabled,
+                  method: nextMethod,
+                  k: Math.max(
+                    1,
+                    Math.round(k)
+                  ),
+                  max_block_size: Math.max(
+                    2,
+                    Math.round(maxBlockSize)
+                  )
+                });
               }}
             />
             <NumberInput
@@ -186,7 +201,18 @@ export function MetablockingPanel({
                 if (typeof val === 'number' && Number.isFinite(val)) setK(Math.max(1, Math.round(val)));
               }}
               onBlur={() => {
-                persistConfig({ enabled, method, k: Math.max(1, Math.round(k)), max_block_size: Math.max(2, Math.round(maxBlockSize)) });
+                persistConfig({
+                  enabled,
+                  method,
+                  k: Math.max(
+                    1,
+                    Math.round(k)
+                  ),
+                  max_block_size: Math.max(
+                    2,
+                    Math.round(maxBlockSize)
+                  )
+                });
               }}
             />
             <NumberInput
@@ -201,7 +227,18 @@ export function MetablockingPanel({
                 if (typeof val === 'number' && Number.isFinite(val)) setMaxBlockSize(Math.max(2, Math.round(val)));
               }}
               onBlur={() => {
-                persistConfig({ enabled, method, k: Math.max(1, Math.round(k)), max_block_size: Math.max(2, Math.round(maxBlockSize)) });
+                persistConfig({
+                  enabled,
+                  method,
+                  k: Math.max(
+                    1,
+                    Math.round(k)
+                  ),
+                  max_block_size: Math.max(
+                    2,
+                    Math.round(maxBlockSize)
+                  )
+                });
               }}
             />
           </Group>

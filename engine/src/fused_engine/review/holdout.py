@@ -46,12 +46,20 @@ def _validate_holdout_params(cutpoints: Sequence[float], n_per_band: int) -> tup
     return (c0, c1, c2), limit_k
 
 
-def _holdout_endpoint_exprs(cols: dict[str, str], side: str, preferred_uid: str | None, def_src_sql: str, *, split_join_key: bool = False) -> tuple[str, str]:
-    id_col = su.resolve_pair_id_col(list(cols.values()), side, preferred_uid=preferred_uid, default=f"unique_id_{side}") or f"unique_id_{side}"
+def _holdout_endpoint_exprs(
+    cols: dict[str, str], side: str, preferred_uid: str | None, def_src_sql: str, *, split_join_key: bool = False
+) -> tuple[str, str]:
+    id_col = (
+        su.resolve_pair_id_col(list(cols.values()), side, preferred_uid=preferred_uid, default=f"unique_id_{side}")
+        or f"unique_id_{side}"
+    )
     q_id = su.escape_identifier(id_col)
     src_col = cols.get(f"source_dataset_{side}") or cols.get(f"src_{side}")
     if src_col:
-        return f"COALESCE(NULLIF(CAST({su.escape_identifier(src_col)} AS VARCHAR), ''), {def_src_sql})", f"CAST({q_id} AS VARCHAR)"
+        return (
+            f"COALESCE(NULLIF(CAST({su.escape_identifier(src_col)} AS VARCHAR), ''), {def_src_sql})",
+            f"CAST({q_id} AS VARCHAR)",
+        )
     if split_join_key and id_col.lower() == f"join_key_{side}":
         jk = f"CAST({q_id} AS VARCHAR)"
         s_expr = f"CASE WHEN STRPOS({jk}, '-__-') > 0 THEN SPLIT_PART({jk}, '-__-', 1) ELSE {def_src_sql} END"
@@ -60,12 +68,25 @@ def _holdout_endpoint_exprs(cols: dict[str, str], side: str, preferred_uid: str 
     return def_src_sql, f"CAST({q_id} AS VARCHAR)"
 
 
-def _holdout_norm_rel_sql(con: Any, src: Any, *, preferred_uid: str | None, default_source: str, pair_tbl: str | None, with_scores: bool, split_join_key: bool = False) -> tuple[str, dict[str, str]]:
+def _holdout_norm_rel_sql(
+    con: Any,
+    src: Any,
+    *,
+    preferred_uid: str | None,
+    default_source: str,
+    pair_tbl: str | None,
+    with_scores: bool,
+    split_join_key: bool = False,
+) -> tuple[str, dict[str, str]]:
     src_sql, cols, _, _, _, _, mw, mp = _source_meta(con, src, preferred_uid=preferred_uid)
     def_src_sql = su.sql_str(default_source or "default")
     s_l, u_l = _holdout_endpoint_exprs(cols, "l", preferred_uid, def_src_sql, split_join_key=split_join_key)
     s_r, u_r = _holdout_endpoint_exprs(cols, "r", preferred_uid, def_src_sql, split_join_key=split_join_key)
-    mw_expr = f"COALESCE(CAST({su.escape_identifier(mw)} AS DOUBLE), 0.0)" if with_scores and mw.lower() in cols else "NULL::DOUBLE"
+    mw_expr = (
+        f"COALESCE(CAST({su.escape_identifier(mw)} AS DOUBLE), 0.0)"
+        if with_scores and mw.lower() in cols
+        else "NULL::DOUBLE"
+    )
     mp_expr = f"CAST({mp} AS DOUBLE)" if with_scores and mw.lower() in cols else "NULL::DOUBLE"
     pair_excl = _pair_excl_sql(pair_tbl, u_l, s_l, u_r, s_r)
     return (
@@ -84,20 +105,36 @@ def _holdout_norm_rel_sql(con: Any, src: Any, *, preferred_uid: str | None, defa
     ), cols
 
 
-def _format_band_sample_rows(fetched: Sequence[tuple[Any, ...]], band: int, seed: int, *, default_mw: float) -> list[dict[str, Any]]:
+def _format_band_sample_rows(
+    fetched: Sequence[tuple[Any, ...]], band: int, seed: int, *, default_mw: float
+) -> list[dict[str, Any]]:
     by_key: dict[str, dict[str, Any]] = {}
     for row in fetched:
         sl, ul, sr, ur, mw, mp = row[:6]
         c_sl, c_ul, c_sr, c_ur, pkey = canonical_holdout_pair_key(str(sl), str(ul), str(sr), str(ur))
         mw_val = float(mw) if mw is not None else float(default_mw)
         mp_val = float(mp) if mp is not None else (1.0 / (1.0 + math.pow(2.0, -mw_val)))
-        by_key.setdefault(pkey, {"canon_src_l": c_sl, "uid_l": c_ul, "canon_src_r": c_sr, "uid_r": c_ur, "pair_key": pkey, "band": band, "match_weight": mw_val, "match_probability": mp_val})
+        by_key.setdefault(
+            pkey,
+            {
+                "canon_src_l": c_sl,
+                "uid_l": c_ul,
+                "canon_src_r": c_sr,
+                "uid_r": c_ur,
+                "pair_key": pkey,
+                "band": band,
+                "match_weight": mw_val,
+                "match_probability": mp_val,
+            },
+        )
     rows = sorted(by_key.values(), key=lambda r: (r["canon_src_l"], r["uid_l"], r["canon_src_r"], r["uid_r"]))
     random.Random(int(seed + band + 1)).shuffle(rows)
     return rows
 
 
-def _sample_band_rows(con: Any, rel_sql: str, band: int, limit_k: int, seed: int, *, default_mw: float) -> list[dict[str, Any]]:
+def _sample_band_rows(
+    con: Any, rel_sql: str, band: int, limit_k: int, seed: int, *, default_mw: float
+) -> list[dict[str, Any]]:
     s_tok = int(seed + band)
     q = (
         "SELECT canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability "  # noqa: S608
@@ -108,14 +145,18 @@ def _sample_band_rows(con: Any, rel_sql: str, band: int, limit_k: int, seed: int
     return _format_band_sample_rows(con.execute(q).fetchall(), band, seed, default_mw=default_mw)
 
 
-def _sample_band0_count_and_rows(con: Any, b0_sql: str, limit_k: int, seed: int, *, default_mw: float) -> tuple[int, list[dict[str, Any]]]:
+def _sample_band0_count_and_rows(
+    con: Any, b0_sql: str, limit_k: int, seed: int, *, default_mw: float
+) -> tuple[int, list[dict[str, Any]]]:
     cnt = int((con.execute(f"SELECT COUNT(*) FROM ({b0_sql})").fetchone() or (0,))[0])  # noqa: S608
     if cnt <= 0 or limit_k <= 0:
         return cnt, []
     return cnt, _sample_band_rows(con, b0_sql, 0, limit_k, seed, default_mw=default_mw)
 
 
-def _interleave_holdout_bands(band_samples: list[list[dict[str, Any]]]) -> tuple[list[dict[str, Any]], list[str], dict[str, int]]:
+def _interleave_holdout_bands(
+    band_samples: list[list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[str], dict[str, int]]:
     ordered: list[dict[str, Any]] = []
     max_len = max((len(rows) for rows in band_samples), default=0)
     for idx in range(max_len):
@@ -127,10 +168,29 @@ def _interleave_holdout_bands(band_samples: list[list[dict[str, Any]]]) -> tuple
     return ordered, record_ids, pair_band
 
 
-def _band0_rel_sql(con: Any, blocked_src: Any, scored_norm_sql: str, q_ho_scored: str, c0: float, *, preferred_uid: str | None, default_source: str, pair_tbl: str | None, split_join_key: bool = False) -> str:
+def _band0_rel_sql(
+    con: Any,
+    blocked_src: Any,
+    scored_norm_sql: str,
+    q_ho_scored: str,
+    c0: float,
+    *,
+    preferred_uid: str | None,
+    default_source: str,
+    pair_tbl: str | None,
+    split_join_key: bool = False,
+) -> str:
     has_blocked = blocked_src is not None and (not isinstance(blocked_src, (list, tuple)) or len(blocked_src) > 0)
     if has_blocked:
-        blocked_norm, _ = _holdout_norm_rel_sql(con, blocked_src, preferred_uid=preferred_uid, default_source=default_source, pair_tbl=pair_tbl, with_scores=False, split_join_key=split_join_key)
+        blocked_norm, _ = _holdout_norm_rel_sql(
+            con,
+            blocked_src,
+            preferred_uid=preferred_uid,
+            default_source=default_source,
+            pair_tbl=pair_tbl,
+            with_scores=False,
+            split_join_key=split_join_key,
+        )
         return (
             "SELECT b.pair_id, ANY_VALUE(b.canon_src_l) AS canon_src_l, ANY_VALUE(b.uid_l) AS uid_l, "  # noqa: S608
             "ANY_VALUE(b.canon_src_r) AS canon_src_r, ANY_VALUE(b.uid_r) AS uid_r, "
@@ -146,12 +206,16 @@ def _band0_rel_sql(con: Any, blocked_src: Any, scored_norm_sql: str, q_ho_scored
     )
 
 
-def _infer_holdout_multi_source(con: Any, q_ho: str, has_src_cols: bool, def_src: str, multi_source: bool | None) -> bool:
+def _infer_holdout_multi_source(
+    con: Any, q_ho: str, has_src_cols: bool, def_src: str, multi_source: bool | None
+) -> bool:
     if multi_source is not None:
         return bool(multi_source)
     if not has_src_cols:
         return False
-    rows = con.execute(f"SELECT DISTINCT canon_src_l FROM {q_ho} UNION SELECT DISTINCT canon_src_r FROM {q_ho}").fetchall()  # noqa: S608
+    rows = con.execute(
+        f"SELECT DISTINCT canon_src_l FROM {q_ho} UNION SELECT DISTINCT canon_src_r FROM {q_ho}"  # noqa: S608
+    ).fetchall()
     srcs = {su.canonical_source_name(str(r[0])).lower() for r in rows if r and r[0] is not None and str(r[0]).strip()}
     def_canon = su.canonical_source_name(def_src).lower()
     if len(srcs) > 1:
@@ -184,8 +248,19 @@ def sample_holdout_bands(
     n_h = [0, 0, 0, 0]
     band_samples: list[list[dict[str, Any]]] = [[], [], [], []]
     with _register_pair_table(con, seen_pairs) as pair_tbl:
-        scored_norm, scored_cols = _holdout_norm_rel_sql(con, scored_src, preferred_uid=pref_uid, default_source=def_src, pair_tbl=pair_tbl, with_scores=True, split_join_key=bool(multi_source))
-        has_src_cols = bool((scored_cols.get("source_dataset_l") or scored_cols.get("src_l")) and (scored_cols.get("source_dataset_r") or scored_cols.get("src_r")))
+        scored_norm, scored_cols = _holdout_norm_rel_sql(
+            con,
+            scored_src,
+            preferred_uid=pref_uid,
+            default_source=def_src,
+            pair_tbl=pair_tbl,
+            with_scores=True,
+            split_join_key=bool(multi_source),
+        )
+        has_src_cols = bool(
+            (scored_cols.get("source_dataset_l") or scored_cols.get("src_l"))
+            and (scored_cols.get("source_dataset_r") or scored_cols.get("src_r"))
+        )
         try:
             con.execute(
                 f"CREATE OR REPLACE TEMP TABLE {q_ho} AS "  # noqa: S608
@@ -202,15 +277,35 @@ def sample_holdout_bands(
                 if n_h[b] > 0:
                     b_sql = f"SELECT canon_src_l, uid_l, canon_src_r, uid_r, match_weight, match_probability FROM {q_ho} WHERE band = {b}"  # noqa: S608
                     band_samples[b] = _sample_band_rows(con, b_sql, b, limit_k, sd, default_mw=c0)
-            b0_sql = _band0_rel_sql(con, blocked_src, scored_norm, q_ho, c0, preferred_uid=pref_uid, default_source=def_src, pair_tbl=pair_tbl, split_join_key=is_multi)
+            b0_sql = _band0_rel_sql(
+                con,
+                blocked_src,
+                scored_norm,
+                q_ho,
+                c0,
+                preferred_uid=pref_uid,
+                default_source=def_src,
+                pair_tbl=pair_tbl,
+                split_join_key=is_multi,
+            )
             n_h[0], band_samples[0] = _sample_band0_count_and_rows(con, b0_sql, limit_k, sd, default_mw=c0 - 2.0)
         finally:
             su.drop_rel(con, ho_tbl)
     ordered, record_ids, pair_band = _interleave_holdout_bands(band_samples)
-    return {"kind": "holdout_4band", "cutpoints": [c0, c1, c2], "N_h": n_h, "n_sampled": [len(rows) for rows in band_samples], "pair_band": pair_band, "record_ids": record_ids, "pairs": ordered}
+    return {
+        "kind": "holdout_4band",
+        "cutpoints": [c0, c1, c2],
+        "N_h": n_h,
+        "n_sampled": [len(rows) for rows in band_samples],
+        "pair_band": pair_band,
+        "record_ids": record_ids,
+        "pairs": ordered,
+    }
 
 
-def materialize_holdout_candidates(con: Any, pairs: Sequence[Mapping[str, Any]], output_path: Path | str, *, preferred_uid: str | None = None) -> Path:
+def materialize_holdout_candidates(
+    con: Any, pairs: Sequence[Mapping[str, Any]], output_path: Path | str, *, preferred_uid: str | None = None
+) -> Path:
     target = Path(output_path).resolve()
     if not pairs:
         return materialize_round_candidates(con, "scored_pairs", [], target, preferred_uid=preferred_uid)
@@ -227,10 +322,16 @@ def materialize_holdout_candidates(con: Any, pairs: Sequence[Mapping[str, Any]],
     if uid_base.lower() != "unique_id":
         data[f"{uid_base}_l"] = data["unique_id_l"]
         data[f"{uid_base}_r"] = data["unique_id_r"]
-    anchors = list(dict.fromkeys(f"{p['canon_src_l']}:{p['uid_l']}" if str(p["canon_src_l"]) != "default" else str(p["uid_l"]) for p in pairs))
+    anchors = list(
+        dict.fromkeys(
+            f"{p['canon_src_l']}:{p['uid_l']}" if str(p["canon_src_l"]) != "default" else str(p["uid_l"]) for p in pairs
+        )
+    )
     con.register(tmp_tbl, pa.table(data))
     try:
-        return materialize_round_candidates(con, tmp_tbl, anchors, target, min_weight=-1e9, top_k=max(50, len(pairs)), preferred_uid=preferred_uid)
+        return materialize_round_candidates(
+            con, tmp_tbl, anchors, target, min_weight=-1e9, top_k=max(50, len(pairs)), preferred_uid=preferred_uid
+        )
     finally:
         with contextlib.suppress(Exception):
             con.unregister(tmp_tbl)

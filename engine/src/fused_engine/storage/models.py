@@ -4,9 +4,21 @@ from datetime import UTC, datetime
 from typing import Any, ClassVar
 
 import uuid_utils
-from sqlalchemy import Boolean, CheckConstraint, DateTime, Float, ForeignKey, Index, Integer, String, Text, UniqueConstraint
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    Float,
+    ForeignKey,
+    Index,
+    Integer,
+    String,
+    Text,
+    UniqueConstraint,
+    select,
+)
 from sqlalchemy.dialects.sqlite import JSON
-from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column
 from sqlalchemy.types import TypeDecorator
 
 from fused_engine import __version__
@@ -46,7 +58,16 @@ class UTCDateTime(TypeDecorator[datetime]):
 
 
 class Base(DeclarativeBase):
-    type_annotation_map: ClassVar[dict[Any, Any]] = {str: String, int: Integer, float: Float, bool: Boolean, datetime: UTCDateTime, dict[str, Any]: JSON, list[Any]: JSON, list[str]: JSON}
+    type_annotation_map: ClassVar[dict[Any, Any]] = {
+        str: String,
+        int: Integer,
+        float: Float,
+        bool: Boolean,
+        datetime: UTCDateTime,
+        dict[str, Any]: JSON,
+        list[Any]: JSON,
+        list[str]: JSON,
+    }
 
 
 class Meta(Base):
@@ -127,6 +148,45 @@ class ModelVersion(Base):
     created_at: Mapped[datetime] = mapped_column(default=_utc_now)
 
 
+def _parse_version_num(version: str) -> int | None:
+    d = version[1:] if version[:1].lower() == "v" else version
+    return int(d) if d.isascii() and d.isdigit() else None
+
+
+def _lookup_explicit_model_version(session: Session, raw: str) -> ModelVersion | None:
+    if (
+        hit := next((mv for c in version_variants(raw) if (mv := session.get(ModelVersion, c)) is not None), None)
+    ) is not None:
+        return hit
+    if (num := _parse_version_num(raw)) is None:
+        return None
+    return next(
+        (mv for mv in session.scalars(select(ModelVersion)) if _parse_version_num(str(mv.version)) == num), None
+    )
+
+
+def resolve_model_version(
+    session: Session,
+    version: str | int | None = None,
+    *,
+    fallback_active: bool = False,
+    cfg_active_version: str | None = None,
+) -> ModelVersion | None:
+    """Resolve a ModelVersion by exact/variant ID; never falls back to active/latest when an explicit version is given (F-001)."""
+    vs = str(version).strip() if version is not None else ""
+    if vs:
+        return _lookup_explicit_model_version(session, vs)
+    if not fallback_active:
+        return None
+    if (applied := session.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))) is not None:
+        return applied
+    if (cfg_v := (cfg_active_version or "").strip()) and (
+        mv_cfg := _lookup_explicit_model_version(session, cfg_v)
+    ) is not None:
+        return mv_cfg
+    return session.scalar(select(ModelVersion).order_by(ModelVersion.created_at.desc(), ModelVersion.version.desc()))
+
+
 class ReviewRound(Base):
     __tablename__ = "review_rounds"
     id: Mapped[str] = mapped_column(primary_key=True, default=_uuid7_str)
@@ -145,7 +205,9 @@ class ReviewRound(Base):
 
 class Label(Base):
     __tablename__ = "labels"
-    __table_args__ = (Index("ix_labels_pair_created", "label_set_id", "uid_l", "src_l", "uid_r", "src_r", "created_at"),)
+    __table_args__ = (
+        Index("ix_labels_pair_created", "label_set_id", "uid_l", "src_l", "uid_r", "src_r", "created_at"),
+    )
     id: Mapped[str] = mapped_column(primary_key=True, default=_uuid7_str)
     label_set_id: Mapped[str] = mapped_column(ForeignKey("label_sets.id"))
     uid_l: Mapped[str]
@@ -178,7 +240,11 @@ class BridgeResolution(Base):
 
 class ClusterTombstone(Base):
     __tablename__ = "cluster_tombstones"
-    __table_args__ = (CheckConstraint("event_type IN ('merge', 'split', 'retire')", name="ck_cluster_tombstones_event_type"), Index("ix_cluster_tombstones_old_cluster", "old_cluster_id"), Index("ix_cluster_tombstones_batch", "batch_id"))
+    __table_args__ = (
+        CheckConstraint("event_type IN ('merge', 'split', 'retire')", name="ck_cluster_tombstones_event_type"),
+        Index("ix_cluster_tombstones_old_cluster", "old_cluster_id"),
+        Index("ix_cluster_tombstones_batch", "batch_id"),
+    )
     id: Mapped[int] = mapped_column(primary_key=True, autoincrement=True)
     old_cluster_id: Mapped[str]
     new_cluster_id: Mapped[str | None] = mapped_column(default=None)
@@ -214,9 +280,17 @@ class Synonym(Base):
     updated_at: Mapped[datetime] = mapped_column(default=_utc_now, onupdate=_utc_now)
 
 
+def _lc_norm_src_sql(col: str) -> str:
+    low = f"LOWER(TRIM(COALESCE({col}, '')))"
+    stripped = f"CASE WHEN substr({low}, 1, 9) IN ('norm_src_', 'src_norm_') THEN substr({low}, 10) WHEN substr({low}, 1, 5) = 'norm_' THEN substr({low}, 6) WHEN substr({low}, 1, 4) = 'src_' THEN substr({low}, 5) ELSE {low} END"
+    return f"COALESCE(NULLIF({stripped}, ''), 'default')"
+
+
 _LC_COLS = "id, label_set_id, uid_l, src_l, uid_r, src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at"
+_LC_NORM_COLS = f"id, label_set_id, uid_l, {_lc_norm_src_sql('src_l')} AS src_l, uid_r, {_lc_norm_src_sql('src_r')} AS src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at"
 CREATE_LABELS_CURRENT_VIEW_SQL = f"""CREATE VIEW IF NOT EXISTS labels_current AS
 SELECT id, label_set_id, uid_l AS unique_id_l, src_l AS source_dataset_l, uid_r AS unique_id_r, src_r AS source_dataset_r, uid_l, src_l, uid_r, src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at
 FROM (SELECT {_LC_COLS}, ROW_NUMBER() OVER (PARTITION BY label_set_id, src_l, CAST(uid_l AS TEXT), src_r, CAST(uid_r AS TEXT) ORDER BY created_at DESC, id DESC) AS __rn
       FROM (SELECT id, label_set_id, CASE WHEN is_canon THEN uid_l ELSE uid_r END AS uid_l, CASE WHEN is_canon THEN src_l ELSE src_r END AS src_l, CASE WHEN is_canon THEN uid_r ELSE uid_l END AS uid_r, CASE WHEN is_canon THEN src_r ELSE src_l END AS src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at
-            FROM (SELECT {_LC_COLS}, (src_l < src_r OR (src_l = src_r AND CAST(uid_l AS TEXT) <= CAST(uid_r AS TEXT))) AS is_canon FROM labels))) WHERE __rn = 1;"""  # noqa: S608
+            FROM (SELECT {_LC_COLS}, (src_l < src_r OR (src_l = src_r AND CAST(uid_l AS TEXT) <= CAST(uid_r AS TEXT))) AS is_canon
+                  FROM (SELECT {_LC_NORM_COLS} FROM labels)))) WHERE __rn = 1;"""  # noqa: S608

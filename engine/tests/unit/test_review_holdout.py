@@ -24,11 +24,24 @@ from sqlalchemy import text
 import fused_engine.predict as pred_mod
 import fused_engine.review as rev_mod
 import fused_engine.training as tr_mod
-from fused_engine.api.routers.dashboard import compute_ht_f1_ci95_bounds, compute_ht_manski_f1_bounds, compute_ht_precision_recall_ci95, ht_linearized_f1_variance, ht_linearized_precision_variance, ht_linearized_recall_variance
+from fused_engine.api.routers.dashboard import (
+    compute_ht_f1_ci95_bounds,
+    compute_ht_manski_f1_bounds,
+    compute_ht_precision_recall_ci95,
+    ht_linearized_f1_variance,
+    ht_linearized_precision_variance,
+    ht_linearized_recall_variance,
+)
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.jobs.manager import job_manager
-from fused_engine.review import canonical_holdout_pair_key, materialize_holdout_candidates, materialize_round_candidates, sample_holdout_bands, sample_review_batch_cte
+from fused_engine.review import (
+    canonical_holdout_pair_key,
+    materialize_holdout_candidates,
+    materialize_round_candidates,
+    sample_holdout_bands,
+    sample_review_batch_cte,
+)
 from fused_engine.splink_layer.training import compute_horvitz_thompson_truth_space_from_scored
 from fused_engine.storage.models import Job, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
@@ -53,7 +66,13 @@ def _exact(col: str) -> dict[str, Any]:
     return cast("dict[str, Any]", cast("Any", cl.ExactMatch(col).get_comparison("duckdb")).as_dict())
 
 
-def _run_job(st_inst: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] = tr_mod.run_training_job) -> JobContext:
+def _run_job(
+    st_inst: ProjectStore,
+    jid: str,
+    kind: str,
+    p: dict[str, Any],
+    fn: Callable[[JobContext], None] = tr_mod.run_training_job,
+) -> JobContext:
     with st_inst.get_sqlite_session() as s:
         s.add(Job(id=jid, kind=kind, status="running", params_json=p))
         s.commit()
@@ -83,7 +102,16 @@ def _write_synthetic_holdout_parquets(tmp_path: Path) -> tuple[Path, Path, int]:
         blocked_rows.append(("0", f"src_a-__-{9000 + i}", f"src_b-__-{9500 + i}"))
         scored_rows.append(("src_a", str(9000 + i), "src_b", str(9500 + i), 6.2))
 
-    pq.write_table(pa.table({"match_key": [r[0] for r in blocked_rows], "join_key_l": [r[1] for r in blocked_rows], "join_key_r": [r[2] for r in blocked_rows]}), b_pq)
+    pq.write_table(
+        pa.table(
+            {
+                "match_key": [r[0] for r in blocked_rows],
+                "join_key_l": [r[1] for r in blocked_rows],
+                "join_key_r": [r[2] for r in blocked_rows],
+            }
+        ),
+        b_pq,
+    )
     pq.write_table(
         pa.table(
             {
@@ -130,7 +158,9 @@ def test_sample_holdout_bands_anti_join_reservoir_and_round_robin(t_store: Proje
     pq.write_table(pq.read_table(b_pq), bdir / "b1.parquet")
     pq.write_table(pq.read_table(s_pq), sdir / "s1.parquet")
     t_store.write_config({**t_store.read_config(), "active_blocking_hash": bhash, "active_model_version": "v1"})
-    mv_stub = ModelVersion(version="v1", kind="em", blocking_hash=bhash, settings_json={"unique_id_column_name": "unique_id"})
+    mv_stub = ModelVersion(
+        version="v1", kind="em", blocking_hash=bhash, settings_json={"unique_id_column_name": "unique_id"}
+    )
     _, b_disc, s_disc = tr_mod.discover_holdout_pair_files(con, t_store, mv_stub, t_store.read_config())
     res_store = sample_holdout_bands(con, b_disc, s_disc, cutpoints=[-4.0, 0.0, 4.0], n_per_band=250, seed=42)
     assert res_store["N_h"] == [600, 400, 80, 300]
@@ -140,7 +170,14 @@ def test_sample_holdout_bands_anti_join_reservoir_and_round_robin(t_store: Proje
 def test_holdout_bands_partition_and_round_robin_invariants() -> None:
     """Property invariant: sum(N_h) equals unique blocked pairs, n_sampled[h] == min(N_h[h], k), and round-robin order holds."""
     pair_st = st.lists(
-        st.tuples(st.integers(min_value=1, max_value=40), st.integers(min_value=41, max_value=80), st.floats(min_value=-18.0, max_value=18.0, allow_nan=False, allow_infinity=False)), min_size=1, max_size=60, unique_by=lambda t: (t[0], t[1])
+        st.tuples(
+            st.integers(min_value=1, max_value=40),
+            st.integers(min_value=41, max_value=80),
+            st.floats(min_value=-18.0, max_value=18.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=60,
+        unique_by=lambda t: (t[0], t[1]),
     )
 
     @given(pairs=pair_st, k=st.integers(min_value=1, max_value=12), seed=st.integers(min_value=1, max_value=10000))
@@ -151,13 +188,22 @@ def test_holdout_bands_partition_and_round_robin_invariants() -> None:
             con.register("b_tbl", pa.table({"join_key_l": [p[0] for p in pairs], "join_key_r": [p[1] for p in pairs]}))
             scored = [p for p in pairs if p[2] >= -4.0]
             con.register(
-                "s_tbl", pa.table({"unique_id_l": pa.array([p[0] for p in scored], type=pa.int64()), "unique_id_r": pa.array([p[1] for p in scored], type=pa.int64()), "match_weight": pa.array([p[2] for p in scored], type=pa.float64())})
+                "s_tbl",
+                pa.table(
+                    {
+                        "unique_id_l": pa.array([p[0] for p in scored], type=pa.int64()),
+                        "unique_id_r": pa.array([p[1] for p in scored], type=pa.int64()),
+                        "match_weight": pa.array([p[2] for p in scored], type=pa.float64()),
+                    }
+                ),
             )
             res = sample_holdout_bands(con, "b_tbl", "s_tbl", n_per_band=k, seed=seed)
             assert sum(res["N_h"]) == len(pairs)
             assert res["n_sampled"] == [min(nh, k) for nh in res["N_h"]]
             assert len(res["record_ids"]) == sum(res["n_sampled"]) == len(res["pair_band"])
-            expected_rr = [b for i in range(max(res["n_sampled"], default=0)) for b in range(4) if i < res["n_sampled"][b]]
+            expected_rr = [
+                b for i in range(max(res["n_sampled"], default=0)) for b in range(4) if i < res["n_sampled"][b]
+            ]
             assert [res["pair_band"][pid] for pid in res["record_ids"]] == expected_rr
         finally:
             con.close()
@@ -195,10 +241,32 @@ async def _seed_and_run_holdout_benchmark(client: AsyncClient, store: ProjectSto
         "('6', 'Dan', 'Jones', 'ok', 'c4'), "
         "('7', 'Dan', 'Jones', 'ok2', 'c4')"
     )
-    store.write_config({**store.read_config(), "sources": [{"name": "ho", "truth_col": "cluster"}], "link_mode": "dedupe_only", "blocking": ['l."sn" = r."sn"'], "comparisons": [_exact("fn"), _exact("sn")], "seed": 42})
+    store.write_config(
+        {
+            **store.read_config(),
+            "sources": [{"name": "ho", "truth_col": "cluster"}],
+            "link_mode": "dedupe_only",
+            "blocking": ['l."sn" = r."sn"'],
+            "comparisons": [_exact("fn"), _exact("sn")],
+            "seed": 42,
+        }
+    )
 
-    prior_hum_ls = str((await client.post("/api/v1/review/label-sets", json={"name": "Prior Human", "kind": "human"})).json()["id"])
-    await client.post("/api/v1/review/labels", json={"label_set_id": prior_hum_ls, "uid_l": "6", "src_l": "ho", "uid_r": "7", "src_r": "ho", "clerical_match_score": 1.0, "queue_source": "manual"})
+    prior_hum_ls = str(
+        (await client.post("/api/v1/review/label-sets", json={"name": "Prior Human", "kind": "human"})).json()["id"]
+    )
+    await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": prior_hum_ls,
+            "uid_l": "6",
+            "src_l": "ho",
+            "uid_r": "7",
+            "src_r": "ho",
+            "clerical_match_score": 1.0,
+            "queue_source": "manual",
+        },
+    )
 
     r_q = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 10, "seed": 42})
     assert r_q.status_code == 200
@@ -234,7 +302,9 @@ async def _seed_and_run_holdout_benchmark(client: AsyncClient, store: ProjectSto
     return prior_hum_ls, ho_round_id, ho_ls_id, ho_record_ids
 
 
-async def _verify_resample_quarantine_and_blind_slt(client: AsyncClient, store: ProjectStore, ho_round_id: str, ho_ls_id: str, ho_record_ids: list[str]) -> str:
+async def _verify_resample_quarantine_and_blind_slt(
+    client: AsyncClient, store: ProjectStore, ho_round_id: str, ho_ls_id: str, ho_record_ids: list[str]
+) -> str:
     r_diff_n = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 1, "seed": 42})
     assert r_diff_n.status_code == 200
     assert r_diff_n.json()["round_id"] != ho_round_id
@@ -242,7 +312,9 @@ async def _verify_resample_quarantine_and_blind_slt(client: AsyncClient, store: 
     newest_ho_ls = str(r_diff_n.json()["label_set_id"])
     newest_ho_rid = str(r_diff_n.json()["round_id"])
 
-    r_bad_resamp = await client.post("/api/v1/review/holdout-sample", json={"cutpoints": [4.0, 0.0, -4.0], "force_resample": True})
+    r_bad_resamp = await client.post(
+        "/api/v1/review/holdout-sample", json={"cutpoints": [4.0, 0.0, -4.0], "force_resample": True}
+    )
     assert r_bad_resamp.status_code == 422
     with store.get_sqlite_session() as s:
         rr_newest = s.get(ReviewRound, newest_ho_rid)
@@ -262,26 +334,46 @@ async def _verify_resample_quarantine_and_blind_slt(client: AsyncClient, store: 
     assert exc_info.value.code == "HOLDOUT_RETRAIN_FORBIDDEN"
 
     colon_rec_id = next(x for x in ho_record_ids if "acct:10" in x)
-    t_res = (await client.get("/api/v1/review/tool-ticket", params={"record_id": colon_rec_id, "round_id": ho_round_id, "scores_visible": True})).json()
+    t_res = (
+        await client.get(
+            "/api/v1/review/tool-ticket",
+            params={"record_id": colon_rec_id, "round_id": ho_round_id, "scores_visible": True},
+        )
+    ).json()
     html_res = await client.get(t_res["url"], params={"scores_visible": True})
     assert html_res.status_code == 200
     assert "slt-blind-banner" in html_res.text
     return newest_ho_ls
 
 
-async def _verify_worksheet_export_and_guards(client: AsyncClient, store: ProjectStore, tmp_path: Path, ho_round_id: str, ho_record_ids: list[str]) -> list[dict[str, str]]:
-    bad_paths = (str(store.project_dir / "project.yaml"), str(store.project_dir / "outside_exports.csv"), "../../evil.csv", "C:evil.csv")
+async def _verify_worksheet_export_and_guards(
+    client: AsyncClient, store: ProjectStore, tmp_path: Path, ho_round_id: str, ho_record_ids: list[str]
+) -> list[dict[str, str]]:
+    bad_paths = (
+        str(store.project_dir / "project.yaml"),
+        str(store.project_dir / "outside_exports.csv"),
+        "../../evil.csv",
+        "C:evil.csv",
+    )
     for bad_dest in bad_paths:
-        r_bad = await client.post(f"/api/v1/review/rounds/{ho_round_id}/export-worksheet", json={"destination_path": bad_dest, "format": "csv"})
+        r_bad = await client.post(
+            f"/api/v1/review/rounds/{ho_round_id}/export-worksheet",
+            json={"destination_path": bad_dest, "format": "csv"},
+        )
         assert r_bad.status_code == 422
 
     ext_ws = tmp_path / "external_saved_ws.csv"
-    r_ext = await client.post(f"/api/v1/review/rounds/{ho_round_id}/export-worksheet", json={"destination_path": str(ext_ws), "format": "csv"})
+    r_ext = await client.post(
+        f"/api/v1/review/rounds/{ho_round_id}/export-worksheet", json={"destination_path": str(ext_ws), "format": "csv"}
+    )
     assert r_ext.status_code == 200
     assert Path(r_ext.json()["path"]) == ext_ws.resolve()
     assert ext_ws.is_file()
 
-    r_csv = await client.post(f"/api/v1/review/rounds/{ho_round_id}/export-worksheet", json={"destination_path": "ws_holdout.csv", "format": "csv"})
+    r_csv = await client.post(
+        f"/api/v1/review/rounds/{ho_round_id}/export-worksheet",
+        json={"destination_path": "ws_holdout.csv", "format": "csv"},
+    )
     assert r_csv.status_code == 200
     csv_path = Path(r_csv.json()["path"])
     assert csv_path.is_file()
@@ -292,7 +384,18 @@ async def _verify_worksheet_export_and_guards(client: AsyncClient, store: Projec
 
     ws_cols = set(ws_rows[0].keys())
     assert ws_cols.isdisjoint({"match_weight", "match_probability", "cluster", "cluster_l", "cluster_r", "band"})
-    assert {"source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r", "fn_l", "fn_r", "notes_raw_l", "notes_raw_r", "clerical_match_score", "note"}.issubset(ws_cols)
+    assert {
+        "source_dataset_l",
+        "unique_id_l",
+        "source_dataset_r",
+        "unique_id_r",
+        "fn_l",
+        "fn_r",
+        "notes_raw_l",
+        "notes_raw_r",
+        "clerical_match_score",
+        "note",
+    }.issubset(ws_cols)
 
     exported_uids = {row["unique_id_l"] for row in ws_rows} | {row["unique_id_r"] for row in ws_rows}
     assert {"'-42", "'+447911123456", "'@bob", "acct:10"}.issubset(exported_uids)
@@ -301,15 +404,31 @@ async def _verify_worksheet_export_and_guards(client: AsyncClient, store: Projec
     assert any(cell.startswith(("'=CMD|", "'+SUM", "'@evil", "'-1+2")) for cell in all_notes_cells)
     assert not any(cell.startswith(("=CMD|", "+SUM", "@evil", "-1+2")) for cell in all_notes_cells if cell)
 
-    r_xlsx = await client.post(f"/api/v1/review/rounds/{ho_round_id}/export-worksheet", json={"destination_path": "ws_holdout.xlsx", "format": "xlsx"})
+    r_xlsx = await client.post(
+        f"/api/v1/review/rounds/{ho_round_id}/export-worksheet",
+        json={"destination_path": "ws_holdout.xlsx", "format": "xlsx"},
+    )
     assert r_xlsx.status_code == 200
     assert Path(r_xlsx.json()["path"]).is_file()
-    assert tr_mod._parse_round_pair_token("default:urn:1:default:200", "default") == ("default", "urn:1", "default", "200")
+    assert tr_mod._parse_round_pair_token("default:urn:1:default:200", "default") == (
+        "default",
+        "urn:1",
+        "default",
+        "200",
+    )
     return ws_rows
 
 
 async def _verify_worksheet_import_and_al_quarantine(
-    client: AsyncClient, store: ProjectStore, tmp_path: Path, ws_rows: list[dict[str, str]], ho_round_id: str, ho_ls_id: str, newest_ho_ls: str, prior_hum_ls: str, ho_record_ids: list[str]
+    client: AsyncClient,
+    store: ProjectStore,
+    tmp_path: Path,
+    ws_rows: list[dict[str, str]],
+    ho_round_id: str,
+    ho_ls_id: str,
+    newest_ho_ls: str,
+    prior_hum_ls: str,
+    ho_record_ids: list[str],
 ) -> None:
     annotated_csv = tmp_path / "annotated_ws.csv"
     with annotated_csv.open("w", encoding="utf-8", newline="") as fh:
@@ -320,11 +439,16 @@ async def _verify_worksheet_import_and_al_quarantine(
             row["note"] = f"annotated_{idx}"
             writer.writerow(row)
 
-    r_imp_no_rid = await client.post("/api/v1/review/labels/import", json={"file_path": str(annotated_csv), "kind": "holdout"})
+    r_imp_no_rid = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(annotated_csv), "kind": "holdout"}
+    )
     assert r_imp_no_rid.status_code == 200
     assert r_imp_no_rid.json()["label_set_id"] == newest_ho_ls
 
-    r_imp = await client.post("/api/v1/review/labels/import", json={"file_path": str(annotated_csv), "kind": "holdout", "round_id": ho_round_id})
+    r_imp = await client.post(
+        "/api/v1/review/labels/import",
+        json={"file_path": str(annotated_csv), "kind": "holdout", "round_id": ho_round_id},
+    )
     assert r_imp.status_code == 200
     assert r_imp.json()["label_set_id"] == ho_ls_id
     assert r_imp.json()["imported_count"] == len(ws_rows)
@@ -337,33 +461,65 @@ async def _verify_worksheet_import_and_al_quarantine(
         assert rr_after is not None
         assert rr_after.status == "completed"
         pb_keys = set((rr_after.metrics_delta_json or {})["pair_band"].keys())
-        lc_rows = s.execute(text("SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r, round_id FROM labels_current WHERE label_set_id = :lsid AND round_id = :rid"), {"lsid": ho_ls_id, "rid": ho_round_id}).all()
+        lc_rows = s.execute(
+            text(
+                "SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r, round_id FROM labels_current WHERE label_set_id = :lsid AND round_id = :rid"
+            ),
+            {"lsid": ho_ls_id, "rid": ho_round_id},
+        ).all()
         assert len(lc_rows) == len(ws_rows)
         assert {f"{r[0]}:::{r[1]}:::{r[2]}:::{r[3]}" for r in lc_rows} == pb_keys
 
-    store.get_duckdb_connection().execute("INSERT INTO src_ho VALUES ('8', 'Dan', 'Jones', 'extra', 'c4'), ('9', 'Dan', 'Jones', 'extra2', 'c4')")
-    _run_job(store, "j_ho_p2", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "score_floor": -20.0}, pred_mod.run_predict_job)
+    store.get_duckdb_connection().execute(
+        "INSERT INTO src_ho VALUES ('8', 'Dan', 'Jones', 'extra', 'c4'), ('9', 'Dan', 'Jones', 'extra2', 'c4')"
+    )
+    _run_job(
+        store,
+        "j_ho_p2",
+        "score_full",
+        {"mode": "full", "model_version": "v1", "num_chunks": 1, "score_floor": -20.0},
+        pred_mod.run_predict_job,
+    )
     r_al = await client.post("/api/v1/review/rounds", json={"label_set_id": prior_hum_ls, "sample_size": 10})
     assert r_al.status_code == 200
-    ho_canon_pairs = {tuple(sorted(((p.split(":::")[0], p.split(":::")[1]), (p.split(":::")[2], p.split(":::")[3])))) for p in ho_record_ids}
+    ho_canon_pairs = {
+        tuple(sorted(((p.split(":::")[0], p.split(":::")[1]), (p.split(":::")[2], p.split(":::")[3]))))
+        for p in ho_record_ids
+    }
     for aid in r_al.json()["record_ids"]:
         s_aid = str(aid)
         parts = s_aid.split(":::") if ":::" in s_aid else s_aid.split(":")
-        al_pair = tuple(sorted(((parts[0], parts[1]), (parts[2], parts[3])))) if len(parts) == 4 else tuple(sorted((("ho", parts[0]), ("ho", parts[1]))))
+        al_pair = (
+            tuple(sorted(((parts[0], parts[1]), (parts[2], parts[3]))))
+            if len(parts) == 4
+            else tuple(sorted((("ho", parts[0]), ("ho", parts[1]))))
+        )
         assert al_pair not in ho_canon_pairs
 
 
 @pytest.mark.asyncio
-async def test_holdout_api_quarantine_worksheet_export_import_and_benchmark_job(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_holdout_api_quarantine_worksheet_export_import_and_benchmark_job(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify /review/holdout-sample (prior training exclusion, benchmark + reuse + resample), 409 quarantine, colon/-/+/@ IDs, path guards, and worksheet round-trip."""
-    prior_hum_ls, ho_round_id, ho_ls_id, ho_record_ids = await _seed_and_run_holdout_benchmark(client, temp_project_store)
-    newest_ho_ls = await _verify_resample_quarantine_and_blind_slt(client, temp_project_store, ho_round_id, ho_ls_id, ho_record_ids)
-    ws_rows = await _verify_worksheet_export_and_guards(client, temp_project_store, tmp_path, ho_round_id, ho_record_ids)
-    await _verify_worksheet_import_and_al_quarantine(client, temp_project_store, tmp_path, ws_rows, ho_round_id, ho_ls_id, newest_ho_ls, prior_hum_ls, ho_record_ids)
+    prior_hum_ls, ho_round_id, ho_ls_id, ho_record_ids = await _seed_and_run_holdout_benchmark(
+        client, temp_project_store
+    )
+    newest_ho_ls = await _verify_resample_quarantine_and_blind_slt(
+        client, temp_project_store, ho_round_id, ho_ls_id, ho_record_ids
+    )
+    ws_rows = await _verify_worksheet_export_and_guards(
+        client, temp_project_store, tmp_path, ho_round_id, ho_record_ids
+    )
+    await _verify_worksheet_import_and_al_quarantine(
+        client, temp_project_store, tmp_path, ws_rows, ho_round_id, ho_ls_id, newest_ho_ls, prior_hum_ls, ho_record_ids
+    )
 
 
 @pytest.mark.asyncio
-async def test_sync_holdout_sample_gates_score_pair_waterfall_chart(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_sync_holdout_sample_gates_score_pair_waterfall_chart(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify sync POST /review/holdout-sample locks POST /charts/score-pair until status cursor completes."""
     con = temp_project_store.get_duckdb_connection()
     con.execute(
@@ -371,9 +527,24 @@ async def test_sync_holdout_sample_gates_score_pair_waterfall_chart(client: Asyn
         "CREATE TABLE scored_pairs (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE);"
         "INSERT INTO scored_pairs VALUES ('1','wf','2','wf',4.0,0.94),('3','wf','4','wf',1.0,0.66);"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "wf"}], "link_mode": "dedupe_only", "comparisons": [_exact("fn")], "seed": 42})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "wf"}],
+            "link_mode": "dedupe_only",
+            "comparisons": [_exact("fn")],
+            "seed": 42,
+        }
+    )
     with temp_project_store.get_sqlite_session() as s:
-        s.add(ModelVersion(version="v1", kind="em", applied=True, settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn")]}))
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                applied=True,
+                settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn")]},
+            )
+        )
         s.commit()
 
     pair_payload = {"uid_l": "1", "uid_r": "2", "src_l": "wf", "src_r": "wf"}
@@ -391,13 +562,27 @@ async def test_sync_holdout_sample_gates_score_pair_waterfall_chart(client: Asyn
     assert r_locked.json()["code"] == "HOLDOUT_BLIND_LOCKED"
 
     # H4: premature completion without annotating sampled pairs is blocked with 409 HOLDOUT_INCOMPLETE
-    r_premature = await client.put(f"/api/v1/review/rounds/{ho_rid}/cursor", json={"current_index": 2, "status": "completed"})
+    r_premature = await client.put(
+        f"/api/v1/review/rounds/{ho_rid}/cursor", json={"current_index": 2, "status": "completed"}
+    )
     assert r_premature.status_code == 409
     assert r_premature.json()["code"] == "HOLDOUT_INCOMPLETE"
 
     ho_ls_id = str(r_ho.json()["label_set_id"])
     for uid_l, uid_r, score in (("1", "2", 1.0), ("3", "4", 0.0)):
-        r_lbl = await client.post("/api/v1/review/labels", json={"label_set_id": ho_ls_id, "round_id": ho_rid, "uid_l": uid_l, "src_l": "wf", "uid_r": uid_r, "src_r": "wf", "clerical_match_score": score, "queue_source": "holdout"})
+        r_lbl = await client.post(
+            "/api/v1/review/labels",
+            json={
+                "label_set_id": ho_ls_id,
+                "round_id": ho_rid,
+                "uid_l": uid_l,
+                "src_l": "wf",
+                "uid_r": uid_r,
+                "src_r": "wf",
+                "clerical_match_score": score,
+                "queue_source": "holdout",
+            },
+        )
         assert r_lbl.status_code == 200
 
     r_cur = await client.put(f"/api/v1/review/rounds/{ho_rid}/cursor", json={"current_index": 2, "status": "completed"})
@@ -408,7 +593,9 @@ async def test_sync_holdout_sample_gates_score_pair_waterfall_chart(client: Asyn
 
 
 @pytest.mark.asyncio
-async def test_holdout_sample_resamples_when_project_seed_changes_with_empty_body(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_holdout_sample_resamples_when_project_seed_changes_with_empty_body(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify changing cfg['seed'] via PUT /projects/settings causes POST /review/holdout-sample with {} to resample instead of reusing old seed round."""
     con = temp_project_store.get_duckdb_connection()
     src_vals = ", ".join(f"('{i}', 'Fn{i}', 'Smith')" for i in range(1, 21))
@@ -418,9 +605,24 @@ async def test_holdout_sample_resamples_when_project_seed_changes_with_empty_bod
         "CREATE TABLE scored_pairs (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE);"
         f"INSERT INTO scored_pairs VALUES {pair_vals};"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "hs"}], "link_mode": "dedupe_only", "comparisons": [_exact("fn")], "seed": 42})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "hs"}],
+            "link_mode": "dedupe_only",
+            "comparisons": [_exact("fn")],
+            "seed": 42,
+        }
+    )
     with temp_project_store.get_sqlite_session() as s:
-        s.add(ModelVersion(version="v1", kind="em", applied=True, settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn")]}))
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                applied=True,
+                settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn")]},
+            )
+        )
         s.commit()
 
     r1 = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 4})
@@ -444,19 +646,38 @@ async def test_holdout_sample_resamples_when_project_seed_changes_with_empty_bod
 
 
 @pytest.mark.asyncio
-async def test_partial_holdout_worksheet_import_resumes_at_first_unlabeled_row(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_partial_holdout_worksheet_import_resumes_at_first_unlabeled_row(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify 3-of-4 holdout worksheet import sets current_index=1 with status=in_progress and completes on row 1 import."""
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "ho"}], "link_mode": "dedupe_only"})
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "ho"}], "link_mode": "dedupe_only"}
+    )
     rec_ids = ["ho:::1:::ho:::2", "ho:::3:::ho:::4", "ho:::5:::ho:::6", "ho:::7:::ho:::8"]
     with temp_project_store.get_sqlite_session() as s:
         s.add(ModelVersion(version="v1", kind="em", applied=True))
         s.add(LabelSet(id="ls_part", name="HO Partial", kind="holdout"))
-        s.add(ReviewRound(id="rr_part", label_set_id="ls_part", model_in_version="v1", status="in_progress", current_index=0, record_ids_json=rec_ids, metrics_delta_json={"kind": "holdout_4band", "pair_band": dict.fromkeys(rec_ids, 1)}))
+        s.add(
+            ReviewRound(
+                id="rr_part",
+                label_set_id="ls_part",
+                model_in_version="v1",
+                status="in_progress",
+                current_index=0,
+                record_ids_json=rec_ids,
+                metrics_delta_json={"kind": "holdout_4band", "pair_band": dict.fromkeys(rec_ids, 1)},
+            )
+        )
         s.commit()
 
     p1 = tmp_path / "partial_ws.csv"
-    p1.write_text("source_dataset_l,unique_id_l,source_dataset_r,unique_id_r,clerical_match_score,note\nho,1,ho,2,1.0,row0\nho,3,ho,4,,blank_row1\nho,5,ho,6,0.0,row2\nho,7,ho,8,1.0,row3\n", encoding="utf-8")
-    r_p1 = await client.post("/api/v1/review/labels/import", json={"file_path": str(p1), "kind": "holdout", "round_id": "rr_part"})
+    p1.write_text(
+        "source_dataset_l,unique_id_l,source_dataset_r,unique_id_r,clerical_match_score,note\nho,1,ho,2,1.0,row0\nho,3,ho,4,,blank_row1\nho,5,ho,6,0.0,row2\nho,7,ho,8,1.0,row3\n",
+        encoding="utf-8",
+    )
+    r_p1 = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(p1), "kind": "holdout", "round_id": "rr_part"}
+    )
     assert r_p1.status_code == 200
     assert r_p1.json()["imported_count"] == 3
 
@@ -468,8 +689,13 @@ async def test_partial_holdout_worksheet_import_resumes_at_first_unlabeled_row(c
         assert (rr.metrics_delta_json or {}).get("decided_indices") == [0, 2, 3]
 
     p2 = tmp_path / "remaining_ws.csv"
-    p2.write_text("source_dataset_l,unique_id_l,source_dataset_r,unique_id_r,clerical_match_score,note\nho,3,ho,4,0.0,row1\n", encoding="utf-8")
-    r_p2 = await client.post("/api/v1/review/labels/import", json={"file_path": str(p2), "kind": "holdout", "round_id": "rr_part"})
+    p2.write_text(
+        "source_dataset_l,unique_id_l,source_dataset_r,unique_id_r,clerical_match_score,note\nho,3,ho,4,0.0,row1\n",
+        encoding="utf-8",
+    )
+    r_p2 = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(p2), "kind": "holdout", "round_id": "rr_part"}
+    )
     assert r_p2.status_code == 200
     assert r_p2.json()["imported_count"] == 1
 
@@ -479,7 +705,9 @@ async def test_partial_holdout_worksheet_import_resumes_at_first_unlabeled_row(c
         assert rr.current_index == 4
         assert rr.status == "completed"
         assert (rr.metrics_delta_json or {}).get("decided_indices") == [0, 1, 2, 3]
-        cnt = s.execute(text("SELECT COUNT(*) FROM labels_current WHERE label_set_id = 'ls_part' AND round_id = 'rr_part'")).scalar_one()
+        cnt = s.execute(
+            text("SELECT COUNT(*) FROM labels_current WHERE label_set_id = 'ls_part' AND round_id = 'rr_part'")
+        ).scalar_one()
         assert cnt == 4
 
 
@@ -502,20 +730,41 @@ def test_compute_ht_f1_ci95_finite_population_and_incomplete_band_guards() -> No
 
 
 @pytest.mark.asyncio
-async def test_holdout_worksheet_owasp_sanitizes_source_and_uid_and_aligns_reimport(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_holdout_worksheet_owasp_sanitizes_source_and_uid_and_aligns_reimport(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify worksheet export prefixes formula-leading source_dataset_l/r and unique_id_l/r and aligns both on re-import."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE \"src_-ext\" (unique_id VARCHAR, fn VARCHAR); INSERT INTO \"src_-ext\" VALUES ('=CMD|1', 'Alice'), ('+99', 'Alicia')")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "-ext", "table": "src_-ext"}], "link_mode": "dedupe_only"})
+    con.execute(
+        "CREATE TABLE \"src_-ext\" (unique_id VARCHAR, fn VARCHAR); INSERT INTO \"src_-ext\" VALUES ('=CMD|1', 'Alice'), ('+99', 'Alicia')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "-ext", "table": "src_-ext"}],
+            "link_mode": "dedupe_only",
+        }
+    )
     rec_key = "-ext:::=CMD|1:::-ext:::+99"
     with temp_project_store.get_sqlite_session() as s:
         s.add(ModelVersion(version="v1", kind="em", applied=True))
         s.add(LabelSet(id="ls_cwe", name="CWE1236", kind="holdout"))
-        s.add(ReviewRound(id="rr_cwe", label_set_id="ls_cwe", model_in_version="v1", status="in_progress", record_ids_json=[rec_key], metrics_delta_json={"kind": "holdout_4band", "pair_band": {rec_key: 2}}))
+        s.add(
+            ReviewRound(
+                id="rr_cwe",
+                label_set_id="ls_cwe",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=[rec_key],
+                metrics_delta_json={"kind": "holdout_4band", "pair_band": {rec_key: 2}},
+            )
+        )
         s.commit()
 
     ws_csv = tmp_path / "cwe_ws.csv"
-    r_exp = await client.post("/api/v1/review/rounds/rr_cwe/export-worksheet", json={"destination_path": str(ws_csv), "format": "csv"})
+    r_exp = await client.post(
+        "/api/v1/review/rounds/rr_cwe/export-worksheet", json={"destination_path": str(ws_csv), "format": "csv"}
+    )
     assert r_exp.status_code == 200
     with ws_csv.open("r", encoding="utf-8", newline="") as fh:
         rows = list(csv.DictReader(fh))
@@ -531,13 +780,19 @@ async def test_holdout_worksheet_owasp_sanitizes_source_and_uid_and_aligns_reimp
         writer.writeheader()
         writer.writerow(rows[0])
 
-    r_imp = await client.post("/api/v1/review/labels/import", json={"file_path": str(annotated), "kind": "holdout", "round_id": "rr_cwe"})
+    r_imp = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(annotated), "kind": "holdout", "round_id": "rr_cwe"}
+    )
     assert r_imp.status_code == 200
     with temp_project_store.get_sqlite_session() as s:
         rr = s.get(ReviewRound, "rr_cwe")
         assert rr is not None
         assert rr.status == "completed"
-        lc = s.execute(text("SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r FROM labels_current WHERE round_id = 'rr_cwe'")).fetchone()
+        lc = s.execute(
+            text(
+                "SELECT source_dataset_l, unique_id_l, source_dataset_r, unique_id_r FROM labels_current WHERE round_id = 'rr_cwe'"
+            )
+        ).fetchone()
         assert lc == ("-ext", "+99", "-ext", "=CMD|1") or lc == ("-ext", "=CMD|1", "-ext", "+99")
 
 
@@ -564,7 +819,9 @@ def test_sample_holdout_bands_separates_count_and_uses_pair_id_hash(tmp_path: Pa
 
         assert all("COUNT(*) OVER ()" not in q for q in executed_sql)
         assert any("GROUP BY pair_id" in q and "::UBIGINT AS pair_id" in q for q in executed_sql)
-        assert any("ANTI JOIN" in q and "b.pair_id = s.pair_id" in q and "GROUP BY b.pair_id" in q for q in executed_sql)
+        assert any(
+            "ANTI JOIN" in q and "b.pair_id = s.pair_id" in q and "GROUP BY b.pair_id" in q for q in executed_sql
+        )
         assert all("GROUP BY canon_src_l, uid_l, canon_src_r, uid_r" not in q for q in executed_sql)
         assert all("GROUP BY b.canon_src_l, b.uid_l, b.canon_src_r, b.uid_r" not in q for q in executed_sql)
 
@@ -590,7 +847,14 @@ def test_review_source_meta_validation_empty_generators_and_batch_strata(tmp_pat
         empty_dir = tmp_path / "empty_dir"
         empty_dir.mkdir()
 
-        res_single = sample_holdout_bands(con, b_pq, s_dir, n_per_band=5, seed=7, seen_pairs=[("bad_len",), ("src_a", "3000", "src_b", "4000"), ("src_b", "4000", "src_a", "3000")])
+        res_single = sample_holdout_bands(
+            con,
+            b_pq,
+            s_dir,
+            n_per_band=5,
+            seed=7,
+            seen_pairs=[("bad_len",), ("src_a", "3000", "src_b", "4000"), ("src_b", "4000", "src_a", "3000")],
+        )
         assert res_single["N_h"][0] == 599
 
         for b_arg, s_arg, cuts, n_b, err_pat in (
@@ -607,19 +871,38 @@ def test_review_source_meta_validation_empty_generators_and_batch_strata(tmp_pat
             with pytest.raises(ValueError, match=err_pat):
                 sample_holdout_bands(con, b_arg, s_arg, cutpoints=cuts, n_per_band=n_b)
 
-        assert canonical_holdout_pair_key("", "2", "", "1") == ("default", "1", "default", "2", "default:::1:::default:::2")
+        assert canonical_holdout_pair_key("", "2", "", "1") == (
+            "default",
+            "1",
+            "default",
+            "2",
+            "default:::1:::default:::2",
+        )
 
         assert sample_review_batch_cte(con, s_pq, batch_size=0) == []
         empty_gen: tuple[str, ...] = ()
-        strat_only = sample_review_batch_cte(con, s_pq, batch_size=4, mix_uncertain=0.0, mix_random=1.0, mix_suspicious=0.0, seen_uids=iter(empty_gen), seen_pairs=iter(empty_gen))
+        strat_only = sample_review_batch_cte(
+            con,
+            s_pq,
+            batch_size=4,
+            mix_uncertain=0.0,
+            mix_random=1.0,
+            mix_suspicious=0.0,
+            seen_uids=iter(empty_gen),
+            seen_pairs=iter(empty_gen),
+        )
         assert len(strat_only) == 4
         assert all(r["stratum"] == "stratified" for r in strat_only)
 
-        unc_only = sample_review_batch_cte(con, s_pq, batch_size=4, mix_uncertain=1.0, mix_random=0.0, mix_suspicious=0.0, dedup_pairs=True)
+        unc_only = sample_review_batch_cte(
+            con, s_pq, batch_size=4, mix_uncertain=1.0, mix_random=0.0, mix_suspicious=0.0, dedup_pairs=True
+        )
         assert len(unc_only) == 4
         assert all(r["stratum"] == "uncertain" for r in unc_only)
 
-        zero_mix = sample_review_batch_cte(con, s_pq, batch_size=3, mix_uncertain=0.0, mix_random=0.0, mix_suspicious=0.0)
+        zero_mix = sample_review_batch_cte(
+            con, s_pq, batch_size=3, mix_uncertain=0.0, mix_random=0.0, mix_suspicious=0.0
+        )
         assert len(zero_mix) == 3
 
         empty_cands = materialize_round_candidates(con, s_pq, [], tmp_path / "empty_cands.parquet")
@@ -627,24 +910,63 @@ def test_review_source_meta_validation_empty_generators_and_batch_strata(tmp_pat
         empty_ho = materialize_holdout_candidates(con, [], tmp_path / "empty_ho.parquet")
         assert pq.read_table(empty_ho).num_rows == 0
 
-        custom_ho = materialize_holdout_candidates(con, [{"canon_src_l": "src_a", "uid_l": "1", "canon_src_r": "src_b", "uid_r": "2", "match_weight": 1.5, "match_probability": 0.7}], tmp_path / "custom_ho.parquet", preferred_uid="cust_id")
+        custom_ho = materialize_holdout_candidates(
+            con,
+            [
+                {
+                    "canon_src_l": "src_a",
+                    "uid_l": "1",
+                    "canon_src_r": "src_b",
+                    "uid_r": "2",
+                    "match_weight": 1.5,
+                    "match_probability": 0.7,
+                }
+            ],
+            tmp_path / "custom_ho.parquet",
+            preferred_uid="cust_id",
+        )
         custom_tbl = pq.read_table(custom_ho)
         assert {"cust_id_l", "cust_id_r", "unique_id_l", "unique_id_r"}.issubset(set(custom_tbl.column_names))
 
-        con.execute("CREATE TABLE scored_edge (src_l VARCHAR, join_key_l VARCHAR, src_r VARCHAR, join_key_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)")
-        con.execute("INSERT INTO scored_edge VALUES ('', 'plain1', NULL, 'plain2', -8.0, NULL), ('s1', 's1-__-10', 's2', 's2-__-20', 2.0, NULL)")
-        ho_empty_blk = sample_holdout_bands(con, [], "scored_edge", n_per_band=5, seed=11, default_source="fallback_src")
+        con.execute(
+            "CREATE TABLE scored_edge (src_l VARCHAR, join_key_l VARCHAR, src_r VARCHAR, join_key_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+        )
+        con.execute(
+            "INSERT INTO scored_edge VALUES ('', 'plain1', NULL, 'plain2', -8.0, NULL), ('s1', 's1-__-10', 's2', 's2-__-20', 2.0, NULL)"
+        )
+        ho_empty_blk = sample_holdout_bands(
+            con, [], "scored_edge", n_per_band=5, seed=11, default_source="fallback_src"
+        )
         assert ho_empty_blk["N_h"] == [1, 0, 1, 0]
         assert ho_empty_blk["pairs"][0]["canon_src_l"] == "fallback_src"
 
-        c_neg_inf = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1", "s1-__-10"], tmp_path / "c_ninf.parquet", min_weight=float("-inf"), top_k=1))
+        c_neg_inf = pq.read_table(
+            materialize_round_candidates(
+                con,
+                "scored_edge",
+                ["plain1", "s1-__-10"],
+                tmp_path / "c_ninf.parquet",
+                min_weight=float("-inf"),
+                top_k=1,
+            )
+        )
         assert c_neg_inf.num_rows == 2
-        c_pos_inf = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1"], tmp_path / "c_pinf.parquet", min_weight=float("inf")))
+        c_pos_inf = pq.read_table(
+            materialize_round_candidates(
+                con, "scored_edge", ["plain1"], tmp_path / "c_pinf.parquet", min_weight=float("inf")
+            )
+        )
         assert c_pos_inf.num_rows == 0
-        c_nan = pq.read_table(materialize_round_candidates(con, "scored_edge", ["plain1"], tmp_path / "c_nan.parquet", min_weight=float("nan")))
+        c_nan = pq.read_table(
+            materialize_round_candidates(
+                con, "scored_edge", ["plain1"], tmp_path / "c_nan.parquet", min_weight=float("nan")
+            )
+        )
         assert c_nan.num_rows == 0
 
-        neg_mix = sample_review_batch_cte(con, s_pq, batch_size=5, mix_uncertain=0.5, mix_random=-0.5, mix_suspicious=0.5)
+        neg_mix = sample_review_batch_cte(
+            con, s_pq, batch_size=5, mix_uncertain=0.5, mix_random=-0.5, mix_suspicious=0.5
+        )
         assert len(neg_mix) == 5
     finally:
         con.close()
@@ -652,9 +974,18 @@ def test_review_source_meta_validation_empty_generators_and_batch_strata(tmp_pat
 
 def test_h1_zero_hit_band0_guards_var_zero_and_folds_clopper_pearson_lower_bound() -> None:
     """Verify H1: var_f1 <= 0 on incomplete strata returns None (not 0.0) and folds 95% Clopper-Pearson zero-hit FN bound into ci_95.lower."""
-    b0_tn = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True} for _ in range(250)]
-    b3_tp = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True} for _ in range(40)]
-    b3_fp = [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 5.0, "found_by_blocking_rules": True} for _ in range(10)]
+    b0_tn = [
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}
+        for _ in range(250)
+    ]
+    b3_tp = [
+        {"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}
+        for _ in range(40)
+    ]
+    b3_fp = [
+        {"band_id": 3, "clerical_match_score": 0.0, "match_weight": 5.0, "found_by_blocking_rules": True}
+        for _ in range(10)
+    ]
     rows_exhausted = b0_tn + b3_tp + b3_fp
 
     # Exhausted Band 3 (FPC=0) + 0/250 hits in Band 0 (N0=100250): var_f1 == 0 with incomplete sampling -> f1_ci95 is None, ci_95 carries CP bound
@@ -695,18 +1026,26 @@ def test_h3_dedupe_only_uids_with_splink_delimiter_do_not_break_band0_anti_join(
             "CREATE TABLE s_delim (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO s_delim VALUES ('dept-__-101', 'dept-__-102', 5.0), ('dept-__-201', 'dept-__-202', -1.5);"
         )
-        res = sample_holdout_bands(con, "b_delim", "s_delim", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42, default_source="people")
+        res = sample_holdout_bands(
+            con, "b_delim", "s_delim", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42, default_source="people"
+        )
         assert res["N_h"] == [1, 1, 0, 1]
         assert sum(res["N_h"]) == 3
         uids_seen = {(p["canon_src_l"], p["uid_l"], p["canon_src_r"], p["uid_r"]) for p in res["pairs"]}
-        assert uids_seen == {("people", "dept-__-101", "people", "dept-__-102"), ("people", "dept-__-201", "people", "dept-__-202"), ("people", "dept-__-301", "people", "dept-__-302")}
+        assert uids_seen == {
+            ("people", "dept-__-101", "people", "dept-__-102"),
+            ("people", "dept-__-201", "people", "dept-__-202"),
+            ("people", "dept-__-301", "people", "dept-__-302"),
+        }
 
         # Single-source scored table carrying source_dataset_l/r matching default_source must still not split '-__-' UIDs
         con.execute(
             "CREATE TABLE s_delim_src (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO s_delim_src VALUES ('people', 'dept-__-101', 'people', 'dept-__-102', 5.0), ('people', 'dept-__-201', 'people', 'dept-__-202', -1.5);"
         )
-        res_src = sample_holdout_bands(con, "b_delim", "s_delim_src", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42, default_source="people")
+        res_src = sample_holdout_bands(
+            con, "b_delim", "s_delim_src", cutpoints=(-4.0, 0.0, 4.0), n_per_band=10, seed=42, default_source="people"
+        )
         assert res_src["N_h"] == [1, 1, 0, 1]
         assert sum(res_src["N_h"]) == 3
         assert {(p["canon_src_l"], p["uid_l"], p["canon_src_r"], p["uid_r"]) for p in res_src["pairs"]} == uids_seen
@@ -715,7 +1054,9 @@ def test_h3_dedupe_only_uids_with_splink_delimiter_do_not_break_band0_anti_join(
 
 
 @pytest.mark.asyncio
-async def test_h2_x3_holdout_sample_rejects_reuse_on_source_row_count_drift_and_h4_guards(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_h2_x3_holdout_sample_rejects_reuse_on_source_row_count_drift_and_h4_guards(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify H2/X3 holdout-sample resamples when source_row_counts drift, and H4 blocks all-Unsure cursor completion & partial NULL-truth auto-label."""
     con = temp_project_store.get_duckdb_connection()
     con.execute(
@@ -724,9 +1065,25 @@ async def test_h2_x3_holdout_sample_rejects_reuse_on_source_row_count_drift_and_
         "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
         "INSERT INTO scored_pairs VALUES ('1','2',4.0,0.94),('3','4',1.0,0.66);"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "h4", "truth_col": "cluster"}], "link_mode": "dedupe_only", "comparisons": [_exact("fn")], "seed": 42})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "h4", "truth_col": "cluster"}],
+            "link_mode": "dedupe_only",
+            "comparisons": [_exact("fn")],
+            "seed": 42,
+        }
+    )
     with temp_project_store.get_sqlite_session() as s:
-        s.add(ModelVersion(version="v1", kind="em", blocking_hash="aaaa1111bbbb2222", applied=True, settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn")]}))
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="aaaa1111bbbb2222",
+                applied=True,
+                settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn")]},
+            )
+        )
         s.add(LabelSet(id="ls_stale_rc", name="StaleRC", kind="holdout"))
         s.flush()
         s.add(
@@ -736,7 +1093,14 @@ async def test_h2_x3_holdout_sample_rejects_reuse_on_source_row_count_drift_and_
                 model_in_version="v1",
                 status="completed",
                 record_ids_json=["h4:::1:::h4:::2"],
-                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 2, "seed": 42, "blocking_hash": "aaaa1111bbbb2222", "source_row_counts": {"h4": 999}},
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "n_per_band": 2,
+                    "seed": 42,
+                    "blocking_hash": "aaaa1111bbbb2222",
+                    "source_row_counts": {"h4": 999},
+                },
             )
         )
         s.commit()
@@ -762,14 +1126,38 @@ async def test_h2_x3_holdout_sample_rejects_reuse_on_source_row_count_drift_and_
 
     # H4: marking all pairs Unsure (0 decided) also returns 409 HOLDOUT_INCOMPLETE
     for ul, ur in (("1", "2"), ("3", "4")):
-        r_u = await client.post("/api/v1/review/labels", json={"label_set_id": lsid, "round_id": rid, "uid_l": ul, "src_l": "h4", "uid_r": ur, "src_r": "h4", "clerical_match_score": None, "queue_source": "holdout"})
+        r_u = await client.post(
+            "/api/v1/review/labels",
+            json={
+                "label_set_id": lsid,
+                "round_id": rid,
+                "uid_l": ul,
+                "src_l": "h4",
+                "uid_r": ur,
+                "src_r": "h4",
+                "clerical_match_score": None,
+                "queue_source": "holdout",
+            },
+        )
         assert r_u.status_code == 200
     r_all_u = await client.put(f"/api/v1/review/rounds/{rid}/cursor", json={"current_index": 2, "status": "completed"})
     assert r_all_u.status_code == 409
     assert r_all_u.json()["code"] == "HOLDOUT_INCOMPLETE"
 
     # Deciding pair (1,2) while leaving (3,4) Unsure -> 2/2 annotated, 1 decided -> completes & reports response_rate=0.5, n_unsure=1
-    r_dec = await client.post("/api/v1/review/labels", json={"label_set_id": lsid, "round_id": rid, "uid_l": "1", "src_l": "h4", "uid_r": "2", "src_r": "h4", "clerical_match_score": 1.0, "queue_source": "holdout"})
+    r_dec = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": lsid,
+            "round_id": rid,
+            "uid_l": "1",
+            "src_l": "h4",
+            "uid_r": "2",
+            "src_r": "h4",
+            "clerical_match_score": 1.0,
+            "queue_source": "holdout",
+        },
+    )
     assert r_dec.status_code == 200
     r_ok = await client.put(f"/api/v1/review/rounds/{rid}/cursor", json={"current_index": 2, "status": "completed"})
     assert r_ok.status_code == 200
@@ -781,7 +1169,9 @@ async def test_h2_x3_holdout_sample_rejects_reuse_on_source_row_count_drift_and_
     assert r_kpi.json()["n_unsure"] == 1
 
 
-def _textbook_woodruff_var(pops: dict[int, float], sample_units: dict[int, list[tuple[int, int]]], g_tp: float, g_err: float) -> float:
+def _textbook_woodruff_var(
+    pops: dict[int, float], sample_units: dict[int, list[tuple[int, int]]], g_tp: float, g_err: float
+) -> float:
     total = 0.0
     for b, units in sample_units.items():
         n_h, n_pop = len(units), pops[b]
@@ -840,7 +1230,9 @@ def test_holdout_ht_linearized_variance_exact_enumeration() -> None:
     assert math.isclose(mean_v_hat, exact_var_z, rel_tol=1e-12, abs_tol=1e-12)
 
 
-def _prod_ht_totals(con: duckdb.DuckDBPyConnection, rows: list[dict[str, Any]], pops: list[float], threshold_w: float) -> tuple[float, float]:
+def _prod_ht_totals(
+    con: duckdb.DuckDBPyConnection, rows: list[dict[str, Any]], pops: list[float], threshold_w: float
+) -> tuple[float, float]:
     tbl = pa.table(
         {
             "clerical_match_score": pa.array([float(r["clerical_match_score"]) for r in rows], type=pa.float64()),
@@ -851,7 +1243,9 @@ def _prod_ht_totals(con: duckdb.DuckDBPyConnection, rows: list[dict[str, Any]], 
     )
     con.register("_mc_ht_in", tbl)
     try:
-        recs = compute_horvitz_thompson_truth_space_from_scored(con, "SELECT clerical_match_score, found_by_blocking_rules, match_weight, band_id FROM _mc_ht_in", pops)
+        recs = compute_horvitz_thompson_truth_space_from_scored(
+            con, "SELECT clerical_match_score, found_by_blocking_rules, match_weight, band_id FROM _mc_ht_in", pops
+        )
     finally:
         con.unregister("_mc_ht_in")
     op = next((r for r in recs if float(r["truth_threshold"]) >= threshold_w), None)
@@ -862,7 +1256,12 @@ def _prod_ht_totals(con: duckdb.DuckDBPyConnection, rows: list[dict[str, Any]], 
 
 def _mc_dense_and_cross_model_check(n_seeds: int) -> None:
     # 4-band finite population: v1 scores define strata; v2 shifts weights across cutpoints
-    spec = [(0, 800, 100, 24, -6.0, -2.0), (1, 400, 80, 40, -2.0, 1.5), (2, 300, 80, 210, 1.5, -1.0), (3, 300, 80, 285, 6.0, 5.0)]
+    spec = [
+        (0, 800, 100, 24, -6.0, -2.0),
+        (1, 400, 80, 40, -2.0, 1.5),
+        (2, 300, 80, 210, 1.5, -1.0),
+        (3, 300, 80, 285, 6.0, 5.0),
+    ]
     pops = [float(s[1]) for s in spec]
     pop_by_band: dict[int, list[tuple[float, float, float]]] = {}
     for b, n_pop, _, n_pos, w1, w2 in spec:
@@ -883,8 +1282,12 @@ def _mc_dense_and_cross_model_check(n_seeds: int) -> None:
             rows_v2: list[dict[str, Any]] = []
             for b, _, n_s, _, _, _ in spec:
                 for y, w1, w2 in rng.sample(pop_by_band[b], n_s):
-                    rows_v1.append({"band_id": b, "clerical_match_score": y, "match_weight": w1, "found_by_blocking_rules": True})
-                    rows_v2.append({"band_id": b, "clerical_match_score": y, "match_weight": w2, "found_by_blocking_rules": True})
+                    rows_v1.append(
+                        {"band_id": b, "clerical_match_score": y, "match_weight": w1, "found_by_blocking_rules": True}
+                    )
+                    rows_v2.append(
+                        {"band_id": b, "clerical_match_score": y, "match_weight": w2, "found_by_blocking_rules": True}
+                    )
             t1, e1 = _prod_ht_totals(con, rows_v1, pops, 0.0)
             t2, e2 = _prod_ht_totals(con, rows_v2, pops, 0.0)
             tp1_est.append(t1)
@@ -897,7 +1300,12 @@ def _mc_dense_and_cross_model_check(n_seeds: int) -> None:
     finally:
         con.close()
 
-    for est, truth in ((tp1_est, float(true_tp1)), (err1_est, float(true_err1)), (tp2_est, float(true_tp2)), (err2_est, float(true_err2))):
+    for est, truth in (
+        (tp1_est, float(true_tp1)),
+        (err1_est, float(true_err1)),
+        (tp2_est, float(true_tp2)),
+        (err2_est, float(true_err2)),
+    ):
         mean_v = sum(est) / n_seeds
         se = math.sqrt(sum((x - mean_v) ** 2 for x in est) / (n_seeds - 1) / n_seeds)
         assert abs(mean_v - truth) <= 3.0 * se
@@ -916,8 +1324,12 @@ def _mc_rare_event_and_hash_inclusion_check(n_seeds: int) -> None:
         sample_b0 = rng.sample(b0_pop, 100)
         if all(y == 0.0 for y, _ in sample_b0):
             zero_hit_draws += 1
-        rows = [{"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in sample_b0] + [
-            {"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in b3_pop
+        rows = [
+            {"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True}
+            for y, w in sample_b0
+        ] + [
+            {"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True}
+            for y, w in b3_pop
         ]
         sym, bnd = compute_ht_f1_ci95_bounds(rows, [5000.0, 0.0, 0.0, 50.0], 0.0)
         assert bnd is not None
@@ -934,7 +1346,16 @@ def _mc_rare_event_and_hash_inclusion_check(n_seeds: int) -> None:
         b_rows = [(str(i), str(i + 100)) for i in range(1, 51)]
         s_rows = [(str(i), str(i + 100), -2.0 if i <= 20 else (2.0 if i <= 35 else 6.0)) for i in range(1, 36)]
         con.register("mc_blk", pa.table({"join_key_l": [r[0] for r in b_rows], "join_key_r": [r[1] for r in b_rows]}))
-        con.register("mc_scr", pa.table({"unique_id_l": [r[0] for r in s_rows], "unique_id_r": [r[1] for r in s_rows], "match_weight": [r[2] for r in s_rows]}))
+        con.register(
+            "mc_scr",
+            pa.table(
+                {
+                    "unique_id_l": [r[0] for r in s_rows],
+                    "unique_id_r": [r[1] for r in s_rows],
+                    "match_weight": [r[2] for r in s_rows],
+                }
+            ),
+        )
         hits: dict[str, int] = {}
         band_of: dict[str, int] = {}
         nh_ref = [15, 20, 15, 0]
@@ -959,19 +1380,33 @@ def test_holdout_ht_monte_carlo_coverage_inclusion_and_cross_model_invariance() 
     _mc_rare_event_and_hash_inclusion_check(200)
 
 
-def _textbook_ratio_woodruff_var(pops: dict[int, float], sample_units: dict[int, list[tuple[int, int, int]]], ratio_hat: float, denom: float, *, kind: str) -> float:
+def _textbook_ratio_woodruff_var(
+    pops: dict[int, float],
+    sample_units: dict[int, list[tuple[int, int, int]]],
+    ratio_hat: float,
+    denom: float,
+    *,
+    kind: str,
+) -> float:
     total = 0.0
     for b, units in sample_units.items():
         n_h, n_pop = len(units), pops[b]
         if n_pop > n_h:
-            zs = [((tp - ratio_hat * (tp + fp)) / denom) if kind == "precision" else ((tp - ratio_hat * (tp + fn)) / denom) for tp, fp, fn in units]
+            zs = [
+                ((tp - ratio_hat * (tp + fp)) / denom)
+                if kind == "precision"
+                else ((tp - ratio_hat * (tp + fn)) / denom)
+                for tp, fp, fn in units
+            ]
             mean_z = sum(zs) / n_h
             s2_z = sum((z - mean_z) ** 2 for z in zs) / (n_h - 1)
             total += (n_pop * n_pop) * (1.0 - n_h / n_pop) * (s2_z / n_h)
     return total
 
 
-def _check_pr_sample_exact_var(pops: dict[int, float], s_map: dict[int, list[tuple[int, int, int]]], counts: dict[int, list[int]]) -> None:
+def _check_pr_sample_exact_var(
+    pops: dict[int, float], s_map: dict[int, list[tuple[int, int, int]]], counts: dict[int, list[int]]
+) -> None:
     tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in counts.items())
     fp_hat = sum((pops[b] / c[0]) * c[2] for b, c in counts.items())
     fn_hat = sum((pops[b] / c[0]) * c[3] for b, c in counts.items())
@@ -1005,7 +1440,9 @@ def test_holdout_ht_precision_recall_variance_exact_enumeration() -> None:
     zp_hats, zr_hats, vp_true, vr_true = list[float](), list[float](), list[float](), list[float]()
     for s0, s1, s2 in all_combos:
         s_map = {0: list(s0), 1: list(s1), 2: list(s2)}
-        counts = {b: [len(u), sum(x[0] for x in u), sum(x[1] for x in u), sum(x[2] for x in u)] for b, u in s_map.items()}
+        counts = {
+            b: [len(u), sum(x[0] for x in u), sum(x[1] for x in u), sum(x[2] for x in u)] for b, u in s_map.items()
+        }
         tp_hat = sum((pops[b] / c[0]) * c[1] for b, c in counts.items())
         fp_hat = sum((pops[b] / c[0]) * c[2] for b, c in counts.items())
         fn_hat = sum((pops[b] / c[0]) * c[3] for b, c in counts.items())
@@ -1022,7 +1459,10 @@ def test_holdout_ht_precision_recall_variance_exact_enumeration() -> None:
 
     assert ht_linearized_precision_variance(pops, {0: [2, 0, 0, 0]}, 0.0, 0.0) == 0.0
     assert ht_linearized_recall_variance(pops, {0: [2, 0, 0, 0]}, 0.0, 0.0) == 0.0
-    census_rows = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0, "found_by_blocking_rules": True}]
+    census_rows = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True},
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0, "found_by_blocking_rules": True},
+    ]
     p_c, r_c = compute_ht_precision_recall_ci95(census_rows, [2.0], 0.0)
     assert p_c == (0.5, 0.5, 0.0)
     assert r_c == (1.0, 1.0, 0.0)
@@ -1040,7 +1480,11 @@ def _mc_pr_dense_coverage(n_seeds: int) -> tuple[float, float]:
     p_cov, r_cov = 0, 0
     for sd in range(1, n_seeds + 1):
         rng = random.Random(2000 + sd)
-        rows = [{"band_id": b, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for b, _, n_s, _, _ in spec for y, w in rng.sample(pop_by_band[b], n_s)]
+        rows = [
+            {"band_id": b, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True}
+            for b, _, n_s, _, _ in spec
+            for y, w in rng.sample(pop_by_band[b], n_s)
+        ]
         p_ci, r_ci = compute_ht_precision_recall_ci95(rows, pops, 0.0)
         if p_ci is not None and p_ci[0] <= true_p <= p_ci[1]:
             p_cov += 1
@@ -1058,7 +1502,11 @@ def _mc_pr_rare_band0_coverage(n_seeds: int) -> tuple[float, float]:
         rng = random.Random(3000 + sd)
         s0 = rng.sample(b0_pop, 100)
         s3 = rng.sample(b3_pop, 100)
-        rows = [{"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in s0] + [{"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in s3]
+        rows = [
+            {"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in s0
+        ] + [
+            {"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True} for y, w in s3
+        ]
         p_ci, r_ci = compute_ht_precision_recall_ci95(rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
         p_ci_no_b0, _ = compute_ht_precision_recall_ci95(rows, [100.0, 0.0, 0.0, 400.0], 0.0)
         # Band-0 zero-hit Clopper-Pearson accounts for hidden FNs and must NOT widen Precision
@@ -1087,9 +1535,13 @@ def test_holdout_ht_precision_recall_mc_coverage_dense_and_rare_band0() -> None:
 
 def test_recall_band0_clopper_pearson_with_fp_and_all_fp_strata() -> None:
     """Verify Recall Band-0 Clopper-Pearson triggers for [100, 0, 1, 0] (99 TN + 1 FP) and skips all-FP [100, 0, 100, 0] (0 TN)."""
-    b3_rows = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 80 + [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 20
+    b3_rows = [
+        {"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}
+    ] * 80 + [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 20
     # [100, 0, 1, 0]: 99 TNs + 1 FP + 0 TP + 0 FN in incomplete Band 0 -> triggers hidden-FN CP lower bound on Recall
-    b0_tn_fp = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}] * 99 + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}]
+    b0_tn_fp = [
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}
+    ] * 99 + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}]
     p_ci, r_ci = compute_ht_precision_recall_ci95(b0_tn_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
     assert p_ci is not None
     assert r_ci is not None
@@ -1099,7 +1551,9 @@ def test_recall_band0_clopper_pearson_with_fp_and_all_fp_strata() -> None:
     assert r_ci[1] == pytest.approx(1.0, abs=1e-4)
 
     # [100, 0, 100, 0]: 0 TNs, all 100 sampled pairs are FP -> no TN pool for hidden FNs, must NOT trigger CP
-    b0_all_fp = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}] * 100
+    b0_all_fp = [
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True}
+    ] * 100
     _, r_ci_all_fp = compute_ht_precision_recall_ci95(b0_all_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
     assert r_ci_all_fp is None
 
@@ -1116,7 +1570,11 @@ def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
 
     # Band 0: N0=100, n_dec=2 (1 TN, 1 FN), n_unsure=2 (1 pred0, 1 unblocked -> pred0) => w0 = 100/4 = 25
     # Band 1: N1=50,  n_dec=2 (1 TP, 1 FP), n_unsure=2 (1 pred1, 1 missing -> pred0)   => w1 = 50/4 = 12.5
-    unsure = [{"band_id": 0, "match_weight": -4.0, "found_by_blocking_rules": True}, {"band_id": 0, "match_weight": 9.0, "found_by_blocking_rules": False}, {"band_id": 1, "match_weight": 6.0, "found_by_blocking_rules": True}]
+    unsure = [
+        {"band_id": 0, "match_weight": -4.0, "found_by_blocking_rules": True},
+        {"band_id": 0, "match_weight": 9.0, "found_by_blocking_rules": False},
+        {"band_id": 1, "match_weight": 6.0, "found_by_blocking_rules": True},
+    ]
     lo, hi = compute_ht_manski_f1_bounds(decided, unsure, [100.0, 50.0], 0.0, missing_unsure_by_band={1: 1})
     assert lo is not None
     assert hi is not None
@@ -1136,7 +1594,14 @@ def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
     assert compute_ht_manski_f1_bounds(tn_only, [unsure[0]], [10.0], 0.0) == (0.0, 0.0)
 
     # Property check across random stratified decided + unsure outcomes
-    @given(tp0=st.integers(0, 5), fp0=st.integers(0, 5), fn0=st.integers(0, 5), u1=st.integers(0, 5), u0=st.integers(0, 5), n_pop=st.integers(20, 200))
+    @given(
+        tp0=st.integers(0, 5),
+        fp0=st.integers(0, 5),
+        fn0=st.integers(0, 5),
+        u1=st.integers(0, 5),
+        u0=st.integers(0, 5),
+        n_pop=st.integers(20, 200),
+    )
     @settings(max_examples=40, deadline=None)
     def _prop(tp0: int, fp0: int, fn0: int, u1: int, u0: int, n_pop: int) -> None:
         if u1 + u0 == 0:
@@ -1146,7 +1611,9 @@ def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
             + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0, "found_by_blocking_rules": True}] * fp0
             + [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -2.0, "found_by_blocking_rules": True}] * fn0
         )
-        u_rows = [{"band_id": 0, "match_weight": 2.0, "found_by_blocking_rules": True}] * u1 + [{"band_id": 0, "match_weight": -2.0, "found_by_blocking_rules": True}] * u0
+        u_rows = [{"band_id": 0, "match_weight": 2.0, "found_by_blocking_rules": True}] * u1 + [
+            {"band_id": 0, "match_weight": -2.0, "found_by_blocking_rules": True}
+        ] * u0
         b_lo, b_hi = compute_ht_manski_f1_bounds(d_rows, u_rows, [float(n_pop)], 0.0)
         assert b_lo is not None
         assert b_hi is not None
@@ -1160,10 +1627,20 @@ def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
 def test_holdout_split_join_key_band0_and_multi_source_inference_edges() -> None:
     """Kill mutants in _holdout_endpoint_exprs, _holdout_norm_rel_sql, _band0_rel_sql, _sample_band0_count_and_rows, and _infer_holdout_multi_source."""
     # _holdout_endpoint_exprs default split_join_key=False and exact join_key_{side} match
-    assert rev_mod._holdout_endpoint_exprs({"join_key_l": "join_key_l"}, "l", "unique_id", "'def'") == ("'def'", 'CAST("join_key_l" AS VARCHAR)')
-    assert rev_mod._holdout_endpoint_exprs({"unique_id_l": "unique_id_l"}, "l", "unique_id", "'def'", split_join_key=True) == ("'def'", 'CAST("unique_id_l" AS VARCHAR)')
-    assert rev_mod._holdout_endpoint_exprs({"aa_id_l": "aa_id_l"}, "l", "aa_id", "'def'", split_join_key=True) == ("'def'", 'CAST("aa_id_l" AS VARCHAR)')
-    assert rev_mod._holdout_endpoint_exprs({"join_key_l": "JOIN_KEY_L"}, "l", "unique_id", "'def'", split_join_key=True)[0].startswith("CASE WHEN STRPOS")
+    assert rev_mod._holdout_endpoint_exprs({"join_key_l": "join_key_l"}, "l", "unique_id", "'def'") == (
+        "'def'",
+        'CAST("join_key_l" AS VARCHAR)',
+    )
+    assert rev_mod._holdout_endpoint_exprs(
+        {"unique_id_l": "unique_id_l"}, "l", "unique_id", "'def'", split_join_key=True
+    ) == ("'def'", 'CAST("unique_id_l" AS VARCHAR)')
+    assert rev_mod._holdout_endpoint_exprs({"aa_id_l": "aa_id_l"}, "l", "aa_id", "'def'", split_join_key=True) == (
+        "'def'",
+        'CAST("aa_id_l" AS VARCHAR)',
+    )
+    assert rev_mod._holdout_endpoint_exprs(
+        {"join_key_l": "JOIN_KEY_L"}, "l", "unique_id", "'def'", split_join_key=True
+    )[0].startswith("CASE WHEN STRPOS")
 
     # _sample_band0_count_and_rows boundary & None/negative fetchone guards
     class _FakeCon:
@@ -1184,30 +1661,52 @@ def test_holdout_split_join_key_band0_and_multi_source_inference_edges() -> None
 
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE b_one (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO b_one VALUES (1, 2, 9.0);")
-        cnt1, rows1 = rev_mod._sample_band0_count_and_rows(con, "SELECT 'def' AS canon_src_l, '1' AS uid_l, 'def' AS canon_src_r, '2' AS uid_r, NULL::DOUBLE AS match_weight, NULL::DOUBLE AS match_probability", 1, 42, default_mw=-6.0)
+        con.execute(
+            "CREATE TABLE b_one (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO b_one VALUES (1, 2, 9.0);"
+        )
+        cnt1, rows1 = rev_mod._sample_band0_count_and_rows(
+            con,
+            "SELECT 'def' AS canon_src_l, '1' AS uid_l, 'def' AS canon_src_r, '2' AS uid_r, NULL::DOUBLE AS match_weight, NULL::DOUBLE AS match_probability",
+            1,
+            42,
+            default_mw=-6.0,
+        )
         assert cnt1 == 1
         assert len(rows1) == 1
 
         # _holdout_norm_rel_sql and _band0_rel_sql defaults (split_join_key=False, with_scores=False)
-        con.execute("CREATE TABLE b_jk (join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); INSERT INTO b_jk VALUES ('src_a-__-1', 'src_b-__-2', 9.0);")
-        norm_sql, _ = rev_mod._holdout_norm_rel_sql(con, "b_jk", preferred_uid=None, default_source="def", pair_tbl=None, with_scores=False)
+        con.execute(
+            "CREATE TABLE b_jk (join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); INSERT INTO b_jk VALUES ('src_a-__-1', 'src_b-__-2', 9.0);"
+        )
+        norm_sql, _ = rev_mod._holdout_norm_rel_sql(
+            con, "b_jk", preferred_uid=None, default_source="def", pair_tbl=None, with_scores=False
+        )
         assert con.execute(f"SELECT canon_src_l FROM ({norm_sql})").fetchone() == ("def",)
-        con.execute("CREATE TABLE q_empty_ho (canon_src_l VARCHAR, uid_l VARCHAR, canon_src_r VARCHAR, uid_r VARCHAR, pair_id UBIGINT);")
-        b0_sql = rev_mod._band0_rel_sql(con, "b_jk", norm_sql, "q_empty_ho", -4.0, preferred_uid=None, default_source="def", pair_tbl=None)
+        con.execute(
+            "CREATE TABLE q_empty_ho (canon_src_l VARCHAR, uid_l VARCHAR, canon_src_r VARCHAR, uid_r VARCHAR, pair_id UBIGINT);"
+        )
+        b0_sql = rev_mod._band0_rel_sql(
+            con, "b_jk", norm_sql, "q_empty_ho", -4.0, preferred_uid=None, default_source="def", pair_tbl=None
+        )
         b0_row = con.execute(f"SELECT canon_src_l, match_weight FROM ({b0_sql})").fetchone()
         assert b0_row == ("def", None)
 
         # _infer_holdout_multi_source branches (0, 1, 2 sources, blanks, lexicographic < and >)
-        con.execute("CREATE TABLE q_blank (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_blank VALUES (NULL, '  ');")
+        con.execute(
+            "CREATE TABLE q_blank (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_blank VALUES (NULL, '  ');"
+        )
         assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "DEFAULT", None) is True
         assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "alpha", None) is False
         assert rev_mod._infer_holdout_multi_source(con, "q_blank", True, "zeta", None) is False
-        con.execute("CREATE TABLE q_one (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_one VALUES ('bbb', 'bbb');")
+        con.execute(
+            "CREATE TABLE q_one (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_one VALUES ('bbb', 'bbb');"
+        )
         assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "BBB", None) is False
         assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "aaa", None) is True
         assert rev_mod._infer_holdout_multi_source(con, "q_one", True, "ccc", None) is True
-        con.execute("CREATE TABLE q_two (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_two VALUES ('aaa', 'bbb');")
+        con.execute(
+            "CREATE TABLE q_two (canon_src_l VARCHAR, canon_src_r VARCHAR); INSERT INTO q_two VALUES ('aaa', 'bbb');"
+        )
         assert rev_mod._infer_holdout_multi_source(con, "q_two", True, "aaa", None) is True
     finally:
         con.close()
@@ -1238,7 +1737,9 @@ def test_sample_holdout_bands_defaults_and_partial_source_col_guard() -> None:
 def test_precision_zero_fp_incomplete_tp_stratum_unaffected_by_band0_negatives() -> None:
     """Verify W3-S2-04: zero-FP incomplete TP stratum yields valid Precision CI while Band-0 all-negative TNs never widen Precision."""
     b0_neg = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -6.0, "found_by_blocking_rules": True}] * 100
-    b3_tp_only = [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}] * 100
+    b3_tp_only = [
+        {"band_id": 3, "clerical_match_score": 1.0, "match_weight": 6.0, "found_by_blocking_rules": True}
+    ] * 100
     p_ci_big_b0, r_ci_big_b0 = compute_ht_precision_recall_ci95(b0_neg + b3_tp_only, [5000.0, 0.0, 0.0, 400.0], 0.0)
     p_ci_census_b0, _ = compute_ht_precision_recall_ci95(b0_neg + b3_tp_only, [100.0, 0.0, 0.0, 400.0], 0.0)
     assert p_ci_big_b0 is not None
@@ -1247,3 +1748,123 @@ def test_precision_zero_fp_incomplete_tp_stratum_unaffected_by_band0_negatives()
     assert p_ci_big_b0[1] == 1.0
     assert r_ci_big_b0 is not None
     assert r_ci_big_b0[0] < 1.0
+
+
+def _seed_f110_project(store: ProjectStore) -> None:
+    from datetime import UTC, datetime
+
+    from fused_engine.storage.models import LabelSet, ModelVersion
+
+    con = store.get_duckdb_connection()
+    con.execute("CREATE TABLE norm_f110 (unique_id BIGINT, blk VARCHAR, surname VARCHAR)")
+    con.execute(
+        "INSERT INTO norm_f110 VALUES (1, 'k', 'Smith'), (2, 'k', 'Smith'), (3, 'k', 'Jones'), (4, 'k', 'Brown')"
+    )
+    cmp = {
+        "output_column_name": "surname",
+        "comparison_levels": [
+            {"sql_condition": '"surname_l" IS NULL OR "surname_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"surname_l" = "surname_r"', "m_probability": 0.99, "u_probability": 0.01},
+            {"sql_condition": "ELSE", "m_probability": 0.01, "u_probability": 0.99},
+        ],
+    }
+    rules = ["l.blk = r.blk"]
+    store.write_config(
+        {
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "f110", "norm_table": "norm_f110", "unique_id_col": "unique_id"}],
+            "blocking": rules,
+            "comparisons": [cmp],
+            "seed": 42,
+        }
+    )
+    mvc = {
+        "link_type": "dedupe_only",
+        "unique_id_column_name": "unique_id",
+        "blocking_rules_to_generate_predictions": rules,
+        "comparisons": [cmp],
+        "probability_two_random_records_match": 0.5,
+    }
+    with store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=2.0, settings_json=mvc))
+        s.add(LabelSet(id="ls_ho_f110", name="holdout", kind="holdout", created_at=datetime.now(UTC)))
+        s.commit()
+
+
+def test_f110_holdout_sampling_rejects_floored_scored_parquets_when_cutpoint_lower(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F-110: scored Parquets floored at -4.0 are not silently reused when cutpoints[0] < -4.0."""
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    import fused_engine.predict as pred_mod
+    import fused_engine.training as tr_mod
+    from fused_engine.api.deps import get_current_store, verify_token
+    from fused_engine.api.routers.review_rounds import router as review_rounds_router
+    from fused_engine.jobs.manager import job_manager
+
+    with ProjectStore.open_project(tmp_path / "f110_floor", project_name="F110 Floor") as store:
+        _seed_f110_project(store)
+        con = store.get_duckdb_connection()
+        _run_job(
+            store,
+            "j_f110_p1",
+            "score_full",
+            {"mode": "full", "model_version": "v1", "num_chunks": 1, "seed": 42},
+            pred_mod.run_predict_job,
+        )
+        mv = store.get_active_or_latest_model("v1")
+        _, bfiles, sfiles = tr_mod.discover_holdout_pair_files(con, store, mv, store.read_config())
+        assert bfiles
+        assert sfiles
+        assert pred_mod.read_scored_floor(sfiles[0].parent) == pytest.approx(-4.0)
+        assert pred_mod.scored_files_cover_cutpoint(sfiles, -4.0) is True
+        assert pred_mod.scored_files_cover_cutpoint(sfiles, -8.0) is False
+
+        app = FastAPI()
+        app.include_router(review_rounds_router, prefix="/api/v1")
+        app.dependency_overrides[get_current_store] = lambda: store
+        app.dependency_overrides[verify_token] = lambda: "tok"
+        queued_jobs: list[dict[str, Any]] = []
+
+        def _fake_submit(**kw: Any) -> str:
+            queued_jobs.append(kw)
+            return "j_f110_queued"
+
+        monkeypatch.setattr(job_manager, "submit_job", _fake_submit)
+        client = TestClient(app)
+        resp_q = client.post(
+            "/api/v1/review/holdout-sample",
+            json={"cutpoints": [-8.0, -2.0, 2.0], "n_per_band": 50, "force_resample": True},
+        )
+        assert resp_q.status_code == 200
+        assert resp_q.json()["status"] == "queued"
+        assert len(queued_jobs) == 1
+
+        _run_job(
+            store,
+            "j_f110_ho",
+            "benchmark",
+            {"label_set_id": "ls_ho_f110", "cutpoints": [-8.0, -2.0, 2.0], "n_per_band": 50, "seed": 42},
+            tr_mod.run_holdout_benchmark_job,
+        )
+        _, _, sfiles_after = tr_mod.discover_holdout_pair_files(con, store, mv, store.read_config())
+        assert pred_mod.read_scored_floor(sfiles_after[0].parent) == pytest.approx(-8.0)
+        with store.get_sqlite_session() as s:
+            rr = (
+                s.query(ReviewRound)
+                .filter(ReviewRound.label_set_id == "ls_ho_f110")
+                .order_by(ReviewRound.started_at.desc())
+                .first()
+            )
+            assert rr is not None
+            assert (rr.metrics_delta_json or {}).get("N_h") == [0, 5, 0, 1]
+
+        resp_sync = client.post(
+            "/api/v1/review/holdout-sample",
+            json={"cutpoints": [-6.0, 0.0, 4.0], "n_per_band": 50, "force_resample": True},
+        )
+        assert resp_sync.status_code == 200
+        assert resp_sync.json()["status"] == "ready"
+        assert len(queued_jobs) == 1

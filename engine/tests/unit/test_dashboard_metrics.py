@@ -11,8 +11,26 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import fused_engine.api.routers.dashboard_stats as ds_mod
-from fused_engine.api.routers.dashboard import compare_models, compute_ht_f1_ci95_bounds, compute_ht_precision_recall_ci95, get_dashboard_curves, get_dashboard_errors, get_dashboard_kpis, get_evaluation_report, query_benchmark_errors
-from fused_engine.api.routers.dashboard_stats import attach_holdout_intervals, build_ci95, build_ci95_from_prefix, extract_holdout_bounds_and_cis, fbeta, finite_metric, resolve_opt_threshold, safe_float
+from fused_engine.api.routers.dashboard import (
+    compare_models,
+    compute_ht_f1_ci95_bounds,
+    compute_ht_precision_recall_ci95,
+    get_dashboard_curves,
+    get_dashboard_errors,
+    get_dashboard_kpis,
+    get_evaluation_report,
+    query_benchmark_errors,
+)
+from fused_engine.api.routers.dashboard_stats import (
+    attach_holdout_intervals,
+    build_ci95,
+    build_ci95_from_prefix,
+    extract_holdout_bounds_and_cis,
+    fbeta,
+    finite_metric,
+    resolve_opt_threshold,
+    safe_float,
+)
 from fused_engine.cluster.runner import compute_pairwise_truth_metrics
 from fused_engine.errors import FuseProblemError
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
@@ -21,15 +39,31 @@ if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
 
 
-def test_round_history_and_compare_models_paired_baseline_f1_and_uncalibrated_em(temp_project_store: ProjectStore) -> None:
+def test_round_history_and_compare_models_paired_baseline_f1_and_uncalibrated_em(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify #4-partB: paired baseline_f1 delta_f1 and None/omitted deltas against uncalibrated unsupervised models."""
     with temp_project_store.get_sqlite_session() as sess:
         sess.add(LabelSet(id="ls_al", name="ActiveLearning", kind="human"))
         sess.flush()
         sess.add_all(
             [
-                ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={}, metrics_json={"f1": 0.0, "precision": 0.0, "recall": 0.0}, applied=False),
-                ModelVersion(version="v1_empty", kind="em", blocking_hash="0" * 16, settings_json={}, metrics_json={}, applied=False),
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    settings_json={},
+                    metrics_json={"f1": 0.0, "precision": 0.0, "recall": 0.0},
+                    applied=False,
+                ),
+                ModelVersion(
+                    version="v1_empty",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    settings_json={},
+                    metrics_json={},
+                    applied=False,
+                ),
                 ModelVersion(
                     version="v2",
                     kind="retrain_round",
@@ -53,20 +87,52 @@ def test_round_history_and_compare_models_paired_baseline_f1_and_uncalibrated_em
                     applied=True,
                 ),
                 ModelVersion(
-                    version="v4_nobase", kind="labels", parent_version="v1_empty", label_set_id="ls_al", label_count=10, blocking_hash="0" * 16, settings_json={}, metrics_json={"f1": 0.75, "precision": 0.80, "recall": 0.71}, applied=False
+                    version="v4_nobase",
+                    kind="labels",
+                    parent_version="v1_empty",
+                    label_set_id="ls_al",
+                    label_count=10,
+                    blocking_hash="0" * 16,
+                    settings_json={},
+                    metrics_json={"f1": 0.75, "precision": 0.80, "recall": 0.71},
+                    applied=False,
                 ),
                 ModelVersion(
-                    version="v5_nobase_em0", kind="labels", parent_version="v1", label_set_id="ls_al", label_count=10, blocking_hash="0" * 16, settings_json={}, metrics_json={"f1": 0.75, "precision": 0.80, "recall": 0.71}, applied=False
+                    version="v5_nobase_em0",
+                    kind="labels",
+                    parent_version="v1",
+                    label_set_id="ls_al",
+                    label_count=10,
+                    blocking_hash="0" * 16,
+                    settings_json={},
+                    metrics_json={"f1": 0.75, "precision": 0.80, "recall": 0.71},
+                    applied=False,
                 ),
             ]
         )
         sess.flush()
         sess.add_all(
             [
-                ReviewRound(id="rr_1", label_set_id="ls_al", model_in_version="v1", model_out_version="v2", status="completed"),
-                ReviewRound(id="rr_2", label_set_id="ls_al", model_in_version="v2", model_out_version="v3", status="completed"),
-                ReviewRound(id="rr_3", label_set_id="ls_al", model_in_version="v1_empty", model_out_version="v4_nobase", status="completed"),
-                ReviewRound(id="rr_4", label_set_id="ls_al", model_in_version="v1", model_out_version="v5_nobase_em0", status="completed"),
+                ReviewRound(
+                    id="rr_1", label_set_id="ls_al", model_in_version="v1", model_out_version="v2", status="completed"
+                ),
+                ReviewRound(
+                    id="rr_2", label_set_id="ls_al", model_in_version="v2", model_out_version="v3", status="completed"
+                ),
+                ReviewRound(
+                    id="rr_3",
+                    label_set_id="ls_al",
+                    model_in_version="v1_empty",
+                    model_out_version="v4_nobase",
+                    status="completed",
+                ),
+                ReviewRound(
+                    id="rr_4",
+                    label_set_id="ls_al",
+                    model_in_version="v1",
+                    model_out_version="v5_nobase_em0",
+                    status="completed",
+                ),
             ]
         )
         sess.commit()
@@ -97,7 +163,14 @@ def test_holdout_uppercase_uids_preserve_sampling_band_and_single_src_kish_n(tem
     con.execute(
         "CREATE TABLE src_ho (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_ho VALUES ('CUST_001', 'Ada'), ('CUST_002', 'Ada'), ('CUST_003', 'Bob'), ('CUST_004', 'Cara'), ('CUST_005', 'Dan'), ('CUST_006', 'Dan'), ('CUST_007', 'Dan');"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "name": "Uppercase Holdout", "link_mode": "dedupe_only", "sources": [{"name": "ho", "unique_id_col": "unique_id"}]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "name": "Uppercase Holdout",
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "ho", "unique_id_col": "unique_id"}],
+        }
+    )
     comp = {
         "output_column_name": "fn",
         "comparison_levels": [
@@ -106,10 +179,30 @@ def test_holdout_uppercase_uids_preserve_sampling_band_and_single_src_kish_n(tem
             {"sql_condition": "ELSE", "m_probability": 0.01, "u_probability": 0.99},
         ],
     }
-    mv_settings = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.5, "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'], "comparisons": [comp]}
-    pb = {"ho:::cust_001:::ho:::cust_002": 0, "ho:::cust_003:::ho:::cust_004": 0, "ho:::cust_005:::ho:::cust_006": 3, "ho:::cust_005:::ho:::cust_007": 3}
+    mv_settings = {
+        "link_type": "dedupe_only",
+        "unique_id_column_name": "unique_id",
+        "probability_two_random_records_match": 0.5,
+        "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'],
+        "comparisons": [comp],
+    }
+    pb = {
+        "ho:::cust_001:::ho:::cust_002": 0,
+        "ho:::cust_003:::ho:::cust_004": 0,
+        "ho:::cust_005:::ho:::cust_006": 3,
+        "ho:::cust_005:::ho:::cust_007": 3,
+    }
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add(ModelVersion(version="v2", kind="retrain_round", blocking_hash="0" * 16, threshold_weight=0.0, applied=True, settings_json=mv_settings))
+        sess.add(
+            ModelVersion(
+                version="v2",
+                kind="retrain_round",
+                blocking_hash="0" * 16,
+                threshold_weight=0.0,
+                applied=True,
+                settings_json=mv_settings,
+            )
+        )
         sess.add(LabelSet(id="ls_ho_up", name="HoldoutUpper", kind="holdout"))
         sess.flush()
         sess.add(
@@ -119,16 +212,61 @@ def test_holdout_uppercase_uids_preserve_sampling_band_and_single_src_kish_n(tem
                 model_in_version="v2",
                 status="completed",
                 record_ids_json=list(pb.keys()),
-                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [1000, 0, 0, 10], "pair_band": pb},
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "N_h": [1000, 0, 0, 10],
+                    "pair_band": pb,
+                },
             )
         )
         sess.flush()
         sess.add_all(
             [
-                Label(label_set_id="ls_ho_up", round_id="rr_ho_up", uid_l="CUST_001", src_l="default", uid_r="CUST_002", src_r="default", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
-                Label(label_set_id="ls_ho_up", round_id="rr_ho_up", uid_l="CUST_003", src_l="default", uid_r="CUST_004", src_r="default", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
-                Label(label_set_id="ls_ho_up", round_id="rr_ho_up", uid_l="ho:CUST_005", src_l="default", uid_r="ho:CUST_006", src_r="default", clerical_match_score=1.0, reviewer="u", queue_source="holdout"),
-                Label(label_set_id="ls_ho_up", round_id="rr_ho_up", uid_l="CUST_005", src_l="default", uid_r="CUST_007", src_r="default", clerical_match_score=0.0, reviewer="u", queue_source="holdout"),
+                Label(
+                    label_set_id="ls_ho_up",
+                    round_id="rr_ho_up",
+                    uid_l="CUST_001",
+                    src_l="default",
+                    uid_r="CUST_002",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+                Label(
+                    label_set_id="ls_ho_up",
+                    round_id="rr_ho_up",
+                    uid_l="CUST_003",
+                    src_l="default",
+                    uid_r="CUST_004",
+                    src_r="default",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+                Label(
+                    label_set_id="ls_ho_up",
+                    round_id="rr_ho_up",
+                    uid_l="ho:CUST_005",
+                    src_l="default",
+                    uid_r="ho:CUST_006",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+                Label(
+                    label_set_id="ls_ho_up",
+                    round_id="rr_ho_up",
+                    uid_l="CUST_005",
+                    src_l="default",
+                    uid_r="CUST_007",
+                    src_r="default",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
             ]
         )
         sess.commit()
@@ -145,7 +283,9 @@ def test_holdout_uppercase_uids_preserve_sampling_band_and_single_src_kish_n(tem
     assert rep.holdout_metrics.effective_sample_size == pytest.approx(2.04)
 
 
-def test_clerical_kpis_curves_and_errors_prefer_unfloored_linker_over_floored_scored_pairs(temp_project_store: ProjectStore) -> None:
+def test_clerical_kpis_curves_and_errors_prefer_unfloored_linker_over_floored_scored_pairs(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify #24: blocked clerical labels with match_weight < -4.0 use unfloored Linker instead of -999.0 floored scored_pairs."""
     con = temp_project_store.get_duckdb_connection()
     con.execute(
@@ -160,7 +300,13 @@ def test_clerical_kpis_curves_and_errors_prefer_unfloored_linker_over_floored_sc
         "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
         "INSERT INTO scored_pairs VALUES ('5', '6', 6.0);"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "cler", "unique_id_col": "unique_id"}]})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "cler", "unique_id_col": "unique_id"}],
+        }
+    )
     fn_comp = {
         "output_column_name": "fn",
         "comparison_levels": [
@@ -177,16 +323,62 @@ def test_clerical_kpis_curves_and_errors_prefer_unfloored_linker_over_floored_sc
             {"sql_condition": "ELSE", "m_probability": 0.2, "u_probability": 0.8},
         ],
     }
-    mv_settings = {"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "probability_two_random_records_match": 0.05, "blocking_rules_to_generate_predictions": ['l."dept" = r."dept"'], "comparisons": [fn_comp, city_comp]}
+    mv_settings = {
+        "link_type": "dedupe_only",
+        "unique_id_column_name": "unique_id",
+        "probability_two_random_records_match": 0.05,
+        "blocking_rules_to_generate_predictions": ['l."dept" = r."dept"'],
+        "comparisons": [fn_comp, city_comp],
+    }
     with temp_project_store.get_sqlite_session() as sess:
         sess.add(LabelSet(id="ls_flr", name="ClericalFloor", kind="human"))
         sess.flush()
-        sess.add(ModelVersion(version="v1", kind="labels", blocking_hash="0" * 16, threshold_weight=-6.0, label_set_id="ls_flr", applied=True, settings_json=mv_settings))
+        sess.add(
+            ModelVersion(
+                version="v1",
+                kind="labels",
+                blocking_hash="0" * 16,
+                threshold_weight=-6.0,
+                label_set_id="ls_flr",
+                applied=True,
+                settings_json=mv_settings,
+            )
+        )
         sess.add_all(
             [
-                Label(id="lf_1", label_set_id="ls_flr", uid_l="1", src_l="cler", uid_r="2", src_r="cler", clerical_match_score=1.0, reviewer="u", queue_source="manual"),
-                Label(id="lf_2", label_set_id="ls_flr", uid_l="3", src_l="cler", uid_r="4", src_r="cler", clerical_match_score=0.0, reviewer="u", queue_source="manual"),
-                Label(id="lf_3", label_set_id="ls_flr", uid_l="5", src_l="cler", uid_r="6", src_r="cler", clerical_match_score=1.0, reviewer="u", queue_source="manual"),
+                Label(
+                    id="lf_1",
+                    label_set_id="ls_flr",
+                    uid_l="1",
+                    src_l="cler",
+                    uid_r="2",
+                    src_r="cler",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="lf_2",
+                    label_set_id="ls_flr",
+                    uid_l="3",
+                    src_l="cler",
+                    uid_r="4",
+                    src_r="cler",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="lf_3",
+                    label_set_id="ls_flr",
+                    uid_l="5",
+                    src_l="cler",
+                    uid_r="6",
+                    src_r="cler",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
             ]
         )
         sess.commit()
@@ -225,10 +417,18 @@ def test_query_benchmark_errors_null_placeholder_singletons_and_dedupe_only_scop
             "CREATE TABLE scored_single (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
             "INSERT INTO scored_single VALUES ('1', '3', 5.0), ('3', '4', 4.5), ('3', '5', -2.0), ('1', '2', -2.0), ('3', '3', 9.0);"
         )
-        errs_s, total_s = query_benchmark_errors(con, [("src_rec", "unique_id", "cluster")], threshold_w=0.0, scored_table="scored_single")
-        pw_m = compute_pairwise_truth_metrics(con, scored_table="scored_single", truth_table="src_rec", truth_col="cluster", threshold_weight=0.0)
+        errs_s, total_s = query_benchmark_errors(
+            con, [("src_rec", "unique_id", "cluster")], threshold_w=0.0, scored_table="scored_single"
+        )
+        pw_m = compute_pairwise_truth_metrics(
+            con, scored_table="scored_single", truth_table="src_rec", truth_col="cluster", threshold_weight=0.0
+        )
         assert total_s == 3
-        assert {(e.left_id, e.right_id, e.error_type) for e in errs_s} == {("1", "3", "false_positive"), ("3", "4", "false_positive"), ("1", "2", "false_negative")}
+        assert {(e.left_id, e.right_id, e.error_type) for e in errs_s} == {
+            ("1", "3", "false_positive"),
+            ("3", "4", "false_positive"),
+            ("1", "2", "false_negative"),
+        }
         assert pw_m["precision"] == pytest.approx(0.0)
 
         con.execute(
@@ -242,13 +442,27 @@ def test_query_benchmark_errors_null_placeholder_singletons_and_dedupe_only_scop
             "INSERT INTO scored_ms VALUES ('src_a', '1', 'src_a', '2', -2.0), ('src_a', '1', 'src_b', '1', -2.0), ('src_a', '2', 'src_b', '1', 5.0);"
         )
         dedupe_cfg: dict[str, Any] = {"link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b"}]}
-        errs_ms, total_ms = query_benchmark_errors(con, [("src_a", "unique_id", "cluster"), ("src_b", "unique_id", "cluster")], threshold_w=0.0, scored_table="scored_ms", cfg=dedupe_cfg)
+        errs_ms, total_ms = query_benchmark_errors(
+            con,
+            [("src_a", "unique_id", "cluster"), ("src_b", "unique_id", "cluster")],
+            threshold_w=0.0,
+            scored_table="scored_ms",
+            cfg=dedupe_cfg,
+        )
         assert total_ms == 2
-        assert {(e.src_l, e.left_id, e.src_r, e.right_id, e.error_type) for e in errs_ms} == {("src_a", "1", "src_a", "2", "false_negative"), ("src_a", "2", "src_b", "1", "false_positive")}
+        assert {(e.src_l, e.left_id, e.src_r, e.right_id, e.error_type) for e in errs_ms} == {
+            ("src_a", "1", "src_a", "2", "false_negative"),
+            ("src_a", "2", "src_b", "1", "false_positive"),
+        }
 
-        errs_comb, total_comb = query_benchmark_errors(con, [("combined_gt", "unique_id", "cluster")], threshold_w=0.0, scored_table="scored_ms", cfg=dedupe_cfg)
+        errs_comb, total_comb = query_benchmark_errors(
+            con, [("combined_gt", "unique_id", "cluster")], threshold_w=0.0, scored_table="scored_ms", cfg=dedupe_cfg
+        )
         assert total_comb == 2
-        assert {(e.src_l, e.left_id, e.src_r, e.right_id, e.error_type) for e in errs_comb} == {("src_a", "1", "src_a", "2", "false_negative"), ("src_a", "2", "src_b", "1", "false_positive")}
+        assert {(e.src_l, e.left_id, e.src_r, e.right_id, e.error_type) for e in errs_comb} == {
+            ("src_a", "1", "src_a", "2", "false_negative"),
+            ("src_a", "2", "src_b", "1", "false_positive"),
+        }
     finally:
         con.close()
 
@@ -287,13 +501,22 @@ def _ht_sample_strategy(draw: st.DrawFn) -> tuple[list[dict[str, Any]], list[flo
         extra = draw(st.integers(min_value=0, max_value=500))
         pops.append(float(n_h + extra))
         for _ in range(n_h):
-            rows.append({"band_id": b, "clerical_match_score": draw(st.sampled_from([0.0, 1.0])), "match_weight": draw(st.sampled_from([-5.0, 5.0])), "found_by_blocking_rules": draw(st.booleans())})
+            rows.append(
+                {
+                    "band_id": b,
+                    "clerical_match_score": draw(st.sampled_from([0.0, 1.0])),
+                    "match_weight": draw(st.sampled_from([-5.0, 5.0])),
+                    "found_by_blocking_rules": draw(st.booleans()),
+                }
+            )
     return rows, pops
 
 
 @given(data=_ht_sample_strategy())
 @settings(max_examples=80, deadline=None)
-def test_property_compute_ht_f1_ci95_bounds_and_boundary_invariants(data: tuple[list[dict[str, Any]], list[float]]) -> None:
+def test_property_compute_ht_f1_ci95_bounds_and_boundary_invariants(
+    data: tuple[list[dict[str, Any]], list[float]],
+) -> None:
     """Property: compute_ht_f1_ci95 is always None or finite in [0, 1], and never 0.0 on degenerate incomplete strata."""
     rows, pops = data
     ci = compute_ht_f1_ci95_bounds(rows, pops, 0.0)[0]
@@ -302,8 +525,12 @@ def test_property_compute_ht_f1_ci95_bounds_and_boundary_invariants(data: tuple[
     assert math.isfinite(ci)
     assert 0.0 <= ci <= 1.0
     incomplete = any(pops[b] > sum(1 for r in rows if r["band_id"] == b) for b in range(len(pops)) if pops[b] > 0.0)
-    has_tp = any(r["clerical_match_score"] >= 0.5 and r["found_by_blocking_rules"] and r["match_weight"] >= 0.0 for r in rows)
-    has_err = any((r["clerical_match_score"] >= 0.5) != (r["found_by_blocking_rules"] and r["match_weight"] >= 0.0) for r in rows)
+    has_tp = any(
+        r["clerical_match_score"] >= 0.5 and r["found_by_blocking_rules"] and r["match_weight"] >= 0.0 for r in rows
+    )
+    has_err = any(
+        (r["clerical_match_score"] >= 0.5) != (r["found_by_blocking_rules"] and r["match_weight"] >= 0.0) for r in rows
+    )
     if incomplete and (not has_tp or not has_err):
         assert ci > 0.0
 
@@ -318,9 +545,24 @@ def test_dashboard_kpis_surfaces_bcubed_invalid_uids_as_422(temp_project_store: 
         "INSERT INTO clusters_v1 VALUES ('1', 'c1'), ('1', 'c2'); "
         "CREATE VIEW clusters AS SELECT * FROM clusters_v1;"
     )
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "baduid", "truth_col": "cluster"}], "link_mode": "dedupe_only"})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "baduid", "truth_col": "cluster"}],
+            "link_mode": "dedupe_only",
+        }
+    )
     with temp_project_store.get_sqlite_session() as sess:
-        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={"link_type": "dedupe_only"}, applied=True, threshold_weight=0.0))
+        sess.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={"link_type": "dedupe_only"},
+                applied=True,
+                threshold_weight=0.0,
+            )
+        )
         sess.commit()
 
     with pytest.raises(FuseProblemError) as exc_info:
@@ -333,7 +575,9 @@ def test_dashboard_kpis_surfaces_bcubed_invalid_uids_as_422(temp_project_store: 
 def test_kg_fpc_shrinkage_near_census_and_ws_zero_fp_precision_ci() -> None:
     """Verify W3-S2-03 uncapped FPC near census, W3-S2-04 zero-FP Precision CI, and W3-S2-05 non-finite/huge-pop guards."""
     # W3-S2-03: n_0=999 out of N_0=1000 (500 TP, 499 FP) shrinks via FPC to width < 0.004 (uncapped by float(n_tot))
-    near_census = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0}] * 500 + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0}] * 499
+    near_census = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0}] * 500 + [
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0}
+    ] * 499
     p_near, _ = compute_ht_precision_recall_ci95(near_census, [1000.0], 0.0)
     p_far, _ = compute_ht_precision_recall_ci95(near_census, [100_000.0], 0.0)
     assert p_near is not None
@@ -350,7 +594,10 @@ def test_kg_fpc_shrinkage_near_census_and_ws_zero_fp_precision_ci() -> None:
     assert p_zfp[2] == pytest.approx((1.0 - p_zfp[0]) / 2.0, abs=1e-4)
 
     # Complete error band + incomplete zero-FP TP band -> has_inc_fp=False -> hi == round(p_hat, 4) < 1.0
-    comp_fp_inc_tp = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0}, {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0}] + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 5.0}] * 20
+    comp_fp_inc_tp = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0},
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0},
+    ] + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 5.0}] * 20
     p_comp_err, _ = compute_ht_precision_recall_ci95(comp_fp_inc_tp, [2.0, 200.0], 0.0)
     assert p_comp_err is not None
     assert 0.85 < p_comp_err[0] < p_comp_err[1] < 1.0
@@ -391,7 +638,9 @@ def test_dashboard_stats_betainc_ws_and_kg_domain_boundaries() -> None:
     assert ds_mod._korn_graubard_ci95(0.0, 0.05, 2, 1) is None
     assert ds_mod._korn_graubard_ci95(1.0, 0.05, 2, 1) is None
     assert ds_mod._beta_step(0.5, 1.0, 1.0) == 1.0
-    assert ds_mod._wendell_schmee_zero_hit_upper_95(100.5, 10) == pytest.approx((100.5 - 10) * (-math.expm1(math.log(0.05) / 10)))
+    assert ds_mod._wendell_schmee_zero_hit_upper_95(100.5, 10) == pytest.approx(
+        (100.5 - 10) * (-math.expm1(math.log(0.05) / 10))
+    )
     assert ds_mod._ht_zero_hit_fp_upper_95({0: 10.0}, {0: [10, 5, 0, 0]}) == 0.0
     assert ds_mod._ht_zero_hit_fp_upper_95({0: 20.0}, {0: [10, 0, 0, 10]}) == 0.0
     assert ds_mod._ht_zero_hit_fp_upper_95({0: 20.0}, {0: [10, 5, 1, 0]}) == 0.0
@@ -399,8 +648,15 @@ def test_dashboard_stats_betainc_ws_and_kg_domain_boundaries() -> None:
     assert ds_mod._has_incomplete_count({0: 10.0}, {0: [10, 5, 5, 0]}, 2) is False
     assert ds_mod._has_incomplete_count({0: 20.0}, {0: [10, 5, 0, 0]}, 2) is False
     assert ds_mod._has_incomplete_count({0: 20.0}, {0: [10, 5, 1, 0]}, 2) is True
-    assert compute_ht_precision_recall_ci95([{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0}], [10.0], 0.0)[0] is None
-    assert compute_ht_precision_recall_ci95([{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0}], [1.0], 0.0)[0] == (0.0, 0.0, 0.0)
+    assert (
+        compute_ht_precision_recall_ci95(
+            [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0}], [10.0], 0.0
+        )[0]
+        is None
+    )
+    assert compute_ht_precision_recall_ci95(
+        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0}], [1.0], 0.0
+    )[0] == (0.0, 0.0, 0.0)
     ci_hw = build_ci95_from_prefix({"ci_95_lower": 0.6, "ci_95_upper": 0.8}, "ci_95")
     assert ci_hw is not None
     assert ci_hw.half_width == pytest.approx(0.1)
@@ -422,14 +678,27 @@ def test_dashboard_stats_public_helpers_bool_and_nonfinite_guards() -> None:
     assert ci_fb is not None
     assert (ci_fb.lower, ci_fb.upper) == (0.7, 0.9)
     assert extract_holdout_bounds_and_cis({"f1_manski_lower": 0.5}, False, 2) == (None, None, None, None)
-    assert extract_holdout_bounds_and_cis({"f1_manski_lower": 0.5, "f1_manski_upper": float("nan")}, True, 2)[:2] == (None, None)
+    assert extract_holdout_bounds_and_cis({"f1_manski_lower": 0.5, "f1_manski_upper": float("nan")}, True, 2)[:2] == (
+        None,
+        None,
+    )
     assert resolve_opt_threshold({"optimal_threshold_weight": True}, 1.5, False) == (None, None)
     assert resolve_opt_threshold({"optimal_threshold_weight": 0.0}, 1.5, True) == (0.0, 0.5)
 
     metrics: dict[str, float] = {}
     rows = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 4.0}] * 10
     uns = [{"band_id": 0, "match_weight": 4.0}]
-    attach_holdout_intervals(metrics, rows, uns, [50.0], 0.0, has_recs=True, n_unsure=2, expected_unsure_by_band={0: 2}, stratified_bands=False)
+    attach_holdout_intervals(
+        metrics,
+        rows,
+        uns,
+        [50.0],
+        0.0,
+        has_recs=True,
+        n_unsure=2,
+        expected_unsure_by_band={0: 2},
+        stratified_bands=False,
+    )
     assert 0.0 < metrics["precision_ci_95_lower"] < 1.0
     assert metrics["precision_ci_95_upper"] == 1.0
     assert 0.0 <= metrics["f1_manski_lower"] <= metrics["f1_manski_upper"] <= 1.0
@@ -443,7 +712,9 @@ def test_dashboard_stats_public_helpers_bool_and_nonfinite_guards() -> None:
     extra_far=st.integers(min_value=50, max_value=500),
 )
 @settings(max_examples=40, deadline=None)
-def test_property_ht_precision_recall_ci95_bounds_fpc_and_zero_fp(tp_cnt: int, fp_cnt: int, fn_cnt: int, extra_near: int, extra_far: int) -> None:
+def test_property_ht_precision_recall_ci95_bounds_fpc_and_zero_fp(
+    tp_cnt: int, fp_cnt: int, fn_cnt: int, extra_near: int, extra_far: int
+) -> None:
     """Property (W3-S3-06): Precision/Recall CIs bracket est in [0, 1], shrink under FPC as n_h -> N_h, and stay non-None when fp_hat == 0."""
     rows = (
         [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True}] * tp_cnt

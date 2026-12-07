@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import fc from 'fast-check';
 import { notifications } from '@mantine/notifications';
 import { ApiError } from '@/api/client';
 import { parseProblemError, showToast } from './toast';
@@ -128,6 +129,12 @@ describe('showToast remediation splitting and problem handling', () => {
     expect(parseProblemError(new TypeError(''))).toEqual({ summary: 'TypeError' });
     expect(parseProblemError({ title: '  ', detail: '' })).toEqual({ summary: 'Unexpected error' });
   });
+});
+
+describe('showToast success, info, and job status toasts', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
 
   it('covers success, info, job status toasts, explicit Remediation description, and empty problem prefix', () => {
     const spy = vi.spyOn(notifications, 'show').mockReturnValue('toast-5');
@@ -210,5 +217,61 @@ describe('showToast remediation splitting and problem handling', () => {
       message: '',
       autoClose: 3500,
     });
+  });
+});
+
+describe('parseProblemError fast-check invariants', () => {
+  it('always produces a non-empty summary and clean remediation across arbitrary unknown values', () => {
+    fc.assert(
+      fc.property(
+        fc.oneof(
+          fc.anything(),
+          fc.string(),
+          fc.integer(),
+          fc.boolean(),
+          fc.record({
+            status: fc.integer({ min: 400, max: 599 }),
+            title: fc.option(fc.string({ maxLength: 40 }), { nil: undefined }),
+            detail: fc.option(fc.string({ maxLength: 40 }), { nil: null }),
+            remediation: fc.option(fc.string({ maxLength: 40 }), { nil: null }),
+          }),
+        ),
+        (input) => {
+          const parsed = parseProblemError(input);
+          expect(typeof parsed.summary).toBe('string');
+          expect(parsed.summary.trim().length).toBeGreaterThan(0);
+          if (parsed.remediation !== undefined) {
+            expect(parsed.remediation.trim().length).toBeGreaterThan(0);
+            expect(/^Remediation:/i.test(parsed.remediation)).toBe(false);
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
+  });
+
+  it('extracts inline Remediation blocks and preserves ApiError detail/title precedence', () => {
+    const nonEmptyText = fc
+      .stringMatching(/^[A-Za-z0-9 .,_-]{1,30}$/)
+      .filter((s) => s.trim().length > 0 && !/Remediation:/i.test(s));
+
+    fc.assert(
+      fc.property(nonEmptyText, nonEmptyText, fc.integer({ min: 400, max: 599 }), (summary, rem, status) => {
+        const fromStr = parseProblemError(`${summary}\nRemediation: ${rem}`);
+        expect(fromStr.summary).toBe(summary.trim());
+        expect(fromStr.remediation).toBe(rem.trim());
+
+        const apiErr = new ApiError(status, {
+          status,
+          title: 'FALLBACK_TITLE',
+          detail: summary,
+          remediation: `Remediation: ${rem}`,
+        });
+        const fromApi = parseProblemError(apiErr);
+        expect(fromApi.summary).toBe(summary.trim());
+        expect(fromApi.remediation).toBe(rem.trim());
+      }),
+      { numRuns: 100 },
+    );
   });
 });

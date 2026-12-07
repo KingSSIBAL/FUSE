@@ -80,8 +80,8 @@ jobs:
           - { label: "training-splink-a", module: "training,splink_layer/training,splink_layer/em,splink_layer/evaluation", shard: "" }
           - { label: "splink-b", module: "splink_layer/settings,splink_layer/slt_scoring,splink_layer/predict,splink_layer/cluster,splink_layer/charts,splink_layer/type_align", shard: "" }
           - { label: "pipeline-a", module: "predict,ingest,export,blocking,comparisons", shard: "" }
-          - { label: "pipeline-b", module: "normalize,profile,libraries,sqlutil,storage/store,storage/duckdb_runtime,storage/manifest", shard: "" }
-          - { label: "core-jobs-routers-misc", module: "jobs/manager,jobs/context,jobs/events,api/deps,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/system,logging,app,cache,errors,presets,api/responses,storage/models,storage/database,storage/udfs,splink_layer/tf,splink_layer/_compat,governor,api/routers/ingest,api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
+          - { label: "pipeline-b", module: "normalize,profile,libraries,sqlutil,storage", shard: "" }
+          - { label: "core-jobs-routers-misc", module: "jobs/manager,jobs/context,jobs/events,api/deps,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/system,logging,app,cache,errors,presets,api/responses,splink_layer/tf,splink_layer/_compat,governor,api/routers/ingest,api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
     defaults:
       run:
         shell: pwsh

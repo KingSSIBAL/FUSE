@@ -40,19 +40,40 @@ if TYPE_CHECKING:
     ("tbl", "ddl", "col"),
     [
         ("t2_empty", "CREATE TABLE t2_empty (unique_id INT, name VARCHAR)", "name"),
-        ("t2_nulls", "CREATE TABLE t2_nulls (unique_id INT, name VARCHAR, dob VARCHAR); INSERT INTO t2_nulls VALUES (1,NULL,NULL),(2,NULL,NULL)", "name"),
-        ("t2_single", "CREATE TABLE t2_single (unique_id INT, name VARCHAR); INSERT INTO t2_single VALUES (1,'Alice')", "name"),
+        (
+            "t2_nulls",
+            "CREATE TABLE t2_nulls (unique_id INT, name VARCHAR, dob VARCHAR); INSERT INTO t2_nulls VALUES (1,NULL,NULL),(2,NULL,NULL)",
+            "name",
+        ),
+        (
+            "t2_single",
+            "CREATE TABLE t2_single (unique_id INT, name VARCHAR); INSERT INTO t2_single VALUES (1,'Alice')",
+            "name",
+        ),
         ("t2_keywords", 'CREATE TABLE t2_keywords (unique_id INT, "first name" VARCHAR, "order" VARCHAR)', "order"),
     ],
 )
-def test_linker_table_and_settings_boundaries(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, tbl: str, ddl: str, col: str) -> None:
+def test_linker_table_and_settings_boundaries(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, tbl: str, ddl: str, col: str
+) -> None:
     ephemeral_duckdb_con.execute(ddl)
     settings = SettingsCreator(link_type="dedupe_only", comparisons=[cl.ExactMatch(col)])
     assert create_splink_linker(ephemeral_duckdb_con, {tbl: tbl}, settings, tmp_path) is not None
-    assert compile_settings({"link_type": "dedupe_only", "comparisons": [cl.ExactMatch(col)], "probability_two_random_records_match": 1e-6}) is not None
+    assert (
+        compile_settings(
+            {
+                "link_type": "dedupe_only",
+                "comparisons": [cl.ExactMatch(col)],
+                "probability_two_random_records_match": 1e-6,
+            }
+        )
+        is not None
+    )
 
 
-def test_blocking_comparison_governor_and_adversarial_boundaries(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+def test_blocking_comparison_governor_and_adversarial_boundaries(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
     with pytest.raises(IndexError, match="tuple index out of range"):
         create_block_on_rule()
     assert create_block_on_rule("surname", arrays_to_explode=[]) is not None
@@ -140,9 +161,19 @@ def _seed_synth_spill_table(con: duckdb.DuckDBPyConnection, row_count: int) -> N
         f"strftime(DATE '1960-01-01' + CAST((i // 400) % {dob_span} AS INTEGER), '%Y-%m-%d') AS dob "
         f"FROM range(1, {row_count + 1}) t(i), roots"
     )
-    macro = MacroDefinition(id="m_surname_dm", name="Surname Double Metaphone", input_column="surname", output_column="surname_dm", steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"})])
+    macro = MacroDefinition(
+        id="m_surname_dm",
+        name="Surname Double Metaphone",
+        input_column="surname",
+        output_column="surname_dm",
+        steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"})],
+    )
     norm_sql = MacroCompiler.compile_table_materialization_sql(
-        source_name="synth_lowmem", macros=[macro], raw_columns=["unique_id", "first_name", "surname", "dob"], distinct_ratios={"surname": 400 / row_count}, target_table="norm_synth_lowmem"
+        source_name="synth_lowmem",
+        macros=[macro],
+        raw_columns=["unique_id", "first_name", "surname", "dob"],
+        distinct_ratios={"surname": 400 / row_count},
+        target_table="norm_synth_lowmem",
     )
     assert "SELECT DISTINCT" in norm_sql
     assert "__dict_" in norm_sql
@@ -151,11 +182,15 @@ def _seed_synth_spill_table(con: duckdb.DuckDBPyConnection, row_count: int) -> N
     con.execute("DROP TABLE src_synth_lowmem")
 
 
-def _run_bounded_spill_pipeline(proj_dir: Path, *, row_count: int, memory_limit: str, max_u_pairs: int) -> tuple[ClusterSummary, float, int]:
+def _run_bounded_spill_pipeline(
+    proj_dir: Path, *, row_count: int, memory_limit: str, max_u_pairs: int
+) -> tuple[ClusterSummary, float, int]:
     t0 = time.perf_counter()
     with ProjectStore.open_project(proj_dir) as store:
         con = store.get_duckdb_connection()
-        con.execute(f"SET memory_limit='{memory_limit}'; SET threads=2; SET preserve_insertion_order=false; SET temp_directory='{store.temp_dir.as_posix()}'")
+        con.execute(
+            f"SET memory_limit='{memory_limit}'; SET threads=2; SET preserve_insertion_order=false; SET temp_directory='{store.temp_dir.as_posix()}'"
+        )
         configured_temp = con.execute("SELECT current_setting('temp_directory')").fetchone()
         assert configured_temp is not None
         assert Path(str(configured_temp[0])).resolve() == store.temp_dir.resolve()
@@ -165,25 +200,56 @@ def _run_bounded_spill_pipeline(proj_dir: Path, *, row_count: int, memory_limit:
         _seed_synth_spill_table(con, row_count)
 
         rule_sql = "l.surname_dm = r.surname_dm AND l.dob = r.dob"
-        settings = SettingsCreator(link_type="dedupe_only", blocking_rules_to_generate_predictions=[block_on("surname_dm", "dob")], comparisons=[cl.ExactMatch("first_name"), cl.ExactMatch("surname"), cl.ExactMatch("dob")])
-        linker = create_splink_linker(con=con, input_tables={"norm_synth_lowmem": "norm_synth_lowmem"}, settings=settings, temp_dir=store.temp_dir / "splink_work")
+        settings = SettingsCreator(
+            link_type="dedupe_only",
+            blocking_rules_to_generate_predictions=[block_on("surname_dm", "dob")],
+            comparisons=[cl.ExactMatch("first_name"), cl.ExactMatch("surname"), cl.ExactMatch("dob")],
+        )
+        linker = create_splink_linker(
+            con=con,
+            input_tables={"norm_synth_lowmem": "norm_synth_lowmem"},
+            settings=settings,
+            temp_dir=store.temp_dir / "splink_work",
+        )
         linker = estimate_u_using_random_sampling(linker, max_pairs=max_u_pairs, seed=42)
 
         blocked_dir = store.pairs_dir / "spill_run" / "blocked"
         scored_dir = store.pairs_dir / "spill_run" / "scored" / "v1"
-        bfiles = block_pairs_chunked(con=con, table_name="norm_synth_lowmem", output_dir=blocked_dir, num_chunks=2, linker=linker, rules=[rule_sql])
+        bfiles = block_pairs_chunked(
+            con=con,
+            table_name="norm_synth_lowmem",
+            output_dir=blocked_dir,
+            num_chunks=2,
+            linker=linker,
+            rules=[rule_sql],
+        )
         assert len(bfiles) >= 1
         total_blocked = sum(pq.read_metadata(p).num_rows for p in bfiles)
 
-        sfiles = score_pairs_chunked(con=con, blocked_dir=blocked_dir, output_dir=scored_dir, linker=linker, threshold_match_weight=-5.0, blocked_files=bfiles)
+        sfiles = score_pairs_chunked(
+            con=con,
+            blocked_dir=blocked_dir,
+            output_dir=scored_dir,
+            linker=linker,
+            threshold_match_weight=-5.0,
+            blocked_files=bfiles,
+        )
         assert len(sfiles) >= 1
         assert "first_name_l" not in set(pq.read_schema(sfiles[0]).names)
         assert list(blocked_dir.glob("*.tmp*")) == []
         assert list(scored_dir.glob("*.tmp*")) == []
 
-        summary = cluster_predictions(con=con, scored_dir=scored_dir, threshold_match_weight=2.0, output_table="clusters_lowmem", input_tables=["norm_synth_lowmem"])
+        summary = cluster_predictions(
+            con=con,
+            scored_dir=scored_dir,
+            threshold_match_weight=2.0,
+            output_table="clusters_lowmem",
+            input_tables=["norm_synth_lowmem"],
+        )
         elapsed_s = time.perf_counter() - t0
-        leaked_splink = con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '\\_\\_splink\\_\\_%' ESCAPE '\\' AND table_name NOT LIKE '\\_\\_splink\\_\\_input\\_table\\_%' ESCAPE '\\'").fetchall()
+        leaked_splink = con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '\\_\\_splink\\_\\_%' ESCAPE '\\' AND table_name NOT LIKE '\\_\\_splink\\_\\_input\\_table\\_%' ESCAPE '\\'"
+        ).fetchall()
         assert leaked_splink == []
 
     with ProjectStore.open_project(proj_dir) as reopened:
@@ -195,7 +261,9 @@ def _run_bounded_spill_pipeline(proj_dir: Path, *, row_count: int, memory_limit:
 
 def test_bounded_128mb_25k_row_spill_smoke(tmp_path: Path) -> None:
     """Commit-gated (<5s) 25k-row 128MB DuckDB spill smoke test verifying <project>/temp configuration and cleanup."""
-    summary, elapsed_s, total_blocked = _run_bounded_spill_pipeline(tmp_path / "spill_25k_proj", row_count=25_000, memory_limit="128MB", max_u_pairs=15_000)
+    summary, elapsed_s, total_blocked = _run_bounded_spill_pipeline(
+        tmp_path / "spill_25k_proj", row_count=25_000, memory_limit="128MB", max_u_pairs=15_000
+    )
     assert total_blocked > 0
     assert summary.total_records == 25_000
     assert summary.multi_record_clusters > 0
@@ -205,7 +273,9 @@ def test_bounded_128mb_25k_row_spill_smoke(tmp_path: Path) -> None:
 @pytest.mark.lowmem
 def test_lowmem_300mb_spill_chunked_blocking_and_scoring(tmp_path: Path) -> None:
     """Full 250k-row 300MB DuckDB spill stress test verifying <project>/temp configuration and clean post-job state."""
-    summary, elapsed_s, total_blocked = _run_bounded_spill_pipeline(tmp_path / "lowmem_300mb_proj", row_count=250_000, memory_limit="300MB", max_u_pairs=50_000)
+    summary, elapsed_s, total_blocked = _run_bounded_spill_pipeline(
+        tmp_path / "lowmem_300mb_proj", row_count=250_000, memory_limit="300MB", max_u_pairs=50_000
+    )
     assert 200_000 <= total_blocked <= 600_000
     assert summary.total_records == 250_000
     assert summary.multi_record_clusters > 0
@@ -223,32 +293,83 @@ def _exact_surname_comp() -> dict[str, Any]:
     }
 
 
-def test_lowmem_resolve_num_chunks_and_multislice_predict_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lowmem_resolve_num_chunks_and_multislice_predict_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _resolve_num_chunks scales past 16 under constrained memory and multi-slice run_predict_job advances monotonically."""
     with ProjectStore.open_project(tmp_path / "lowmem_slices_proj") as store:
         store.governor = MemoryGovernor(override_mem_limit=MIN_DUCKDB_MEMORY_BYTES)
         con = store.get_duckdb_connection()
-        con.execute(f"SET memory_limit='128MB'; SET threads=2; SET preserve_insertion_order=false; SET temp_directory='{store.temp_dir.as_posix()}'")
-        con.execute("CREATE TABLE dense_9k AS SELECT i::BIGINT AS unique_id, 'A' AS block_key FROM range(1, 9001) t(i);")
-        con.execute("CREATE TABLE norm_people AS SELECT i::BIGINT AS unique_id, 'S' || (i % 100)::VARCHAR AS surname FROM range(1, 601) t(i);")
+        con.execute(
+            f"SET memory_limit='128MB'; SET threads=2; SET preserve_insertion_order=false; SET temp_directory='{store.temp_dir.as_posix()}'"
+        )
+        con.execute(
+            "CREATE TABLE dense_9k AS SELECT i::BIGINT AS unique_id, 'A' AS block_key FROM range(1, 9001) t(i);"
+        )
+        con.execute(
+            "CREATE TABLE norm_people AS SELECT i::BIGINT AS unique_id, 'S' || (i % 100)::VARCHAR AS surname FROM range(1, 601) t(i);"
+        )
         probe_ctx = JobContext("j_probe", "score_full", {}, store, threading.Event())
-        resolved_20 = pred_mod._resolve_num_chunks(con, probe_ctx, {"sample_fraction": 1.0}, {"dense_9k": "dense_9k"}, ["l.block_key = r.block_key"], store.project_dir, "dedupe_only")
+        resolved_20 = pred_mod._resolve_num_chunks(
+            con,
+            probe_ctx,
+            {"sample_fraction": 1.0},
+            {"dense_9k": "dense_9k"},
+            ["l.block_key = r.block_key"],
+            store.project_dir,
+            "dedupe_only",
+        )
         assert 16 < resolved_20 <= MAX_AUTO_BLOCK_SLICES
-        assert pred_mod._resolve_num_chunks(con, probe_ctx, {"num_chunks": 24, "sample_fraction": 1.0}, {"dense_9k": "dense_9k"}, ["l.block_key = r.block_key"], store.project_dir, "dedupe_only") == 24
+        assert (
+            pred_mod._resolve_num_chunks(
+                con,
+                probe_ctx,
+                {"num_chunks": 24, "sample_fraction": 1.0},
+                {"dense_9k": "dense_9k"},
+                ["l.block_key = r.block_key"],
+                store.project_dir,
+                "dedupe_only",
+            )
+            == 24
+        )
 
         cmp = _exact_surname_comp()
         rules = ["l.surname = r.surname"]
         store.write_config({"blocking": rules, "comparisons": [cmp]})
-        settings_json = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rules, "comparisons": [cmp]}
+        settings_json = {
+            "link_type": "dedupe_only",
+            "blocking_rules_to_generate_predictions": rules,
+            "comparisons": [cmp],
+        }
         with store.get_sqlite_session() as s:
-            s.add_all([Job(id="j_ms20", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=settings_json)])
+            s.add_all(
+                [
+                    Job(id="j_ms20", kind="score_full", status="running"),
+                    ModelVersion(
+                        version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=settings_json
+                    ),
+                ]
+            )
             s.commit()
 
         pcts: list[float] = []
-        ctx = JobContext("j_ms20", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 20, "threshold": -15.0}, store, threading.Event())
+        ctx = JobContext(
+            "j_ms20",
+            "score_full",
+            {"mode": "full", "model_version": "v1", "num_chunks": 20, "threshold": -15.0},
+            store,
+            threading.Event(),
+        )
         orig_report = ctx.report_progress
 
-        def _track(units_done: int, units_total: int, eta_s: int | None = None, rows_out: int | None = None, *, commit_db: bool = False) -> None:
+        def _track(
+            units_done: int,
+            units_total: int,
+            eta_s: int | None = None,
+            rows_out: int | None = None,
+            *,
+            commit_db: bool = False,
+        ) -> None:
             pcts.append(units_done / max(units_total, 1))
             orig_report(units_done, units_total, eta_s=eta_s, rows_out=rows_out, commit_db=commit_db)
 
@@ -263,15 +384,21 @@ def test_lowmem_resolve_num_chunks_and_multislice_predict_progress(tmp_path: Pat
         assert len({p for p in pcts if 0.5 < p <= 0.9}) == 20
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1500,)
         with store.get_sqlite_session() as s:
-            ckpts = s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_ms20", JobCheckpoint.step == "block_slice")).all()
+            ckpts = s.scalars(
+                select(JobCheckpoint).where(JobCheckpoint.job_id == "j_ms20", JobCheckpoint.step == "block_slice")
+            ).all()
             assert len(ckpts) == 20
 
 
-def test_lowmem_graph_metrics_hairball_gate_and_chunked_reading(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_lowmem_graph_metrics_hairball_gate_and_chunked_reading(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify compute_splink_graph_metrics and compute_cluster_graph_metrics under 128MB with hairball gate and chunked fetchmany reading."""
     with ProjectStore.open_project(tmp_path / "lowmem_gm_proj") as store:
         con = store.get_duckdb_connection()
-        con.execute(f"SET memory_limit='128MB'; SET threads=2; SET preserve_insertion_order=false; SET temp_directory='{store.temp_dir.as_posix()}'")
+        con.execute(
+            f"SET memory_limit='128MB'; SET threads=2; SET preserve_insertion_order=false; SET temp_directory='{store.temp_dir.as_posix()}'"
+        )
         con.execute(
             "CREATE TABLE gm_clusters AS "
             "SELECT 'sng_' || i::VARCHAR AS cluster_id, i::BIGINT AS unique_id FROM range(1, 5001) t(i) "
@@ -284,16 +411,22 @@ def test_lowmem_graph_metrics_hairball_gate_and_chunked_reading(tmp_path: Path, 
         )
 
         monkeypatch.setattr(splink_cluster, "_GM_FETCH_CHUNK_SIZE", 50)
-        cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(con, "gm_clusters", "gm_edges", hairball_node_cutoff=500)
+        cent, bridges, dens = splink_cluster.compute_splink_graph_metrics(
+            con, "gm_clusters", "gm_edges", hairball_node_cutoff=500
+        )
         assert "hb_0" in dens
         assert dens["hb_0"] == pytest.approx(round(509.0 / (510.0 * 509.0 / 2.0), 4), abs=1e-4)
         assert len(dens) == 201
         assert all(f"sng_{i}" not in dens for i in range(1, 10))
         assert len(cent) == 600
         assert len(bridges) == 400
-        assert [r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))] == []
+        assert [
+            r[0] for r in con.execute("SHOW TABLES").fetchall() if str(r[0]).startswith(("_fused_gm_", "__splink__"))
+        ] == []
 
-        gm = compute_cluster_graph_metrics(con, "gm_clusters", scored_table="gm_edges", threshold_match_weight=0.0, hairball_node_cutoff=500)
+        gm = compute_cluster_graph_metrics(
+            con, "gm_clusters", scored_table="gm_edges", threshold_match_weight=0.0, hairball_node_cutoff=500
+        )
         assert gm.total_clusters == 5201
         assert gm.singletons == 5000
         assert gm.multi_record_clusters == 201

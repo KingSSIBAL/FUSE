@@ -1,7 +1,23 @@
 /* eslint-disable react-refresh/only-export-components */
 import React, { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, ChevronDown, ChevronUp, RotateCcw, SlidersHorizontal } from 'lucide-react';
-import { Alert, Badge, Button, Card, Collapse, Group, NumberInput, SegmentedControl, Select, SimpleGrid, Stack, Switch, Text, TextInput, Textarea } from '@mantine/core';
+import {
+  Alert,
+  Badge,
+  Button,
+  Card,
+  Collapse,
+  Group,
+  NumberInput,
+  SegmentedControl,
+  Select,
+  SimpleGrid,
+  Stack,
+  Switch,
+  Text,
+  TextInput,
+  Textarea
+} from '@mantine/core';
 import { useQuery } from '@tanstack/react-query';
 import { ApiError, unwrap } from '@/api/client';
 import { getChartSpecApiV1ChartsKindGet, listComparisonsApiV1ComparisonsGet } from '@/api/generated/endpoints';
@@ -62,8 +78,16 @@ export function TrainingOptionsPanel({
 
   const summary =
     value.kind === 'em'
-      ? `EM ${value.maxIterations} iter · ${value.fixUProbabilities ? 'u fixed' : 'u free'} · ${value.estimateWithoutTermFrequencies ? 'Fast EM' : 'TF-aware EM'}`
-      : `${value.kind === 'u' ? 'U Only' : 'Prior Only'}${value.deterministicMatchingRules.trim() ? ' · Custom prior' : ''}`;
+      ? `EM ${value.maxIterations} iter · ${value.fixUProbabilities
+        ? 'u fixed'
+        : 'u free'} · ${value.estimateWithoutTermFrequencies
+          ? 'Fast EM'
+          : 'TF-aware EM'}`
+      : `${value.kind === 'u'
+        ? 'U Only'
+        : 'Prior Only'}${value.deterministicMatchingRules.trim()
+          ? ' · Custom prior'
+          : ''}`;
 
   return (
     <Card withBorder radius="sm" padding="xs">
@@ -77,7 +101,15 @@ export function TrainingOptionsPanel({
             aria-expanded={opened}
             aria-controls="training-options-collapse"
             leftSection={<SlidersHorizontal size={13} aria-hidden="true" />}
-            rightSection={opened ? <ChevronUp size={13} aria-hidden="true" /> : <ChevronDown size={13} aria-hidden="true" />}
+            rightSection={opened
+              ? <ChevronUp
+                size={13}
+                aria-hidden="true"
+              />
+              : <ChevronDown
+                size={13}
+                aria-hidden="true"
+              />}
             onClick={() => setOpened((prev) => !prev)}
           >
             Advanced Training Options
@@ -117,7 +149,16 @@ export function TrainingOptionsPanel({
                 disabled={disabled}
                 value={value.maxIterations}
                 onChange={(v) => {
-                  const next = typeof v === 'number' && Number.isFinite(v) ? Math.min(500, Math.max(1, Math.floor(v))) : 25;
+                  const next = typeof v === 'number' &&
+                    Number.isFinite(v)
+                    ? Math.min(
+                      500,
+                      Math.max(
+                        1,
+                        Math.floor(v)
+                      )
+                    )
+                    : 25;
                   onChange({ ...value, maxIterations: next });
                 }}
               />
@@ -136,9 +177,17 @@ export function TrainingOptionsPanel({
               />
               <NumberInput
                 size="xs"
-                label={value.kind === 'u' ? 'Max Random Pairs (U)' : value.kind === 'prior' ? 'Max Pairs (Unused in Prior)' : 'Max Pairs per EM Session'}
+                label={value.kind === 'u'
+                  ? 'Max Random Pairs (U)'
+                  : value.kind === 'prior'
+                    ? 'Max Pairs (Unused in Prior)'
+                    : 'Max Pairs per EM Session'}
                 aria-label="Max pairs per EM session"
-                placeholder={value.kind === 'u' ? 'Auto (5M cap)' : value.kind === 'prior' ? 'Unused in Prior mode' : 'Auto (1M if >500k)'}
+                placeholder={value.kind === 'u'
+                  ? 'Auto (5M cap)'
+                  : value.kind === 'prior'
+                    ? 'Unused in Prior mode'
+                    : 'Auto (1M if >500k)'}
                 min={1000}
                 step={50000}
                 allowDecimal={false}
@@ -262,7 +311,13 @@ export function PreflightFeasibilityAlert({ info }: { info: PreflightFeasibility
 export function DiagnosticsChartError({ error }: { error: unknown }): React.JSX.Element {
   const problem = error instanceof ApiError ? error.problem : null;
   const headline = problem?.detail || (error instanceof Error ? error.message : 'Failed to load diagnostics chart.');
-  const code = typeof problem?.code === 'string' && problem.code ? problem.code : typeof problem?.title === 'string' && problem.title !== headline ? problem.title : null;
+  const code = typeof problem?.code === 'string' &&
+    problem.code
+    ? problem.code
+    : typeof problem?.title === 'string' &&
+      problem.title !== headline
+      ? problem.title
+      : null;
   const remediation = problem?.remediation;
   return (
     <Alert color="orange" role="alert" variant="light" icon={<AlertTriangle size={16} aria-hidden="true" />}>
@@ -287,18 +342,29 @@ function extractTfComparisonColumns(comparisons: unknown): string[] {
     for (const rawLv of levels) {
       if (!rawLv || typeof rawLv !== 'object') continue;
       const lv = rawLv as Record<string, unknown>;
-      const lvTfCol = typeof lv.tf_adjustment_column === 'string' && lv.tf_adjustment_column.trim() ? lv.tf_adjustment_column.trim() : '';
+      const lvTfCol = typeof lv.tf_adjustment_column === 'string' &&
+        lv.tf_adjustment_column.trim()
+        ? lv.tf_adjustment_column.trim()
+        : '';
       if (lvTfCol) cols.add(compCol || lvTfCol);
       else if (lv.tf_adjustment === true && compCol) cols.add(compCol);
     }
-    const compTfCol = typeof comp.tf_adjustment_column === 'string' && comp.tf_adjustment_column.trim() ? comp.tf_adjustment_column.trim() : '';
+    const compTfCol = typeof comp.tf_adjustment_column === 'string' &&
+      comp.tf_adjustment_column.trim()
+      ? comp.tf_adjustment_column.trim()
+      : '';
     if (compTfCol) cols.add(compCol || compTfCol);
     else if (comp.term_frequency_adjustments === true && compCol) cols.add(compCol);
   }
   return Array.from(cols);
 }
 
-type DiagChartKind = 'match_weights' | 'm_u_parameters' | 'parameter_estimate_comparisons' | 'em_history' | 'tf_adjustment' | 'unlinkables';
+type DiagChartKind = 'match_weights' |
+  'm_u_parameters' |
+  'parameter_estimate_comparisons' |
+  'em_history' |
+  'tf_adjustment' |
+  'unlinkables';
 
 export function DiagnosticsChartsCard(): React.JSX.Element {
   const { client } = useEngine();
@@ -311,7 +377,7 @@ export function DiagnosticsChartsCard(): React.JSX.Element {
   useEffect(() => { setTfColumn(null); }, [selectedProject]);
 
   const { data: comparisonsList } = useQuery<unknown[]>({
-    queryKey: ['comparisons', 'list', selectedProject],
+    queryKey: queryKeys.comparisons.list(selectedProject),
     enabled: Boolean(client),
     retry: false,
     queryFn: async () => (client ? unwrap(await listComparisonsApiV1ComparisonsGet({ client })) : []),
@@ -335,8 +401,27 @@ export function DiagnosticsChartsCard(): React.JSX.Element {
   const hasChartQuery = Object.keys(chartQueryParams).length > 0;
 
   const { data: diagChart, isError: diagIsError, error: diagError } = useQuery({
-    queryKey: [...queryKeys.charts.spec(diagKind, hasChartQuery ? chartQueryParams : undefined), selectedProject, activeModelVersion],
-    queryFn: async ({ signal }) => unwrap(await getChartSpecApiV1ChartsKindGet(diagKind, hasChartQuery ? chartQueryParams : undefined, { client: client ?? undefined, signal })),
+    queryKey: [
+      ...queryKeys.charts.spec(
+        diagKind,
+        hasChartQuery
+          ? chartQueryParams
+          : undefined
+      ),
+      selectedProject,
+      activeModelVersion
+    ],
+    queryFn: async ({ signal }) => unwrap(await getChartSpecApiV1ChartsKindGet(
+      diagKind,
+      hasChartQuery
+        ? chartQueryParams
+        : undefined,
+      {
+        client: client ??
+          undefined,
+        signal
+      }
+    )),
     enabled: Boolean(client),
     retry: false,
   });
@@ -377,7 +462,21 @@ export function DiagnosticsChartsCard(): React.JSX.Element {
             <Text size="xs" ff="monospace" c="dimmed">Splink 5 Diagnostics</Text>
           </Group>
         </Group>
-        {spec && hasVegaSpecData(spec) ? <VegaChart spec={spec} height={260} title={`Splink 5 ${diagKind} chart`} /> : diagIsError ? <DiagnosticsChartError error={diagError} /> : <Text size="xs" c="dimmed" ta="center" py="xl">No {diagKind} chart data available yet. Train a model or run Predict &amp; Cluster first.</Text>}
+        {spec &&
+          hasVegaSpecData(spec)
+          ? <VegaChart
+            spec={spec}
+            height={260}
+            title={`Splink 5 ${diagKind} chart`}
+          />
+          : diagIsError
+            ? <DiagnosticsChartError error={diagError} />
+            : <Text
+              size="xs"
+              c="dimmed"
+              ta="center"
+              py="xl"
+            >No {diagKind} chart data available yet. Train a model or run Predict &amp; Cluster first.</Text>}
       </Stack>
     </Card>
   );

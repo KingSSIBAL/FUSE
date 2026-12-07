@@ -44,13 +44,21 @@ def test_run_predict_job_full_and_pool_modes(tmp_path: Path) -> None:
     with ProjectStore(tmp_path / "proj") as st:
         st.initialize_layout("Pred")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'S'),(2,'S'),(3,'J')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'S'),(2,'S'),(3,'J')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st.write_config({"blocking": rl, "comparisons": [cmp]})
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="jf", kind="score_full", status="running"), Job(id="jp", kind="score_pool", status="running"), ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=-15.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="jf", kind="score_full", status="running"),
+                    Job(id="jp", kind="score_pool", status="running"),
+                    ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         cancel_flag = threading.Event()
@@ -59,7 +67,15 @@ def test_run_predict_job_full_and_pool_modes(tmp_path: Path) -> None:
             pred_mod.run_predict_job(JobContext("jc", "score_full", {"mode": "full"}, st, cancel_flag))
 
         # Act
-        pred_mod.run_predict_job(JobContext("jf", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jf",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
 
         # Assert
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)
@@ -69,7 +85,11 @@ def test_run_predict_job_full_and_pool_modes(tmp_path: Path) -> None:
             ckpts = s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "jf")).all()
             assert any(c.step == "score_chunk" for c in ckpts)
 
-        pred_mod.run_predict_job(JobContext("jp", "score_pool", {"mode": "pool", "model_version": "v1", "pool_size": 100}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jp", "score_pool", {"mode": "pool", "model_version": "v1", "pool_size": 100}, st, threading.Event()
+            )
+        )
         assert list(st.project_dir.glob("pairs/**/pool/*.parquet"))
         status = get_predict_status(store=st)
         assert status.scored_pairs_count == 1
@@ -78,19 +98,30 @@ def test_run_predict_job_full_and_pool_modes(tmp_path: Path) -> None:
         assert preview_scored_pairs("v1", 10, 0, store=st).total == 1
 
 
-def test_multi_source_link_only_predict_and_zero_row_slice_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_multi_source_link_only_predict_and_zero_row_slice_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify multi-source link_only prediction emits cross-source pairs only and resumes cleanly over 0-row slice checkpoints."""
     # Arrange
     with ProjectStore(tmp_path / "proj_lo") as st:
         st.initialize_layout("LinkOnly")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'); CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_b VALUES (10,'Smith'),(11,'Smith')")
+        con.execute(
+            "CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'); CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_b VALUES (10,'Smith'),(11,'Smith')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
-        st.write_config({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}], "blocking": rl, "comparisons": [cmp]})
+        st.write_config(
+            {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}], "blocking": rl, "comparisons": [cmp]}
+        )
         mvc = {"link_type": "link_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="j_lo", kind="score_full", status="running"), ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=-15.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="j_lo", kind="score_full", status="running"),
+                    ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         params = {"mode": "full", "model_version": "v1", "num_chunks": 2, "threshold": -15.0}
@@ -99,9 +130,13 @@ def test_multi_source_link_only_predict_and_zero_row_slice_resume(tmp_path: Path
         pred_mod.run_predict_job(JobContext("j_lo", "score_full", params, st, threading.Event()))
 
         # Assert
-        assert con.execute("SELECT COUNT(*), COUNT(*) FILTER (WHERE source_dataset_l = source_dataset_r) FROM scored_pairs").fetchone() == (2, 0)
+        assert con.execute(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE source_dataset_l = source_dataset_r) FROM scored_pairs"
+        ).fetchone() == (2, 0)
         with st.get_sqlite_session() as s:
-            ckpts = s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_lo", JobCheckpoint.step == "block_slice")).all()
+            ckpts = s.scalars(
+                select(JobCheckpoint).where(JobCheckpoint.job_id == "j_lo", JobCheckpoint.step == "block_slice")
+            ).all()
             assert len(ckpts) == 2
             assert sorted(c.row_count for c in ckpts) == [0, 2]
 
@@ -130,18 +165,31 @@ def test_run_predict_job_in_memory_store_uses_temp_dir_no_repo_root_pollution() 
     st.initialize_layout("InMemoryPred")
     try:
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones');")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones');"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st.write_config({"blocking": rl, "comparisons": [cmp]})
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="j_mem", kind="score_full", status="running"), ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=-15.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="j_mem", kind="score_full", status="running"),
+                    ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         repo_pairs = Path("pairs")
         repo_pairs_existed = repo_pairs.exists()
-        ctx = JobContext("j_mem", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event())
+        ctx = JobContext(
+            "j_mem",
+            "score_full",
+            {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+            st,
+            threading.Event(),
+        )
 
         # Act
         pred_mod.run_predict_job(ctx)
@@ -167,17 +215,37 @@ def test_run_predict_job_in_memory_pool_mode_generates_review_pool() -> None:
     st.initialize_layout("InMemoryPool")
     try:
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones');")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones');"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st.write_config({"blocking": rl, "comparisons": [cmp]})
-        mvc = {"link_type": "dedupe_only", "probability_two_random_records_match": 0.5, "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        mvc = {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.5,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        }
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="j_mem_pool", kind="score_pool", status="running"), ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=0.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="j_mem_pool", kind="score_pool", status="running"),
+                    ModelVersion(version="v1", kind="trained", applied=True, threshold_weight=0.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         # Act
-        pred_mod.run_predict_job(JobContext("j_mem_pool", "score_pool", {"mode": "pool", "model_version": "v1", "num_chunks": 1, "pool_size": 10}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_mem_pool",
+                "score_pool",
+                {"mode": "pool", "model_version": "v1", "num_chunks": 1, "pool_size": 10},
+                st,
+                threading.Event(),
+            )
+        )
 
         # Assert
         base_dir: Path | None = getattr(st, "_in_memory_base_dir", None)
@@ -196,15 +264,18 @@ def test_run_predict_job_in_memory_pool_mode_generates_review_pool() -> None:
 
 
 def test_pool_link_type_sidecar_matching(tmp_path: Path) -> None:
-    """Verify _pool_link_type_matches requires .link_type sidecar unless expected_link_type is None."""
+    """Verify _pool_link_type_matches reads Parquet schema metadata (zero .link_type sidecars) unless expected_link_type is None."""
+    import pyarrow as pa
+
     # Arrange
     orphan_pool = tmp_path / "review_pool_v1.parquet"
-    orphan_pool.write_bytes(b"")
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), orphan_pool)
 
     # Act & Assert
     assert pred_mod._pool_link_type_matches(orphan_pool, "dedupe_only") is False
     assert pred_mod._pool_link_type_matches(orphan_pool, None) is True
     pred_mod._write_pool_link_type(orphan_pool, "link_dedupe")
+    assert not orphan_pool.with_suffix(".link_type").exists()
     assert pred_mod._pool_link_type_matches(orphan_pool, "link_and_dedupe") is True
     assert pred_mod._pool_link_type_matches(orphan_pool, "link_only") is False
 
@@ -215,12 +286,26 @@ def test_run_predict_job_multi_source_stored_dedupe_mismatch(tmp_path: Path) -> 
     with ProjectStore(tmp_path / "proj_lt_multi") as st:
         st.initialize_layout("MultiMismatch")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'); CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_b VALUES (10,'Smith')")
+        con.execute(
+            "CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'); CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_b VALUES (10,'Smith')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
-        st.write_config({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}], "blocking": rl, "comparisons": [cmp]})
-        mvc_v1 = {"link_type": "dedupe_only", "probability_two_random_records_match": 0.05, "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
-        mvc_v2 = {"link_type": "dedupe", "probability_two_random_records_match": 0.05, "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        st.write_config(
+            {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}], "blocking": rl, "comparisons": [cmp]}
+        )
+        mvc_v1 = {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.05,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        }
+        mvc_v2 = {
+            "link_type": "dedupe",
+            "probability_two_random_records_match": 0.05,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        }
         with st.get_sqlite_session() as s:
             s.add_all(
                 [
@@ -228,18 +313,47 @@ def test_run_predict_job_multi_source_stored_dedupe_mismatch(tmp_path: Path) -> 
                     Job(id="jp_m1", kind="score_pool", status="running"),
                     Job(id="jp_m2", kind="score_pool", status="running"),
                     ModelVersion(version="v1", kind="em", applied=False, threshold_weight=-5.0, settings_json=mvc_v1),
-                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=-5.0, settings_json=mvc_v2),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=-5.0,
+                        settings_json=mvc_v2,
+                    ),
                 ]
             )
             s.commit()
 
         # Act
-        pred_mod.run_predict_job(JobContext("jp_m1", "score_pool", {"mode": "pool", "model_version": "v1", "num_chunks": 1, "threshold": -5.0, "pool_size": 50}, st, threading.Event()))
-        pred_mod.run_predict_job(JobContext("jf_m", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -5.0}, st, threading.Event()))
-        pred_mod.run_predict_job(JobContext("jp_m2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jp_m1",
+                "score_pool",
+                {"mode": "pool", "model_version": "v1", "num_chunks": 1, "threshold": -5.0, "pool_size": 50},
+                st,
+                threading.Event(),
+            )
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "jf_m",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -5.0},
+                st,
+                threading.Event(),
+            )
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "jp_m2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event()
+            )
+        )
 
         # Assert
-        assert con.execute("SELECT COUNT(*), COUNT(*) FILTER (WHERE source_dataset_l != source_dataset_r) FROM scored_pairs").fetchone() == (1, 1)
+        assert con.execute(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE source_dataset_l != source_dataset_r) FROM scored_pairs"
+        ).fetchone() == (1, 1)
         bhash_m = pred_mod.compute_blocking_hash(con, {"a": "norm_a", "b": "norm_b"}, rl)
         assert pq.read_metadata(st.project_dir / "pairs" / bhash_m / "pool" / "review_pool_v2.parquet").num_rows == 1
 
@@ -250,11 +364,25 @@ def test_run_predict_job_single_table_stored_link_only_clamps_to_dedupe(tmp_path
     with ProjectStore(tmp_path / "proj_lt_single") as st:
         st.initialize_layout("SingleMismatch")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'),(2,'Smith'); CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_b VALUES (10,'Smith')")
+        con.execute(
+            "CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'),(2,'Smith'); CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_b VALUES (10,'Smith')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
-        st.write_config({"link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b"}], "blocking": rl, "comparisons": [cmp]})
-        mvc_lo = {"link_type": "link_only", "probability_two_random_records_match": 0.05, "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        st.write_config(
+            {
+                "link_mode": "dedupe_only",
+                "sources": [{"name": "a"}, {"name": "b"}],
+                "blocking": rl,
+                "comparisons": [cmp],
+            }
+        )
+        mvc_lo = {
+            "link_type": "link_only",
+            "probability_two_random_records_match": 0.05,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        }
         with st.get_sqlite_session() as s:
             s.add_all(
                 [
@@ -262,15 +390,42 @@ def test_run_predict_job_single_table_stored_link_only_clamps_to_dedupe(tmp_path
                     Job(id="jp_s1", kind="score_pool", status="running"),
                     Job(id="jp_s2", kind="score_pool", status="running"),
                     ModelVersion(version="v1", kind="em", applied=False, threshold_weight=-5.0, settings_json=mvc_lo),
-                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=-5.0, settings_json=mvc_lo),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=-5.0,
+                        settings_json=mvc_lo,
+                    ),
                 ]
             )
             s.commit()
 
         # Act
-        pred_mod.run_predict_job(JobContext("jp_s1", "score_pool", {"mode": "pool", "model_version": "v1", "num_chunks": 1, "threshold": -5.0, "pool_size": 50}, st, threading.Event()))
-        pred_mod.run_predict_job(JobContext("jf_s", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -5.0}, st, threading.Event()))
-        pred_mod.run_predict_job(JobContext("jp_s2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jp_s1",
+                "score_pool",
+                {"mode": "pool", "model_version": "v1", "num_chunks": 1, "threshold": -5.0, "pool_size": 50},
+                st,
+                threading.Event(),
+            )
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "jf_s",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -5.0},
+                st,
+                threading.Event(),
+            )
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "jp_s2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event()
+            )
+        )
 
         # Assert
         assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)
@@ -284,29 +439,64 @@ def test_run_predict_job_distinct_uppercase_per_source_uid_cols(tmp_path: Path) 
     with ProjectStore(tmp_path / "proj_upper_uid") as st:
         st.initialize_layout("UpperUid")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_a (A_ID BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'); CREATE TABLE norm_b (B_PK VARCHAR, surname VARCHAR); INSERT INTO norm_b VALUES ('b10','Smith'),('b11','Jones')")
+        con.execute(
+            "CREATE TABLE norm_a (A_ID BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1,'Smith'); CREATE TABLE norm_b (B_PK VARCHAR, surname VARCHAR); INSERT INTO norm_b VALUES ('b10','Smith'),('b11','Jones')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
-        st.write_config({"link_mode": "link_only", "sources": [{"name": "a", "unique_id_col": "A_ID"}, {"name": "b", "unique_id_col": "B_PK"}], "blocking": rl, "comparisons": [cmp]})
-        mvc = {"link_type": "link_only", "probability_two_random_records_match": 0.05, "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        st.write_config(
+            {
+                "link_mode": "link_only",
+                "sources": [{"name": "a", "unique_id_col": "A_ID"}, {"name": "b", "unique_id_col": "B_PK"}],
+                "blocking": rl,
+                "comparisons": [cmp],
+            }
+        )
+        mvc = {
+            "link_type": "link_only",
+            "probability_two_random_records_match": 0.05,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        }
         with st.get_sqlite_session() as s:
             s.add_all(
                 [
                     Job(id="jf_u", kind="score_full", status="running"),
                     Job(id="jp_u", kind="score_pool", status="running"),
                     ModelVersion(version="v1", kind="em", applied=False, threshold_weight=-5.0, settings_json=mvc),
-                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=-5.0, settings_json=mvc),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=-5.0,
+                        settings_json=mvc,
+                    ),
                 ]
             )
             s.commit()
 
         # Act
-        pred_mod.run_predict_job(JobContext("jf_u", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -5.0}, st, threading.Event()))
-        pred_mod.run_predict_job(JobContext("jp_u", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jf_u",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -5.0},
+                st,
+                threading.Event(),
+            )
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "jp_u", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event()
+            )
+        )
 
         # Assert
         bhash = pred_mod.compute_blocking_hash(con, {"a": "norm_a", "b": "norm_b"}, rl)
-        assert con.execute("SELECT COUNT(*), COUNT(*) FILTER (WHERE source_dataset_l != source_dataset_r) FROM scored_pairs").fetchone() == (1, 1)
+        assert con.execute(
+            "SELECT COUNT(*), COUNT(*) FILTER (WHERE source_dataset_l != source_dataset_r) FROM scored_pairs"
+        ).fetchone() == (1, 1)
         p1 = st.project_dir / "pairs" / bhash / "pool" / "review_pool_v1.parquet"
         p2 = st.project_dir / "pairs" / bhash / "pool" / "review_pool_v2.parquet"
         assert p1.is_file()
@@ -316,19 +506,29 @@ def test_run_predict_job_distinct_uppercase_per_source_uid_cols(tmp_path: Path) 
         assert "pair_id" in pq.read_metadata(p2).schema.names
 
 
-def test_run_predict_job_cleans_splink_tables_and_closes_cursor(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_predict_job_cleans_splink_tables_and_closes_cursor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_predict_job drops Splink created tables and closes cursor on success and failure."""
     # Arrange
     with ProjectStore(tmp_path / "proj_cln") as st:
         st.initialize_layout("CleanPred")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'S'),(2,'S')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'S'),(2,'S')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st.write_config({"blocking": rl, "comparisons": [cmp]})
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="jc1", kind="score_full", status="running"), Job(id="jc2", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="jc1", kind="score_full", status="running"),
+                    Job(id="jc2", kind="score_full", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         cursors: list[Any] = []
@@ -342,24 +542,44 @@ def test_run_predict_job_cleans_splink_tables_and_closes_cursor(tmp_path: Path, 
         monkeypatch.setattr(st, "get_duckdb_cursor", _track)
 
         # Act
-        pred_mod.run_predict_job(JobContext("jc1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "jc1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1}, st, threading.Event()
+            )
+        )
 
         # Assert
         assert len(cursors) > 0
         for cur in cursors:
             with pytest.raises(duckdb.ConnectionException):
                 cur.execute("SELECT 1")
-        assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'").fetchall() == []
+        assert (
+            con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'"
+            ).fetchall()
+            == []
+        )
 
         prev_cnt = len(cursors)
-        monkeypatch.setattr(pred_mod, "score_pairs_chunked", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("score fail")))
+        monkeypatch.setattr(
+            pred_mod, "score_pairs_chunked", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("score fail"))
+        )
         with pytest.raises(RuntimeError, match="score fail"):
-            pred_mod.run_predict_job(JobContext("jc2", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1}, st, threading.Event()))
+            pred_mod.run_predict_job(
+                JobContext(
+                    "jc2", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1}, st, threading.Event()
+                )
+            )
         assert len(cursors) > prev_cnt
         for cur in cursors[prev_cnt:]:
             with pytest.raises(duckdb.ConnectionException):
                 cur.execute("SELECT 1")
-        assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'").fetchall() == []
+        assert (
+            con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'"
+            ).fetchall()
+            == []
+        )
 
 
 def test_multi_source_predict_cancel_drops_temp_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -368,17 +588,28 @@ def test_multi_source_predict_cancel_drops_temp_views(tmp_path: Path, monkeypatc
     with ProjectStore(tmp_path / "proj_ms_can") as st:
         st.initialize_layout("MultiCancelClean")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1, 'Smith'); CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR, extra VARCHAR); INSERT INTO norm_b VALUES (2, 'Smith', 'x')")
+        con.execute(
+            "CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1, 'Smith'); CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR, extra VARCHAR); INSERT INTO norm_b VALUES (2, 'Smith', 'x')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
-        st.write_config({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}], "blocking": rl, "comparisons": [cmp]})
+        st.write_config(
+            {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}], "blocking": rl, "comparisons": [cmp]}
+        )
         mvc = {"link_type": "link_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="j_ms_can", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="j_ms_can", kind="score_full", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         cancel_flag = threading.Event()
-        ctx = JobContext("j_ms_can", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1}, st, cancel_flag)
+        ctx = JobContext(
+            "j_ms_can", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1}, st, cancel_flag
+        )
         cursors: list[CancellableCursor] = []
         mid_views: list[str] = []
         leaked_views: list[str] = []
@@ -389,7 +620,12 @@ def test_multi_source_predict_cancel_drops_temp_views(tmp_path: Path, monkeypatc
             orig_close = cur.close
 
             def _check_then_close() -> None:
-                leaked_views.extend(r[0] for r in cur._raw.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_wide_v_%'").fetchall())
+                leaked_views.extend(
+                    r[0]
+                    for r in cur._raw.execute(
+                        "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_wide_v_%'"
+                    ).fetchall()
+                )
                 orig_close()
 
             monkeypatch.setattr(cur, "close", _check_then_close)
@@ -397,7 +633,12 @@ def test_multi_source_predict_cancel_drops_temp_views(tmp_path: Path, monkeypatc
             return cur
 
         def _cancel_in_block(*_a: Any, **_kw: Any) -> list[Path]:
-            mid_views.extend(r[0] for r in cursors[0]._raw.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_wide_v_%'").fetchall())
+            mid_views.extend(
+                r[0]
+                for r in cursors[0]
+                ._raw.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_wide_v_%'")
+                .fetchall()
+            )
             cancel_flag.set()
             raise JobCancelledException("cancelled during multi-source block")
 
@@ -411,7 +652,12 @@ def test_multi_source_predict_cancel_drops_temp_views(tmp_path: Path, monkeypatc
         assert len(cursors) == 1
         assert len(mid_views) == 2
         assert leaked_views == []
-        assert con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%'").fetchall() == []
+        assert (
+            con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%' OR table_name LIKE '_fuse_wide_v_%'"
+            ).fetchall()
+            == []
+        )
         with pytest.raises(duckdb.ConnectionException):
             cursors[0]._raw.execute("SELECT 1")
 
@@ -422,7 +668,9 @@ def test_run_predict_job_propagates_pool_stage_cancellation(tmp_path: Path, monk
     with ProjectStore(tmp_path / "proj_pool_cancel") as st:
         st.initialize_layout("PoolCancel")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'Smith'),(2,'Smith')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'Smith'),(2,'Smith')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st.write_config({"blocking": rl, "comparisons": [cmp]})
@@ -447,7 +695,13 @@ def test_run_predict_job_propagates_pool_stage_cancellation(tmp_path: Path, monk
             return res
 
         monkeypatch.setattr(pred_mod, "score_pairs_chunked", _score_then_cancel)
-        ctx1 = JobContext("j_can1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, ev1)
+        ctx1 = JobContext(
+            "j_can1",
+            "score_full",
+            {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+            st,
+            ev1,
+        )
 
         # Act & Assert
         with pytest.raises(JobCancelledException):
@@ -455,12 +709,34 @@ def test_run_predict_job_propagates_pool_stage_cancellation(tmp_path: Path, monk
         assert ctx1._last_progress < 1.0
 
         monkeypatch.setattr(pred_mod, "score_pairs_chunked", orig_score)
-        monkeypatch.setattr(pred_mod, "generate_review_pool", lambda *_a, **_kw: (_ for _ in ()).throw(duckdb.InterruptException("interrupted")))
+        monkeypatch.setattr(
+            pred_mod,
+            "generate_review_pool",
+            lambda *_a, **_kw: (_ for _ in ()).throw(duckdb.InterruptException("interrupted")),
+        )
         with pytest.raises(duckdb.InterruptException, match="interrupted"):
-            pred_mod.run_predict_job(JobContext("j_can2", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
+            pred_mod.run_predict_job(
+                JobContext(
+                    "j_can2",
+                    "score_full",
+                    {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+                    st,
+                    threading.Event(),
+                )
+            )
 
-        monkeypatch.setattr(pred_mod, "generate_review_pool", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("non-fatal pool failure")))
-        ctx_ok = JobContext("j_nonfatal", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event())
+        monkeypatch.setattr(
+            pred_mod,
+            "generate_review_pool",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("non-fatal pool failure")),
+        )
+        ctx_ok = JobContext(
+            "j_nonfatal",
+            "score_full",
+            {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+            st,
+            threading.Event(),
+        )
         pred_mod.run_predict_job(ctx_ok)
         assert ctx_ok._last_progress == 1.0
 
@@ -471,7 +747,9 @@ def test_run_predict_job_auto_chunks_and_stale_chunk_prune(tmp_path: Path, monke
     with ProjectStore(tmp_path / "proj_auto_prune") as st:
         st.initialize_layout("AutoPrune")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones');")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones');"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st.write_config({"blocking": rl, "comparisons": [cmp]})
@@ -493,11 +771,27 @@ def test_run_predict_job_auto_chunks_and_stale_chunk_prune(tmp_path: Path, monke
         sdir = pred_mod.get_scored_cache_dir(st.project_dir, bhash, "v1")
 
         # Act & Assert: shrink num_chunks=2 -> 1 prunes slice 2
-        pred_mod.run_predict_job(JobContext("j_c2", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 2, "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_c2",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 2, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert (bdir / "blocked_slice_2_part_1.parquet").is_file()
         assert (sdir / "scored_slice_2_part_1.parquet").is_file()
 
-        pred_mod.run_predict_job(JobContext("j_c1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_c1",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert sorted(p.name for p in bdir.glob("*.parquet")) == ["blocked_slice_1_part_1.parquet"]
         assert sorted(p.name for p in sdir.glob("*.parquet")) == ["scored_slice_1_part_1.parquet"]
 
@@ -511,50 +805,135 @@ def test_run_predict_job_auto_chunks_and_stale_chunk_prune(tmp_path: Path, monke
 
         monkeypatch.setattr(pred_mod, "block_pairs_chunked", _spy_block)
         monkeypatch.setattr(
-            pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(estimated_pairs=10_000_000, projected_disk_bytes=800_000_000, estimated_duration_s=1.0, disk_available_bytes=50 * 1024**3, allowed=True)
+            pred_mod,
+            "estimate_predict_resources",
+            lambda **_kw: pred_mod.PredictResourceEstimate(
+                estimated_pairs=10_000_000,
+                projected_disk_bytes=800_000_000,
+                estimated_duration_s=1.0,
+                disk_available_bytes=50 * 1024**3,
+                allowed=True,
+            ),
         )
         monkeypatch.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 512 * 1024**2)
-        pred_mod.run_predict_job(JobContext("j_auto1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": None, "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_auto1",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": None, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert seen_chunks == [3]
 
-        monkeypatch.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: (_ for _ in ()).throw(RuntimeError("probe fail")))
         monkeypatch.setattr(
-            pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(estimated_pairs=200_000_000, projected_disk_bytes=1_000_000, estimated_duration_s=1.0, disk_available_bytes=50 * 1024**3, allowed=True)
+            st.governor, "calculate_duckdb_memory_limit", lambda: (_ for _ in ()).throw(RuntimeError("probe fail"))
         )
-        pred_mod.run_predict_job(JobContext("j_auto2", "score_full", {"mode": "full", "model_version": "v1", "threshold": -15.0}, st, threading.Event()))
+        monkeypatch.setattr(
+            pred_mod,
+            "estimate_predict_resources",
+            lambda **_kw: pred_mod.PredictResourceEstimate(
+                estimated_pairs=200_000_000,
+                projected_disk_bytes=1_000_000,
+                estimated_duration_s=1.0,
+                disk_available_bytes=50 * 1024**3,
+                allowed=True,
+            ),
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_auto2",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert seen_chunks == [3, 48]
 
         monkeypatch.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 256 * 1024**2)
         monkeypatch.setattr(
-            pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(estimated_pairs=1_000_000_000, projected_disk_bytes=1_000_000, estimated_duration_s=1.0, disk_available_bytes=50 * 1024**3, allowed=True)
+            pred_mod,
+            "estimate_predict_resources",
+            lambda **_kw: pred_mod.PredictResourceEstimate(
+                estimated_pairs=1_000_000_000,
+                projected_disk_bytes=1_000_000,
+                estimated_duration_s=1.0,
+                disk_available_bytes=50 * 1024**3,
+                allowed=True,
+            ),
         )
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="j_auto_cap", kind="score_full", status="running"), Job(id="j_explicit", kind="score_full", status="running")])
+            s.add_all(
+                [
+                    Job(id="j_auto_cap", kind="score_full", status="running"),
+                    Job(id="j_explicit", kind="score_full", status="running"),
+                ]
+            )
             s.commit()
-        pred_mod.run_predict_job(JobContext("j_auto_cap", "score_full", {"mode": "full", "model_version": "v1", "threshold": -15.0}, st, threading.Event()))
-        pred_mod.run_predict_job(JobContext("j_explicit", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 20, "threshold": -15.0}, st, threading.Event()))
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_auto_cap",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_explicit",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 20, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         assert seen_chunks == [3, 48, pred_mod.MAX_AUTO_BLOCK_SLICES, 20]
 
 
-def test_run_predict_job_progress_monotonic_across_slices_and_chunks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_run_predict_job_progress_monotonic_across_slices_and_chunks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify run_predict_job reports smooth, monotonic progress in [0, 1] across multi-slice blocking, scoring, cached resume, and pool finalization."""
     with ProjectStore(tmp_path / "proj_prog") as st:
         st.initialize_layout("ProgPred")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c AS SELECT i::BIGINT AS unique_id, 'S' || (i % 10)::VARCHAR AS surname FROM range(1, 61) t(i);")
+        con.execute(
+            "CREATE TABLE norm_c AS SELECT i::BIGINT AS unique_id, 'S' || (i % 10)::VARCHAR AS surname FROM range(1, 61) t(i);"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st.write_config({"blocking": rl, "comparisons": [cmp]})
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="j_prog", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="j_prog", kind="score_full", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         events: list[tuple[int, int, float]] = []
-        ctx = JobContext("j_prog", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 6, "threshold": -15.0}, st, threading.Event())
+        ctx = JobContext(
+            "j_prog",
+            "score_full",
+            {"mode": "full", "model_version": "v1", "num_chunks": 6, "threshold": -15.0},
+            st,
+            threading.Event(),
+        )
         orig_report = ctx.report_progress
 
-        def _capture(units_done: int, units_total: int, eta_s: int | None = None, rows_out: int | None = None, *, commit_db: bool = False) -> None:
+        def _capture(
+            units_done: int,
+            units_total: int,
+            eta_s: int | None = None,
+            rows_out: int | None = None,
+            *,
+            commit_db: bool = False,
+        ) -> None:
             events.append((units_done, units_total, units_done / max(units_total, 1)))
             orig_report(units_done, units_total, eta_s=eta_s, rows_out=rows_out, commit_db=commit_db)
 
@@ -584,18 +963,27 @@ def test_run_predict_job_progress_monotonic_across_slices_and_chunks(tmp_path: P
         assert len({p for p in cached_pcts if 0.5 < p <= 0.9}) == 6
 
 
-def test_training_job_em_decouples_u_max_pairs_while_u_uses_max_pairs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_training_job_em_decouples_u_max_pairs_while_u_uses_max_pairs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify kind='em' max_pairs does not throttle estimate_u_using_random_sampling (5M default), while kind='u' uses max_pairs."""
     # Arrange
     with ProjectStore(tmp_path / "proj_em_u") as st_tr:
         st_tr.initialize_layout("EmUDecouple")
         con_tr = st_tr.get_duckdb_connection()
-        con_tr.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'Smith'),(2,'Smith'),(3,'Jones'),(4,'Brown')")
+        con_tr.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'Smith'),(2,'Smith'),(3,'Jones'),(4,'Brown')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         st_tr.write_config({"blocking": rl, "comparisons": [cmp]})
         with st_tr.get_sqlite_session() as s:
-            s.add_all([Job(id="j_em_mp", kind="train_em", status="running"), Job(id="j_u_mp", kind="train_u", status="running")])
+            s.add_all(
+                [
+                    Job(id="j_em_mp", kind="train_em", status="running"),
+                    Job(id="j_u_mp", kind="train_u", status="running"),
+                ]
+            )
             s.commit()
 
         u_calls: list[dict[str, Any]] = []
@@ -615,8 +1003,12 @@ def test_training_job_em_decouples_u_max_pairs_while_u_uses_max_pairs(tmp_path: 
         monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", _spy_em)
 
         # Act
-        tr_mod.run_training_job(JobContext("j_em_mp", "train_em", {"kind": "em", "max_pairs": 12_345, "seed": 77}, st_tr, threading.Event()))
-        tr_mod.run_training_job(JobContext("j_u_mp", "train_u", {"kind": "u", "max_pairs": 12_345, "seed": 77}, st_tr, threading.Event()))
+        tr_mod.run_training_job(
+            JobContext("j_em_mp", "train_em", {"kind": "em", "max_pairs": 12_345, "seed": 77}, st_tr, threading.Event())
+        )
+        tr_mod.run_training_job(
+            JobContext("j_u_mp", "train_u", {"kind": "u", "max_pairs": 12_345, "seed": 77}, st_tr, threading.Event())
+        )
 
         # Assert
         assert u_calls[0]["max_pairs"] == 5_000_000
@@ -634,17 +1026,35 @@ def test_run_predict_job_missing_tables_and_pool_empty_band_fallback(tmp_path: P
         rl = ["l.surname = r.surname"]
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="j_no_tbl", kind="score_full", status="running"), Job(id="j_wide", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="j_no_tbl", kind="score_full", status="running"),
+                    Job(id="j_wide", kind="score_full", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         # Act & Assert: missing input tables
         st.write_config({"blocking": rl, "comparisons": [cmp]})
         with pytest.raises(ValueError, match="Input tables are required"):
-            pred_mod.run_predict_job(JobContext("j_no_tbl", "score_full", {"mode": "full", "model_version": "v1"}, st, threading.Event()))
+            pred_mod.run_predict_job(
+                JobContext("j_no_tbl", "score_full", {"mode": "full", "model_version": "v1"}, st, threading.Event())
+            )
 
         # Act & Assert: threshold=100.0 yields 0 rows in +-6 band -> boundary_width=1e9 fallback captures pair
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')")
-        pred_mod.run_predict_job(JobContext("j_wide", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": 100.0, "score_floor": -15.0}, st, threading.Event()))
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')"
+        )
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_wide",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": 100.0, "score_floor": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
         bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
         pfile = st.project_dir / "pairs" / bhash / "pool" / "review_pool_v1.parquet"
         assert pq.read_metadata(pfile).num_rows == 1
@@ -690,18 +1100,25 @@ def test_sync_model_blocking_hash_and_restore_count_edge_cases(tmp_path: Path, m
         sdir.mkdir(parents=True)
         import pyarrow as pa
 
-        pq.write_table(pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6], "match_weight": [1.0, 2.0, 3.0]}), sdir / "part.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6], "match_weight": [1.0, 2.0, 3.0]}),
+            sdir / "part.parquet",
+        )
         pred_mod._restore_scored_pairs_count(ctx, st.project_dir, "bh1", {"active_model_version": "v99"})
         assert st.get_table_count("scored_pairs") == 3
 
 
-def test_resolve_num_chunks_tiers_and_pool_fast_path_syncs_model_hash(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_num_chunks_tiers_and_pool_fast_path_syncs_model_hash(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _resolve_num_chunks sample_fraction tiers/clamps and pool fast path model hash + progress units."""
     # Arrange
     with ProjectStore(tmp_path / "proj_chunks_tiers") as st:
         st.initialize_layout("ChunkTiers")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
@@ -712,7 +1129,14 @@ def test_resolve_num_chunks_tiers_and_pool_fast_path_syncs_model_hash(tmp_path: 
                     Job(id="j_f1", kind="score_full", status="running"),
                     Job(id="j_p2", kind="score_pool", status="running"),
                     ModelVersion(version="v1", kind="em", applied=False, threshold_weight=0.0, settings_json=mvc),
-                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=0.0, settings_json=mvc),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
                 ]
             )
             s.commit()
@@ -730,18 +1154,39 @@ def test_resolve_num_chunks_tiers_and_pool_fast_path_syncs_model_hash(tmp_path: 
                 mp.setattr(su, "count_table_rows", lambda *_a, r=fake_rows, **_kw: r)
                 mp.setattr(pred_mod, "estimate_predict_resources", _spy_est)
                 mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 128 * 1024**2)
-                assert pred_mod._resolve_num_chunks(con, ctx, {}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 1
+                assert (
+                    pred_mod._resolve_num_chunks(con, ctx, {}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 1
+                )
                 assert seen[-1] == expected_frac
 
             # num_chunks <= 0 clamps to 1; mem=4GB clamps pairs_per_slice to 10M
             mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 4 * 1024**3)
-            mp.setattr(pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(15_000_000, 0, 0.1, 10**10, True))
+            mp.setattr(
+                pred_mod,
+                "estimate_predict_resources",
+                lambda **_kw: pred_mod.PredictResourceEstimate(15_000_000, 0, 0.1, 10**10, True),
+            )
             assert pred_mod._resolve_num_chunks(con, ctx, {}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 2
-            assert pred_mod._resolve_num_chunks(con, ctx, {"num_chunks": 0}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 1
+            assert (
+                pred_mod._resolve_num_chunks(
+                    con, ctx, {"num_chunks": 0}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only"
+                )
+                == 1
+            )
 
         # Pool fast path updates v2.blocking_hash and emits exact 1000-scale progress units
-        pred_mod.run_predict_job(JobContext("j_f1", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0}, st, threading.Event()))
-        ctx_p2 = JobContext("j_p2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event())
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_f1",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
+        ctx_p2 = JobContext(
+            "j_p2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 50}, st, threading.Event()
+        )
         prog_events: list[tuple[int, int, int | None]] = []
         orig_rep = ctx_p2.report_progress
 
@@ -759,7 +1204,9 @@ def test_resolve_num_chunks_tiers_and_pool_fast_path_syncs_model_hash(tmp_path: 
         assert prog_events == [(0, 1000, 10), (500, 1000, 2), (1000, 1000, 0)]
 
 
-def test_sync_uow_non_interned_hash_and_create_predict_linker_kwargs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sync_uow_non_interned_hash_and_create_predict_linker_kwargs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _sync_model_blocking_hash uow/non-interned skip, _create_predict_linker kwargs, and _cleanup_predict_cursor."""
     # Arrange
     saved = 0
@@ -821,19 +1268,28 @@ def test_sync_uow_non_interned_hash_and_create_predict_linker_kwargs(tmp_path: P
         assert drop_calls == [True]
 
 
-def test_num_chunks_fallback_mem_clamps_and_predict_progress_etas(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_num_chunks_fallback_mem_clamps_and_predict_progress_etas(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _resolve_num_chunks fallback mem math and run_predict_job exact progress/eta/pool_size/chunk_size forwarding."""
     # Arrange
     with ProjectStore(tmp_path / "proj_mem_clamp") as st:
         st.initialize_layout("MemClamp")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')"
+        )
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
         st.write_config({"blocking": rl, "comparisons": [cmp], "seed": 42})
         with st.get_sqlite_session() as s:
-            s.add_all([Job(id="j_mc", kind="score_full", status="running"), ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc)])
+            s.add_all(
+                [
+                    Job(id="j_mc", kind="score_full", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc),
+                ]
+            )
             s.commit()
 
         ctx = JobContext("j_mc", "score_full", {}, st, threading.Event())
@@ -850,18 +1306,35 @@ def test_num_chunks_fallback_mem_clamps_and_predict_progress_etas(tmp_path: Path
             # Fallback mem=512MiB+64B -> pairs_per_slice=4_194_304 (//128 != /128); 8_388_609 pairs -> 3 chunks
             mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 512 * 1024**2 + 64)
             mp.setattr(pred_mod, "estimate_predict_resources", _est_for_pairs(8_388_609))
-            assert pred_mod._resolve_num_chunks(con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 3
+            assert (
+                pred_mod._resolve_num_chunks(
+                    con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only"
+                )
+                == 3
+            )
             assert seen_proj_dirs[-1] == st.project_dir
 
             # 4_194_304 pairs -> 1 chunk (512*1023**2//128=4_186_116 gives 2)
-            mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: (_ for _ in ()).throw(RuntimeError("no mem")))
+            mp.setattr(
+                st.governor, "calculate_duckdb_memory_limit", lambda: (_ for _ in ()).throw(RuntimeError("no mem"))
+            )
             mp.setattr(pred_mod, "estimate_predict_resources", _est_for_pairs(4_194_304))
-            assert pred_mod._resolve_num_chunks(con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 1
+            assert (
+                pred_mod._resolve_num_chunks(
+                    con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only"
+                )
+                == 1
+            )
 
             # 10M cap: mem=10_000_000*128+64 -> 10M; 10_000_001 pairs -> 2 chunks
             mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 10_000_000 * 128 + 64)
             mp.setattr(pred_mod, "estimate_predict_resources", _est_for_pairs(10_000_001))
-            assert pred_mod._resolve_num_chunks(con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only") == 2
+            assert (
+                pred_mod._resolve_num_chunks(
+                    con, ctx, {"sample_fraction": 0.5}, {"c": "norm_c"}, rl, st.project_dir, "dedupe_only"
+                )
+                == 2
+            )
 
         # run_predict_job checks default pool_size=200_000, chunk_size=1, stage progress (100..500 / 500..900), and exact ETA tuples
         prog: list[tuple[int, int, int | None]] = []
@@ -883,14 +1356,26 @@ def test_num_chunks_fallback_mem_clamps_and_predict_progress_etas(tmp_path: Path
         ctx.params = {"mode": "full", "model_version": "v1", "num_chunks": 1, "chunk_size": 1, "threshold": -15.0}
         pred_mod.run_predict_job(ctx)
         assert seen_pool_sz == [200_000]
-        assert prog == [(0, 1000, 10), (100, 1000, 8), (500, 1000, None), (500, 1000, 4), (900, 1000, None), (920, 1000, 2), (1000, 1000, 0)]
+        assert prog == [
+            (0, 1000, 10),
+            (100, 1000, 8),
+            (500, 1000, None),
+            (500, 1000, 4),
+            (900, 1000, None),
+            (920, 1000, 2),
+            (1000, 1000, 0),
+        ]
         with st.get_sqlite_session() as s:
-            pool_ckpt = s.scalar(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_mc", JobCheckpoint.step == "pool"))
+            pool_ckpt = s.scalar(
+                select(JobCheckpoint).where(JobCheckpoint.job_id == "j_mc", JobCheckpoint.step == "pool")
+            )
             assert pool_ckpt is not None
             assert pool_ckpt.duration_ms == 0
 
 
-def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _run_pool_rescore_fast_path overwrite/hash sync, _finalize_review_pool zmode/pool, chunk_size=0, and 3-source run_predict_job."""
     # Arrange
     with ProjectStore(tmp_path / "proj_3src") as st:
@@ -904,14 +1389,28 @@ def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(tmp_path: Path
         cmp = _sn_cmp()
         rl = ["l.surname = r.surname"]
         mvc = {"link_type": "link_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
-        st.write_config({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}, {"name": "c"}], "blocking": rl, "comparisons": [cmp]})
+        st.write_config(
+            {
+                "link_mode": "link_only",
+                "sources": [{"name": "a"}, {"name": "b"}, {"name": "c"}],
+                "blocking": rl,
+                "comparisons": [cmp],
+            }
+        )
         with st.get_sqlite_session() as s:
             s.add_all(
                 [
                     Job(id="j_3s", kind="score_full", status="running"),
                     Job(id="j_fp", kind="score_pool", status="running"),
                     ModelVersion(version="v1", kind="em", applied=False, threshold_weight=-15.0, settings_json=mvc),
-                    ModelVersion(version="v2", parent_version="v1", kind="labels", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=-15.0,
+                        settings_json=mvc,
+                    ),
                 ]
             )
             s.commit()
@@ -932,7 +1431,15 @@ def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(tmp_path: Path
         with monkeypatch.context() as mp:
             mp.setattr(pred_mod, "block_pairs_chunked", _spy_blk)
             mp.setattr(pred_mod, "score_pairs_chunked", _spy_scr)
-            pred_mod.run_predict_job(JobContext("j_3s", "score_full", {"mode": "full", "model_version": "v1", "num_chunks": 1, "chunk_size": 0, "threshold": -15.0}, st, threading.Event()))
+            pred_mod.run_predict_job(
+                JobContext(
+                    "j_3s",
+                    "score_full",
+                    {"mode": "full", "model_version": "v1", "num_chunks": 1, "chunk_size": 0, "threshold": -15.0},
+                    st,
+                    threading.Event(),
+                )
+            )
         assert calls_seen == [("b", 1), ("s", 3)]
         bhash = pred_mod.compute_blocking_hash(con, {"a": "norm_a", "b": "norm_b", "c": "norm_c"}, rl)
         assert len(list((st.project_dir / "pairs" / bhash / "blocked").glob("blocked_slice_1_part_*.parquet"))) == 3
@@ -944,7 +1451,9 @@ def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(tmp_path: Path
             mp.setattr(pred_mod, "generate_review_pool", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom")))
             pred_mod._finalize_review_pool(con, ctx_fin, {}, {}, [], p_dummy, 0.0, 10, "link_only", {}, "zmode")
             with pytest.raises(RuntimeError, match="boom"):
-                pred_mod._finalize_review_pool(con, ctx_fin, {}, {}, [], p_dummy, 0.0, 10, "link_only", {}, "".join(["po", "ol"]))
+                pred_mod._finalize_review_pool(
+                    con, ctx_fin, {}, {}, [], p_dummy, 0.0, 10, "link_only", {}, "".join(["po", "ol"])
+                )
 
         # _run_pool_rescore_fast_path checks overwrite=True, skips sync on equal non-interned bhash, syncs on "zzz" != bhash
         seen_ow: list[bool] = []
@@ -962,19 +1471,45 @@ def test_pool_fast_path_hash_sync_and_three_source_predict_ranges(tmp_path: Path
         monkeypatch.setattr(pred_mod, "_sync_active_blocking_hash", _spy_sync)
         pfile = st.project_dir / "pairs" / bhash / "pool" / "review_pool_v2.parquet"
         prev = st.project_dir / "pairs" / bhash / "pool" / "review_pool_v1.parquet"
-        pred_mod._run_pool_rescore_fast_path(con, ctx_fin, None, {"active_blocking_hash": "".join(list(bhash))}, st.project_dir, bhash, prev, pfile, "link_only", MagicMock())
+        pred_mod._run_pool_rescore_fast_path(
+            con,
+            ctx_fin,
+            None,
+            {"active_blocking_hash": "".join(list(bhash))},
+            st.project_dir,
+            bhash,
+            prev,
+            pfile,
+            "link_only",
+            MagicMock(),
+        )
         assert sync_calls == []
-        pred_mod._run_pool_rescore_fast_path(con, ctx_fin, None, {"active_blocking_hash": "zzz"}, st.project_dir, bhash, prev, pfile, "link_only", MagicMock())
+        pred_mod._run_pool_rescore_fast_path(
+            con,
+            ctx_fin,
+            None,
+            {"active_blocking_hash": "zzz"},
+            st.project_dir,
+            bhash,
+            prev,
+            pfile,
+            "link_only",
+            MagicMock(),
+        )
         assert sync_calls == [bhash]
         assert seen_ow == [True, True]
 
 
-def test_resolve_num_chunks_wires_projected_disk_bytes_into_governor_spill(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_resolve_num_chunks_wires_projected_disk_bytes_into_governor_spill(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _resolve_num_chunks forwards est.projected_disk_bytes into store.apply_governor_limits(estimated_spill_bytes=...)."""
     with ProjectStore(tmp_path / "proj_spill_wire") as st:
         st.initialize_layout("SpillWire")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')")
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith')"
+        )
         ctx = JobContext("j_sw", "score_full", {}, st, threading.Event())
         seen_spills: list[int] = []
         orig_apply = st.apply_governor_limits
@@ -985,13 +1520,229 @@ def test_resolve_num_chunks_wires_projected_disk_bytes_into_governor_spill(tmp_p
 
         proj_bytes = 5 * 1024**3
         monkeypatch.setattr(st, "apply_governor_limits", _spy_apply)
-        monkeypatch.setattr(pred_mod, "estimate_predict_resources", lambda **_kw: pred_mod.PredictResourceEstimate(62_500_000, proj_bytes, 10.0, 20 * 1024**3, True))
+        monkeypatch.setattr(
+            pred_mod,
+            "estimate_predict_resources",
+            lambda **_kw: pred_mod.PredictResourceEstimate(62_500_000, proj_bytes, 10.0, 20 * 1024**3, True),
+        )
         alt_tmp = tmp_path / "alt_spill_drive"
-        monkeypatch.setattr(st.governor, "resolve_temp_directory", lambda _pt, spill=0: (alt_tmp, 12 * 1024**3) if spill >= proj_bytes else (st.temp_dir, 4 * 1024**3))
+        monkeypatch.setattr(
+            st.governor,
+            "resolve_temp_directory",
+            lambda _pt, spill=0: (alt_tmp, 12 * 1024**3) if spill >= proj_bytes else (st.temp_dir, 4 * 1024**3),
+        )
 
-        nchunks = pred_mod._resolve_num_chunks(con, ctx, {"num_chunks": 2, "sample_fraction": 1.0}, {"c": "norm_c"}, ["l.surname = r.surname"], st.project_dir, "dedupe_only")
+        nchunks = pred_mod._resolve_num_chunks(
+            con,
+            ctx,
+            {"num_chunks": 2, "sample_fraction": 1.0},
+            {"c": "norm_c"},
+            ["l.surname = r.surname"],
+            st.project_dir,
+            "dedupe_only",
+        )
         assert nchunks == 2
         assert seen_spills == [proj_bytes]
         cur_tmp = con.execute("SELECT current_setting('temp_directory')").fetchone()
         assert cur_tmp is not None
         assert alt_tmp.resolve() in Path(str(cur_tmp[0])).resolve().parents
+
+
+def _seed_f002_mb_project(st: ProjectStore) -> None:
+    st.initialize_layout("F002MB")
+    con = st.get_duckdb_connection()
+    con.execute("CREATE TABLE norm_mb (unique_id BIGINT, surname VARCHAR, city VARCHAR)")
+    rows = [(i, "Smith", "NYC") for i in range(1, 9)] + [(100 + i, "Jones", "BOS") for i in range(1, 5)]
+    con.executemany("INSERT INTO norm_mb VALUES (?, ?, ?)", rows)
+    cmp = _sn_cmp()
+    rules = ["l.surname = r.surname"]
+    mb_cfg = {"enabled": True, "method": "arcs_rcnp", "k": 1, "max_block_size": 100}
+    mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rules, "comparisons": [cmp]}
+    st.write_config({"blocking": rules, "comparisons": [cmp], "metablocking": mb_cfg, "seed": 42})
+    with st.get_sqlite_session() as s:
+        s.add_all(
+            [
+                Job(id="j_f002", kind="score_full", status="running"),
+                ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc),
+            ]
+        )
+        s.commit()
+
+
+def _count_calls(counts: dict[str, int], key: str, fn: Any) -> Any:
+    def _wrapped(*args: Any, **kwargs: Any) -> Any:
+        counts[key] += 1
+        return fn(*args, **kwargs)
+
+    return _wrapped
+
+
+def test_f002_metablocking_preserves_block_slice_and_score_chunk_checkpoints_on_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F-002: metablocking writes pruned Parquets separately so block_slice, metablock_chunk, and score_chunk checkpoints survive resume and cancellation."""
+    from fused_engine import blocking as bc_mod
+
+    params: dict[str, Any] = {
+        "mode": "full",
+        "model_version": "v1",
+        "num_chunks": 2,
+        "chunk_size": 2,
+        "score_floor": -15.0,
+    }
+    with ProjectStore(tmp_path / "proj_f002_mb_resume") as st:
+        _seed_f002_mb_project(st)
+        cancel_ev = threading.Event()
+        counts = {"score1": 0, "block2": 0, "mb2": 0, "score2": 0}
+        orig_score = splink_predict_mod.score_blocked_pairs_chunk
+        orig_block = splink_predict_mod.compute_blocked_pairs_for_chunk
+        orig_prune = bc_mod.prune_candidate_pairs_metablocking
+
+        def _score_then_cancel(*a: Any, **kw: Any) -> Path:
+            counts["score1"] += 1
+            out = orig_score(*a, **kw)
+            if counts["score1"] == 1:
+                cancel_ev.set()
+            return out
+
+        with monkeypatch.context() as mp:
+            mp.setattr(splink_predict_mod, "score_blocked_pairs_chunk", _score_then_cancel)
+            with pytest.raises(JobCancelledException):
+                pred_mod.run_predict_job(JobContext("j_f002", "score_full", params, st, cancel_ev))
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                splink_predict_mod, "compute_blocked_pairs_for_chunk", _count_calls(counts, "block2", orig_block)
+            )
+            mp.setattr(bc_mod, "prune_candidate_pairs_metablocking", _count_calls(counts, "mb2", orig_prune))
+            mp.setattr(splink_predict_mod, "score_blocked_pairs_chunk", _count_calls(counts, "score2", orig_score))
+            pred_mod.run_predict_job(JobContext("j_f002", "score_full", params, st, threading.Event()))
+
+        assert counts["block2"] == 0
+        assert counts["mb2"] == 0
+        assert counts["score2"] >= 1
+        with st.get_sqlite_session() as s:
+            mb_ckpts = list(
+                s.scalars(
+                    select(JobCheckpoint).where(
+                        JobCheckpoint.job_id == "j_f002", JobCheckpoint.step == "metablock_chunk"
+                    )
+                )
+            )
+            assert len(mb_ckpts) >= 2
+
+
+def test_f090_sync_active_blocking_hash_uses_update_config_and_preserves_concurrent_writes(tmp_path: Path) -> None:
+    """Verify F-090: _sync_active_blocking_hash mutates config via store.update_config without clobbering concurrent updates."""
+    import concurrent.futures
+
+    with ProjectStore(tmp_path / "proj_f090_hash") as st:
+        st.initialize_layout("F090Hash")
+        ctx = JobContext("j_f090", "score_full", {}, st, threading.Event())
+        barrier = threading.Barrier(3)
+
+        def _sync_hash() -> dict[str, Any]:
+            barrier.wait(timeout=5.0)
+            return pred_mod._sync_active_blocking_hash(ctx, "a1b2c3d4e5f60718")
+
+        def _set_seed() -> None:
+            barrier.wait(timeout=5.0)
+            st.update_config(lambda c: c.__setitem__("seed", 999))
+
+        def _set_note() -> None:
+            barrier.wait(timeout=5.0)
+            st.update_config(lambda c: c.__setitem__("custom_note", "keep_me"))
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            futs: list[concurrent.futures.Future[Any]] = [
+                pool.submit(_sync_hash),
+                pool.submit(_set_seed),
+                pool.submit(_set_note),
+            ]
+            for fut in futs:
+                fut.result(timeout=5.0)
+
+        final_cfg = st.read_config()
+        assert final_cfg["active_blocking_hash"] == "a1b2c3d4e5f60718"
+        assert final_cfg["seed"] == 999
+        assert final_cfg["custom_note"] == "keep_me"
+
+
+def test_f083_and_f001_predict_job_blocking_hash_scoping_and_missing_model_no_fallback(tmp_path: Path) -> None:
+    """Verify F-083 & F-001: predict fails cleanly on missing explicit model_version and scopes pool/counts to active_blocking_hash."""
+    from fused_engine.errors import FuseProblemError
+
+    with ProjectStore(tmp_path / "proj_f083_f001") as st:
+        st.initialize_layout("F083F001")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR, city VARCHAR); INSERT INTO norm_c VALUES (1, 'Smith', 'NYC'), (2, 'Smith', 'LA'), (3, 'Jones', 'NYC')"
+        )
+        cmp = _sn_cmp()
+        rl_old = ["l.surname = r.surname"]
+        rl_new = ["l.city = r.city"]
+        st.write_config({"blocking": rl_old, "comparisons": [cmp], "seed": 42})
+        mvc = {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.5,
+            "blocking_rules_to_generate_predictions": rl_old,
+            "comparisons": [cmp],
+        }
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_old", kind="score_full", status="running"),
+                    Job(id="j_bad", kind="score_full", status="running"),
+                    Job(id="j_new", kind="score_pool", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
+            s.commit()
+
+        # Run initial full predict on old blocking rule
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_old",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
+        old_bh = st.read_config()["active_blocking_hash"]
+        assert st.get_table_count("scored_pairs") == 1
+
+        # F-001: explicit nonexistent model_version fails cleanly without mutating state or falling back to v1
+        with pytest.raises(FuseProblemError) as exc_bad:
+            pred_mod.run_predict_job(
+                JobContext("j_bad", "score_full", {"mode": "full", "model_version": "v999"}, st, threading.Event())
+            )
+        assert (exc_bad.value.status_code, exc_bad.value.code) == (404, "MODEL_NOT_FOUND")
+        assert st.read_config()["active_blocking_hash"] == old_bh
+        assert not list(st.project_dir.glob("pairs/**/v999*"))
+
+        # F-083: _restore_scored_pairs_count clears stale count when switched to a blocking hash without scored artifacts
+        ctx_rst = JobContext("j_rst", "score_pool", {}, st, threading.Event())
+        pred_mod._restore_scored_pairs_count(ctx_rst, st.project_dir, "0" * 16, {"active_model_version": "v1"})
+        assert st.get_table_count("scored_pairs") is None
+
+        # Switch blocking rules -> new blocking hash must NOT reuse old_bh's review pool
+        st.update_config(lambda c: c.__setitem__("blocking", rl_new))
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_new",
+                "score_pool",
+                {"mode": "pool", "model_version": "v1", "num_chunks": 1, "threshold": -15.0, "pool_size": 50},
+                st,
+                threading.Event(),
+            )
+        )
+        new_bh = st.read_config()["active_blocking_hash"]
+        assert new_bh != old_bh
+        new_pool = st.project_dir / "pairs" / new_bh / "pool" / "review_pool_v1.parquet"
+        assert new_pool.is_file()
+        assert pq.read_metadata(new_pool).num_rows == 1
+        pair_uids = con.execute(
+            f"SELECT unique_id_l, unique_id_r FROM read_parquet('{new_pool.as_posix()}')"
+        ).fetchall()
+        assert pair_uids == [(1, 3)]

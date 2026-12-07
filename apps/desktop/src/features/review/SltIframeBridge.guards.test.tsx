@@ -179,7 +179,9 @@ describe('SltIframeBridge listener lifecycle', () => {
     const { rerender, unmount } = renderWithMantine(
       <SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} iframeRef={stickyRef} scoresVisible onMessage={first} />,
     );
-    rerender(<SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} iframeRef={stickyRef} scoresVisible onMessage={second} />);
+    rerender(
+      <SltIframeBridge ticketUrl={URL_A} ticketNonce={NONCE} iframeRef={stickyRef} scoresVisible onMessage={second} />,
+    );
     send(win, ack);
     expect(first).not.toHaveBeenCalled();
     expect(second).toHaveBeenCalledTimes(1);

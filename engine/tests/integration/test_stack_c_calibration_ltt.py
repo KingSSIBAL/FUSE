@@ -37,19 +37,44 @@ def _seed_stack_c_project(store: ProjectStore, *, n_per_class: int = 150, plant_
         rows.append((uid_l, uid_r, "people", "people", 6.0, 0.96, 2, 2))
         label_rows.append((str(uid_l), str(uid_r), 0.0 if i < plant_mislabels else 1.0))
 
-    con.execute("CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE, gamma_name INT, gamma_dob INT)")
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE, gamma_name INT, gamma_dob INT)"
+    )
     con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?, ?, ?, ?, ?)", rows)
 
     store.write_config({**store.read_config(), "sources": [{"name": "people"}], "link_mode": "dedupe_only"})
     ls_id = uuid4().hex
     now = datetime.now(UTC)
     with store.get_sqlite_session() as sess:
-        sess.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}, metrics_json={}, created_at=now))
+        sess.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                applied=True,
+                threshold_weight=0.0,
+                settings_json={},
+                metrics_json={},
+                created_at=now,
+            )
+        )
         sess.add(LabelSet(id=ls_id, name="stack_c_labels", kind="human", created_at=now))
         sess.flush()
         for u_l, u_r, score in label_rows:
             sess.add(
-                Label(id=uuid4().hex, label_set_id=ls_id, uid_l=u_l, src_l="people", uid_r=u_r, src_r="people", clerical_match_score=score, reviewer="qa", queue_source="manual", model_version="v1", scores_visible=False, created_at=now)
+                Label(
+                    id=uuid4().hex,
+                    label_set_id=ls_id,
+                    uid_l=u_l,
+                    src_l="people",
+                    uid_r=u_r,
+                    src_r="people",
+                    clerical_match_score=score,
+                    reviewer="qa",
+                    queue_source="manual",
+                    model_version="v1",
+                    scores_visible=False,
+                    created_at=now,
+                )
             )
         sess.commit()
     return ls_id
@@ -84,7 +109,9 @@ async def test_stack_c_noise_beta_and_ltt_end_to_end(tmp_path: Path, monkeypatch
         set_active_store(store)
         try:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
-                noise_resp = await client.get("/api/v1/review/label-noise", params={"label_set_id": ls_id}, headers=_HEADERS)
+                noise_resp = await client.get(
+                    "/api/v1/review/label-noise", params={"label_set_id": ls_id}, headers=_HEADERS
+                )
                 assert noise_resp.status_code == 200
                 noise_body = noise_resp.json()
                 assert noise_body["model_version"] == "v1"
@@ -94,7 +121,11 @@ async def test_stack_c_noise_beta_and_ltt_end_to_end(tmp_path: Path, monkeypatch
                 assert ("1000", "2000") in flagged
                 assert ("3000", "4000") in flagged
 
-                beta_resp = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": ls_id, "max_eta": 0.30, "exclude_suspected_mislabels": True, "bins": 10}, headers=_HEADERS)
+                beta_resp = await client.post(
+                    "/api/v1/review/calibrate-beta",
+                    json={"label_set_id": ls_id, "max_eta": 0.30, "exclude_suspected_mislabels": True, "bins": 10},
+                    headers=_HEADERS,
+                )
                 assert beta_resp.status_code == 200
                 beta_body = beta_resp.json()
                 assert beta_body["persisted"] is True
@@ -102,7 +133,18 @@ async def test_stack_c_noise_beta_and_ltt_end_to_end(tmp_path: Path, monkeypatch
                 assert 0.0 <= beta_body["ece_after"] <= 1.0
                 assert len(beta_body["reliability_bins"]) >= 2
 
-                ltt_resp = await client.post("/api/v1/review/ltt-thresholds", json={"label_set_id": ls_id, "alpha_fdr": 0.05, "alpha_fnr": 0.05, "delta": 0.05, "grid_steps": 100, "use_beta_calibration": True}, headers=_HEADERS)
+                ltt_resp = await client.post(
+                    "/api/v1/review/ltt-thresholds",
+                    json={
+                        "label_set_id": ls_id,
+                        "alpha_fdr": 0.05,
+                        "alpha_fnr": 0.05,
+                        "delta": 0.05,
+                        "grid_steps": 100,
+                        "use_beta_calibration": True,
+                    },
+                    headers=_HEADERS,
+                )
                 assert ltt_resp.status_code == 200
                 ltt_body = ltt_resp.json()
                 assert ltt_body["certified"] is True
@@ -119,10 +161,18 @@ async def test_stack_c_noise_beta_and_ltt_end_to_end(tmp_path: Path, monkeypatch
 
                 _assert_persisted_stack_c(store, beta_body, ltt_body)
 
-                bad_wt = await client.post("/api/v1/review/ltt-thresholds", json={"label_set_id": ls_id, "weights": [1.0, 2.0]}, headers=_HEADERS)
+                bad_wt = await client.post(
+                    "/api/v1/review/ltt-thresholds",
+                    json={"label_set_id": ls_id, "weights": [1.0, 2.0]},
+                    headers=_HEADERS,
+                )
                 assert bad_wt.status_code == 422
 
-                uncert = await client.post("/api/v1/review/ltt-thresholds", json={"label_set_id": ls_id, "alpha_fdr": 0.01, "alpha_fnr": 0.01, "use_beta_calibration": False}, headers=_HEADERS)
+                uncert = await client.post(
+                    "/api/v1/review/ltt-thresholds",
+                    json={"label_set_id": ls_id, "alpha_fdr": 0.01, "alpha_fnr": 0.01, "use_beta_calibration": False},
+                    headers=_HEADERS,
+                )
                 assert uncert.status_code == 200
                 assert uncert.json()["certified"] is False
                 assert uncert.json()["persisted"] is False
@@ -156,14 +206,21 @@ async def test_stack_c_empty_labels_edge_cases(tmp_path: Path, monkeypatch: pyte
 @pytest.mark.asyncio
 async def test_stack_c_beta_max_eta_rounding_boundary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FUSED_TOKEN", _TOKEN)
-    monkeypatch.setattr("fused_engine.api.routers.review_labels.fit_noise_aware_beta_calibration", lambda _p, _y, max_eta=0.3: (1.0, 1.0, 0.0, max_eta))
+    monkeypatch.setattr(
+        "fused_engine.api.routers.review_labels.fit_noise_aware_beta_calibration",
+        lambda _p, _y, max_eta=0.3: (1.0, 1.0, 0.0, max_eta),
+    )
     app = create_app()
     with ProjectStore.open_project(tmp_path / "stack_c_eta_boundary") as store:
         ls_id = _seed_stack_c_project(store, n_per_class=20, plant_mislabels=0)
         set_active_store(store)
         try:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
-                resp = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": ls_id, "max_eta": 0.4999999}, headers=_HEADERS)
+                resp = await client.post(
+                    "/api/v1/review/calibrate-beta",
+                    json={"label_set_id": ls_id, "max_eta": 0.4999999},
+                    headers=_HEADERS,
+                )
                 assert resp.status_code == 200
                 body = resp.json()
                 assert body["eta"] == pytest.approx(0.499999)
@@ -179,7 +236,9 @@ async def test_stack_c_beta_max_eta_rounding_boundary(tmp_path: Path, monkeypatc
 
 @pytest.mark.integration
 @pytest.mark.asyncio
-async def test_stack_c_unscored_v2_does_not_fallback_to_v1_parquet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_stack_c_unscored_v2_does_not_fallback_to_v1_parquet(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setenv("FUSED_TOKEN", _TOKEN)
     app = create_app()
     with ProjectStore.open_project(tmp_path / "stack_c_unscored_v2") as store:
@@ -195,14 +254,28 @@ async def test_stack_c_unscored_v2_does_not_fallback_to_v1_parquet(tmp_path: Pat
             assert v1 is not None
             v1.applied = False
             sess.add(v1)
-            sess.add(ModelVersion(version="v2", kind="em", applied=True, threshold_weight=0.0, settings_json={}, metrics_json={}, created_at=now))
+            sess.add(
+                ModelVersion(
+                    version="v2",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={},
+                    metrics_json={},
+                    created_at=now,
+                )
+            )
             sess.commit()
         set_active_store(store)
         try:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
-                r_beta = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": ls_id}, headers=_HEADERS)
+                r_beta = await client.post(
+                    "/api/v1/review/calibrate-beta", json={"label_set_id": ls_id}, headers=_HEADERS
+                )
                 assert r_beta.status_code == 422
-                r_ltt = await client.post("/api/v1/review/ltt-thresholds", json={"label_set_id": ls_id}, headers=_HEADERS)
+                r_ltt = await client.post(
+                    "/api/v1/review/ltt-thresholds", json={"label_set_id": ls_id}, headers=_HEADERS
+                )
                 assert r_ltt.status_code == 422
                 with store.get_sqlite_session() as sess:
                     v2 = sess.get(ModelVersion, "v2")

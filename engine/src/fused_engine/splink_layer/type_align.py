@@ -55,7 +55,23 @@ _TYPE_FAMILIES: dict[str, str] = {
         ),
         "numeric",
     ),
-    **dict.fromkeys(("DATE", "DATETIME", "TIMESTAMP", "TIMESTAMPTZ", "TIMESTAMP_TZ", "TIMESTAMP WITH TIME ZONE", "TIMESTAMP WITHOUT TIME ZONE", "TIMESTAMP_S", "TIMESTAMP_MS", "TIMESTAMP_NS", "TIMESTAMP_SEC", "TIMESTAMP_US"), "datetime"),
+    **dict.fromkeys(
+        (
+            "DATE",
+            "DATETIME",
+            "TIMESTAMP",
+            "TIMESTAMPTZ",
+            "TIMESTAMP_TZ",
+            "TIMESTAMP WITH TIME ZONE",
+            "TIMESTAMP WITHOUT TIME ZONE",
+            "TIMESTAMP_S",
+            "TIMESTAMP_MS",
+            "TIMESTAMP_NS",
+            "TIMESTAMP_SEC",
+            "TIMESTAMP_US",
+        ),
+        "datetime",
+    ),
     **dict.fromkeys(("TIME", "TIMETZ", "TIME_TZ", "TIME WITH TIME ZONE", "TIME WITHOUT TIME ZONE"), "time"),
     "INTERVAL": "interval",
     **dict.fromkeys(("BOOL", "BOOLEAN"), "boolean"),
@@ -137,7 +153,10 @@ def _struct_fields(dt: exp.DataType) -> dict[str, exp.DataType] | None:
 def _children_compatible(con: _Con, e1: Sequence[exp.Expression], e2: Sequence[exp.Expression], n: int) -> bool:
     if len(e1) != n or len(e2) != n:
         return False
-    return all(isinstance(a, exp.DataType) and isinstance(b, exp.DataType) and _dt_compatible(con, a, b) for a, b in zip(e1, e2, strict=True))
+    return all(
+        isinstance(a, exp.DataType) and isinstance(b, exp.DataType) and _dt_compatible(con, a, b)
+        for a, b in zip(e1, e2, strict=True)
+    )
 
 
 def _list_compatible(con: _Con, dt1: exp.DataType, dt2: exp.DataType) -> bool:
@@ -204,7 +223,9 @@ def widen_type(con: _Con, t1: str, t2: str) -> str:
         return f"{canon}{sfx}" if canon is not None and canon == _canonical_typeof(con, b2) else "VARCHAR"
     q1, q2 = f"{b1}{sfx}", f"{b2}{sfx}"
     with contextlib.suppress(Exception):
-        if row := con.execute(f"SELECT typeof(u) FROM (SELECT NULL::{q1} AS u UNION ALL SELECT NULL::{q2} AS u) LIMIT 1").fetchone():  # noqa: S608
+        if row := con.execute(
+            f"SELECT typeof(u) FROM (SELECT NULL::{q1} AS u UNION ALL SELECT NULL::{q2} AS u) LIMIT 1"  # noqa: S608
+        ).fetchone():
             return str(row[0])
     return "VARCHAR"
 
@@ -212,7 +233,13 @@ def widen_type(con: _Con, t1: str, t2: str) -> str:
 _widen_type = widen_type
 
 
-def widened_union_cols(con: _Con, keys: Sequence[str], t_desc: Mapping[str, Sequence[tuple[str, str]]], *, skip_col_low: str | frozenset[str] | set[str] | None = None) -> dict[str, tuple[str, str]]:
+def widened_union_cols(
+    con: _Con,
+    keys: Sequence[str],
+    t_desc: Mapping[str, Sequence[tuple[str, str]]],
+    *,
+    skip_col_low: str | frozenset[str] | set[str] | None = None,
+) -> dict[str, tuple[str, str]]:
     """Compute case-insensitive union of columns with widened DuckDB types across sources."""
     skip_set = {skip_col_low} if isinstance(skip_col_low, str) else (skip_col_low or frozenset())
     union_cols: dict[str, tuple[str, str]] = {}
@@ -230,7 +257,12 @@ def widened_union_cols(con: _Con, keys: Sequence[str], t_desc: Mapping[str, Sequ
     return union_cols
 
 
-def union_proj_exprs(union_cols: Mapping[str, tuple[str, str]], cols_types: Sequence[tuple[str, str]], *, col_override: tuple[str, str, str] | None = None) -> list[str]:
+def union_proj_exprs(
+    union_cols: Mapping[str, tuple[str, str]],
+    cols_types: Sequence[tuple[str, str]],
+    *,
+    col_override: tuple[str, str, str] | None = None,
+) -> list[str]:
     """Build SQL projection expressions aligning a source's columns and types to union_cols."""
     tmap = {cname.lower(): (cname, ctype) for cname, ctype in cols_types}
     if col_override is not None:
@@ -258,15 +290,26 @@ def deterministic_synth_uid_expr(cols_types: Sequence[tuple[str, str]]) -> str:
     if (row_col := next((cn for cn, _ in cols_types if cn.lower() == "__row"), None)) is not None:
         return f"{escape_identifier(row_col)} AS __fuse_uid"
     order_cols = ", ".join(escape_identifier(cn) for cn, _ in cols_types if cn.lower() != "__fuse_uid")
-    return f"row_number() OVER (ORDER BY {order_cols}) AS __fuse_uid" if order_cols else "row_number() OVER (ORDER BY 1) AS __fuse_uid"
+    return (
+        f"row_number() OVER (ORDER BY {order_cols}) AS __fuse_uid"
+        if order_cols
+        else "row_number() OVER (ORDER BY 1) AS __fuse_uid"
+    )
 
 
 def project_union_targets(
-    con: _Con, it_map: Mapping[str, Any], t_desc: Mapping[str, list[tuple[str, str]]], *, synth_uid: bool, skip_src_cols: frozenset[str] = frozenset({"source_dataset"})
+    con: _Con,
+    it_map: Mapping[str, Any],
+    t_desc: Mapping[str, list[tuple[str, str]]],
+    *,
+    synth_uid: bool,
+    skip_src_cols: frozenset[str] = frozenset({"source_dataset"}),
 ) -> tuple[dict[str, duckdb.DuckDBPyRelation], dict[str, tuple[str, str]]]:
     """Build type-aligned DuckDB relations across `it_map` for multi-source blocking/prior analysis."""
     base_skip: frozenset[str] = frozenset({"__fuse_uid"}) if synth_uid else frozenset()
-    union_cols = widened_union_cols(con, list(it_map), t_desc, skip_col_low=skip_src_cols | base_skip) or widened_union_cols(con, list(it_map), t_desc, skip_col_low=base_skip or None)
+    union_cols = widened_union_cols(
+        con, list(it_map), t_desc, skip_col_low=skip_src_cols | base_skip
+    ) or widened_union_cols(con, list(it_map), t_desc, skip_col_low=base_skip or None)
     tgt_map: dict[str, duckdb.DuckDBPyRelation] = {}
     for k, v in it_map.items():
         exprs = union_proj_exprs(union_cols, t_desc[k])
@@ -286,15 +329,29 @@ def drop_temp_views(con: _Con | None, temp_views: Sequence[str]) -> None:
             con.execute(f"DROP VIEW IF EXISTS {escape_identifier(vn)}")
 
 
-def _widened_uid_overrides(con: _Con, resolved: Mapping[str, str], t_desc: Mapping[str, Sequence[tuple[str, str]]], cfg: Mapping[str, Any] | None, uid_col: str | None) -> tuple[dict[str, tuple[str, str]], str | None]:
+def _widened_uid_overrides(
+    con: _Con,
+    resolved: Mapping[str, str],
+    t_desc: Mapping[str, Sequence[tuple[str, str]]],
+    cfg: Mapping[str, Any] | None,
+    uid_col: str | None,
+) -> tuple[dict[str, tuple[str, str]], str | None]:
     if cfg is None or not uid_col:
         return {}, None
     uid_low = uid_col.lower()
     cols_map = {k: {cn.lower(): (cn, ct) for cn, ct in t_desc[k]} for k in resolved}
-    cfg_src_uids = {str(u).strip().lower() for s in (cfg.get("sources") or ()) if isinstance(s, Mapping) and isinstance(u := s.get("unique_id_col"), str) and u.strip()}
+    cfg_src_uids = {
+        str(u).strip().lower()
+        for s in (cfg.get("sources") or ())
+        if isinstance(s, Mapping) and isinstance(u := s.get("unique_id_col"), str) and u.strip()
+    }
     if uid_low not in cfg_src_uids and all(uid_low in cm for cm in cols_map.values()):
         return {}, None
-    src_pks = {k: cols_map[k][su_l] for k, act in resolved.items() if (su_l := resolve_unique_id_col(con, act, cfg=cfg, source_name=k).lower()) in cols_map[k]}
+    src_pks = {
+        k: cols_map[k][su_l]
+        for k, act in resolved.items()
+        if (su_l := resolve_unique_id_col(con, act, cfg=cfg, source_name=k).lower()) in cols_map[k]
+    }
     if not src_pks or not any(pk.lower() != uid_low for pk, _ in src_pks.values()):
         return {}, None
     pk_types = [ct for _, ct in src_pks.values()]
@@ -305,7 +362,14 @@ def _widened_uid_overrides(con: _Con, resolved: Mapping[str, str], t_desc: Mappi
     return {k: pk for k, pk in src_pks.items() if pk[0].lower() != uid_low}, pk_type
 
 
-def prepare_widened_multisource_views(con: _Con, input_tables: Mapping[str, str] | Sequence[str], temp_views: list[str], *, cfg: Mapping[str, Any] | None = None, uid_col: str | None = None) -> dict[str, str]:
+def prepare_widened_multisource_views(
+    con: _Con,
+    input_tables: Mapping[str, str] | Sequence[str],
+    temp_views: list[str],
+    *,
+    cfg: Mapping[str, Any] | None = None,
+    uid_col: str | None = None,
+) -> dict[str, str]:
     """Create widened TEMP VIEWs for multi-source tables when schemas differ, preserving alias keys."""
     it_map = dict(input_tables) if isinstance(input_tables, Mapping) else {t: t for t in input_tables}
     if len(it_map) < 2:
@@ -321,9 +385,15 @@ def prepare_widened_multisource_views(con: _Con, input_tables: Mapping[str, str]
     src_col_low = str((cfg or {}).get("source_dataset_column_name") or "source_dataset").lower()
     skip_src = frozenset({src_col_low, "source_dataset"})
     has_src_col = any(c.lower() in skip_src for cs in t_desc.values() for c, _ in cs)
-    if not overrides and not has_src_col and len({frozenset((c.lower(), ct.upper()) for c, ct in cs) for cs in t_desc.values()}) <= 1:
+    if (
+        not overrides
+        and not has_src_col
+        and len({frozenset((c.lower(), ct.upper()) for c, ct in cs) for cs in t_desc.values()}) <= 1
+    ):
         return it_map
-    union_cols = widened_union_cols(con, list(it_map), t_desc, skip_col_low=skip_src) or widened_union_cols(con, list(it_map), t_desc)
+    union_cols = widened_union_cols(con, list(it_map), t_desc, skip_col_low=skip_src) or widened_union_cols(
+        con, list(it_map), t_desc
+    )
     if overrides and uid_col and pk_type is not None:
         uid_low = uid_col.lower()
         union_cols[uid_low] = (union_cols[uid_low][0] if uid_low in union_cols else uid_col, pk_type)
@@ -338,7 +408,9 @@ def prepare_widened_multisource_views(con: _Con, input_tables: Mapping[str, str]
             continue
         exprs = union_proj_exprs(union_cols, t_desc[k], col_override=ovr)
         vn = f"_fuse_wide_v_{i}_{tok}"
-        con.execute(f"CREATE OR REPLACE TEMP VIEW {escape_identifier(vn)} AS SELECT {', '.join(exprs)} FROM {escape_identifier(act)}")  # noqa: S608
+        con.execute(
+            f"CREATE OR REPLACE TEMP VIEW {escape_identifier(vn)} AS SELECT {', '.join(exprs)} FROM {escape_identifier(act)}"  # noqa: S608
+        )
         temp_views.append(vn)
         created_by_act[cache_key] = vn
         out[k] = vn

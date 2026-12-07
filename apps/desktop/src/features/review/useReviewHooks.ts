@@ -1,7 +1,10 @@
 import { useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { QueryClientContext, useMutation } from '@tanstack/react-query';
 import { unwrap, waitForJob } from '@/api/client';
-import { issueToolTicketApiV1ReviewToolTicketGet, retrainRoundApiV1ReviewRoundsRoundIdRetrainPost } from '@/api/generated/endpoints';
+import {
+  issueToolTicketApiV1ReviewToolTicketGet,
+  retrainRoundApiV1ReviewRoundsRoundIdRetrainPost
+} from '@/api/generated/endpoints';
 import type { IssueToolTicketApiV1ReviewToolTicketGetQueueSource } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
@@ -21,6 +24,7 @@ export function useReviewTicket({
   scoresVisible = false,
   currentProjectId,
   enabled = true,
+  remountKey = '',
 }: {
   recordId: string | null;
   modelVersion?: string | null | undefined;
@@ -30,14 +34,28 @@ export function useReviewTicket({
   scoresVisible?: boolean | undefined;
   currentProjectId?: string | null | undefined;
   enabled?: boolean | undefined;
+  remountKey?: string | undefined;
 }) {
   const { client, status: engineStatus } = useEngine();
-  const [st, setSt] = useState<{ iframeUrl: string | null; nonce: string | null; error: string | null }>({
+  const mountContextKey = `${currentProjectId ?? ''}|${remountKey}|${enabled ? '1' : '0'}`;
+  const [st, setSt] = useState<{
+    iframeUrl: string |
+    null;
+    nonce: string |
+    null;
+    error: string |
+    null;
+    issuedForMountKey: string
+  }>({
     iframeUrl: null,
     nonce: null,
     error: null,
+    issuedForMountKey: '',
   });
-  const seqRef = useRef(0), mountedRef = useRef(true), prevProjectRef = useRef(currentProjectId), scoresVisRef = useRef(scoresVisible);
+  const seqRef = useRef(0),
+    mountedRef = useRef(true),
+    prevProjectRef = useRef(currentProjectId),
+    scoresVisRef = useRef(scoresVisible);
   scoresVisRef.current = scoresVisible;
   useEffect(() => { mountedRef.current = true; return () => { mountedRef.current = false; }; }, []);
   const refreshTicket = useCallback(async () => {
@@ -45,14 +63,31 @@ export function useReviewTicket({
     const projChanged = prevProjectRef.current !== currentProjectId;
     prevProjectRef.current = currentProjectId;
     if (!enabled || !recordId || engineStatus === 'connecting') {
-      if (mountedRef.current) setSt({ iframeUrl: null, nonce: null, error: null });
+      if (mountedRef.current) setSt({ iframeUrl: null, nonce: null, error: null, issuedForMountKey: mountContextKey });
       return;
     }
     if (!client || engineStatus !== 'online') {
-      if (mountedRef.current) setSt({ iframeUrl: null, nonce: null, error: 'Review engine is offline. Cannot acquire review ticket.' });
+      if (mountedRef.current)
+        setSt({
+          iframeUrl: null,
+          nonce: null,
+          error: 'Review engine is offline. Cannot acquire review ticket.',
+          issuedForMountKey: mountContextKey
+        });
       return;
     }
-    setSt((s) => (projChanged ? { iframeUrl: null, nonce: null, error: null } : { ...s, error: null }));
+    setSt((s) => (projChanged ||
+      s.issuedForMountKey !== mountContextKey
+      ? {
+        iframeUrl: null,
+        nonce: null,
+        error: null,
+        issuedForMountKey: mountContextKey
+      }
+      : {
+        ...s,
+        error: null
+      }));
     try {
       const res = unwrap(await issueToolTicketApiV1ReviewToolTicketGet({
         record_id: recordId,
@@ -63,16 +98,47 @@ export function useReviewTicket({
         ...(bridgeId ? { bridge_id: bridgeId } : {}),
       }, { client }));
       if (mountedRef.current && seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) {
-        setSt({ iframeUrl: client.buildUrl(res.url), nonce: res.nonce ?? null, error: null });
+        setSt({
+          iframeUrl: client.buildUrl(res.url),
+          nonce: res.nonce ??
+            null,
+          error: null,
+          issuedForMountKey: mountContextKey
+        });
       }
     } catch (err: unknown) {
       if (mountedRef.current && seq === seqRef.current && useUIStore.getState().currentProjectId === reqProject) {
-        setSt({ iframeUrl: null, nonce: null, error: err instanceof Error && err.message ? err.message : 'Failed to acquire sandboxed review ticket.' });
+        setSt({
+          iframeUrl: null,
+          nonce: null,
+          error: err instanceof Error &&
+            err.message
+            ? err.message
+            : 'Failed to acquire sandboxed review ticket.',
+          issuedForMountKey: mountContextKey
+        });
       }
     }
-  }, [client, enabled, recordId, modelVersion, roundId, queueSource, bridgeId, currentProjectId, engineStatus]);
+  }, [
+    client,
+    enabled,
+    recordId,
+    modelVersion,
+    roundId,
+    queueSource,
+    bridgeId,
+    currentProjectId,
+    engineStatus,
+    mountContextKey
+  ]);
   useEffect(() => { void refreshTicket(); return () => { seqRef.current += 1; }; }, [refreshTicket]);
-  return { ...st, refreshTicket };
+  const isStaleForMount = st.issuedForMountKey !== mountContextKey;
+  return {
+    iframeUrl: isStaleForMount ? null : st.iframeUrl,
+    nonce: isStaleForMount ? null : st.nonce,
+    error: isStaleForMount ? null : st.error,
+    refreshTicket,
+  };
 }
 
 export function useRetrainRound(onComplete?: () => void) {
@@ -81,7 +147,10 @@ export function useRetrainRound(onComplete?: () => void) {
   clientRef.current = client;
   const setDrawerOpen = useJobStore((s) => s.setDrawerOpen), selectJob = useJobStore((s) => s.selectJob);
   const [isPolling, setIsPolling] = useState(false);
-  const inFlightEpochRef = useRef(-1), runSeqRef = useRef(0), cbRef = useRef(onComplete), resetRef = useRef<() => void>(() => {});
+  const inFlightEpochRef = useRef(-1),
+    runSeqRef = useRef(0),
+    cbRef = useRef(onComplete),
+    resetRef = useRef<() => void>(() => { });
   cbRef.current = onComplete;
   const { seqRef: projEpochRef, mountedRef, captureGuard } = useProjectGuard(() => {
     runSeqRef.current += 1;
@@ -105,10 +174,16 @@ export function useRetrainRound(onComplete?: () => void) {
       const isStaleOrCancelled = (): boolean => isProjectStale() || seq !== runSeqRef.current;
       try {
         let job_id: string;
-        try { ({ job_id } = unwrap(await retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(roundId, { client: activeClient }))); }
+        try {
+          ({ job_id } = unwrap(await retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(
+            roundId,
+            { client: activeClient }
+          )));
+        }
         catch (err: unknown) { if (isStaleOrCancelled()) return; throw err; }
         if (isStaleOrCancelled()) return;
-        setDrawerOpen(true); selectJob(job_id);
+        setDrawerOpen(true);
+        selectJob(job_id);
         if (!job_id) return;
         setIsPolling(true);
         useJobProgressStore.getState().updateProgress({ jobId: job_id, progress: 0, status: 'queued' });

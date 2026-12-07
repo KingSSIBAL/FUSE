@@ -200,4 +200,77 @@ describe('SqlConsoleModal project-switch race guard', () => {
 
     expect(screen.queryByText('leaked_from_proj_1')).toBeNull();
   });
+
+  it('handles limit changes, singular row/col badges, null/boolean/object cell rendering, and non-403 errors', async () => {
+    const user = userEvent.setup();
+    const capturedLimits: Array<number | undefined> = [];
+    let mode: 'singular' | 'err' = 'singular';
+
+    server.use(
+      http.post('*/api/v1/queries/execute', async ({ request }) => {
+        const body = (await request.json()) as { limit?: number };
+        capturedLimits.push(body.limit);
+        if (mode === 'err') {
+          return typedProblemResponse({
+            status: 400,
+            code: 'SYNTAX_ERROR',
+            title: 'SQL Syntax Error',
+            detail: 'Unexpected token near FROM',
+          });
+        }
+        return HttpResponse.json({
+          columns: ['single_col'],
+          rows: [{ single_col: null }],
+          row_count: 1,
+          duration_ms: 1.5,
+        });
+      }),
+    );
+
+    useUIStore.getState().setSelectedProject('proj_sql_cells');
+    useUIStore.getState().openModal('sql_console');
+    renderWithProviders(<AppShell><div>Body</div></AppShell>);
+
+    const limitSel = await screen.findByLabelText('SQL result row limit');
+    await user.selectOptions(limitSel, '250');
+    await user.click(screen.getByTestId('run-sql-query-btn'));
+
+    const meta = await screen.findByTestId('sql-console-meta');
+    expect(meta.textContent).toContain('1 row');
+    expect(meta.textContent).toContain('1 column');
+    expect(screen.getByText('null')).toBeInstanceOf(HTMLElement);
+    expect(capturedLimits[0]).toBe(250);
+
+    // Execute query returning boolean and object values
+    server.use(
+      http.post('*/api/v1/queries/execute', () =>
+        HttpResponse.json({
+          columns: ['flag', 'payload'],
+          rows: [{ flag: false, payload: { k: 'v' } }],
+          row_count: 1,
+          duration_ms: 2.0,
+        }),
+      ),
+    );
+    await user.click(screen.getByTestId('run-sql-query-btn'));
+    expect(await screen.findByText('false')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('{"k":"v"}')).toBeInstanceOf(HTMLElement);
+
+    // Non-403 RFC 9457 error branch
+    mode = 'err';
+    server.use(
+      http.post('*/api/v1/queries/execute', () =>
+        typedProblemResponse({
+          status: 400,
+          code: 'SYNTAX_ERROR',
+          title: 'SQL Syntax Error',
+          detail: 'Unexpected token near FROM',
+        }),
+      ),
+    );
+    await user.click(screen.getByTestId('run-sql-query-btn'));
+    const errAlert = await screen.findByTestId('sql-console-error-alert');
+    expect(errAlert.textContent).toContain('SQL Syntax Error');
+    expect(errAlert.textContent).toContain('Unexpected token near FROM');
+  });
 });

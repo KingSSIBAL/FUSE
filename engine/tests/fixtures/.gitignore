@@ -1,0 +1,6 @@
+# Track golden .fuse v0.3/v0.4 migration fixtures inside tests/fixtures/
+!*.parquet
+!*.sqlite
+!*.link_type
+!pairs/
+!pairs/**

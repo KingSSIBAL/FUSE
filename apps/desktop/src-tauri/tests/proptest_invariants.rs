@@ -8,21 +8,28 @@
 
 mod common;
 
-use common::{read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, ENV_LOCK};
+use common::{
+    read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, MockHttpServer, ENV_LOCK,
+};
 use fuse_desktop_lib::diagnostics::{
     read_log_tail, scrub_json_log_line, scrub_sensitive_text, ENGINE_LOG_TAIL_BYTES,
 };
 use fuse_desktop_lib::supervisor::{
     drain_stderr_capped, parse_handshake_line, SupervisorError, MAX_HANDSHAKE_STDERR_LINES,
 };
-use fuse_desktop_lib::{build_diagnostics_bundle, is_valid_diagnostics_zip_path, EngineEndpoint};
+use fuse_desktop_lib::{
+    build_diagnostics_bundle, is_valid_diagnostics_zip_path, run_health_watchdog_with_liveness,
+    WatchdogExitReason,
+};
 use proptest::prelude::{
     any, prop, prop_assert, prop_assert_eq, prop_oneof, proptest, ProptestConfig, Strategy,
 };
 use std::collections::VecDeque;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::channel;
+use std::sync::mpsc::{channel, sync_channel};
+use std::sync::Mutex;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 struct RedactionCase {
@@ -445,6 +452,59 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn prop_watchdog_state_machine_enforces_miss_threshold_and_circuit_breaker(
+        probes in prop::collection::vec(any::<bool>(), 1..=64),
+        is_alive_mode in any::<bool>(),
+    ) {
+        let (stop_tx, stop_rx) = sync_channel::<()>(1);
+        let lock = Mutex::new(0usize);
+        let mut idx = 0usize;
+        let mut restarts = 0usize;
+        let live_timeout = if is_alive_mode { Duration::from_secs(30) } else { Duration::ZERO };
+
+        let reason = run_health_watchdog_with_liveness(
+            &stop_rx,
+            Duration::ZERO,
+            live_timeout,
+            &lock,
+            || {
+                if let Some(&healthy) = probes.get(idx) {
+                    idx += 1;
+                    healthy
+                } else {
+                    let _ = stop_tx.try_send(());
+                    true
+                }
+            },
+            |_| is_alive_mode,
+            |guard| {
+                *guard += 1;
+                restarts += 1;
+            },
+        );
+
+        let guard_count = *lock.lock().map_err(|_| proptest::test_runner::TestCaseError::fail("poisoned"))?;
+        prop_assert_eq!(guard_count, restarts);
+        if is_alive_mode {
+            prop_assert_eq!(restarts, 0);
+            prop_assert_eq!(reason, WatchdogExitReason::Stopped);
+        } else {
+            let max_possible_restarts = probes.iter().filter(|&&h| !h).count() / 3;
+            prop_assert!(restarts <= max_possible_restarts);
+            match reason {
+                WatchdogExitReason::Stopped => {}
+                WatchdogExitReason::CircuitBreakerTripped { attempts } => {
+                    prop_assert_eq!(attempts, 5);
+                    prop_assert!(restarts >= 5);
+                }
+                WatchdogExitReason::LockPoisoned => {
+                    return Err(proptest::test_runner::TestCaseError::fail("unexpected LockPoisoned"));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -467,25 +527,10 @@ fn test_diagnostics_bundle_native_redacts_canaries_end_to_end() -> common::TestR
         ),
     )?;
     let out_zip = dir.join("bundle_check.zip");
-    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
-    let port = listener.local_addr()?.port();
-    let reject = std::thread::spawn(move || {
-        if let Ok((s, _)) = listener.accept() {
-            drop(s);
-        }
-        listener
-    });
-    let ep = EngineEndpoint {
-        port,
-        token: tok.to_string(),
-        pid: 77,
-        base_url: format!("http://127.0.0.1:{port}/api/v1"),
-        version: "0.1.0".to_string(),
-    };
+    let reject_srv = MockHttpServer::spawn_drop_all()?;
+    let ep = reject_srv.endpoint(tok, 77);
     let built = build_diagnostics_bundle(&out_zip, &logs_dir, Some(&ep));
-    let _ = std::net::TcpStream::connect(("127.0.0.1", port));
-    let held = reject.join().map_err(|_| "reject panicked")?;
-    drop(held);
+    drop(reject_srv);
     assert_eq!(built?, out_zip);
 
     let entries = read_zip_entries_with_py(&python, &out_zip)?;

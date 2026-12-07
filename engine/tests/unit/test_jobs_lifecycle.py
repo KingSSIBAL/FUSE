@@ -16,10 +16,12 @@ from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES
 from fused_engine.jobs.events import EngineEvent, EventBus, event_bus
 from fused_engine.jobs.manager import JobManager, _upsert_queued
 from fused_engine.storage.models import Job
+from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from fused_engine.jobs.context import JobContext
-    from fused_engine.storage.store import ProjectStore
 
 
 def test_queued_cancel_race_in_worker_loop(temp_project_store: ProjectStore) -> None:
@@ -146,7 +148,10 @@ def test_eta_cleared_across_terminal_and_resumed_transitions(temp_project_store:
             assert j_up_after is not None
             assert j_up_after.eta_s is None
 
-        with patch("fused_engine.jobs.manager._resolve_runner", return_value=lambda _c: None), patch.object(jm, "_enqueue", return_value="j_eta"):
+        with (
+            patch("fused_engine.jobs.manager._resolve_runner", return_value=lambda _c: None),
+            patch.object(jm, "_enqueue", return_value="j_eta"),
+        ):
             jm.resume_job(st, "j_eta")
         with st.get_sqlite_session() as s:
             j_res = s.get(Job, "j_eta")
@@ -168,12 +173,18 @@ def test_eta_cleared_across_terminal_and_resumed_transitions(temp_project_store:
         assert manager_mod._cancel_in_db(st, "j_eta_qcanc") == (True, "predict", 0.0, True)
         with st.get_sqlite_session() as s:
             term_jobs = [s.get(Job, jid) for jid in ("j_eta_fail", "j_eta_canc", "j_eta_qcanc")]
-            assert [(r.status, r.eta_s) for r in term_jobs if r is not None] == [("failed", None), ("cancelled", None), ("cancelled", None)]
+            assert [(r.status, r.eta_s) for r in term_jobs if r is not None] == [
+                ("failed", None),
+                ("cancelled", None),
+                ("cancelled", None),
+            ]
     finally:
         jm.shutdown()
 
 
-def test_backpressure_evicts_non_terminal_before_terminal_and_redacts_job_error(temp_project_store: ProjectStore) -> None:
+def test_backpressure_evicts_non_terminal_before_terminal_and_redacts_job_error(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify put_subscriber_event evicts non-terminal job.step before terminal events and failed job errors are redacted."""
     q: asyncio.Queue[EngineEvent | None] = asyncio.Queue(maxsize=2)
     EventBus.put_subscriber_event(q, EngineEvent("job.done", {"job_id": "j1"}))
@@ -204,11 +215,15 @@ def test_backpressure_evicts_non_terminal_before_terminal_and_redacts_job_error(
         return orig_pub(et, d)
 
     def _failing_query(ctx: JobContext) -> None:
-        ctx.get_duckdb_cursor().execute("SELECT * FROM missing_tbl_xyz WHERE ssn = '999-88-7777' AND email = 'alice@secret.test' AND auth = 'Bearer super_secret_tok'")
+        ctx.get_duckdb_cursor().execute(
+            "SELECT * FROM missing_tbl_xyz WHERE ssn = '999-88-7777' AND email = 'alice@secret.test' AND auth = 'Bearer super_secret_tok'"
+        )
 
     def _cancel_with_pii_exc(ctx: JobContext) -> None:
         ctx.cancel_flag.set()
-        raise RuntimeError("SELECT * FROM tbl WHERE ssn = '999-88-7777' AND email = 'alice@secret.test' AND auth = 'Bearer super_secret_tok'")
+        raise RuntimeError(
+            "SELECT * FROM tbl WHERE ssn = '999-88-7777' AND email = 'alice@secret.test' AND auth = 'Bearer super_secret_tok'"
+        )
 
     try:
         with patch.object(event_bus, "publish_sync", side_effect=_spy):
@@ -225,7 +240,12 @@ def test_backpressure_evicts_non_terminal_before_terminal_and_redacts_job_error(
             assert job.status == "failed"
             assert job.error is not None
             persisted_err = job.error
-        for text_val in (persisted_err, str(failed_events[0].get("error") or ""), str(failed_events[0].get("message") or ""), str(cancelled_events[0].get("message") or "")):
+        for text_val in (
+            persisted_err,
+            str(failed_events[0].get("error") or ""),
+            str(failed_events[0].get("message") or ""),
+            str(cancelled_events[0].get("message") or ""),
+        ):
             assert "999-88-7777" not in text_val
             assert "alice@secret.test" not in text_val
             assert "super_secret_tok" not in text_val
@@ -233,7 +253,9 @@ def test_backpressure_evicts_non_terminal_before_terminal_and_redacts_job_error(
         jm.shutdown()
 
 
-def test_prestart_cancel_race_emits_job_cancelled_sse(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_prestart_cancel_race_emits_job_cancelled_sse(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify cancel_job racing between prestart check and running transition emits job.cancelled SSE and does not run job."""
     st = temp_project_store
     jm = JobManager()
@@ -282,7 +304,7 @@ def test_prestart_cancel_race_emits_job_cancelled_sse(temp_project_store: Projec
         assert not executed
         assert seen_events["job.started"] == []
         assert len(seen_events["job.cancelled"]) == 1
-        assert cancel_results == [False]
+        assert cancel_results == [True]
         with st.get_sqlite_session() as s:
             j = s.get(Job, "j_pre_race")
             assert j is not None
@@ -408,8 +430,13 @@ def test_worker_loop_prestart_failure_sse_and_prestart_low_memory(temp_project_s
     try:
         assert _seed_cache_entry("cached") == "cached"
         assert get_cache_size() >= 1
-        with patch.object(event_bus, "publish_sync", side_effect=_spy), patch.object(st.governor, "is_low_memory", return_value=True):
-            jm.submit_job(st, "predict", {}, lambda _c: cache_sizes_in_runner.append(get_cache_size()), job_id="j_pre_lowm")
+        with (
+            patch.object(event_bus, "publish_sync", side_effect=_spy),
+            patch.object(st.governor, "is_low_memory", return_value=True),
+        ):
+            jm.submit_job(
+                st, "predict", {}, lambda _c: cache_sizes_in_runner.append(get_cache_size()), job_id="j_pre_lowm"
+            )
             assert done_ev.wait(timeout=5.0)
             assert jm.wait_for_job_idle("j_pre_lowm", timeout=5.0)
 
@@ -418,7 +445,10 @@ def test_worker_loop_prestart_failure_sse_and_prestart_low_memory(temp_project_s
         assert lowm_events[1][1]["threshold_bytes"] == LOW_MEMORY_THRESHOLD_BYTES
 
         boom = RuntimeError("SELECT * FROM secret_tbl WHERE ssn = '999-88-7777' AND email = 'eve@secret.test'")
-        with patch.object(event_bus, "publish_sync", side_effect=_spy), patch.object(manager_mod, "JobContext", side_effect=boom):
+        with (
+            patch.object(event_bus, "publish_sync", side_effect=_spy),
+            patch.object(manager_mod, "JobContext", side_effect=boom),
+        ):
             jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_pre_boom")
             assert failed_ev.wait(timeout=5.0)
             assert jm.wait_for_job_idle("j_pre_boom", timeout=5.0)
@@ -453,13 +483,21 @@ def test_execute_ctx_invalidates_cache_on_failed_and_cancelled_jobs(temp_project
     try:
         assert _cached_val("before_fail") == "before_fail"
         assert get_cache_size() >= 1
-        jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(RuntimeError("runner failed")), job_id="j_cache_fail")
+        jm.submit_job(
+            st, "predict", {}, lambda _c: (_ for _ in ()).throw(RuntimeError("runner failed")), job_id="j_cache_fail"
+        )
         assert jm.wait_for_job_idle("j_cache_fail", timeout=5.0)
         assert get_cache_size() == 0
 
         assert _cached_val("before_cancel") == "before_cancel"
         assert get_cache_size() >= 1
-        jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(JobCancelledException("runner cancelled")), job_id="j_cache_canc")
+        jm.submit_job(
+            st,
+            "predict",
+            {},
+            lambda _c: (_ for _ in ()).throw(JobCancelledException("runner cancelled")),
+            job_id="j_cache_canc",
+        )
         assert jm.wait_for_job_idle("j_cache_canc", timeout=5.0)
         assert get_cache_size() == 0
     finally:
@@ -482,7 +520,10 @@ def test_resume_interrupted_export_jobs_across_csv_parquet_clusters_and_excel(te
     cases = [
         ("exp_res_csv", {"export_type": "pairs", "format": "csv", "destination_path": "resumed_pairs.csv"}),
         ("exp_res_pq", {"export_type": "pairs", "format": "parquet", "destination_path": "resumed_pairs.parquet"}),
-        ("exp_res_cls", {"export_type": "clusters", "format": "parquet", "destination_path": "resumed_clusters.parquet"}),
+        (
+            "exp_res_cls",
+            {"export_type": "clusters", "format": "parquet", "destination_path": "resumed_clusters.parquet"},
+        ),
         ("exp_res_xlsx", {"export_type": "excel", "format": "xlsx", "destination_path": "resumed_clusters.xlsx"}),
     ]
     with st.get_sqlite_session() as s:
@@ -558,10 +599,16 @@ def test_worker_releases_lock_across_mark_status_and_runs_cleanup_once(temp_proj
             assert jm.wait_for_job_idle("j_no_hold", timeout=5.0)
 
         inv_counts = 0
-        with patch.object(JobContext, "cleanup", _spy_cleanup), patch.object(manager_mod, "invalidate_cache_sync", side_effect=_spy_inv):
+        with (
+            patch.object(st.governor, "is_low_memory", return_value=False),
+            patch.object(JobContext, "cleanup", _spy_cleanup),
+            patch.object(manager_mod, "invalidate_cache_sync", side_effect=_spy_inv),
+        ):
             jm.submit_job(st, "predict", {}, lambda _c: None, job_id="done")
             jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(RuntimeError("boom")), job_id="fail")
-            jm.submit_job(st, "predict", {}, lambda _c: (_ for _ in ()).throw(JobCancelledException("stop")), job_id="canc")
+            jm.submit_job(
+                st, "predict", {}, lambda _c: (_ for _ in ()).throw(JobCancelledException("stop")), job_id="canc"
+            )
             for jid in ("done", "fail", "canc"):
                 assert jm.wait_for_job_idle(jid, timeout=5.0)
         assert cleanup_counts == {"done": 1, "fail": 1, "canc": 1}
@@ -595,7 +642,10 @@ def test_cancel_and_resume_in_worker_handoff_window_completes_resumed_job(temp_p
         executed_attempts.append(ctx.job_id)
 
     try:
-        with patch.object(jm, "_mark_job_status", side_effect=_race_handoff_mark), patch("fused_engine.predict.run_predict_job", _fake_predict):
+        with (
+            patch.object(jm, "_mark_job_status", side_effect=_race_handoff_mark),
+            patch("fused_engine.predict.run_predict_job", _fake_predict),
+        ):
             jm.submit_job(st, "predict", {}, _fake_predict, job_id="j_handoff")
             assert jm.wait_for_job_idle("j_handoff", timeout=5.0)
         assert first_mark_results == [False]
@@ -611,13 +661,113 @@ def test_cancel_and_resume_in_worker_handoff_window_completes_resumed_job(temp_p
         set_ev.set()
         clear_ev = threading.Event()
         assert JobManager._can_transition_job(None, "running", None) is False
-        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="queued"), "running", set_ev) is False
-        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="queued"), "running", clear_ev) is True
+        assert (
+            JobManager._can_transition_job(
+                Job(id="x", kind="predict", params_json={}, status="queued"), "running", set_ev
+            )
+            is False
+        )
+        assert (
+            JobManager._can_transition_job(
+                Job(id="x", kind="predict", params_json={}, status="queued"), "running", clear_ev
+            )
+            is True
+        )
         for non_q in ("running", "cancelled", "done", "failed", "interrupted"):
-            assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status=non_q), "running", None) is False
-        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="running"), "failed", set_ev) is False
-        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="running"), "failed", clear_ev) is True
-        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="cancelled"), "failed", None) is False
-        assert JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="done"), "failed", None) is False
+            assert (
+                JobManager._can_transition_job(
+                    Job(id="x", kind="predict", params_json={}, status=non_q), "running", None
+                )
+                is False
+            )
+        assert (
+            JobManager._can_transition_job(
+                Job(id="x", kind="predict", params_json={}, status="running"), "failed", set_ev
+            )
+            is False
+        )
+        assert (
+            JobManager._can_transition_job(
+                Job(id="x", kind="predict", params_json={}, status="running"), "failed", clear_ev
+            )
+            is True
+        )
+        assert (
+            JobManager._can_transition_job(
+                Job(id="x", kind="predict", params_json={}, status="cancelled"), "failed", None
+            )
+            is False
+        )
+        assert (
+            JobManager._can_transition_job(Job(id="x", kind="predict", params_json={}, status="done"), "failed", None)
+            is False
+        )
     finally:
+        jm.shutdown()
+
+
+def test_f058_submit_and_resume_reject_closed_or_closing_store(tmp_path: Path) -> None:
+    """Verify F-058: submit_job and resume_job reject closed or closing stores without recreating SQLite."""
+    from fused_engine.storage.store import ProjectStoreClosedError
+
+    jm = JobManager()
+    st = ProjectStore.open_project(tmp_path / "f058_jm")
+    try:
+        with st.uow() as s:
+            s.add(Job(id="j_res_closed", kind="predict", params_json={}, status="interrupted"))
+        with jm.closing_store(st):
+            with pytest.raises(ProjectStoreClosedError):
+                jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_during_close")
+            with pytest.raises(ProjectStoreClosedError):
+                jm.resume_job(st, "j_res_closed")
+        st.close()
+        with pytest.raises(ProjectStoreClosedError):
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_after_close")
+        with pytest.raises(ProjectStoreClosedError):
+            jm.resume_job(st, "j_res_closed")
+        assert st._sqlite_engine is None
+    finally:
+        jm.shutdown()
+
+
+def test_f108_cancel_job_returns_true_when_worker_commits_cancel_before_db_check(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F-108: cancel_job returns True (not false-negative False) when JobWorker commits status='cancelled' before _cancel_in_db runs."""
+    st = temp_project_store
+    jm = JobManager()
+    started = threading.Event()
+    worker_cancelled = threading.Event()
+    orig_cancel_in_db = manager_mod._cancel_in_db
+
+    def _running_runner(ctx: JobContext) -> None:
+        started.set()
+        assert ctx.cancel_flag.wait(timeout=5.0)
+        ctx.check_cancelled()
+
+    def _delayed_cancel_in_db(store: ProjectStore, jid: str) -> tuple[bool, str, float, bool]:
+        if jid == "j_f108":
+            assert worker_cancelled.wait(timeout=5.0)
+        return orig_cancel_in_db(store, jid)
+
+    try:
+        jm.submit_job(st, "predict", {}, _running_runner, job_id="j_f108")
+        assert started.wait(timeout=5.0)
+        monkeypatch.setattr(manager_mod, "_cancel_in_db", _delayed_cancel_in_db)
+
+        results: list[bool] = []
+        t = threading.Thread(target=lambda: results.append(jm.cancel_job("j_f108")))
+        t.start()
+        assert jm.wait_for_job_idle("j_f108", timeout=5.0)
+        worker_cancelled.set()
+        t.join(timeout=5.0)
+
+        assert results == [True]
+        assert jm.cancel_job("j_f108") is False
+        with st.get_sqlite_session() as s:
+            j = s.get(Job, "j_f108")
+            assert j is not None
+            assert j.status == "cancelled"
+    finally:
+        worker_cancelled.set()
         jm.shutdown()

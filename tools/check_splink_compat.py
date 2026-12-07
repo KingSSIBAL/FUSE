@@ -14,7 +14,9 @@ _DEFAULT_TARGET_DIR = Path(__file__).resolve().parents[1] / "engine" / "src" / "
 _KW_KINDS = (inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY)
 _ATTR_BUILTINS = frozenset({"getattr", "hasattr", "setattr", "delattr"})
 _PRIVATE_CONTAINERS = frozenset({"_intermediate_table_cache", "_em_training_sessions", "__dict__"})
-_MUTATING_METHODS = frozenset({"append", "clear", "extend", "insert", "pop", "popitem", "remove", "setdefault", "update"})
+_MUTATING_METHODS = frozenset(
+    {"append", "clear", "extend", "insert", "pop", "popitem", "remove", "setdefault", "update"}
+)
 _SCOPE_NODES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 
 
@@ -44,13 +46,24 @@ def _resolve_path(expr: ast.expr, aliases: dict[str, str]) -> str | None:
 def _builtin_attr_fn_name(func: ast.expr) -> str | None:
     if isinstance(func, ast.Name) and func.id in _ATTR_BUILTINS:
         return func.id
-    if isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name) and func.value.id == "builtins" and func.attr in _ATTR_BUILTINS:
+    if (
+        isinstance(func, ast.Attribute)
+        and isinstance(func.value, ast.Name)
+        and func.value.id == "builtins"
+        and func.attr in _ATTR_BUILTINS
+    ):
         return func.attr
     return None
 
 
 def _getattr_literal(expr: ast.expr) -> tuple[ast.expr, str] | None:
-    if isinstance(expr, ast.Call) and _builtin_attr_fn_name(expr.func) == "getattr" and len(expr.args) >= 2 and isinstance(expr.args[1], ast.Constant) and isinstance(expr.args[1].value, str):
+    if (
+        isinstance(expr, ast.Call)
+        and _builtin_attr_fn_name(expr.func) == "getattr"
+        and len(expr.args) >= 2
+        and isinstance(expr.args[1], ast.Constant)
+        and isinstance(expr.args[1].value, str)
+    ):
         return expr.args[0], expr.args[1].value
     return None
 
@@ -58,7 +71,9 @@ def _getattr_literal(expr: ast.expr) -> tuple[ast.expr, str] | None:
 def _is_get_settings_call(expr: ast.expr) -> bool:
     if not isinstance(expr, ast.Call):
         return False
-    return (isinstance(expr.func, ast.Name) and expr.func.id == "get_settings_obj") or (isinstance(expr.func, ast.Attribute) and expr.func.attr == "get_settings_obj")
+    return (isinstance(expr.func, ast.Name) and expr.func.id == "get_settings_obj") or (
+        isinstance(expr.func, ast.Attribute) and expr.func.attr == "get_settings_obj"
+    )
 
 
 def _has_settings_obj(expr: ast.expr, settings_aliases: set[str] | None = None) -> bool:
@@ -81,7 +96,9 @@ def _is_vars_call(expr: ast.expr) -> bool:
     if not isinstance(expr, ast.Call) or not expr.args:
         return False
     f = expr.func
-    return (isinstance(f, ast.Name) and f.id == "vars") or (isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "builtins" and f.attr == "vars")
+    return (isinstance(f, ast.Name) and f.id == "vars") or (
+        isinstance(f, ast.Attribute) and isinstance(f.value, ast.Name) and f.value.id == "builtins" and f.attr == "vars"
+    )
 
 
 def _private_container_name(expr: ast.expr, container_aliases: dict[str, str]) -> str | None:
@@ -92,7 +109,9 @@ def _private_container_name(expr: ast.expr, container_aliases: dict[str, str]) -
     if _is_vars_call(expr):
         return "__dict__"
     if isinstance(expr, ast.BoolOp):
-        return next((cn for v in expr.values if (cn := _private_container_name(v, container_aliases)) is not None), None)
+        return next(
+            (cn for v in expr.values if (cn := _private_container_name(v, container_aliases)) is not None), None
+        )
     if (ga := _getattr_literal(expr)) is not None and ga[1] in _PRIVATE_CONTAINERS:
         return ga[1]
     return None
@@ -107,7 +126,11 @@ def _target_names(target: ast.expr) -> list[str]:
 
 
 def _unpack_assign(target: ast.expr, value: ast.expr) -> list[tuple[ast.expr, ast.expr]]:
-    if isinstance(target, (ast.Tuple, ast.List)) and isinstance(value, (ast.Tuple, ast.List)) and len(target.elts) == len(value.elts):
+    if (
+        isinstance(target, (ast.Tuple, ast.List))
+        and isinstance(value, (ast.Tuple, ast.List))
+        and len(target.elts) == len(value.elts)
+    ):
         return [pair for t, v in zip(target.elts, value.elts, strict=True) for pair in _unpack_assign(t, v)]
     return [(target, value)]
 
@@ -129,7 +152,12 @@ def _expr_refs_settings(expr: ast.expr, settings_aliases: set[str]) -> bool:
     return any(_has_settings_obj(sub, settings_aliases) for sub in ast.walk(expr) if isinstance(sub, ast.expr))
 
 
-def _step_tracked_aliases(pairs: list[tuple[ast.expr, ast.expr]], for_nodes: list[ast.For | ast.AsyncFor | ast.comprehension], settings_aliases: set[str], container_aliases: dict[str, str]) -> bool:
+def _step_tracked_aliases(
+    pairs: list[tuple[ast.expr, ast.expr]],
+    for_nodes: list[ast.For | ast.AsyncFor | ast.comprehension],
+    settings_aliases: set[str],
+    container_aliases: dict[str, str],
+) -> bool:
     before_s, before_c = len(settings_aliases), dict(container_aliases)
     for tgt, val in pairs:
         names = _target_names(tgt)
@@ -143,11 +171,15 @@ def _step_tracked_aliases(pairs: list[tuple[ast.expr, ast.expr]], for_nodes: lis
     return len(settings_aliases) != before_s or container_aliases != before_c
 
 
-def _collect_tracked_aliases(nodes: list[ast.AST], parent_settings: set[str], parent_containers: dict[str, str]) -> tuple[set[str], dict[str, str]]:
+def _collect_tracked_aliases(
+    nodes: list[ast.AST], parent_settings: set[str], parent_containers: dict[str, str]
+) -> tuple[set[str], dict[str, str]]:
     settings_aliases = set(parent_settings)
     container_aliases = dict(parent_containers)
     pairs = _collect_assign_pairs(nodes)
-    for_nodes: list[ast.For | ast.AsyncFor | ast.comprehension] = [n for n in nodes if isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension))]
+    for_nodes: list[ast.For | ast.AsyncFor | ast.comprehension] = [
+        n for n in nodes if isinstance(n, (ast.For, ast.AsyncFor, ast.comprehension))
+    ]
     while _step_tracked_aliases(pairs, for_nodes, settings_aliases, container_aliases):
         pass
     return settings_aliases, container_aliases
@@ -157,7 +189,9 @@ def _is_internals_path(dotted: str) -> bool:
     return dotted == "splink.internals" or dotted.startswith("splink.internals.")
 
 
-def _check_splink_path(path: str, lineno: int, allow_internals: bool, rel: str, issues: list[str], missing_label: str) -> bool:
+def _check_splink_path(
+    path: str, lineno: int, allow_internals: bool, rel: str, issues: list[str], missing_label: str
+) -> bool:
     if _is_internals_path(path) and not allow_internals:
         issues.append(f"{rel}:{lineno}: forbidden splink.internals import '{path}' outside splink_layer/_compat.py")
     if _lookup_splink_symbol(path) is None:
@@ -166,7 +200,9 @@ def _check_splink_path(path: str, lineno: int, allow_internals: bool, rel: str, 
     return True
 
 
-def _collect_import_node(node: ast.Import, allow_internals: bool, rel: str, issues: list[str], aliases: dict[str, str]) -> None:
+def _collect_import_node(
+    node: ast.Import, allow_internals: bool, rel: str, issues: list[str], aliases: dict[str, str]
+) -> None:
     for item in node.names:
         if item.name != "splink" and not item.name.startswith("splink."):
             continue
@@ -174,7 +210,9 @@ def _collect_import_node(node: ast.Import, allow_internals: bool, rel: str, issu
             aliases[item.asname or "splink"] = item.name if item.asname else "splink"
 
 
-def _collect_import_from_node(node: ast.ImportFrom, allow_internals: bool, rel: str, issues: list[str], aliases: dict[str, str]) -> None:
+def _collect_import_from_node(
+    node: ast.ImportFrom, allow_internals: bool, rel: str, issues: list[str], aliases: dict[str, str]
+) -> None:
     mod = node.module
     if node.level != 0 or not mod or (mod != "splink" and not mod.startswith("splink.")):
         return
@@ -198,12 +236,24 @@ def _collect_imports(nodes: list[ast.AST], allow_internals: bool, rel: str, issu
     return aliases
 
 
-def _check_builtin_attr_call(node: ast.Call, aliases: dict[str, str], settings_aliases: set[str], container_aliases: dict[str, str], allow_internals: bool, rel: str, issues: list[str]) -> None:
+def _check_builtin_attr_call(
+    node: ast.Call,
+    aliases: dict[str, str],
+    settings_aliases: set[str],
+    container_aliases: dict[str, str],
+    allow_internals: bool,
+    rel: str,
+    issues: list[str],
+) -> None:
     fn = _builtin_attr_fn_name(node.func)
     if fn is None or not node.args:
         return
     arg0 = node.args[0]
-    lit = node.args[1].value if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str) else None
+    lit = (
+        node.args[1].value
+        if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)
+        else None
+    )
     if fn in {"setattr", "delattr"}:
         if sp := _resolve_path(arg0, aliases):
             issues.append(f"{rel}:{node.lineno}: forbidden {fn} on Splink object '{sp}'")
@@ -217,7 +267,9 @@ def _check_builtin_attr_call(node: ast.Call, aliases: dict[str, str], settings_a
         issues.append(f"{rel}:{node.lineno}: forbidden '_settings_obj' access outside splink_layer/_compat.py")
 
 
-def _check_mutating_method_call(node: ast.Call, settings_aliases: set[str], container_aliases: dict[str, str], rel: str, issues: list[str]) -> None:
+def _check_mutating_method_call(
+    node: ast.Call, settings_aliases: set[str], container_aliases: dict[str, str], rel: str, issues: list[str]
+) -> None:
     if not isinstance(node.func, ast.Attribute) or node.func.attr not in _MUTATING_METHODS:
         return
     recv = node.func.value
@@ -229,7 +281,15 @@ def _check_mutating_method_call(node: ast.Call, settings_aliases: set[str], cont
         issues.append(f"{rel}:{node.lineno}: forbidden mutation of '{cn}' via '.{node.func.attr}()'")
 
 
-def _check_call_node(node: ast.Call, aliases: dict[str, str], settings_aliases: set[str], container_aliases: dict[str, str], allow_internals: bool, rel: str, issues: list[str]) -> None:
+def _check_call_node(
+    node: ast.Call,
+    aliases: dict[str, str],
+    settings_aliases: set[str],
+    container_aliases: dict[str, str],
+    allow_internals: bool,
+    rel: str,
+    issues: list[str],
+) -> None:
     _check_builtin_attr_call(node, aliases, settings_aliases, container_aliases, allow_internals, rel, issues)
     _check_mutating_method_call(node, settings_aliases, container_aliases, rel, issues)
     if not (cp := _resolve_path(node.func, aliases)) or not callable(target := _lookup_splink_symbol(cp)):
@@ -244,7 +304,9 @@ def _check_call_node(node: ast.Call, aliases: dict[str, str], settings_aliases: 
                 issues.append(f"{rel}:{node.lineno}: unsupported keyword argument '{kw.arg}' in call to '{cp}'")
 
 
-def _check_settings_obj_attr(node: ast.Attribute, is_write: bool, settings_aliases: set[str], allow_internals: bool, rel: str, issues: list[str]) -> None:
+def _check_settings_obj_attr(
+    node: ast.Attribute, is_write: bool, settings_aliases: set[str], allow_internals: bool, rel: str, issues: list[str]
+) -> None:
     if node.attr == "_settings_obj":
         if is_write:
             issues.append(f"{rel}:{node.lineno}: forbidden mutation of '_settings_obj'")
@@ -256,19 +318,30 @@ def _check_settings_obj_attr(node: ast.Attribute, is_write: bool, settings_alias
         issues.append(f"{rel}:{node.lineno}: forbidden mutation of '_settings_obj' attribute '{node.attr}'")
 
 
-def _check_attribute_node(node: ast.Attribute, aliases: dict[str, str], settings_aliases: set[str], allow_internals: bool, rel: str, issues: list[str]) -> None:
+def _check_attribute_node(
+    node: ast.Attribute,
+    aliases: dict[str, str],
+    settings_aliases: set[str],
+    allow_internals: bool,
+    rel: str,
+    issues: list[str],
+) -> None:
     is_write = isinstance(node.ctx, (ast.Store, ast.Del))
     _check_settings_obj_attr(node, is_write, settings_aliases, allow_internals, rel, issues)
     if p := _resolve_path(node, aliases):
         if is_write:
             issues.append(f"{rel}:{node.lineno}: forbidden mutation of Splink attribute '{p}'")
         if not allow_internals and _is_internals_path(p):
-            issues.append(f"{rel}:{node.lineno}: forbidden splink.internals access '{p}' outside splink_layer/_compat.py")
+            issues.append(
+                f"{rel}:{node.lineno}: forbidden splink.internals access '{p}' outside splink_layer/_compat.py"
+            )
         if _lookup_splink_symbol(p) is None:
             issues.append(f"{rel}:{node.lineno}: missing Splink attribute '{p}'")
 
 
-def _check_subscript_node(node: ast.Subscript, settings_aliases: set[str], container_aliases: dict[str, str], rel: str, issues: list[str]) -> None:
+def _check_subscript_node(
+    node: ast.Subscript, settings_aliases: set[str], container_aliases: dict[str, str], rel: str, issues: list[str]
+) -> None:
     if not isinstance(node.ctx, (ast.Store, ast.Del)):
         return
     if isinstance(node.value, ast.Attribute) and node.value.attr == "__dict__":
@@ -279,7 +352,20 @@ def _check_subscript_node(node: ast.Subscript, settings_aliases: set[str], conta
         issues.append(f"{rel}:{node.lineno}: forbidden mutation of '{cn}'")
 
 
-def _scope_walk(body: list[ast.stmt]) -> tuple[list[ast.AST], list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]]:
+def _enclosing_scope_exprs(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef) -> list[ast.AST]:
+    exprs: list[ast.AST] = list(node.decorator_list)
+    if isinstance(node, ast.ClassDef):
+        exprs.extend(node.bases)
+        exprs.extend(node.keywords)
+    else:
+        exprs.extend(node.args.defaults)
+        exprs.extend(d for d in node.args.kw_defaults if d is not None)
+    return exprs
+
+
+def _scope_walk(
+    body: list[ast.stmt],
+) -> tuple[list[ast.AST], list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef]]:
     nodes: list[ast.AST] = []
     nested: list[ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef] = []
     stack: list[ast.AST] = list(body)
@@ -287,13 +373,16 @@ def _scope_walk(body: list[ast.stmt]) -> tuple[list[ast.AST], list[ast.FunctionD
         cur = stack.pop()
         if isinstance(cur, _SCOPE_NODES):
             nested.append(cur)
+            stack.extend(_enclosing_scope_exprs(cur))
             continue
         nodes.append(cur)
         stack.extend(ast.iter_child_nodes(cur))
     return nodes, nested
 
 
-def _check_aug_assign(node: ast.AugAssign, settings_aliases: set[str], container_aliases: dict[str, str], rel: str, issues: list[str]) -> None:
+def _check_aug_assign(
+    node: ast.AugAssign, settings_aliases: set[str], container_aliases: dict[str, str], rel: str, issues: list[str]
+) -> None:
     if not isinstance(node.target, ast.Name):
         return
     if cn := container_aliases.get(node.target.id):
@@ -302,7 +391,15 @@ def _check_aug_assign(node: ast.AugAssign, settings_aliases: set[str], container
         issues.append(f"{rel}:{node.lineno}: forbidden mutation of '_settings_obj'")
 
 
-def _scan_scope(body: list[ast.stmt], aliases: dict[str, str], allow_internals: bool, rel: str, issues: list[str], parent_settings: set[str], parent_containers: dict[str, str]) -> None:
+def _scan_scope(
+    body: list[ast.stmt],
+    aliases: dict[str, str],
+    allow_internals: bool,
+    rel: str,
+    issues: list[str],
+    parent_settings: set[str],
+    parent_containers: dict[str, str],
+) -> None:
     nodes, nested = _scope_walk(body)
     settings_aliases, container_aliases = _collect_tracked_aliases(nodes, parent_settings, parent_containers)
     for node in nodes:

@@ -14,12 +14,18 @@ import pyarrow.parquet as pq
 import pytest
 
 import fused_engine.predict as pred_mod
-from fused_engine.api.deps import find_pool_parquets, find_scored_parquets, find_scored_source
-from fused_engine.api.routers.predict import get_predict_status, predict_preflight, preview_scored_pairs, submit_clustering, submit_predict
+from fused_engine.api.deps import find_scored_source
+from fused_engine.api.routers.predict import (
+    get_predict_status,
+    predict_preflight,
+    preview_scored_pairs,
+    submit_clustering,
+    submit_predict,
+)
 from fused_engine.errors import FuseProblemError
 from fused_engine.schemas import ClusterRequest, PredictRequest, PreflightRequest
 from fused_engine.storage.models import Job, JobCheckpoint, ModelVersion
-from fused_engine.storage.store import ProjectStore
+from fused_engine.storage.store import ProjectStore, find_pool_parquets, find_scored_parquets
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -29,7 +35,9 @@ def test_predict_preflight_canonical_scored_table_lookup(temp_project_store: Pro
     """Verify predict_preflight finds zero-padded canonical scored tables like scored_v0001."""
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE src_test (unique_id INT, name VARCHAR); INSERT INTO src_test VALUES (1, 'A'), (2, 'B')")
-    con.execute("CREATE TABLE scored_v0001 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_v0001 VALUES (1, 2, 5.0)")
+    con.execute(
+        "CREATE TABLE scored_v0001 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_v0001 VALUES (1, 2, 5.0)"
+    )
 
     cfg = temp_project_store.read_config()
     cfg["sources"] = [{"name": "test"}]
@@ -55,7 +63,9 @@ def test_predict_preflight_canonical_scored_table_lookup(temp_project_store: Pro
 def test_find_scored_zero_pad_mismatch(temp_project_store: ProjectStore) -> None:
     """Verify find_scored_source and find_scored_parquets match zero-padded and unpadded versions."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE scored_v0001 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_v0001 VALUES (1, 2, 5.0)")
+    con.execute(
+        "CREATE TABLE scored_v0001 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_v0001 VALUES (1, 2, 5.0)"
+    )
 
     # When only DuckDB table scored_v0001 exists and fallback_any=False
     assert find_scored_source(temp_project_store, "1", fallback_any=False) == '"scored_v0001"'
@@ -63,7 +73,9 @@ def test_find_scored_zero_pad_mismatch(temp_project_store: ProjectStore) -> None
     assert find_scored_source(temp_project_store, "v0001", fallback_any=False) == '"scored_v0001"'
 
     # When unpadded DuckDB table exists and query uses zero-padded
-    con.execute("CREATE TABLE scored_v2 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_v2 VALUES (3, 4, 8.0)")
+    con.execute(
+        "CREATE TABLE scored_v2 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_v2 VALUES (3, 4, 8.0)"
+    )
     assert find_scored_source(temp_project_store, "2", fallback_any=False) == '"scored_v2"'
     assert find_scored_source(temp_project_store, "v2", fallback_any=False) == '"scored_v2"'
     assert find_scored_source(temp_project_store, "v0002", fallback_any=False) == '"scored_v2"'
@@ -72,7 +84,9 @@ def test_find_scored_zero_pad_mismatch(temp_project_store: ProjectStore) -> None
     pq_dir = temp_project_store.project_dir / "pairs" / "scored" / "v0001"
     pq_dir.mkdir(parents=True, exist_ok=True)
     pq_file = pq_dir / "part-0.parquet"
-    con.execute(f"COPY (SELECT 1 AS unique_id_l, 2 AS unique_id_r, 5.0 AS match_weight) TO '{pq_file.as_posix()}' (FORMAT PARQUET)")
+    con.execute(
+        f"COPY (SELECT 1 AS unique_id_l, 2 AS unique_id_r, 5.0 AS match_weight) TO '{pq_file.as_posix()}' (FORMAT PARQUET)"
+    )
 
     matched_1 = find_scored_parquets(temp_project_store, "1", fallback_any=False)
     assert len(matched_1) == 1
@@ -99,7 +113,9 @@ def test_find_scored_parquets_scopes_active_hash_and_latest_version(temp_project
         d = temp_project_store.project_dir / "pairs" / bhash / "scored" / ver
         d.mkdir(parents=True, exist_ok=True)
         pq_f = d / "part-0.parquet"
-        con.execute(f"COPY (SELECT {val} AS unique_id_l, {val + 10} AS unique_id_r, 5.0 AS match_weight) TO '{pq_f.as_posix()}' (FORMAT PARQUET)")
+        con.execute(
+            f"COPY (SELECT {val} AS unique_id_l, {val + 10} AS unique_id_r, 5.0 AS match_weight) TO '{pq_f.as_posix()}' (FORMAT PARQUET)"
+        )
 
     cfg = temp_project_store.read_config()
     cfg["active_blocking_hash"] = "hash_new"
@@ -132,14 +148,18 @@ def test_find_scored_parquets_ancestor_v1_and_flat_versioned_files(tmp_path: Pat
         v2_dir = proj_dir / "pairs" / "scored" / "v0002"
         v2_dir.mkdir(parents=True, exist_ok=True)
         v2_file = v2_dir / "part-0.parquet"
-        con.execute(f"COPY (SELECT 1 AS unique_id_l, 2 AS unique_id_r, 5.0 AS match_weight) TO '{v2_file.as_posix()}' (FORMAT PARQUET)")
+        con.execute(
+            f"COPY (SELECT 1 AS unique_id_l, 2 AS unique_id_r, 5.0 AS match_weight) TO '{v2_file.as_posix()}' (FORMAT PARQUET)"
+        )
 
         assert find_scored_parquets(store, "v0001", fallback_any=False) == []
 
         flat_dir = proj_dir / "pairs" / "flat_hash" / "scored"
         flat_dir.mkdir(parents=True, exist_ok=True)
         for ver in ("v0001", "v0002"):
-            con.execute(f"COPY (SELECT 1 AS unique_id_l, 2 AS unique_id_r, 5.0 AS match_weight) TO '{(flat_dir / f'scored_{ver}.parquet').as_posix()}' (FORMAT PARQUET)")
+            con.execute(
+                f"COPY (SELECT 1 AS unique_id_l, 2 AS unique_id_r, 5.0 AS match_weight) TO '{(flat_dir / f'scored_{ver}.parquet').as_posix()}' (FORMAT PARQUET)"
+            )
         cfg = store.read_config()
         cfg["active_blocking_hash"] = "flat_hash"
         store.write_config(cfg)
@@ -157,7 +177,10 @@ def test_predict_pool_ready_multiversion_in_memory_and_preflight_fallback(temp_p
 
     pool_dir = temp_project_store.project_dir / "pairs" / "h1" / "pool"
     pool_dir.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_dir / "review_pool_v0001.parquet")
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}),
+        pool_dir / "review_pool_v0001.parquet",
+    )
 
     assert bool(find_pool_parquets(temp_project_store, "v0001", fallback_any=False)) is True
     assert bool(find_pool_parquets(temp_project_store, "v0002", fallback_any=False)) is False
@@ -166,14 +189,18 @@ def test_predict_pool_ready_multiversion_in_memory_and_preflight_fallback(temp_p
     mem_store.initialize_layout("In-Memory Pool")
     try:
         assert get_predict_status(store=mem_store).pool_ready is False
-        mem_store.get_duckdb_connection().execute("CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+        mem_store.get_duckdb_connection().execute(
+            "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)"
+        )
         assert get_predict_status(store=mem_store).pool_ready is True
     finally:
         mem_store.close()
 
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE src_test (unique_id INT, name VARCHAR); INSERT INTO src_test VALUES (1, 'A'), (2, 'B')")
-    con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 5.0)")
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 5.0)"
+    )
     cfg = temp_project_store.read_config()
     cfg["sources"] = [{"name": "test"}]
     cfg["blocking"] = ["l.name = r.name"]
@@ -183,10 +210,22 @@ def test_predict_pool_ready_multiversion_in_memory_and_preflight_fallback(temp_p
         s.commit()
 
     # Matching active version or None uses scored_pairs
-    assert predict_preflight(PreflightRequest(model_version=None, threshold_match_weight=2.0), store=temp_project_store).pairs_above_threshold == 1
-    assert predict_preflight(PreflightRequest(model_version="v0001", threshold_match_weight=2.0), store=temp_project_store).pairs_above_threshold == 1
+    assert (
+        predict_preflight(
+            PreflightRequest(model_version=None, threshold_match_weight=2.0), store=temp_project_store
+        ).pairs_above_threshold
+        == 1
+    )
+    assert (
+        predict_preflight(
+            PreflightRequest(model_version="v0001", threshold_match_weight=2.0), store=temp_project_store
+        ).pairs_above_threshold
+        == 1
+    )
     # Unscored non-active version must NOT fall back to v0001's scored_pairs
-    res_v2 = predict_preflight(PreflightRequest(model_version="v0002", threshold_match_weight=2.0), store=temp_project_store)
+    res_v2 = predict_preflight(
+        PreflightRequest(model_version="v0002", threshold_match_weight=2.0), store=temp_project_store
+    )
     assert res_v2.pairs_above_threshold is None
     assert res_v2.estimated_clusters is None
 
@@ -195,8 +234,12 @@ def test_predict_custom_uid_threshold_and_pairs_preview(temp_project_store: Proj
     """Verify predict_preflight and preview_scored_pairs resolve sources-only non-*id custom UIDs ahead of attribute *_id cols."""
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_cust (cust_code VARCHAR, attr_id INT, name VARCHAR); INSERT INTO src_cust VALUES ('c1', 900, 'Ann'), ('c2', 901, 'Ann')")
-    con.execute("CREATE TABLE scored_pairs (match_weight DOUBLE, attr_id_l INT, attr_id_r INT, cust_code_l VARCHAR, cust_code_r VARCHAR, match_probability DOUBLE); INSERT INTO scored_pairs VALUES (5.0, 900, 901, 'c1', 'c2', 0.97)")
+    con.execute(
+        "CREATE TABLE src_cust (cust_code VARCHAR, attr_id INT, name VARCHAR); INSERT INTO src_cust VALUES ('c1', 900, 'Ann'), ('c2', 901, 'Ann')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (match_weight DOUBLE, attr_id_l INT, attr_id_r INT, cust_code_l VARCHAR, cust_code_r VARCHAR, match_probability DOUBLE); INSERT INTO scored_pairs VALUES (5.0, 900, 901, 'c1', 'c2', 0.97)"
+    )
     cfg = temp_project_store.read_config()
     cfg["sources"] = [{"name": "cust", "unique_id_col": "cust_code"}]
     cfg["blocking"] = ["l.name = r.name"]
@@ -223,7 +266,9 @@ def test_discover_pair_parquets_exact_version_stem_and_dir_match(temp_project_st
             v_digits = "".join(c for c in ver if c.isdigit())
             variants = {ver, ver.removeprefix("v"), f"v{int(v_digits) if v_digits else 0:04d}"}
             stems = {f"scored_{v}" for v in variants} | {v for v in variants if v and not v.isdigit()}
-            bases = {p.parent for p in scored_paths} | {p.parent.parent for p in scored_paths if p.parent.name in variants}
+            bases = {p.parent for p in scored_paths} | {
+                p.parent.parent for p in scored_paths if p.parent.name in variants
+            }
             scored_paths = [*scored_paths, *(c for b in bases for st in stems if (c := b / f"{st}.parquet").is_file())]
         return sorted({str(p) for p in pool_paths}), sorted({str(p) for p in scored_paths})
 
@@ -231,7 +276,12 @@ def test_discover_pair_parquets_exact_version_stem_and_dir_match(temp_project_st
     import pyarrow.parquet as pq
 
     base = temp_project_store.project_dir / "pairs" / "hash_ver"
-    pool_dir, scored_dir, scored_v10, scored_v0001 = base / "pool", base / "scored", base / "scored" / "v10", base / "scored" / "v0001"
+    pool_dir, scored_dir, scored_v10, scored_v0001 = (
+        base / "pool",
+        base / "scored",
+        base / "scored" / "v10",
+        base / "scored" / "v0001",
+    )
     for d in (pool_dir, scored_v10):
         d.mkdir(parents=True, exist_ok=True)
     tbl = pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]})
@@ -274,17 +324,34 @@ def test_discover_pair_parquets_exact_version_stem_and_dir_match(temp_project_st
 
 
 @pytest.mark.asyncio
-async def test_submit_predict_and_cluster_threshold_conversion_and_validation_guards(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_submit_predict_and_cluster_threshold_conversion_and_validation_guards(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify POST /predict and POST /predict/cluster probability conversion, explicit weight precedence, clamping, and error guards."""
     import math
 
     ok_cases: list[tuple[str, dict[str, Any], str, float | None]] = [
         ("/api/v1/predict", {"model_version": "v1", "mode": "pool", "threshold": 0.8}, "score_pool", 2.0),
-        ("/api/v1/predict", {"model_version": "v1", "mode": "full", "threshold": 0.0}, "score_full", math.log2(1e-6 / (1.0 - 1e-6))),
+        (
+            "/api/v1/predict",
+            {"model_version": "v1", "mode": "full", "threshold": 0.0},
+            "score_full",
+            math.log2(1e-6 / (1.0 - 1e-6)),
+        ),
         ("/api/v1/predict", {"model_version": "v1", "threshold": 1.0}, "score_pool", math.log2((1.0 - 1e-6) / 1e-6)),
-        ("/api/v1/predict", {"model_version": "v1", "threshold": 0.8, "threshold_match_weight": -1.25}, "score_pool", -1.25),
+        (
+            "/api/v1/predict",
+            {"model_version": "v1", "threshold": 0.8, "threshold_match_weight": -1.25},
+            "score_pool",
+            -1.25,
+        ),
         ("/api/v1/predict/cluster", {"model_version": "v1", "threshold": 0.5}, "cluster", 0.0),
-        ("/api/v1/predict/cluster", {"threshold": 0.9, "threshold_match_weight": 4.5, "hairball_node_cutoff": 250}, "cluster", 4.5),
+        (
+            "/api/v1/predict/cluster",
+            {"threshold": 0.9, "threshold_match_weight": 4.5, "hairball_node_cutoff": 250},
+            "cluster",
+            4.5,
+        ),
     ]
     with patch("fused_engine.api.routers.predict.job_manager.submit_job", return_value="job_pred_1") as mock_job:
         for path, payload, exp_kind, exp_weight in ok_cases:
@@ -315,18 +382,45 @@ async def test_submit_predict_and_cluster_threshold_conversion_and_validation_gu
         if exp_code is not None:
             assert resp.json()["code"] == exp_code
 
-    for dead_method, dead_path, dead_body in (("POST", "/api/v1/predict/run", {"model_version": "v1", "mode": "pool"}), ("POST", "/api/v1/cluster", {"threshold": 0.5}), ("GET", "/api/v1/predict/pairs/preview", None)):
-        dead_resp = await client.post(dead_path, json=dead_body) if dead_method == "POST" else await client.get(dead_path)
+    for dead_method, dead_path, dead_body in (
+        ("POST", "/api/v1/predict/run", {"model_version": "v1", "mode": "pool"}),
+        ("POST", "/api/v1/cluster", {"threshold": 0.5}),
+        ("GET", "/api/v1/predict/pairs/preview", None),
+    ):
+        dead_resp = (
+            await client.post(dead_path, json=dead_body) if dead_method == "POST" else await client.get(dead_path)
+        )
         assert dead_resp.status_code in (404, 405)
 
     for bad_pred, code in (
-        (PredictRequest.model_construct(model_version="v1", mode="pool", threshold_match_weight=float("nan")), "INVALID_THRESHOLD_WEIGHT"),
-        (PredictRequest.model_construct(model_version="v1", mode="pool", threshold_match_weight=float("inf")), "INVALID_THRESHOLD_WEIGHT"),
-        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=float("inf")), "INVALID_SAMPLE_FRACTION"),
-        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=float("nan")), "INVALID_SAMPLE_FRACTION"),
-        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=0.0), "INVALID_SAMPLE_FRACTION"),
-        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=-0.5), "INVALID_SAMPLE_FRACTION"),
-        (PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=1.01), "INVALID_SAMPLE_FRACTION"),
+        (
+            PredictRequest.model_construct(model_version="v1", mode="pool", threshold_match_weight=float("nan")),
+            "INVALID_THRESHOLD_WEIGHT",
+        ),
+        (
+            PredictRequest.model_construct(model_version="v1", mode="pool", threshold_match_weight=float("inf")),
+            "INVALID_THRESHOLD_WEIGHT",
+        ),
+        (
+            PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=float("inf")),
+            "INVALID_SAMPLE_FRACTION",
+        ),
+        (
+            PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=float("nan")),
+            "INVALID_SAMPLE_FRACTION",
+        ),
+        (
+            PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=0.0),
+            "INVALID_SAMPLE_FRACTION",
+        ),
+        (
+            PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=-0.5),
+            "INVALID_SAMPLE_FRACTION",
+        ),
+        (
+            PredictRequest.model_construct(model_version="v1", mode="pool", sample_fraction=1.01),
+            "INVALID_SAMPLE_FRACTION",
+        ),
         (PredictRequest.model_construct(model_version="v1", mode="pool", pool_size=0), "INVALID_POOL_SIZE"),
     ):
         with pytest.raises(FuseProblemError) as exc_info:
@@ -338,15 +432,21 @@ async def test_submit_predict_and_cluster_threshold_conversion_and_validation_gu
 
 
 @pytest.mark.asyncio
-async def test_get_predict_status_clusters_version_view_and_direct_table(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_get_predict_status_clusters_version_view_and_direct_table(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify GET /api/v1/predict/status resolves clusters_model_version and clusters_count from view SQL and direct clusters_v* table."""
     from fused_engine.sqlutil import sql_str
 
     con = temp_project_store.get_duckdb_connection()
     pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
     pq_v1.parent.mkdir(parents=True, exist_ok=True)
-    con.execute(f"COPY (SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c2', 3) TO {sql_str(pq_v1.as_posix())} (FORMAT PARQUET)")
-    con.execute(f"CREATE OR REPLACE VIEW clusters AS SELECT cluster_id, unique_id FROM read_parquet({sql_str(pq_v1.as_posix())})")
+    con.execute(
+        f"COPY (SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c2', 3) TO {sql_str(pq_v1.as_posix())} (FORMAT PARQUET)"
+    )
+    con.execute(
+        f"CREATE OR REPLACE VIEW clusters AS SELECT cluster_id, unique_id FROM read_parquet({sql_str(pq_v1.as_posix())})"
+    )
 
     r_view = await client.get("/api/v1/predict/status")
     assert r_view.status_code == 200
@@ -354,7 +454,9 @@ async def test_get_predict_status_clusters_version_view_and_direct_table(client:
     assert r_view.json()["clusters_count"] == 2
 
     con.execute("DROP VIEW clusters")
-    con.execute("CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0002 VALUES ('a', 1), ('b', 2), ('b', 3), ('c', 4)")
+    con.execute(
+        "CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0002 VALUES ('a', 1), ('b', 2), ('b', 3), ('c', 4)"
+    )
 
     r_tbl = await client.get("/api/v1/predict/status")
     assert r_tbl.status_code == 200
@@ -367,8 +469,12 @@ async def test_get_predict_status_clusters_version_view_and_direct_table(client:
 def test_predict_preflight_cycle_clusters_not_underestimated(temp_project_store: ProjectStore) -> None:
     """Verify _estimate_scored_threshold computes transitive connected components across multi-hop chains and cycles."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_cyc (unique_id INT, name VARCHAR); INSERT INTO src_cyc VALUES (1, 'A'), (2, 'A'), (3, 'A'), (4, 'A'), (5, 'B'), (6, 'B'), (7, 'B'), (8, 'B'), (9, 'C')")
-    con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 5.0), (2, 3, 5.0), (3, 4, 5.0), (5, 6, 5.0), (6, 7, 5.0), (7, 8, 5.0), (8, 5, 5.0), (8, 9, 0.5)")
+    con.execute(
+        "CREATE TABLE src_cyc (unique_id INT, name VARCHAR); INSERT INTO src_cyc VALUES (1, 'A'), (2, 'A'), (3, 'A'), (4, 'A'), (5, 'B'), (6, 'B'), (7, 'B'), (8, 'B'), (9, 'C')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 5.0), (2, 3, 5.0), (3, 4, 5.0), (5, 6, 5.0), (6, 7, 5.0), (7, 8, 5.0), (8, 5, 5.0), (8, 9, 0.5)"
+    )
     cfg = temp_project_store.read_config()
     cfg["sources"] = [{"name": "cyc"}]
     cfg["blocking"] = ["l.name = r.name"]
@@ -408,7 +514,9 @@ def test_scan_scored_parquet_rows_ignores_v_prefixed_ancestor_dir(tmp_path: Path
         assert (status_ver.scored_pairs_count, status_ver.model_version) == (1, "v0001")
 
 
-def test_predict_offset_cap_preflight_threshold_failure_and_load_dataset_job_guard(temp_project_store: ProjectStore) -> None:
+def test_predict_offset_cap_preflight_threshold_failure_and_load_dataset_job_guard(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify preview_scored_pairs offset cap (400), preflight threshold failure (422), and load_project_dataset active job guard (409)."""
     from fused_engine.api.routers.projects import load_project_dataset
 
@@ -442,12 +550,17 @@ def test_preview_scored_pairs_coalesces_null_weight_and_probability(temp_project
     """Verify preview_scored_pairs coalesces SQL NULL match_weight and match_probability instead of raising 500."""
 
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE)")
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE)"
+    )
     con.execute("INSERT INTO scored_pairs VALUES (1, 2, NULL, NULL), (3, 4, 4.5, 0.98)")
 
     res = preview_scored_pairs(store=temp_project_store)
     assert res.total == 2
-    assert [(r.join_key_l, r.join_key_r, r.match_weight, r.match_probability) for r in res.rows] == [(3, 4, 4.5, 0.98), (1, 2, 0.0, 0.5)]
+    assert [(r.join_key_l, r.join_key_r, r.match_weight, r.match_probability) for r in res.rows] == [
+        (3, 4, 4.5, 0.98),
+        (1, 2, 0.0, 0.5),
+    ]
 
 
 def test_get_predict_status_single_disk_scan_and_fallback_when_older_version_on_disk(tmp_path: Path) -> None:
@@ -461,7 +574,9 @@ def test_get_predict_status_single_disk_scan_and_fallback_when_older_version_on_
         store.initialize_layout("Fallback Order")
         old_pq = store.project_dir / "pairs" / "0123456789abcdef" / "scored" / "v0001" / "part_0.parquet"
         old_pq.parent.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table({"unique_id_l": ["1", "2"], "unique_id_r": ["3", "4"], "match_weight": [1.0, 2.0]}), old_pq)
+        pq.write_table(
+            pa.table({"unique_id_l": ["1", "2"], "unique_id_r": ["3", "4"], "match_weight": [1.0, 2.0]}), old_pq
+        )
 
         with store.get_sqlite_session() as sess:
             sess.add_all(
@@ -469,7 +584,15 @@ def test_get_predict_status_single_disk_scan_and_fallback_when_older_version_on_
                     ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={}, applied=False),
                     ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, settings_json={}, applied=True),
                     Job(id="j_score_v2", kind="score_full", params_json={"model_version": "v0002"}, status="done"),
-                    JobCheckpoint(job_id="j_score_v2", step="score_chunk", chunk_key="c0", status="done", output_path="pairs/v0002/c0.parquet", row_count=5, duration_ms=10),
+                    JobCheckpoint(
+                        job_id="j_score_v2",
+                        step="score_chunk",
+                        chunk_key="c0",
+                        status="done",
+                        output_path="pairs/v0002/c0.parquet",
+                        row_count=5,
+                        duration_ms=10,
+                    ),
                 ]
             )
             sess.commit()
@@ -501,10 +624,42 @@ def test_get_predict_status_checkpoint_fallback_avoids_double_count(tmp_path: Pa
                 [
                     ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={}, applied=True),
                     Job(id="j_both", kind="score_full", params_json={"model_version": "v0001"}, status="done"),
-                    JobCheckpoint(job_id="j_both", step="score_chunk", chunk_key="scored_c0.parquet", status="done", output_path="pairs/v0001/scored_c0.parquet", row_count=5, duration_ms=10),
-                    JobCheckpoint(job_id="j_both", step="score", chunk_key="c0", status="done", output_path="pairs/v0001/scored_c0.parquet", row_count=5, duration_ms=10),
-                    JobCheckpoint(job_id="j_both", step="score_chunk", chunk_key="scored_c1.parquet", status="done", output_path="pairs/v0001/scored_c1.parquet", row_count=7, duration_ms=12),
-                    JobCheckpoint(job_id="j_both", step="score", chunk_key="c1", status="done", output_path="pairs/v0001/scored_c1.parquet", row_count=7, duration_ms=12),
+                    JobCheckpoint(
+                        job_id="j_both",
+                        step="score_chunk",
+                        chunk_key="scored_c0.parquet",
+                        status="done",
+                        output_path="pairs/v0001/scored_c0.parquet",
+                        row_count=5,
+                        duration_ms=10,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_both",
+                        step="score",
+                        chunk_key="c0",
+                        status="done",
+                        output_path="pairs/v0001/scored_c0.parquet",
+                        row_count=5,
+                        duration_ms=10,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_both",
+                        step="score_chunk",
+                        chunk_key="scored_c1.parquet",
+                        status="done",
+                        output_path="pairs/v0001/scored_c1.parquet",
+                        row_count=7,
+                        duration_ms=12,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_both",
+                        step="score",
+                        chunk_key="c1",
+                        status="done",
+                        output_path="pairs/v0001/scored_c1.parquet",
+                        row_count=7,
+                        duration_ms=12,
+                    ),
                 ]
             )
             sess.commit()
@@ -519,8 +674,24 @@ def test_get_predict_status_checkpoint_fallback_avoids_double_count(tmp_path: Pa
                 [
                     ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={}, applied=True),
                     Job(id="j_legacy", kind="score_full", params_json={"model_version": "v0001"}, status="done"),
-                    JobCheckpoint(job_id="j_legacy", step="score", chunk_key="c0", status="done", output_path="pairs/v0001/scored_c0.parquet", row_count=4, duration_ms=8),
-                    JobCheckpoint(job_id="j_legacy", step="score", chunk_key="c1", status="done", output_path="pairs/v0001/scored_c1.parquet", row_count=6, duration_ms=9),
+                    JobCheckpoint(
+                        job_id="j_legacy",
+                        step="score",
+                        chunk_key="c0",
+                        status="done",
+                        output_path="pairs/v0001/scored_c0.parquet",
+                        row_count=4,
+                        duration_ms=8,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_legacy",
+                        step="score",
+                        chunk_key="c1",
+                        status="done",
+                        output_path="pairs/v0001/scored_c1.parquet",
+                        row_count=6,
+                        duration_ms=9,
+                    ),
                 ]
             )
             sess.commit()
@@ -529,11 +700,18 @@ def test_get_predict_status_checkpoint_fallback_avoids_double_count(tmp_path: Pa
         assert (st_legacy.scored_pairs_count, st_legacy.model_version, st_legacy.full_ready) == (10, "v0001", True)
 
 
-def test_get_predict_status_uses_cached_cluster_metrics_and_invalidates_on_change(temp_project_store: ProjectStore) -> None:
+def test_get_predict_status_uses_cached_cluster_metrics_and_invalidates_on_change(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify get_predict_status serves cached cluster_metrics without scanning clusters and invalidates on Parquet or version changes."""
     con = temp_project_store.get_duckdb_connection()
     pq_v1 = temp_project_store.cache_dir / "clusters_v0001.parquet"
-    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c2', 3", pq_v1, con=con, mount_view_as="clusters_v0001")
+    temp_project_store.write_parquet_atomic(
+        "SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c2', 3",
+        pq_v1,
+        con=con,
+        mount_view_as="clusters_v0001",
+    )
     con.execute('CREATE OR REPLACE VIEW clusters AS SELECT cluster_id, unique_id FROM "clusters_v0001"')
     with temp_project_store.get_sqlite_session() as sess:
         sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=0.5, applied=True))
@@ -567,19 +745,31 @@ def test_get_predict_status_uses_cached_cluster_metrics_and_invalidates_on_chang
     assert not any("COUNT(DISTINCT cluster_id)" in q or "GROUP BY cluster_id" in q for q in executed_sql)
 
     # 3. Overwriting clusters_v0001.parquet invalidates cache immediately.
-    temp_project_store.write_parquet_atomic("SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c1', 3", pq_v1, con=con, mount_view_as="clusters_v0001")
+    temp_project_store.write_parquet_atomic(
+        "SELECT 'c1' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'c1', 2 UNION ALL SELECT 'c1', 3",
+        pq_v1,
+        con=con,
+        mount_view_as="clusters_v0001",
+    )
     st3 = get_predict_status(store=temp_project_store)
     assert (st3.clusters_model_version, st3.clusters_count) == ("v0001", 1)
 
     # 4. Active clusters_v0002 must not reuse v0001's cached clusters_count.
     pq_v2 = temp_project_store.cache_dir / "clusters_v0002.parquet"
-    temp_project_store.write_parquet_atomic("SELECT 'a' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'b', 2 UNION ALL SELECT 'c', 3 UNION ALL SELECT 'd', 4", pq_v2, con=con, mount_view_as="clusters_v0002")
+    temp_project_store.write_parquet_atomic(
+        "SELECT 'a' AS cluster_id, 1 AS unique_id UNION ALL SELECT 'b', 2 UNION ALL SELECT 'c', 3 UNION ALL SELECT 'd', 4",
+        pq_v2,
+        con=con,
+        mount_view_as="clusters_v0002",
+    )
     con.execute('CREATE OR REPLACE VIEW clusters AS SELECT cluster_id, unique_id FROM "clusters_v0002"')
     st4 = get_predict_status(store=temp_project_store)
     assert (st4.clusters_model_version, st4.clusters_count) == ("v0002", 4)
 
 
-def test_predict_preflight_guards_fast_mode_source_datasets_and_superseded_cursor(temp_project_store: ProjectStore) -> None:
+def test_predict_preflight_guards_fast_mode_source_datasets_and_superseded_cursor(
+    temp_project_store: ProjectStore,
+) -> None:
     """Verify preflight 409/422 guards, disk_usage fallbacks, multi-source endpoints, fast approx path, -4.0 warning boundary, and cursor interruption."""
     with pytest.raises(FuseProblemError) as exc_no_in:
         predict_preflight(PreflightRequest(), store=temp_project_store)
@@ -587,7 +777,14 @@ def test_predict_preflight_guards_fast_mode_source_datasets_and_superseded_curso
 
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR); CREATE TABLE src_b (unique_id INT, fn VARCHAR)")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_and_dedupe", "blocking": []})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "a"}, {"name": "b"}],
+            "link_mode": "link_and_dedupe",
+            "blocking": [],
+        }
+    )
 
     with pytest.raises(FuseProblemError) as exc_no_blk:
         predict_preflight(PreflightRequest(), store=temp_project_store)
@@ -605,7 +802,10 @@ def test_predict_preflight_guards_fast_mode_source_datasets_and_superseded_curso
     assert res_below_floor.warning is not None
     assert "-4.0" in res_below_floor.warning
 
-    with patch("fused_engine.api.routers.predict._PREFLIGHT_EXACT_EDGE_LIMIT", 1), patch("fused_engine.api.routers.predict.shutil.disk_usage", side_effect=OSError("no-stat")):
+    with (
+        patch("fused_engine.api.routers.predict._PREFLIGHT_EXACT_EDGE_LIMIT", 1),
+        patch("fused_engine.api.routers.predict.shutil.disk_usage", side_effect=OSError("no-stat")),
+    ):
         res_fast_empty = predict_preflight(PreflightRequest(threshold_match_weight=0.0), store=temp_project_store)
         assert res_fast_empty.disk_available_bytes == 10 * 1024 * 1024 * 1024
         assert res_fast_empty.estimated_pairs == 3
@@ -617,7 +817,9 @@ def test_predict_preflight_guards_fast_mode_source_datasets_and_superseded_curso
         res_fast_capped = predict_preflight(PreflightRequest(threshold_match_weight=0.0), store=temp_project_store)
         assert (res_fast_capped.estimated_clusters, res_fast_capped.estimated_singletons) == (1, 0)
 
-        con.execute("INSERT INTO src_a VALUES (2, 'B'), (3, 'C'), (4, 'D'); INSERT INTO src_b VALUES (2, 'B'), (3, 'C'), (4, 'D')")
+        con.execute(
+            "INSERT INTO src_a VALUES (2, 'B'), (3, 'C'), (4, 'D'); INSERT INTO src_b VALUES (2, 'B'), (3, 'C'), (4, 'D')"
+        )
         temp_project_store.clear_table_counts("src_a", "src_b")
         res_more_nodes = predict_preflight(PreflightRequest(threshold_match_weight=0.0), store=temp_project_store)
         assert res_more_nodes.estimated_singletons == 2
@@ -630,7 +832,9 @@ def test_predict_preflight_guards_fast_mode_source_datasets_and_superseded_curso
     temp_project_store.write_config({**temp_project_store.read_config(), "blocking": ["l.fn = r.fn"]})
     with (
         patch("fused_engine.api.routers.predict.shutil.disk_usage", return_value=(20 << 30, 10 << 30, 10 << 30, 99)),
-        patch("fused_engine.api.routers.predict.estimate_predict_resources", wraps=pred_mod.estimate_predict_resources) as spy_est,
+        patch(
+            "fused_engine.api.routers.predict.estimate_predict_resources", wraps=pred_mod.estimate_predict_resources
+        ) as spy_est,
     ):
         res_blk = predict_preflight(PreflightRequest(), store=temp_project_store)
         assert res_blk.disk_available_bytes == (10 << 30)
@@ -663,8 +867,12 @@ def test_predict_preflight_superseded_cursor_interrupts_prior_request(temp_proje
     """Verify concurrent predict_preflight supersedes prior cursor via interrupt() and raises 409 PREFLIGHT_SUPERSEDED."""
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR); INSERT INTO src_a VALUES (1, 'A'), (2, 'B')")
-    con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 3.0)")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "a"}], "blocking": ["l.fn = r.fn"]})
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 3.0)"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}], "blocking": ["l.fn = r.fn"]}
+    )
 
     entered, interrupted, calls = threading.Event(), threading.Event(), 0
     real_cursor = temp_project_store.get_duckdb_cursor
@@ -690,11 +898,16 @@ def test_predict_preflight_superseded_cursor_interrupts_prior_request(temp_proje
 
 
 @pytest.mark.asyncio
-async def test_submit_predict_boundary_values_and_pairs_preview_edge_cases(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_submit_predict_boundary_values_and_pairs_preview_edge_cases(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify submit_predict/cluster inclusive bounds, no-threshold passthrough, and preview_scored_pairs Parquet/fallback/error paths."""
     with patch("fused_engine.api.routers.predict.job_manager.submit_job", return_value="job_bnd") as mock_job:
         for url, payload in (
-            ("/api/v1/predict", {"model_version": "v1", "chunk_size": 1, "num_chunks": 1, "sample_fraction": 1.0, "pool_size": 1}),
+            (
+                "/api/v1/predict",
+                {"model_version": "v1", "chunk_size": 1, "num_chunks": 1, "sample_fraction": 1.0, "pool_size": 1},
+            ),
             ("/api/v1/predict", {"model_version": "v1", "chunk_size": 10_000_000, "num_chunks": 10_000}),
             ("/api/v1/predict/cluster", {"hairball_node_cutoff": 1}),
         ):
@@ -710,7 +923,9 @@ async def test_submit_predict_boundary_values_and_pairs_preview_edge_cases(clien
     no_id_res = preview_scored_pairs(store=temp_project_store)
     assert (no_id_res.total, no_id_res.rows) == (0, [])
 
-    con.execute("DROP TABLE scored_pairs; CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, probability DOUBLE); INSERT INTO scored_pairs VALUES (10, 20, 0.75)")
+    con.execute(
+        "DROP TABLE scored_pairs; CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, probability DOUBLE); INSERT INTO scored_pairs VALUES (10, 20, 0.75)"
+    )
     prob_res = preview_scored_pairs(offset=10_000, store=temp_project_store)
     assert prob_res.total == 1
     assert prob_res.offset == 10_000
@@ -721,7 +936,19 @@ async def test_submit_predict_boundary_values_and_pairs_preview_edge_cases(clien
 
     pq_dir = temp_project_store.project_dir / "pairs" / "0123456789abcdef" / "scored" / "v0001"
     pq_dir.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "source_dataset_l": ["s1"], "source_dataset_r": ["s2"], "match_weight": [4.2], "match_probability": [0.95]}), pq_dir / "part_0.parquet")
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id_l": ["1"],
+                "unique_id_r": ["2"],
+                "source_dataset_l": ["s1"],
+                "source_dataset_r": ["s2"],
+                "match_weight": [4.2],
+                "match_probability": [0.95],
+            }
+        ),
+        pq_dir / "part_0.parquet",
+    )
     pq_res = preview_scored_pairs(model_version="v0001", store=temp_project_store)
     assert pq_res.total == 1
     assert (pq_res.rows[0].source_dataset_l, pq_res.rows[0].source_dataset_r) == ("s1", "s2")
@@ -749,19 +976,42 @@ def test_predict_status_pool_gating_empty_scored_and_cluster_snapshot_fallback(t
 
         pool_dir = store.project_dir / "pairs" / ("a" * 16) / "pool"
         pool_dir.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_dir / "review_pool_v0002.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}),
+            pool_dir / "review_pool_v0002.parquet",
+        )
         assert get_predict_status(store=store).pool_ready is False
 
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_dir / "review_pool_v0001.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}),
+            pool_dir / "review_pool_v0001.parquet",
+        )
         scored_dir = store.project_dir / "pairs" / ("a" * 16) / "scored" / "v0001"
         scored_dir.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table({"unique_id_l": pa.array([], type=pa.string()), "unique_id_r": pa.array([], type=pa.string()), "match_weight": pa.array([], type=pa.float64())}), scored_dir / "empty.parquet")
+        pq.write_table(
+            pa.table(
+                {
+                    "unique_id_l": pa.array([], type=pa.string()),
+                    "unique_id_r": pa.array([], type=pa.string()),
+                    "match_weight": pa.array([], type=pa.float64()),
+                }
+            ),
+            scored_dir / "empty.parquet",
+        )
         con = store.get_duckdb_connection()
         con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters VALUES ('c1', 1)")
         st1 = get_predict_status(store=store)
-        assert (st1.pool_ready, st1.full_ready, st1.scored_pairs_count, st1.clusters_model_version, st1.clusters_count) == (True, False, 0, None, 1)
+        assert (
+            st1.pool_ready,
+            st1.full_ready,
+            st1.scored_pairs_count,
+            st1.clusters_model_version,
+            st1.clusters_count,
+        ) == (True, False, 0, None, 1)
 
-        con.execute("DROP TABLE clusters; CREATE TABLE clusters_v0099 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0099 VALUES ('c1', 1), ('c2', 2)")
+        con.execute(
+            "DROP TABLE clusters; CREATE TABLE clusters_v0099 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0099 VALUES ('c1', 1), ('c2', 2)"
+        )
         st2 = get_predict_status(store=store)
         assert (st2.clusters_model_version, st2.clusters_count) == ("v0099", 2)
 
@@ -775,7 +1025,9 @@ def test_predict_multi_parquet_status_unversioned_pool_and_in_memory_preflight(t
         mem_store.initialize_layout("Mem Preflight")
         con = mem_store.get_duckdb_connection()
         con.execute("CREATE TABLE src_m (unique_id INT, fn VARCHAR); INSERT INTO src_m VALUES (1, 'A')")
-        con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 1, 2.0)")
+        con.execute(
+            "CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 1, 2.0)"
+        )
         mem_store.write_config({**mem_store.read_config(), "sources": [{"name": "m"}], "blocking": ["l.fn = r.fn"]})
         with patch("fused_engine.api.routers.predict._PREFLIGHT_EXACT_EDGE_LIMIT", 0):
             res_loop = predict_preflight(PreflightRequest(threshold_match_weight=1.0), store=mem_store)
@@ -787,9 +1039,16 @@ def test_predict_multi_parquet_status_unversioned_pool_and_in_memory_preflight(t
         pool_dir = store.project_dir / "pairs" / ("b" * 16) / "pool"
         scored_dir.mkdir(parents=True, exist_ok=True)
         pool_dir.mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), scored_dir / "p0.parquet")
-        pq.write_table(pa.table({"unique_id_l": ["3", "5"], "unique_id_r": ["4", "6"], "match_weight": [4.0, 5.0]}), scored_dir / "p1.parquet")
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_dir / "pool.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), scored_dir / "p0.parquet"
+        )
+        pq.write_table(
+            pa.table({"unique_id_l": ["3", "5"], "unique_id_r": ["4", "6"], "match_weight": [4.0, 5.0]}),
+            scored_dir / "p1.parquet",
+        )
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pool_dir / "pool.parquet"
+        )
         with store.get_sqlite_session() as sess:
             sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="b" * 16, settings_json={}, applied=True))
             sess.commit()
@@ -803,21 +1062,33 @@ def test_predict_multi_parquet_status_unversioned_pool_and_in_memory_preflight(t
 
         with ProjectStore(tmp_path / "proj_cached") as c_store:
             c_store.initialize_layout("Cached Count")
-            c_store.set_table_count("scored_pairs", 42)
+            c_store.update_table_count("scored_pairs", 42)
             assert get_predict_status(store=c_store).scored_pairs_count == 42
 
 
 @pytest.mark.asyncio
-async def test_predict_http_routes_checkpoint_filters_and_cluster_empty_guards(client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path) -> None:
+async def test_predict_http_routes_checkpoint_filters_and_cluster_empty_guards(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
     """Verify HTTP /predict/preflight & /predict/pairs routes, checkpoint status/version filters, active_blocking_hash gating, and empty clusters."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_x (unique_id INT, fn VARCHAR); INSERT INTO src_x VALUES (1, 'A'), (2, 'A'), (3, 'B'), (4, 'C'), (5, 'D')")
-    con.execute("CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 5.0), (1, 1, 5.0)")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "x"}], "blocking": ["l.fn = r.fn"]})
+    con.execute(
+        "CREATE TABLE src_x (unique_id INT, fn VARCHAR); INSERT INTO src_x VALUES (1, 'A'), (2, 'A'), (3, 'B'), (4, 'C'), (5, 'D')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO scored_pairs VALUES (1, 2, 5.0), (1, 1, 5.0)"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "x"}], "blocking": ["l.fn = r.fn"]}
+    )
 
     r_pf = await client.post("/api/v1/predict/preflight", json={"threshold_match_weight": 1.0})
     assert r_pf.status_code == 200
-    assert (r_pf.json()["estimated_pairs"], r_pf.json()["estimated_clusters"], r_pf.json()["estimated_singletons"]) == (2, 1, 3)
+    assert (r_pf.json()["estimated_pairs"], r_pf.json()["estimated_clusters"], r_pf.json()["estimated_singletons"]) == (
+        2,
+        1,
+        3,
+    )
 
     r_pairs = await client.get("/api/v1/predict/pairs")
     assert r_pairs.status_code == 200
@@ -826,7 +1097,10 @@ async def test_predict_http_routes_checkpoint_filters_and_cluster_empty_guards(c
     pq_dir = temp_project_store.project_dir / "pairs" / ("c" * 16) / "scored" / "v0001"
     pq_dir.mkdir(parents=True, exist_ok=True)
     pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), pq_dir / "p0.parquet")
-    pq.write_table(pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "source_dataset_l": ["x"], "match_weight": [4.0]}), pq_dir / "p1.parquet")
+    pq.write_table(
+        pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "source_dataset_l": ["x"], "match_weight": [4.0]}),
+        pq_dir / "p1.parquet",
+    )
     assert preview_scored_pairs(model_version="v0099", store=temp_project_store).total == 0
     assert preview_scored_pairs(model_version="v0001", store=temp_project_store).total == 2
 
@@ -835,7 +1109,9 @@ async def test_predict_http_routes_checkpoint_filters_and_cluster_empty_guards(c
         other_pool = st_ck.project_dir / "pairs" / ("d" * 16) / "pool"
         other_pool.mkdir(parents=True, exist_ok=True)
         (st_ck.project_dir / "pairs" / ("e" * 16)).mkdir(parents=True, exist_ok=True)
-        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), other_pool / "pool.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), other_pool / "pool.parquet"
+        )
         st_ck.write_config({**st_ck.read_config(), "active_blocking_hash": "e" * 16})
         assert get_predict_status(store=st_ck).pool_ready is False
 
@@ -844,9 +1120,33 @@ async def test_predict_http_routes_checkpoint_filters_and_cluster_empty_guards(c
                 [
                     Job(id="j_done", kind="score_pool", params_json={"model_version": "v0001"}, status="done"),
                     Job(id="j_fail", kind="score_full", params_json={"model_version": "v0001"}, status="failed"),
-                    JobCheckpoint(job_id="j_done", step="score", chunk_key="c0", status="done", output_path="p0", row_count=9, duration_ms=1),
-                    JobCheckpoint(job_id="j_done", step="validate", chunk_key="v0", status="done", output_path="v0", row_count=99, duration_ms=1),
-                    JobCheckpoint(job_id="j_done", step="score", chunk_key="c1", status="failed", output_path="p1", row_count=77, duration_ms=1),
+                    JobCheckpoint(
+                        job_id="j_done",
+                        step="score",
+                        chunk_key="c0",
+                        status="done",
+                        output_path="p0",
+                        row_count=9,
+                        duration_ms=1,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_done",
+                        step="validate",
+                        chunk_key="v0",
+                        status="done",
+                        output_path="v0",
+                        row_count=99,
+                        duration_ms=1,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_done",
+                        step="score",
+                        chunk_key="c1",
+                        status="failed",
+                        output_path="p1",
+                        row_count=77,
+                        duration_ms=1,
+                    ),
                 ]
             )
             sess.commit()
@@ -880,7 +1180,7 @@ def test_predict_status_checkpoint_order_scored_one_row_and_cluster_version_matc
         con.execute("INSERT INTO scored_pairs VALUES (1, 2, 3.0)")
         st1 = get_predict_status(store=st)
         assert (st1.scored_pairs_count, st1.full_ready) == (1, True)
-        st.set_table_count("scored_pairs", 5)
+        st.update_table_count("scored_pairs", 5)
         assert get_predict_status(store=st).scored_pairs_count == 5
         st.clear_table_counts("scored_pairs")
         con.execute("DROP TABLE scored_pairs")
@@ -888,16 +1188,88 @@ def test_predict_status_checkpoint_order_scored_one_row_and_cluster_version_matc
         with st.get_sqlite_session() as sess:
             sess.add_all(
                 [
-                    Job(id="j_zother", kind="score_full", params_json={"model_version": "v0001"}, status="done", created_at=t0 - timedelta(seconds=1)),
-                    Job(id="j_done", kind="score_pool", params_json={"model_version": "v0001"}, status="done", created_at=t0),
-                    Job(id="j_abort", kind="score_full", params_json={"model_version": "v0001"}, status="aborted", created_at=t0 + timedelta(seconds=5)),
-                    Job(id="j_fail", kind="score_full", params_json={"model_version": "v0001"}, status="failed", created_at=t0 + timedelta(seconds=6)),
-                    JobCheckpoint(job_id="j_zother", step="score", chunk_key="c0", status="done", output_path="p0", row_count=66, duration_ms=1),
-                    JobCheckpoint(job_id="j_done", step="score", chunk_key="c0", status="done", output_path="p0", row_count=9, duration_ms=1),
-                    JobCheckpoint(job_id="j_done", step="block_slice", chunk_key="b0", status="done", output_path="b0", row_count=88, duration_ms=1),
-                    JobCheckpoint(job_id="j_done", step="score", chunk_key="c1", status="aborted", output_path="p1", row_count=77, duration_ms=1),
-                    JobCheckpoint(job_id="j_abort", step="score", chunk_key="c2", status="done", output_path="p2", row_count=55, duration_ms=1),
-                    JobCheckpoint(job_id="j_fail", step="score", chunk_key="c3", status="done", output_path="p3", row_count=44, duration_ms=1),
+                    Job(
+                        id="j_zother",
+                        kind="score_full",
+                        params_json={"model_version": "v0001"},
+                        status="done",
+                        created_at=t0 - timedelta(seconds=1),
+                    ),
+                    Job(
+                        id="j_done",
+                        kind="score_pool",
+                        params_json={"model_version": "v0001"},
+                        status="done",
+                        created_at=t0,
+                    ),
+                    Job(
+                        id="j_abort",
+                        kind="score_full",
+                        params_json={"model_version": "v0001"},
+                        status="aborted",
+                        created_at=t0 + timedelta(seconds=5),
+                    ),
+                    Job(
+                        id="j_fail",
+                        kind="score_full",
+                        params_json={"model_version": "v0001"},
+                        status="failed",
+                        created_at=t0 + timedelta(seconds=6),
+                    ),
+                    JobCheckpoint(
+                        job_id="j_zother",
+                        step="score",
+                        chunk_key="c0",
+                        status="done",
+                        output_path="p0",
+                        row_count=66,
+                        duration_ms=1,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_done",
+                        step="score",
+                        chunk_key="c0",
+                        status="done",
+                        output_path="p0",
+                        row_count=9,
+                        duration_ms=1,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_done",
+                        step="block_slice",
+                        chunk_key="b0",
+                        status="done",
+                        output_path="b0",
+                        row_count=88,
+                        duration_ms=1,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_done",
+                        step="score",
+                        chunk_key="c1",
+                        status="aborted",
+                        output_path="p1",
+                        row_count=77,
+                        duration_ms=1,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_abort",
+                        step="score",
+                        chunk_key="c2",
+                        status="done",
+                        output_path="p2",
+                        row_count=55,
+                        duration_ms=1,
+                    ),
+                    JobCheckpoint(
+                        job_id="j_fail",
+                        step="score",
+                        chunk_key="c3",
+                        status="done",
+                        output_path="p3",
+                        row_count=44,
+                        duration_ms=1,
+                    ),
                 ]
             )
             sess.commit()
@@ -905,16 +1277,46 @@ def test_predict_status_checkpoint_order_scored_one_row_and_cluster_version_matc
         assert (st_j.scored_pairs_count, st_j.model_version) == (9, "v0001")
 
         with st.get_sqlite_session() as sess:
-            sess.add(Job(id="j_nv", kind="score_full", params_json={}, status="done", created_at=t0 + timedelta(seconds=10)))
-            sess.add(JobCheckpoint(job_id="j_nv", step="score", chunk_key="c0", status="done", output_path="p0", row_count=0, duration_ms=1))
+            sess.add(
+                Job(id="j_nv", kind="score_full", params_json={}, status="done", created_at=t0 + timedelta(seconds=10))
+            )
+            sess.add(
+                JobCheckpoint(
+                    job_id="j_nv",
+                    step="score",
+                    chunk_key="c0",
+                    status="done",
+                    output_path="p0",
+                    row_count=0,
+                    duration_ms=1,
+                )
+            )
             sess.commit()
         st_nv = get_predict_status(store=st)
         assert (st_nv.scored_pairs_count, st_nv.model_version) == (0, None)
 
         with st.get_sqlite_session() as sess:
             sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="f" * 16, settings_json={}, applied=True))
-            sess.add(Job(id="j_v2", kind="score_full", params_json={"model_version": "v0002"}, status="done", created_at=t0 + timedelta(seconds=20)))
-            sess.add(JobCheckpoint(job_id="j_v2", step="score", chunk_key="c0", status="done", output_path="p0", row_count=33, duration_ms=1))
+            sess.add(
+                Job(
+                    id="j_v2",
+                    kind="score_full",
+                    params_json={"model_version": "v0002"},
+                    status="done",
+                    created_at=t0 + timedelta(seconds=20),
+                )
+            )
+            sess.add(
+                JobCheckpoint(
+                    job_id="j_v2",
+                    step="score",
+                    chunk_key="c0",
+                    status="done",
+                    output_path="p0",
+                    row_count=33,
+                    duration_ms=1,
+                )
+            )
             sess.commit()
         assert get_predict_status(store=st).scored_pairs_count == 0
 
@@ -937,19 +1339,41 @@ def test_predict_status_cluster_snapshot_version_matching(tmp_path: Path) -> Non
     with ProjectStore(tmp_path / "proj_snap_match") as st_cm:
         st_cm.initialize_layout("Snap Match")
         con = st_cm.get_duckdb_connection()
-        con.execute("CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0002 VALUES ('c1', 1)")
+        con.execute(
+            "CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0002 VALUES ('c1', 1)"
+        )
         with st_cm.get_sqlite_session() as sess:
-            sess.add(ModelVersion(version="v0002", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=True))
+            sess.add(
+                ModelVersion(
+                    version="v0002",
+                    kind="em",
+                    blocking_hash="f" * 16,
+                    settings_json={},
+                    threshold_weight=0.0,
+                    applied=True,
+                )
+            )
             sess.commit()
         assert get_predict_status(store=st_cm).clusters_count == 1
         _bump_cached_cluster_total(st_cm, "v0002", 99, applied=False)
         with st_cm.get_sqlite_session() as sess:
-            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=True))
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    blocking_hash="f" * 16,
+                    settings_json={},
+                    threshold_weight=0.0,
+                    applied=True,
+                )
+            )
             sess.commit()
         st_mismatch = get_predict_status(store=st_cm)
         assert (st_mismatch.clusters_model_version, st_mismatch.clusters_count) == ("v0002", 99)
 
-        con.execute("DROP TABLE clusters_v0002; CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)")
+        con.execute(
+            "DROP TABLE clusters_v0002; CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)"
+        )
         with st_cm.get_sqlite_session() as sess:
             mv1, mv2 = sess.get(ModelVersion, "v0001"), sess.get(ModelVersion, "v0002")
             assert mv1 is not None
@@ -963,9 +1387,20 @@ def test_predict_status_cluster_snapshot_version_matching(tmp_path: Path) -> Non
 
     with ProjectStore(tmp_path / "proj_snap_pad") as st_pad:
         st_pad.initialize_layout("Snap Pad")
-        st_pad.get_duckdb_connection().execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)")
+        st_pad.get_duckdb_connection().execute(
+            "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)"
+        )
         with st_pad.get_sqlite_session() as sess:
-            sess.add(ModelVersion(version="v1", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=True))
+            sess.add(
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    blocking_hash="f" * 16,
+                    settings_json={},
+                    threshold_weight=0.0,
+                    applied=True,
+                )
+            )
             sess.commit()
         assert get_predict_status(store=st_pad).clusters_count == 1
         _bump_cached_cluster_total(st_pad, "v1", 77)
@@ -981,22 +1416,50 @@ def test_predict_status_empty_scored_parquet_fallback_and_cluster_metrics_defaul
         scored_dir = st.project_dir / "pairs" / bh / "scored" / "v0001"
         scored_dir.mkdir(parents=True, exist_ok=True)
         con = st.get_duckdb_connection()
-        con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 0.0::DOUBLE AS match_weight WHERE FALSE) TO '{(scored_dir / 'part_0.parquet').as_posix()}' (FORMAT PARQUET)")
+        con.execute(
+            f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 0.0::DOUBLE AS match_weight WHERE FALSE) TO '{(scored_dir / 'part_0.parquet').as_posix()}' (FORMAT PARQUET)"
+        )
         con.execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT)")
         with st.get_sqlite_session() as sess:
-            sess.add(ModelVersion(version="v0001", kind="em", blocking_hash=bh, settings_json={}, threshold_weight=0.0, metrics_json={}, applied=True))
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    blocking_hash=bh,
+                    settings_json={},
+                    threshold_weight=0.0,
+                    metrics_json={},
+                    applied=True,
+                )
+            )
             sess.commit()
         status = get_predict_status(store=st)
         assert (status.scored_pairs_count, status.clusters_count) == (0, 0)
 
     with ProjectStore(tmp_path / "proj_canonical_id_eq") as st_id:
         st_id.initialize_layout("Canonical Eq")
-        st_id.get_duckdb_connection().execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)")
+        st_id.get_duckdb_connection().execute(
+            "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0001 VALUES ('c1', 1)"
+        )
         with st_id.get_sqlite_session() as sess:
             sess.add_all(
                 [
-                    ModelVersion(version="0001", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=True),
-                    ModelVersion(version="v0001", kind="em", blocking_hash="f" * 16, settings_json={}, threshold_weight=0.0, applied=False),
+                    ModelVersion(
+                        version="0001",
+                        kind="em",
+                        blocking_hash="f" * 16,
+                        settings_json={},
+                        threshold_weight=0.0,
+                        applied=True,
+                    ),
+                    ModelVersion(
+                        version="v0001",
+                        kind="em",
+                        blocking_hash="f" * 16,
+                        settings_json={},
+                        threshold_weight=0.0,
+                        applied=False,
+                    ),
                 ]
             )
             sess.commit()
@@ -1021,7 +1484,10 @@ def test_preview_scored_pairs_single_duckdb_parquet_pass_and_pool_dir_guard(tmp_
         # Directory ending in .parquet must NOT set pool_ready=True
         assert get_predict_status(store=st).pool_ready is False
 
-        pq.write_table(pa.table({"unique_id_l": ["1", "3"], "unique_id_r": ["2", "4"], "match_weight": [2.0, 5.0]}), scored_dir / "part_0.parquet")
+        pq.write_table(
+            pa.table({"unique_id_l": ["1", "3"], "unique_id_r": ["2", "4"], "match_weight": [2.0, 5.0]}),
+            scored_dir / "part_0.parquet",
+        )
         real_con = st.get_duckdb_cursor()
         executed_sql: list[str] = []
 
@@ -1039,3 +1505,35 @@ def test_preview_scored_pairs_single_duckdb_parquet_pass_and_pool_dir_guard(tmp_
         assert len(res.rows) == 2
         read_pq_queries = [q for q in executed_sql if "read_parquet" in q.lower()]
         assert len(read_pq_queries) == 1
+
+
+def test_f083_predict_status_and_pairs_ignore_older_blocking_hash_artifacts(tmp_path: Path) -> None:
+    """Verify F-083: switching active_blocking_hash to a new hash reports empty predict status and pairs instead of serving stale hash artifacts."""
+    with ProjectStore.open_project(tmp_path / "f083_predict_api") as st:
+        old_bh = "1" * 16
+        new_bh = "2" * 16
+        scored_dir = st.project_dir / "pairs" / old_bh / "scored" / "v0001"
+        pool_dir = st.project_dir / "pairs" / old_bh / "pool"
+        scored_dir.mkdir(parents=True)
+        pool_dir.mkdir(parents=True)
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.5], "match_probability": [0.95]}),
+            scored_dir / "part_0.parquet",
+        )
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [4.5], "match_probability": [0.95]}),
+            pool_dir / "review_pool_v0001.parquet",
+        )
+        with st.uow() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash=old_bh, settings_json={}, applied=True))
+
+        st.write_config({**st.read_config(), "active_blocking_hash": old_bh, "active_model_version": "v0001"})
+        st_old = get_predict_status(store=st)
+        assert (st_old.pool_ready, st_old.full_ready, st_old.scored_pairs_count) == (True, True, 1)
+        assert preview_scored_pairs(limit=10, offset=0, model_version="v0001", store=st).total == 1
+
+        st.write_config({**st.read_config(), "active_blocking_hash": new_bh, "active_model_version": "v0001"})
+        st_new = get_predict_status(store=st)
+        assert (st_new.pool_ready, st_new.full_ready, st_new.scored_pairs_count) == (False, False, 0)
+        res_new = preview_scored_pairs(limit=10, offset=0, model_version="v0001", store=st)
+        assert (res_new.total, res_new.rows) == (0, [])

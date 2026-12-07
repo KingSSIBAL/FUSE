@@ -19,7 +19,12 @@ from fused_engine.api.routers.dashboard import load_sqlite_label_rows
 from fused_engine.api.routers.review import dedup_and_format_batch
 from fused_engine.jobs.context import JobContext
 from fused_engine.predict import generate_review_pool
-from fused_engine.review import _source_meta, apportion_batch_quotas, materialize_round_candidates, sample_review_batch_cte
+from fused_engine.review import (
+    _source_meta,
+    apportion_batch_quotas,
+    materialize_round_candidates,
+    sample_review_batch_cte,
+)
 from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.predict import compute_pool_flip_rate, create_splink_linker, score_pool_pairs
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
@@ -46,7 +51,9 @@ def _exact(col: str) -> dict[str, Any]:
     return cast("dict[str, Any]", cast("Any", cl.ExactMatch(col).get_comparison("duckdb")).as_dict())
 
 
-def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] = tr_mod.run_training_job) -> JobContext:
+def _run_job(
+    st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Callable[[JobContext], None] = tr_mod.run_training_job
+) -> JobContext:
     with st.get_sqlite_session() as s:
         s.add(Job(id=jid, kind=kind, status="running", params_json=p))
         s.commit()
@@ -56,7 +63,17 @@ def _run_job(st: ProjectStore, jid: str, kind: str, p: dict[str, Any], fn: Calla
 
 
 def _lbl(lid: str, ls: str, ul: str, ur: str, sc: float, src: str = "rp") -> Label:
-    return Label(id=lid, label_set_id=ls, uid_l=ul, uid_r=ur, clerical_match_score=sc, src_l=src, src_r=src, reviewer="e", queue_source="al")
+    return Label(
+        id=lid,
+        label_set_id=ls,
+        uid_l=ul,
+        uid_r=ur,
+        clerical_match_score=sc,
+        src_l=src,
+        src_r=src,
+        reviewer="e",
+        queue_source="al",
+    )
 
 
 def test_reservoir_pool_pair_id_flip_join_cte_sampler_and_candidates(tmp_path: Path) -> None:
@@ -75,11 +92,19 @@ def test_reservoir_pool_pair_id_flip_join_cte_sampler_and_candidates(tmp_path: P
             f"COPY (SELECT '0' AS match_key, 'ds_a' AS source_dataset_l, 1 AS unique_id_l, 'ds_b' AS source_dataset_r, 1 AS unique_id_r, 1.5 AS match_weight, 0.74 AS match_probability "
             f"UNION ALL SELECT '0','ds_a',2,'ds_b',2,-1.5,0.26 UNION ALL SELECT '0','ds_a',3,'ds_b',3,9.0,0.998) TO '{scored_in.as_posix()}'"
         )
-        generate_review_pool(con, scored_in, pool_raw, threshold_weight=0.0, boundary_width=6.0, pool_size=200_000, seed=42)
+        generate_review_pool(
+            con, scored_in, pool_raw, threshold_weight=0.0, boundary_width=6.0, pool_size=200_000, seed=42
+        )
         assert con.execute(f"SELECT COUNT(*) FROM read_parquet('{pool_raw.as_posix()}')").fetchone() == (2,)
 
-        cfg_v1 = {"link_type": "link_only", "blocking_rules_to_generate_predictions": ["l.sn = r.sn"], "comparisons": [_exact("fn")]}
-        lnk1 = create_splink_linker(con, {"ds_a": "ds_a", "ds_b": "ds_b"}, cfg_v1, tmp_path / "l1", validate_settings=False)
+        cfg_v1 = {
+            "link_type": "link_only",
+            "blocking_rules_to_generate_predictions": ["l.sn = r.sn"],
+            "comparisons": [_exact("fn")],
+        }
+        lnk1 = create_splink_linker(
+            con, {"ds_a": "ds_a", "ds_b": "ds_b"}, cfg_v1, tmp_path / "l1", validate_settings=False
+        )
         score_pool_pairs(lnk1, pool_raw, pool_v1, threshold_match_weight=None)
         cols_v1 = {r[0] for r in con.execute(f"DESCRIBE SELECT * FROM read_parquet('{pool_v1.as_posix()}')").fetchall()}
         assert "pair_id" in cols_v1
@@ -97,17 +122,28 @@ def test_reservoir_pool_pair_id_flip_join_cte_sampler_and_candidates(tmp_path: P
             "INSERT INTO pool_cte VALUES ('1','a','1','a',5.0,0.97),('1','a','2','b',0.05,0.51),('3','a','4','b',0.1,0.52),"
             "('5','a','6','b',-3.5,0.08),('7','a','8','b',3.5,0.92),('9','a','10','b',2.0,0.80);"
         )
-        batch = sample_review_batch_cte(con, "pool_cte", batch_size=10, threshold_weight=0.0, suspicious_uids=["a:9"], seed=42)
+        batch = sample_review_batch_cte(
+            con, "pool_cte", batch_size=10, threshold_weight=0.0, suspicious_uids=["a:9"], seed=42
+        )
         assert len(batch) > 0
-        assert all(not (r["unique_id"] == r.get("best_candidate_id") and r.get("source_dataset") == r.get("best_candidate_src")) for r in batch)
+        assert all(
+            not (
+                r["unique_id"] == r.get("best_candidate_id") and r.get("source_dataset") == r.get("best_candidate_src")
+            )
+            for r in batch
+        )
         assert bool({"uncertain", "suspicious"} & {r["stratum"] for r in batch})
 
         rows = [("1", "a", "9", "b", 3.0), ("1", "a", "2", "b", 3.0), ("1", "a", "5", "a", 3.0)]
-        con.execute("CREATE TABLE tied_p (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE)")
+        con.execute(
+            "CREATE TABLE tied_p (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE)"
+        )
         con.executemany("INSERT INTO tied_p VALUES (?, ?, ?, ?, ?)", rows)
         cand_pq = tmp_path / "round_1_candidates.parquet"
         materialize_round_candidates(con, "tied_p", ["a:1"], cand_pq, top_k=2)
-        assert con.execute("SELECT source_dataset_r, unique_id_r FROM read_parquet(?)", [cand_pq.as_posix()]).fetchall() == [("a", "5"), ("b", "2")]
+        assert con.execute(
+            "SELECT source_dataset_r, unique_id_r FROM read_parquet(?)", [cand_pq.as_posix()]
+        ).fetchall() == [("a", "5"), ("b", "2")]
     finally:
         con.close()
 
@@ -116,7 +152,9 @@ def test_review_source_meta_escaped_identifiers() -> None:
     """Verify _source_meta in review.py safely escapes table names with special characters."""
     con = duckdb.connect(":memory:")
     try:
-        con.execute("CREATE TABLE \"review-pool.scored\" (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO \"review-pool.scored\" VALUES ('1', '2', 3.0, 0.88);")
+        con.execute(
+            "CREATE TABLE \"review-pool.scored\" (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); INSERT INTO \"review-pool.scored\" VALUES ('1', '2', 3.0, 0.88);"
+        )
         src_sql, _, uid_l, uid_r, _, _, _, _ = _source_meta(con, "review-pool.scored")
         assert "review-pool.scored" in src_sql
         assert uid_l == "unique_id_l"
@@ -138,18 +176,24 @@ def test_materialize_round_candidates_none_min_weight(tmp_path: Path) -> None:
         out_pq = tmp_path / "candidates_none_mw.parquet"
         res = materialize_round_candidates(con, "scored_cand", ["a:1"], out_pq, min_weight=None)
         assert res.is_file()
-        rows = con.execute(f"SELECT unique_id_r FROM read_parquet('{res.as_posix()}') ORDER BY match_weight DESC").fetchall()
+        rows = con.execute(
+            f"SELECT unique_id_r FROM read_parquet('{res.as_posix()}') ORDER BY match_weight DESC"
+        ).fetchall()
         assert rows == [("2",), ("3",)]
 
         dyn_pq = tmp_path / "candidates_dyn_mw.parquet"
         threshold_w = -2.5
         materialize_round_candidates(con, "scored_cand", ["a:1"], dyn_pq, min_weight=min(-4.0, threshold_w - 6.0))
-        dyn_rows = con.execute(f"SELECT unique_id_r FROM read_parquet('{dyn_pq.as_posix()}') ORDER BY match_weight DESC").fetchall()
+        dyn_rows = con.execute(
+            f"SELECT unique_id_r FROM read_parquet('{dyn_pq.as_posix()}') ORDER BY match_weight DESC"
+        ).fetchall()
         assert dyn_rows == [("2",), ("3",), ("4",)]
 
         inf_pq = tmp_path / "candidates_inf_mw.parquet"
         materialize_round_candidates(con, "scored_cand", ["a:1"], inf_pq, min_weight=float("-inf"))
-        inf_rows = con.execute(f"SELECT unique_id_r FROM read_parquet('{inf_pq.as_posix()}') ORDER BY match_weight DESC").fetchall()
+        inf_rows = con.execute(
+            f"SELECT unique_id_r FROM read_parquet('{inf_pq.as_posix()}') ORDER BY match_weight DESC"
+        ).fetchall()
         assert inf_rows == [("2",), ("3",), ("4",), ("5",)]
     finally:
         con.close()
@@ -164,7 +208,9 @@ def test_review_colon_uid_escaped_cols_and_large_seen_uids(tmp_path: Path) -> No
             "INSERT INTO colon_pool VALUES ('urn:100', 'urn:200', 0.2, 0.55, 'x'), ('urn:100', 'urn:300', 2.0, 0.80, 'y'), ('urn:400', 'urn:500', 0.3, 0.57, 'z');"
         )
         big_seen = [f"urn:{i}" for i in range(100, 350)] + [f"urn:{i}" for i in range(1000, 2000)]
-        batch = sample_review_batch_cte(con, "colon_pool", batch_size=10, threshold_weight=0.0, seen_uids=big_seen, seed=42)
+        batch = sample_review_batch_cte(
+            con, "colon_pool", batch_size=10, threshold_weight=0.0, seen_uids=big_seen, seed=42
+        )
         uids = {r["unique_id"] for r in batch}
         assert "urn:100" not in uids
         assert "urn:200" not in uids
@@ -172,7 +218,10 @@ def test_review_colon_uid_escaped_cols_and_large_seen_uids(tmp_path: Path) -> No
 
         cand_pq = tmp_path / "colon_cands.parquet"
         materialize_round_candidates(con, "colon_pool", ["urn:100"], cand_pq, min_weight=-4.0, top_k=10)
-        rows = con.execute('SELECT anchor_uid, unique_id_r, "col""q" FROM read_parquet(?) ORDER BY match_weight DESC', [cand_pq.as_posix()]).fetchall()
+        rows = con.execute(
+            'SELECT anchor_uid, unique_id_r, "col""q" FROM read_parquet(?) ORDER BY match_weight DESC',
+            [cand_pq.as_posix()],
+        ).fetchall()
         assert rows == [("urn:100", "urn:300", "y"), ("urn:100", "urn:200", "x")]
     finally:
         con.close()
@@ -181,8 +230,18 @@ def test_review_colon_uid_escaped_cols_and_large_seen_uids(tmp_path: Path) -> No
 def test_non_unique_id_training_retrain_and_review_id_l_r(t_store: ProjectStore, tmp_path: Path) -> None:
     """Verify run_training_job, run_retrain_round_job fallback, _register_labels_table, and review helpers on id-keyed inputs."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE items (id INT, fn VARCHAR, sn VARCHAR); INSERT INTO items VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones'),(4,'Bob','Jones')")
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "items"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]})
+    con.execute(
+        "CREATE TABLE items (id INT, fn VARCHAR, sn VARCHAR); INSERT INTO items VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Bob','Jones'),(4,'Bob','Jones')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "items"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
 
     _run_job(t_store, "j_id_tr", "train_em", {"kind": "em"})
     with t_store.get_sqlite_session() as s:
@@ -195,20 +254,43 @@ def test_non_unique_id_training_retrain_and_review_id_l_r(t_store: ProjectStore,
         s.add_all([_lbl("li1", "ls_id", "1", "2", 1.0, "items"), _lbl("li2", "ls_id", "1", "3", 0.0, "items")])
         s.commit()
 
-    lbl_tbl = tr_mod._register_labels_table(con, {"items": "items"}, t_store.read_config(), None, "ls_id", [{"unique_id_l": "1", "source_dataset_l": "items", "unique_id_r": "2", "source_dataset_r": "items", "clerical_match_score": 1.0}])
+    lbl_tbl = tr_mod._register_labels_table(
+        con,
+        {"items": "items"},
+        t_store.read_config(),
+        None,
+        "ls_id",
+        [
+            {
+                "unique_id_l": "1",
+                "source_dataset_l": "items",
+                "unique_id_r": "2",
+                "source_dataset_r": "items",
+                "clerical_match_score": 1.0,
+            }
+        ],
+    )
     try:
         cols = {str(r[0]) for r in con.execute(f'DESCRIBE "{lbl_tbl}"').fetchall()}
         assert {"id_l", "id_r"} <= cols
     finally:
         con.execute(f'DROP TABLE IF EXISTS "{lbl_tbl}"')
 
-    _run_job(t_store, "j_id_rt", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_id"}, tr_mod.run_retrain_round_job)
+    _run_job(
+        t_store,
+        "j_id_rt",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_id"},
+        tr_mod.run_retrain_round_job,
+    )
     with t_store.get_sqlite_session() as s:
         mv_rt = s.get(ModelVersion, "v1")
         assert mv_rt is not None
         assert mv_rt.settings_json["unique_id_column_name"] == "id"
 
-    con.execute("CREATE TABLE pool_id (id_l INT, id_r INT, join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); INSERT INTO pool_id VALUES (10, 20, 'jk10', 'jk20', 0.2), (10, 30, 'jk10', 'jk30', 2.5)")
+    con.execute(
+        "CREATE TABLE pool_id (id_l INT, id_r INT, join_key_l VARCHAR, join_key_r VARCHAR, match_weight DOUBLE); INSERT INTO pool_id VALUES (10, 20, 'jk10', 'jk20', 0.2), (10, 30, 'jk10', 'jk30', 2.5)"
+    )
     _, _, u_l, u_r, *_ = _source_meta(con, "pool_id")
     assert u_l == "id_l"
     assert u_r == "id_r"
@@ -216,13 +298,19 @@ def test_non_unique_id_training_retrain_and_review_id_l_r(t_store: ProjectStore,
     assert {r["unique_id"] for r in batch} == {"10", "20", "30"}
     cand_pq = tmp_path / "id_cands.parquet"
     materialize_round_candidates(con, "pool_id", ["10"], cand_pq, min_weight=-4.0, top_k=5)
-    assert con.execute("SELECT unique_id_l, unique_id_r FROM read_parquet(?) ORDER BY match_weight DESC", [cand_pq.as_posix()]).fetchall() == [("10", "30"), ("10", "20")]
+    assert con.execute(
+        "SELECT unique_id_l, unique_id_r FROM read_parquet(?) ORDER BY match_weight DESC", [cand_pq.as_posix()]
+    ).fetchall() == [("10", "30"), ("10", "20")]
 
 
-def test_sources_unique_id_col_honored_over_row_and_review_tf_precedence(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_sources_unique_id_col_honored_over_row_and_review_tf_precedence(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify sources[*].unique_id_col overrides __row in training/retrain/labels and tf_/first_name_ do not hijack review._source_meta."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_cust (__row BIGINT, custom_pk VARCHAR, fn VARCHAR, sn VARCHAR); INSERT INTO src_cust VALUES (1, 'pk_a', 'Alice', 'Smith'), (2, 'pk_b', 'Alice', 'Smith'), (3, 'pk_c', 'Bob', 'Jones')")
+    con.execute(
+        "CREATE TABLE src_cust (__row BIGINT, custom_pk VARCHAR, fn VARCHAR, sn VARCHAR); INSERT INTO src_cust VALUES (1, 'pk_a', 'Alice', 'Smith'), (2, 'pk_b', 'Alice', 'Smith'), (3, 'pk_c', 'Bob', 'Jones')"
+    )
     cfg = {
         **t_store.read_config(),
         "sources": [{"name": "cust", "unique_id_col": "custom_pk"}],
@@ -251,10 +339,30 @@ def test_sources_unique_id_col_honored_over_row_and_review_tf_precedence(t_store
         s.delete(mv1)
         s.add(LabelSet(id="ls_src_uid", name="SrcUidLS", kind="human"))
         s.flush()
-        s.add_all([_lbl("lsu1", "ls_src_uid", "pk_a", "pk_b", 1.0, "cust"), _lbl("lsu2", "ls_src_uid", "pk_a", "pk_c", 0.0, "cust")])
+        s.add_all(
+            [
+                _lbl("lsu1", "ls_src_uid", "pk_a", "pk_b", 1.0, "cust"),
+                _lbl("lsu2", "ls_src_uid", "pk_a", "pk_c", 0.0, "cust"),
+            ]
+        )
         s.commit()
 
-    lbl_tbl = tr_mod._register_labels_table(con, {"cust": "src_cust"}, cfg, None, "ls_src_uid", [{"unique_id_l": "pk_a", "source_dataset_l": "cust", "unique_id_r": "pk_b", "source_dataset_r": "cust", "clerical_match_score": 1.0}])
+    lbl_tbl = tr_mod._register_labels_table(
+        con,
+        {"cust": "src_cust"},
+        cfg,
+        None,
+        "ls_src_uid",
+        [
+            {
+                "unique_id_l": "pk_a",
+                "source_dataset_l": "cust",
+                "unique_id_r": "pk_b",
+                "source_dataset_r": "cust",
+                "clerical_match_score": 1.0,
+            }
+        ],
+    )
     try:
         desc = {str(r[0]): str(r[1]).upper() for r in con.execute(f'DESCRIBE "{lbl_tbl}"').fetchall()}
         assert desc.get("custom_pk_l") == "VARCHAR"
@@ -262,7 +370,13 @@ def test_sources_unique_id_col_honored_over_row_and_review_tf_precedence(t_store
     finally:
         con.execute(f'DROP TABLE IF EXISTS "{lbl_tbl}"')
 
-    _run_job(t_store, "j_src_rt", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_src_uid"}, tr_mod.run_retrain_round_job)
+    _run_job(
+        t_store,
+        "j_src_rt",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_src_uid"},
+        tr_mod.run_retrain_round_job,
+    )
     with t_store.get_sqlite_session() as s:
         mv_rt = s.get(ModelVersion, "v1")
         assert mv_rt is not None
@@ -275,9 +389,15 @@ def test_sources_unique_id_col_honored_over_row_and_review_tf_precedence(t_store
         "INSERT INTO wide_jk_pool VALUES (0.5, 0.5, 'Bob', 'Bobby', 'jk10', 'jk20', 0.4);"
     )
     assert _source_meta(con, "wide_pk_pool")[2:4] == ("pk_l", "pk_r")
-    assert {r["unique_id"] for r in sample_review_batch_cte(con, "wide_pk_pool", batch_size=5, threshold_weight=0.0, seed=42)} == {"p1", "p2"}
+    assert {
+        r["unique_id"]
+        for r in sample_review_batch_cte(con, "wide_pk_pool", batch_size=5, threshold_weight=0.0, seed=42)
+    } == {"p1", "p2"}
     assert _source_meta(con, "wide_jk_pool")[2:4] == ("join_key_l", "join_key_r")
-    assert {r["unique_id"] for r in sample_review_batch_cte(con, "wide_jk_pool", batch_size=5, threshold_weight=0.0, seed=42)} == {"jk10", "jk20"}
+    assert {
+        r["unique_id"]
+        for r in sample_review_batch_cte(con, "wide_jk_pool", batch_size=5, threshold_weight=0.0, seed=42)
+    } == {"jk10", "jk20"}
 
 
 def test_review_preferred_uid_multi_source_custom_pk_over_join_key(tmp_path: Path) -> None:
@@ -289,12 +409,18 @@ def test_review_preferred_uid_multi_source_custom_pk_over_join_key(tmp_path: Pat
             "INSERT INTO ms_pool VALUES ('src_a', 'pk1', 'src_b', 'pk2', 'src_a-__-pk1', 'src_b-__-pk2', 0.4)"
         )
         assert _source_meta(con, "ms_pool", preferred_uid="custom_pk")[2:4] == ("custom_pk_l", "custom_pk_r")
-        batch = sample_review_batch_cte(con, "ms_pool", batch_size=5, threshold_weight=0.0, seed=42, preferred_uid="custom_pk")
+        batch = sample_review_batch_cte(
+            con, "ms_pool", batch_size=5, threshold_weight=0.0, seed=42, preferred_uid="custom_pk"
+        )
         assert {(r["source_dataset"], r["unique_id"]) for r in batch} == {("src_a", "pk1"), ("src_b", "pk2")}
 
         cand_pq = tmp_path / "ms_cands.parquet"
-        materialize_round_candidates(con, "ms_pool", [("src_a", "pk1")], cand_pq, min_weight=-4.0, top_k=5, preferred_uid="custom_pk")
-        assert con.execute("SELECT anchor_uid, unique_id_l, unique_id_r FROM read_parquet(?)", [cand_pq.as_posix()]).fetchall() == [("a:pk1", "pk1", "pk2")]
+        materialize_round_candidates(
+            con, "ms_pool", [("src_a", "pk1")], cand_pq, min_weight=-4.0, top_k=5, preferred_uid="custom_pk"
+        )
+        assert con.execute(
+            "SELECT anchor_uid, unique_id_l, unique_id_r FROM read_parquet(?)", [cand_pq.as_posix()]
+        ).fetchall() == [("a:pk1", "pk1", "pk2")]
     finally:
         con.close()
 
@@ -302,14 +428,36 @@ def test_review_preferred_uid_multi_source_custom_pk_over_join_key(tmp_path: Pat
 def test_retrain_round_rescores_review_pool_and_updates_flip_rate(t_store: ProjectStore) -> None:
     """Verify run_retrain_round_job with round_id rescores review_pool_<in>.parquet to review_pool_<out>.parquet and updates flip metrics."""
     con = t_store.get_duckdb_connection()
-    con.execute("CREATE TABLE rp (unique_id VARCHAR, fn VARCHAR, sn VARCHAR); INSERT INTO rp VALUES ('1','Alice','Smith'),('2','Alice','Smith'),('3','Bob','Jones'),('4','Bob','Smyth')")
+    con.execute(
+        "CREATE TABLE rp (unique_id VARCHAR, fn VARCHAR, sn VARCHAR); INSERT INTO rp VALUES ('1','Alice','Smith'),('2','Alice','Smith'),('3','Bob','Jones'),('4','Bob','Smyth')"
+    )
     bhash = "bhash_pool_rt"
-    t_store.write_config({**t_store.read_config(), "sources": [{"name": "rp"}], "link_mode": "dedupe_only", "blocking": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")], "active_blocking_hash": bhash})
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "rp"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+            "active_blocking_hash": bhash,
+        }
+    )
 
     pool_dir = t_store.pairs_dir / bhash / "pool"
     pool_dir.mkdir(parents=True, exist_ok=True)
     prev_pq = pool_dir / "review_pool_v1.parquet"
-    pq.write_table(pa.table({"unique_id_l": ["1", "3"], "unique_id_r": ["2", "4"], "source_dataset_l": ["default", "default"], "source_dataset_r": ["default", "default"], "match_weight": [-10.0, 10.0]}), prev_pq)
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id_l": ["1", "3"],
+                "unique_id_r": ["2", "4"],
+                "source_dataset_l": ["default", "default"],
+                "source_dataset_r": ["default", "default"],
+                "match_weight": [-10.0, 10.0],
+            }
+        ),
+        prev_pq,
+    )
 
     with t_store.get_sqlite_session() as s:
         s.add(
@@ -319,7 +467,12 @@ def test_retrain_round_rescores_review_pool_and_updates_flip_rate(t_store: Proje
                 blocking_hash=bhash,
                 applied=True,
                 threshold_weight=0.0,
-                settings_json={"link_type": "dedupe_only", "unique_id_column_name": "unique_id", "blocking_rules_to_generate_predictions": ["l.sn = r.sn"], "comparisons": [_exact("sn"), _exact("fn")]},
+                settings_json={
+                    "link_type": "dedupe_only",
+                    "unique_id_column_name": "unique_id",
+                    "blocking_rules_to_generate_predictions": ["l.sn = r.sn"],
+                    "comparisons": [_exact("sn"), _exact("fn")],
+                },
             )
         )
         s.add(LabelSet(id="ls_pool_rt", name="PoolRT", kind="human"))
@@ -328,7 +481,13 @@ def test_retrain_round_rescores_review_pool_and_updates_flip_rate(t_store: Proje
         s.add(ReviewRound(id="rnd_rt", label_set_id="ls_pool_rt", model_in_version="v1", status="in_progress"))
         s.commit()
 
-    _run_job(t_store, "j_rt_pool", "train_retrain_round", {"kind": "retrain_round", "label_set_id": "ls_pool_rt", "round_id": "rnd_rt"}, tr_mod.run_retrain_round_job)
+    _run_job(
+        t_store,
+        "j_rt_pool",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_pool_rt", "round_id": "rnd_rt"},
+        tr_mod.run_retrain_round_job,
+    )
 
     nxt_pq = pool_dir / "review_pool_v2.parquet"
     assert nxt_pq.is_file()
@@ -339,7 +498,9 @@ def test_retrain_round_rescores_review_pool_and_updates_flip_rate(t_store: Proje
         assert rnd is not None
         assert rnd.status == "completed"
         assert rnd.model_out_version == "v2"
-        expected_flips, expected_rate = compute_pool_flip_rate(con, prev_pq, nxt_pq, threshold_weight=float(mv2.threshold_weight or 0.0))
+        expected_flips, expected_rate = compute_pool_flip_rate(
+            con, prev_pq, nxt_pq, threshold_weight=float(mv2.threshold_weight or 0.0)
+        )
         assert expected_flips >= 1
         assert expected_rate > 0.0
         assert rnd.pool_pair_flips == expected_flips
@@ -357,11 +518,21 @@ def test_review_sampler_and_candidates_normalize_source_prefixes_case_insensitiv
             "('3', 'Sales_A', 'PK_4', 'SRC_Sales_B', 3.5, 0.92), "
             "('pk_4', 'Sales_B', '5', 'Sales_A', 0.3, 0.56)"
         )
-        batch = sample_review_batch_cte(con, "norm_pool", batch_size=10, threshold_weight=0.0, seed=42, seen_uids=["src_sales_a:1", "SALES_B:2", "sales_b:PK_4"], suspicious_uids=["NORM_SALES_A:3"])
+        batch = sample_review_batch_cte(
+            con,
+            "norm_pool",
+            batch_size=10,
+            threshold_weight=0.0,
+            seed=42,
+            seen_uids=["src_sales_a:1", "SALES_B:2", "sales_b:PK_4"],
+            suspicious_uids=["NORM_SALES_A:3"],
+        )
         by_uid = {(r["source_dataset"], r["unique_id"]): r for r in batch}
         cand_pq = tmp_path / "mixed_case_cands.parquet"
         materialize_round_candidates(con, "norm_pool", ["SRC_Sales_A:3"], cand_pq, min_weight=-4.0, top_k=5)
-        cands = con.execute("SELECT anchor_uid, unique_id_l, unique_id_r FROM read_parquet(?)", [cand_pq.as_posix()]).fetchall()
+        cands = con.execute(
+            "SELECT anchor_uid, unique_id_l, unique_id_r FROM read_parquet(?)", [cand_pq.as_posix()]
+        ).fetchall()
 
         assert ("Sales_A", "1") not in by_uid
         assert ("NORM_Sales_B", "2") not in by_uid
@@ -384,7 +555,15 @@ def test_colon_uid_with_populated_source_dataset_and_anchor_prefix_strip(tmp_pat
             "('urn:100', 'NORM_People', 'urn:300', 'NORM_People', 2.0, 0.80), "
             "('urn:400', 'src_People', 'urn:500', 'src_People', 1.5, 0.75)"
         )
-        batch = sample_review_batch_cte(con, "colon_src_pool", batch_size=10, threshold_weight=0.0, seed=42, seen_uids=["urn:100"], suspicious_uids=["urn:400"])
+        batch = sample_review_batch_cte(
+            con,
+            "colon_src_pool",
+            batch_size=10,
+            threshold_weight=0.0,
+            seed=42,
+            seen_uids=["urn:100"],
+            suspicious_uids=["urn:400"],
+        )
         by_uid = {r["unique_id"]: r for r in batch}
         assert "urn:100" not in by_uid
         assert by_uid["urn:400"]["stratum"] == "suspicious"
@@ -395,20 +574,31 @@ def test_colon_uid_with_populated_source_dataset_and_anchor_prefix_strip(tmp_pat
         assert top1 == [("People:urn:100", "urn:300")]
 
         materialize_round_candidates(con, "colon_src_pool", ["urn:100"], cand_pq, min_weight=-4.0, top_k=10)
-        all_rows = con.execute("SELECT anchor_uid, unique_id_r FROM read_parquet(?) ORDER BY match_weight DESC", [cand_pq.as_posix()]).fetchall()
+        all_rows = con.execute(
+            "SELECT anchor_uid, unique_id_r FROM read_parquet(?) ORDER BY match_weight DESC", [cand_pq.as_posix()]
+        ).fetchall()
         assert all_rows == [("People:urn:100", "urn:300"), ("People:urn:100", "urn:200")]
     finally:
         con.close()
 
 
 @pytest.mark.asyncio
-async def test_interleaved_strata_and_pair_fallback_after_uid_exhaustion(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_interleaved_strata_and_pair_fallback_after_uid_exhaustion(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify 70/20/10 prefix interleaving and pair-level fallback after UID exhaustion."""
     con = temp_project_store.get_duckdb_connection()
-    rows = [*((str(i), str(i + 100), 0.05 * (i % 5)) for i in range(1, 25)), *((str(i), str(i + 100), 4.5) for i in range(30, 42)), ("90", "190", 3.2), ("91", "191", -3.1)]
+    rows = [
+        *((str(i), str(i + 100), 0.05 * (i % 5)) for i in range(1, 25)),
+        *((str(i), str(i + 100), 4.5) for i in range(30, 42)),
+        ("90", "190", 3.2),
+        ("91", "191", -3.1),
+    ]
     con.execute("CREATE TABLE mix_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
     con.executemany("INSERT INTO mix_pool VALUES (?, ?, ?)", rows)
-    raw = sample_review_batch_cte(con, "mix_pool", batch_size=20, threshold_weight=0.0, suspicious_uids=["90", "91"], seed=42)
+    raw = sample_review_batch_cte(
+        con, "mix_pool", batch_size=20, threshold_weight=0.0, suspicious_uids=["90", "91"], seed=42
+    )
     dedup, _ = dedup_and_format_batch(raw, 10)
     strata = [r["stratum"] for r in dedup]
     assert len(dedup) == 10
@@ -416,12 +606,31 @@ async def test_interleaved_strata_and_pair_fallback_after_uid_exhaustion(client:
     assert strata.count("stratified") == 2
     assert strata.count("suspicious") == 1
 
-    con.execute("CREATE TABLE src_tri (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_tri VALUES ('1','c1'),('2','c1'),('3','c2');")
-    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1','2',0.1),('2','3',0.2),('1','3',0.3);")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "tri", "truth_col": "cluster"}], "link_mode": "dedupe_only"})
+    con.execute(
+        "CREATE TABLE src_tri (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_tri VALUES ('1','c1'),('2','c1'),('3','c2');"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1','2',0.1),('2','3',0.2),('1','3',0.3);"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "tri", "truth_col": "cluster"}],
+            "link_mode": "dedupe_only",
+        }
+    )
     ls_id = (await client.post("/api/v1/review/label-sets", json={"name": "Tri", "kind": "human"})).json()["id"]
     with temp_project_store.get_sqlite_session() as s:
-        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_tri", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"}))
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="h_tri",
+                applied=True,
+                threshold_weight=0.0,
+                settings_json={"link_type": "dedupe_only"},
+            )
+        )
         s.commit()
 
     sampled_pairs: list[str] = []
@@ -436,33 +645,98 @@ async def test_interleaved_strata_and_pair_fallback_after_uid_exhaustion(client:
 
 
 @pytest.mark.asyncio
-async def test_human_preserved_autolabel_pool_charts_and_imported_label_merge(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_human_preserved_autolabel_pool_charts_and_imported_label_merge(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify human-preserving auto-label, round re-label count dedup, pool-backed charts, and imported label merge."""
     con = temp_project_store.get_duckdb_connection()
-    con.execute("CREATE TABLE src_tri (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_tri VALUES ('1','c1'),('2','c1'),('3','c2'),('4','c1');")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "tri", "truth_col": "cluster"}], "link_mode": "dedupe_only", "active_blocking_hash": "h_tri"})
+    con.execute(
+        "CREATE TABLE src_tri (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_tri VALUES ('1','c1'),('2','c1'),('3','c2'),('4','c1');"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "tri", "truth_col": "cluster"}],
+            "link_mode": "dedupe_only",
+            "active_blocking_hash": "h_tri",
+        }
+    )
     ls_id = (await client.post("/api/v1/review/label-sets", json={"name": "Tri", "kind": "human"})).json()["id"]
     with temp_project_store.get_sqlite_session() as s:
-        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_tri", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"}))
-        s.add(ModelVersion(version="v0002", kind="retrain_round", blocking_hash="h_tri", applied=False, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"}, metrics_json={"f1": 0.91}))
-        s.add(ReviewRound(id="rr_hum", label_set_id=ls_id, model_in_version="v0001", status="in_progress", record_ids_json=["1:2", "2:3"]))
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="h_tri",
+                applied=True,
+                threshold_weight=0.0,
+                settings_json={"link_type": "dedupe_only"},
+            )
+        )
+        s.add(
+            ModelVersion(
+                version="v0002",
+                kind="retrain_round",
+                blocking_hash="h_tri",
+                applied=False,
+                threshold_weight=0.0,
+                settings_json={"link_type": "dedupe_only"},
+                metrics_json={"f1": 0.91},
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_hum",
+                label_set_id=ls_id,
+                model_in_version="v0001",
+                status="in_progress",
+                record_ids_json=["1:2", "2:3"],
+            )
+        )
         s.commit()
 
-    await client.post("/api/v1/review/labels", json={"label_set_id": ls_id, "round_id": "rr_hum", "uid_l": "1", "src_l": "src_tri", "uid_r": "2", "src_r": "src_tri", "clerical_match_score": 0.0})
+    await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": ls_id,
+            "round_id": "rr_hum",
+            "uid_l": "1",
+            "src_l": "src_tri",
+            "uid_r": "2",
+            "src_r": "src_tri",
+            "clerical_match_score": 0.0,
+        },
+    )
     r_al = await client.post("/api/v1/review/rounds/rr_hum/auto-label")
     assert r_al.status_code == 200
     assert r_al.json()["labeled_count"] == 2
     with temp_project_store.get_sqlite_session() as s:
-        scores = {(lbl.uid_l, lbl.uid_r): lbl.clerical_match_score for lbl in s.scalars(select(Label).where(Label.round_id == "rr_hum")).all()}
+        scores = {
+            (lbl.uid_l, lbl.uid_r): lbl.clerical_match_score
+            for lbl in s.scalars(select(Label).where(Label.round_id == "rr_hum")).all()
+        }
     assert scores == {("1", "2"): 0.0, ("2", "3"): 0.0}
 
-    await client.post("/api/v1/review/labels", json={"label_set_id": ls_id, "round_id": "rr_hum", "uid_l": "2", "src_l": "default", "uid_r": "1", "src_r": "default", "clerical_match_score": 1.0})
+    await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": ls_id,
+            "round_id": "rr_hum",
+            "uid_l": "2",
+            "src_l": "default",
+            "uid_r": "1",
+            "src_r": "default",
+            "clerical_match_score": 1.0,
+        },
+    )
     rr_list = (await client.get("/api/v1/review/rounds")).json()
     assert next(r["labeled_count"] for r in rr_list if r["id"] == "rr_hum") == 2
 
     pool_pq = temp_project_store.project_dir / "pairs" / "h_tri" / "pool" / "review_pool_v0002.parquet"
     pool_pq.parent.mkdir(parents=True, exist_ok=True)
-    con.execute(f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 2.1 AS match_weight, 0.81 AS match_probability) TO '{pool_pq.as_posix()}' (FORMAT PARQUET)")
+    con.execute(
+        f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 2.1 AS match_weight, 0.81 AS match_probability) TO '{pool_pq.as_posix()}' (FORMAT PARQUET)"
+    )
     hist_res = await client.get("/api/v1/charts/match_weights_histogram", params={"model_version": "v0002"})
     assert hist_res.status_code == 200
     r_kpi2 = await client.get("/api/v1/dashboard/kpis", params={"model_version": "v0002"})
@@ -473,41 +747,77 @@ async def test_human_preserved_autolabel_pool_charts_and_imported_label_merge(cl
     with temp_project_store.get_sqlite_session() as s:
         s.add(LabelSet(id="ls_imp_m", name="ImpMerge", kind="imported"))
         s.flush()
-        s.add(Label(label_set_id="ls_imp_m", uid_l="3", src_l="tri", uid_r="4", src_r="tri", clerical_match_score=0.0, reviewer="imported", queue_source="imported"))
+        s.add(
+            Label(
+                label_set_id="ls_imp_m",
+                uid_l="3",
+                src_l="tri",
+                uid_r="4",
+                src_r="tri",
+                clerical_match_score=0.0,
+                reviewer="imported",
+                queue_source="imported",
+            )
+        )
         s.commit()
         merged_rows = load_sqlite_label_rows(s, ls_id)
     assert any((str(r[0]), str(r[1])) == ("3", "4") for r in merged_rows)
 
 
 @pytest.mark.asyncio
-async def test_cte_queue_pair_dedup_largest_remainder_global_uncertain_spillover_and_suspicious_bridge(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+async def test_cte_queue_pair_dedup_largest_remainder_global_uncertain_spillover_and_suspicious_bridge(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
     """Verify #16/#30 undirected pair dedup, Hamilton quotas, global uncertain rank, proportional spillover, and suspicious >=th priority."""
     con = temp_project_store.get_duckdb_connection()
-    disjoint_rows = [*((str(i), str(i + 200), 0.02 * i) for i in range(1, 25)), *((str(i), str(i + 200), 4.5 + 0.1 * (i % 4)) for i in range(30, 50)), *((str(i), str(i + 200), 3.0 + 0.1 * (i - 60)) for i in range(60, 68))]
+    disjoint_rows = [
+        *((str(i), str(i + 200), 0.02 * i) for i in range(1, 25)),
+        *((str(i), str(i + 200), 4.5 + 0.1 * (i % 4)) for i in range(30, 50)),
+        *((str(i), str(i + 200), 3.0 + 0.1 * (i - 60)) for i in range(60, 68)),
+    ]
     con.execute("CREATE TABLE q_disjoint (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
     con.executemany("INSERT INTO q_disjoint VALUES (?, ?, ?)", disjoint_rows)
     susp_list = [str(i) for i in range(60, 68)]
 
     expected_quotas = {1: (1, 0, 0), 3: (2, 1, 0), 5: (4, 1, 0), 7: (5, 1, 1), 10: (7, 2, 1), 15: (11, 3, 1)}
     for n, exp_q in expected_quotas.items():
-        b_n = sample_review_batch_cte(con, "q_disjoint", batch_size=n, threshold_weight=0.0, suspicious_uids=susp_list, seed=42)
+        b_n = sample_review_batch_cte(
+            con, "q_disjoint", batch_size=n, threshold_weight=0.0, suspicious_uids=susp_list, seed=42
+        )
         dedup_n, _ = dedup_and_format_batch(b_n, n)
         assert len(b_n) == n
         assert len(dedup_n) == n
         st_n = [r["stratum"] for r in b_n]
         assert (st_n.count("uncertain"), st_n.count("stratified"), st_n.count("suspicious")) == exp_q
 
-    b_custom_1 = sample_review_batch_cte(con, "q_disjoint", batch_size=1, threshold_weight=0.0, mix_uncertain=0.1, mix_random=0.9, mix_suspicious=0.0, seed=42, dedup_pairs=True)
+    b_custom_1 = sample_review_batch_cte(
+        con,
+        "q_disjoint",
+        batch_size=1,
+        threshold_weight=0.0,
+        mix_uncertain=0.1,
+        mix_random=0.9,
+        mix_suspicious=0.0,
+        seed=42,
+        dedup_pairs=True,
+    )
     assert [r["stratum"] for r in b_custom_1] == ["stratified"]
 
-    b_spill_50 = sample_review_batch_cte(con, "q_disjoint", batch_size=50, threshold_weight=0.0, suspicious_uids=None, seed=42, dedup_pairs=True)
+    b_spill_50 = sample_review_batch_cte(
+        con, "q_disjoint", batch_size=50, threshold_weight=0.0, suspicious_uids=None, seed=42, dedup_pairs=True
+    )
     st_50 = [r["stratum"] for r in b_spill_50]
     assert len(b_spill_50) == 50
     assert (st_50.count("uncertain"), st_50.count("stratified"), st_50.count("suspicious")) == (39, 11, 0)
 
     con.execute("CREATE TABLE gap_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
-    con.executemany("INSERT INTO gap_pool VALUES (?, ?, ?)", [*((f"g{i}", f"h{i}", round(2.0 + 0.1 * i, 2)) for i in range(1, 31)), ("s1", "t1", 3.5)])
-    b_gap = sample_review_batch_cte(con, "gap_pool", batch_size=10, threshold_weight=0.0, suspicious_uids=["s1"], seed=42, dedup_pairs=True)
+    con.executemany(
+        "INSERT INTO gap_pool VALUES (?, ?, ?)",
+        [*((f"g{i}", f"h{i}", round(2.0 + 0.1 * i, 2)) for i in range(1, 31)), ("s1", "t1", 3.5)],
+    )
+    b_gap = sample_review_batch_cte(
+        con, "gap_pool", batch_size=10, threshold_weight=0.0, suspicious_uids=["s1"], seed=42, dedup_pairs=True
+    )
     st_gap = [r["stratum"] for r in b_gap]
     assert (st_gap.count("uncertain"), st_gap.count("stratified"), st_gap.count("suspicious")) == (7, 2, 1)
 
@@ -516,27 +826,56 @@ async def test_cte_queue_pair_dedup_largest_remainder_global_uncertain_spillover
         "INSERT INTO susp_pri VALUES ('bridge', 'cluster_B', 8.0), ('bridge', 'noise', -0.1), ('neg_susp', 'other', -9.9), "
         "('u1','v1',0.1),('u2','v2',0.2),('u3','v3',0.3),('u4','v4',0.4),('u5','v5',0.5),('u6','v6',0.6),('u7','v7',0.7),('s1','t1',4.1),('s2','t2',4.2);"
     )
-    b_susp = sample_review_batch_cte(con, "susp_pri", batch_size=10, threshold_weight=0.0, suspicious_uids=["bridge", "neg_susp"], seed=42, dedup_pairs=True)
+    b_susp = sample_review_batch_cte(
+        con,
+        "susp_pri",
+        batch_size=10,
+        threshold_weight=0.0,
+        suspicious_uids=["bridge", "neg_susp"],
+        seed=42,
+        dedup_pairs=True,
+    )
     susp_rows = [r for r in b_susp if r["stratum"] == "suspicious"]
     assert len(susp_rows) == 1
     assert susp_rows[0]["unique_id"] == "bridge"
     assert susp_rows[0]["best_candidate_id"] == "cluster_B"
 
     con.execute("CREATE TABLE src_low (unique_id VARCHAR); INSERT INTO src_low VALUES ('1'), ('2');")
-    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "low"}], "link_mode": "dedupe_only", "active_blocking_hash": "h_low"})
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "low"}],
+            "link_mode": "dedupe_only",
+            "active_blocking_hash": "h_low",
+        }
+    )
     ls_low = (await client.post("/api/v1/review/label-sets", json={"name": "LowMW", "kind": "human"})).json()["id"]
     with temp_project_store.get_sqlite_session() as s:
-        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="h_low", applied=True, threshold_weight=0.0, settings_json={"link_type": "dedupe_only"}))
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="h_low",
+                applied=True,
+                threshold_weight=0.0,
+                settings_json={"link_type": "dedupe_only"},
+            )
+        )
         s.commit()
     pool_low = temp_project_store.project_dir / "pairs" / "h_low" / "pool" / "review_pool_v0001.parquet"
     pool_low.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [-12.5], "match_probability": [0.0002]}), pool_low)
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [-12.5], "match_probability": [0.0002]}),
+        pool_low,
+    )
     r_low = await client.post("/api/v1/review/rounds", json={"label_set_id": ls_low, "sample_size": 1})
     assert r_low.status_code == 200
     rr_low_id = r_low.json()["id"]
     cand_low = temp_project_store.project_dir / "review" / f"round_{rr_low_id}_candidates.parquet"
     assert cand_low.is_file()
-    assert con.execute("SELECT unique_id_l, unique_id_r FROM read_parquet(?)", [cand_low.as_posix()]).fetchall() == [("1", "2")]
+    assert con.execute("SELECT unique_id_l, unique_id_r FROM read_parquet(?)", [cand_low.as_posix()]).fetchall() == [
+        ("1", "2")
+    ]
 
 
 @given(
@@ -546,7 +885,9 @@ async def test_cte_queue_pair_dedup_largest_remainder_global_uncertain_spillover
     w_sus=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
 )
 @settings(max_examples=80, deadline=None)
-def test_property_apportion_batch_quotas_hamilton_invariants(batch_size: int, w_unc: float, w_rnd: float, w_sus: float) -> None:
+def test_property_apportion_batch_quotas_hamilton_invariants(
+    batch_size: int, w_unc: float, w_rnd: float, w_sus: float
+) -> None:
     """Phase 2 Property: Largest-Remainder quota apportionment sums to batch_size, respects zero weights, and satisfies Hamilton's quota rule."""
     quotas, weights = apportion_batch_quotas(batch_size, w_unc, w_rnd, w_sus)
     assert sum(quotas) == batch_size
@@ -559,29 +900,66 @@ def test_property_apportion_batch_quotas_hamilton_invariants(batch_size: int, w_
 
 
 @given(
-    pairs=st.lists(st.tuples(st.integers(min_value=1, max_value=30), st.integers(min_value=1, max_value=30), st.floats(min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False)), min_size=2, max_size=45),
+    pairs=st.lists(
+        st.tuples(
+            st.integers(min_value=1, max_value=30),
+            st.integers(min_value=1, max_value=30),
+            st.floats(min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=2,
+        max_size=45,
+    ),
     batch_size=st.integers(min_value=1, max_value=20),
     seed=st.integers(min_value=1, max_value=5000),
     susp_count=st.integers(min_value=0, max_value=5),
 )
 @settings(max_examples=25, deadline=None)
-def test_property_review_batch_cte_dedup_determinism_and_no_self_pairs(pairs: list[tuple[int, int, float]], batch_size: int, seed: int, susp_count: int) -> None:
+def test_property_review_batch_cte_dedup_determinism_and_no_self_pairs(
+    pairs: list[tuple[int, int, float]], batch_size: int, seed: int, susp_count: int
+) -> None:
     """Phase 2 Property: sample_review_batch_cte is seed-deterministic, excludes self-pairs, deduplicates undirected pairs, and respects batch_size."""
     con = duckdb.connect(":memory:")
     try:
         con.register(
             "prop_pool",
-            pa.table({"unique_id_l": pa.array([str(p[0]) for p in pairs], type=pa.string()), "unique_id_r": pa.array([str(p[1]) for p in pairs], type=pa.string()), "match_weight": pa.array([p[2] for p in pairs], type=pa.float64())}),
+            pa.table(
+                {
+                    "unique_id_l": pa.array([str(p[0]) for p in pairs], type=pa.string()),
+                    "unique_id_r": pa.array([str(p[1]) for p in pairs], type=pa.string()),
+                    "match_weight": pa.array([p[2] for p in pairs], type=pa.float64()),
+                }
+            ),
         )
         susp = [str(i) for i in range(1, susp_count + 1)]
-        b1 = sample_review_batch_cte(con, "prop_pool", batch_size=batch_size, threshold_weight=0.0, seed=seed, suspicious_uids=susp, dedup_pairs=True)
-        b2 = sample_review_batch_cte(con, "prop_pool", batch_size=batch_size, threshold_weight=0.0, seed=seed, suspicious_uids=susp, dedup_pairs=True)
+        b1 = sample_review_batch_cte(
+            con,
+            "prop_pool",
+            batch_size=batch_size,
+            threshold_weight=0.0,
+            seed=seed,
+            suspicious_uids=susp,
+            dedup_pairs=True,
+        )
+        b2 = sample_review_batch_cte(
+            con,
+            "prop_pool",
+            batch_size=batch_size,
+            threshold_weight=0.0,
+            seed=seed,
+            suspicious_uids=susp,
+            dedup_pairs=True,
+        )
         assert b1 == b2
         assert len(b1) <= batch_size
         anchors = [(r["source_dataset"], r["unique_id"]) for r in b1]
         assert len(anchors) == len(set(anchors))
-        undirected = [tuple(sorted(((r["source_dataset"], r["unique_id"]), (r["best_candidate_src"], r["best_candidate_id"])))) for r in b1]
+        undirected = [
+            tuple(sorted(((r["source_dataset"], r["unique_id"]), (r["best_candidate_src"], r["best_candidate_id"]))))
+            for r in b1
+        ]
         assert len(undirected) == len(set(undirected))
-        assert all((r["source_dataset"], r["unique_id"]) != (r["best_candidate_src"], r["best_candidate_id"]) for r in b1)
+        assert all(
+            (r["source_dataset"], r["unique_id"]) != (r["best_candidate_src"], r["best_candidate_id"]) for r in b1
+        )
     finally:
         con.close()

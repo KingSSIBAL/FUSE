@@ -19,14 +19,28 @@ from fused_engine.api.deps import get_current_store, get_optional_store, paginat
 from fused_engine.governor import MemoryGovernor
 from fused_engine.jobs.events import event_bus
 from fused_engine.logging import _format_utc_z, _jl, redact_sql_literals, scrub_value
-from fused_engine.schemas import DiagnosticsSnapshotResponse, HealthResponse, JobCancelResponse, JobEventEnvelope, JobResponse, JobResumeResponse, PagedResponse, SystemInfoResponse
+from fused_engine.schemas import (
+    DiagnosticsSnapshotResponse,
+    HealthResponse,
+    JobCancelResponse,
+    JobEventEnvelope,
+    JobResponse,
+    JobResumeResponse,
+    PagedResponse,
+    SystemInfoResponse,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
 router = APIRouter(tags=["System"])
 governor = MemoryGovernor()
-_SSE_RESP = {200: {"model": JobEventEnvelope, "content": {"text/event-stream": {"schema": {"$ref": "#/components/schemas/JobEventEnvelope"}}}}}
+_SSE_RESP = {
+    200: {
+        "model": JobEventEnvelope,
+        "content": {"text/event-stream": {"schema": {"$ref": "#/components/schemas/JobEventEnvelope"}}},
+    }
+}
 
 
 def resolve_last_event_id(header_val: str | None, query_val: int | None) -> int | None:
@@ -76,7 +90,11 @@ def system_info(store: Any = Depends(get_optional_store)) -> SystemInfoResponse:
     res, active_gov = _read_system_resources(store)
     disk_free: int | None = None
     with contextlib.suppress(Exception):
-        disk_target = store.project_dir if store is not None and not store.in_memory and store.project_dir.exists() else (Path(d) if (d := os.environ.get("FUSED_DATA_DIR", "").strip()) and Path(d).exists() else Path.cwd())
+        disk_target = (
+            store.project_dir
+            if store is not None and not store.in_memory and store.project_dir.exists()
+            else (Path(d) if (d := os.environ.get("FUSED_DATA_DIR", "").strip()) and Path(d).exists() else Path.cwd())
+        )
         disk_free = int(shutil.disk_usage(disk_target).free)
     return SystemInfoResponse(
         version=__version__,
@@ -119,11 +137,20 @@ def _collect_recent_jobs(store: Any) -> list[dict[str, Any]]:
         jobs = session.execute(select(Job).order_by(Job.created_at.desc()).limit(20)).scalars().all()
         cps_by_job: dict[str, list[Any]] = {j.id: [] for j in jobs}
         if cps_by_job:
-            for cp in session.execute(select(JobCheckpoint).where(JobCheckpoint.job_id.in_(list(cps_by_job))).order_by(JobCheckpoint.id.asc())).scalars():
+            for cp in session.execute(
+                select(JobCheckpoint).where(JobCheckpoint.job_id.in_(list(cps_by_job))).order_by(JobCheckpoint.id.asc())
+            ).scalars():
                 cps_by_job.setdefault(cp.job_id, []).append(cp)
         for j in jobs:
             cps = [
-                {"step": cp.step, "chunk_key": cp.chunk_key, "status": cp.status, "artifact_name": Path(str(cp.output_path).replace("\\", "/")).name if cp.output_path else "", "row_count": cp.row_count, "duration_ms": cp.duration_ms}
+                {
+                    "step": cp.step,
+                    "chunk_key": cp.chunk_key,
+                    "status": cp.status,
+                    "artifact_name": Path(str(cp.output_path).replace("\\", "/")).name if cp.output_path else "",
+                    "row_count": cp.row_count,
+                    "duration_ms": cp.duration_ms,
+                }
                 for cp in cps_by_job.get(j.id, [])
             ]
             recent.append(
@@ -148,16 +175,31 @@ def _collect_project_diagnostics(store: Any) -> tuple[dict[str, Any], list[dict[
 
     cfg = store.read_config() if hasattr(store, "read_config") else {}
     macros = cfg.get("macros", []) if isinstance(cfg, dict) else []
-    step_types = [str(st["type"]) for m in (macros if isinstance(macros, list) else []) if isinstance(m, dict) for st in (m.get("steps", []) if isinstance(m.get("steps"), list) else []) if isinstance(st, dict) and st.get("type")]
+    step_types = [
+        str(st["type"])
+        for m in (macros if isinstance(macros, list) else [])
+        if isinstance(m, dict)
+        for st in (m.get("steps", []) if isinstance(m.get("steps"), list) else [])
+        if isinstance(st, dict) and st.get("type")
+    ]
     stages: dict[str, str] = {}
     with contextlib.suppress(Exception):
         getter = getattr(store, "get_stage_state", None) or getattr(store, "get_stage_statuses", None)
         if callable(getter) and isinstance(raw := getter(), dict):
-            stages = {str(k): str((v.get("status") or v.get("state")) if isinstance(v, dict) else getattr(v, "status", getattr(v, "state", v))) for k, v in raw.items()}
+            stages = {
+                str(k): str(
+                    (v.get("status") or v.get("state"))
+                    if isinstance(v, dict)
+                    else getattr(v, "status", getattr(v, "state", v))
+                )
+                for k, v in raw.items()
+            }
     summary = {
         "is_open": True,
         "in_memory": bool(getattr(store, "in_memory", False)),
-        "link_type": canonical_link_type(cfg.get("link_mode") or cfg.get("link_type")) if isinstance(cfg, dict) else "unknown",
+        "link_type": canonical_link_type(cfg.get("link_mode") or cfg.get("link_type"))
+        if isinstance(cfg, dict)
+        else "unknown",
         "source_count": len(cfg.get("sources") or []) if isinstance(cfg, dict) else 0,
         "blocking_rule_count": len(cfg.get("blocking") or []) if isinstance(cfg, dict) else 0,
         "comparison_count": len(cfg.get("comparisons") or []) if isinstance(cfg, dict) else 0,
@@ -165,7 +207,11 @@ def _collect_project_diagnostics(store: Any) -> tuple[dict[str, Any], list[dict[
         "stage_states": stages,
     }
     logs: dict[str, list[str]] = {}
-    if isinstance(logs_dir := getattr(store, "logs_dir", None), Path) and str(logs_dir) != ":memory:" and logs_dir.is_dir():
+    if (
+        isinstance(logs_dir := getattr(store, "logs_dir", None), Path)
+        and str(logs_dir) != ":memory:"
+        and logs_dir.is_dir()
+    ):
         tok = os.environ.get("FUSED_TOKEN") or None
         with contextlib.suppress(OSError):
             for lf in sorted(logs_dir.glob("job-*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:5]:
@@ -173,16 +219,27 @@ def _collect_project_diagnostics(store: Any) -> tuple[dict[str, Any], list[dict[
     return summary, _collect_recent_jobs(store), logs
 
 
-@router.get("/system/diagnostics-snapshot", response_model=DiagnosticsSnapshotResponse, dependencies=[Depends(verify_token)])
+@router.get(
+    "/system/diagnostics-snapshot", response_model=DiagnosticsSnapshotResponse, dependencies=[Depends(verify_token)]
+)
 def diagnostics_snapshot(store: Any = Depends(get_optional_store)) -> DiagnosticsSnapshotResponse:
     from fused_engine.jobs.context import get_recent_sql_traces
     from fused_engine.storage.database import CURRENT_SCHEMA_VERSION
 
     res, active_gov = _read_system_resources(store)
-    proj_summary, recent_jobs, recent_logs = _collect_project_diagnostics(store) if store is not None else (None, [], {})
+    proj_summary, recent_jobs, recent_logs = (
+        _collect_project_diagnostics(store) if store is not None else (None, [], {})
+    )
     return DiagnosticsSnapshotResponse(
         generated_at=_format_utc_z(),
-        versions={"fuse": __version__, "python": platform.python_version(), "duckdb": _pkg_version("duckdb"), "splink": _pkg_version("splink"), "schema_version": str(CURRENT_SCHEMA_VERSION), "platform": platform.platform()},
+        versions={
+            "fuse": __version__,
+            "python": platform.python_version(),
+            "duckdb": _pkg_version("duckdb"),
+            "splink": _pkg_version("splink"),
+            "schema_version": str(CURRENT_SCHEMA_VERSION),
+            "platform": platform.platform(),
+        },
         resources={
             "cpu_percent": res.cpu_percent,
             "ram_total_bytes": res.ram_total_bytes,
@@ -201,7 +258,13 @@ def diagnostics_snapshot(store: Any = Depends(get_optional_store)) -> Diagnostic
     )
 
 
-@router.get("/jobs/events", response_class=EventSourceResponse, tags=["Jobs"], dependencies=[Depends(verify_token)], responses=_SSE_RESP)  # type: ignore[arg-type]
+@router.get(
+    "/jobs/events",
+    response_class=EventSourceResponse,
+    tags=["Jobs"],
+    dependencies=[Depends(verify_token)],
+    responses=_SSE_RESP,  # type: ignore[arg-type]
+)
 async def get_system_events(
     request: Request,
     job_id: Annotated[str | None, Query(description="Optional job ID filter")] = None,
@@ -224,7 +287,12 @@ async def get_system_events(
             if limit is not None and count >= limit:
                 break
 
-    return EventSourceResponse(event_generator(), ping=15, sep="\n", headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"})
+    return EventSourceResponse(
+        event_generator(),
+        ping=15,
+        sep="\n",
+        headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+    )
 
 
 def _job_to_response(j: Any) -> JobResponse:
@@ -277,23 +345,40 @@ def get_job(job_id: str, store: Any = Depends(get_current_store)) -> JobResponse
         return _job_to_response(_get_job_or_404(session, job_id))
 
 
-@router.post("/jobs/{job_id}/cancel", response_model=JobCancelResponse, tags=["Jobs"], dependencies=[Depends(verify_token)])
+@router.post(
+    "/jobs/{job_id}/cancel", response_model=JobCancelResponse, tags=["Jobs"], dependencies=[Depends(verify_token)]
+)
 def cancel_job(job_id: str, store: Any = Depends(get_current_store)) -> JobCancelResponse:
     from fused_engine.jobs.manager import job_manager
 
     with store.get_sqlite_session() as session:
         j = _get_job_or_404(session, job_id)
         if j.status in ("done", "failed", "cancelled", "interrupted"):
-            return JobCancelResponse(job_id=job_id, status=str(j.status), message="Job has already finished", cancelled=False)
+            return JobCancelResponse(
+                job_id=job_id, status=str(j.status), message="Job has already finished", cancelled=False
+            )
     if job_manager.cancel_job(job_id):
-        return JobCancelResponse(job_id=job_id, status="cancelled", message="Job cancellation requested", cancelled=True)
+        return JobCancelResponse(
+            job_id=job_id, status="cancelled", message="Job cancellation requested", cancelled=True
+        )
     with store.get_sqlite_session() as session:
         st = str(_get_job_or_404(session, job_id).status)
     done = st in ("done", "failed", "cancelled", "interrupted")
-    return JobCancelResponse(job_id=job_id, status=st, message="Job has already finished" if done else "Failed to cancel job", cancelled=False)
+    return JobCancelResponse(
+        job_id=job_id,
+        status=st,
+        message="Job has already finished" if done else "Failed to cancel job",
+        cancelled=False,
+    )
 
 
-@router.post("/jobs/{job_id}/resume", response_model=JobResumeResponse, status_code=status.HTTP_200_OK, tags=["Jobs"], dependencies=[Depends(verify_token)])
+@router.post(
+    "/jobs/{job_id}/resume",
+    response_model=JobResumeResponse,
+    status_code=status.HTTP_200_OK,
+    tags=["Jobs"],
+    dependencies=[Depends(verify_token)],
+)
 def resume_job(job_id: str, store: Any = Depends(get_current_store)) -> JobResumeResponse:
     from fused_engine.jobs.manager import job_manager
 

@@ -24,7 +24,12 @@ YAML_FILES = ("CITATION.cff", ".github/workflows/pages.yml")
 ALL_EXPECTED = (*CORE_HTML, *DEEP_HTML, *CORE_ASSETS, *DEEP_ASSETS, *YAML_FILES)
 ALL_HTML = (*CORE_HTML, *DEEP_HTML)
 
-REQUIRED_LAB_IDS: dict[str, str] = {"site/methodology.html": "fs-lab", "site/systems.html": "b3-lab", "site/benchmarks.html": "benchmark-explorer", "site/cite.html": "citation-studio"}
+REQUIRED_LAB_IDS: dict[str, str] = {
+    "site/methodology.html": "fs-lab",
+    "site/systems.html": "b3-lab",
+    "site/benchmarks.html": "benchmark-explorer",
+    "site/cite.html": "citation-studio",
+}
 
 _BANNED_B64 = ("cmNhZ3Vi", "YWd1YnI=", "bGVhZC1haQ==", "RlVTRSBUZWFt")
 BANNED_TOKENS: tuple[str, ...] = tuple(base64.b64decode(item).decode("utf-8") for item in _BANNED_B64)
@@ -147,7 +152,9 @@ def _resolve_site_target(page_path: Path, raw_ref: str, site_root: Path) -> tupl
     return target, frag, None
 
 
-def _verify_asset_urls(rel_path: str, page_path: Path, asset_urls: list[tuple[str, str]], site_root: Path, errors: list[str]) -> None:
+def _verify_asset_urls(
+    rel_path: str, page_path: Path, asset_urls: list[tuple[str, str]], site_root: Path, errors: list[str]
+) -> None:
     for label, url in asset_urls:
         clean = url.strip()
         scheme = urlsplit(clean).scheme.lower()
@@ -165,7 +172,14 @@ def _is_external_anchor(scheme: str, netloc: str) -> bool:
     return scheme == "mailto" or (scheme in ("http", "https") and bool(netloc))
 
 
-def _verify_anchor_hrefs(rel_path: str, page_path: Path, anchor_hrefs: list[str], id_index: dict[Path, set[str]], site_root: Path, errors: list[str]) -> None:
+def _verify_anchor_hrefs(
+    rel_path: str,
+    page_path: Path,
+    anchor_hrefs: list[str],
+    id_index: dict[Path, set[str]],
+    site_root: Path,
+    errors: list[str],
+) -> None:
     for href in anchor_hrefs:
         clean = href.strip()
         if not clean:
@@ -265,7 +279,11 @@ def _check_yaml_files(repo_root: Path, errors: list[str]) -> None:
             errors.append(f"CITATION.cff: missing required CFF keys {missing}")
 
     wf_path = repo_root / ".github/workflows/pages.yml"
-    if wf_path.is_file() and (wf_data := _load_yaml_mapping(wf_path, ".github/workflows/pages.yml", errors)) is not None and ("jobs" not in wf_data or "permissions" not in wf_data):
+    if (
+        wf_path.is_file()
+        and (wf_data := _load_yaml_mapping(wf_path, ".github/workflows/pages.yml", errors)) is not None
+        and ("jobs" not in wf_data or "permissions" not in wf_data)
+    ):
         errors.append(".github/workflows/pages.yml: invalid GitHub Actions workflow structure")
 
 
@@ -281,9 +299,15 @@ def check_academic_site(repo_root: Path = REPO_ROOT) -> list[str]:
 
     _parse_and_check_html_pages(repo_root, errors)
 
-    css_path = repo_root / "site/assets/styles.css"
-    if css_path.is_file():
-        _check_css_urls("site/assets/styles.css", css_path.read_text(encoding="utf-8"), css_path.parent, (repo_root / "site").resolve(), errors)
+    assets_dir = repo_root / "site/assets"
+    if assets_dir.is_dir():
+        site_root = (repo_root / "site").resolve()
+        for css_path in sorted(assets_dir.glob("*.css")):
+            rel_css = f"site/assets/{css_path.name}"
+            css_text = css_path.read_text(encoding="utf-8")
+            if rel_css not in ALL_EXPECTED:
+                _check_banned_strings(rel_css, css_text, errors)
+            _check_css_urls(rel_css, css_text, css_path.parent, site_root, errors)
 
     _check_yaml_files(repo_root, errors)
 

@@ -8,31 +8,16 @@ from collections import deque
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from fused_engine.sqlutil import clamp_prob as _clamp_prob
+from fused_engine.sqlutil import finite_float as _finite_float
+from fused_engine.sqlutil import non_bool_int as _non_bool_int
+from fused_engine.sqlutil import sigmoid as _sigmoid
+
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
 
 _PROB_EPS: float = 1e-6
-
-
-def _finite_float(val: object, name: str = "value") -> float:
-    if isinstance(val, bool) or not isinstance(val, (int, float)):
-        raise ValueError(f"{name} must be a finite real number")
-    f = float(val)
-    if not math.isfinite(f):
-        raise ValueError(f"{name} must be finite")
-    return f
-
-
-def _non_bool_int(val: object, name: str = "value") -> int:
-    if isinstance(val, bool) or not isinstance(val, int):
-        raise ValueError(f"{name} must be an integer")
-    return val
-
-
-def _clamp_prob(val: float) -> float:
-    v = _finite_float(val, "probability")
-    return min(max(v, _PROB_EPS), 1.0 - _PROB_EPS)
 
 
 def _cluster_overlaps(members: AbstractSet[str], member_to_old: Mapping[str, list[int]]) -> dict[int, int]:
@@ -43,7 +28,9 @@ def _cluster_overlaps(members: AbstractSet[str], member_to_old: Mapping[str, lis
     return counts
 
 
-def _bipartite_overlap_edges(old_clusters: Mapping[str, set[str]], old_ids: Sequence[str], new_clusters: Sequence[set[str]]) -> list[tuple[int, int, float]]:
+def _bipartite_overlap_edges(
+    old_clusters: Mapping[str, set[str]], old_ids: Sequence[str], new_clusters: Sequence[set[str]]
+) -> list[tuple[int, int, float]]:
     member_to_old: dict[str, list[int]] = {}
     for i, cid in enumerate(old_ids):
         for member in old_clusters[cid]:
@@ -55,7 +42,9 @@ def _bipartite_overlap_edges(old_clusters: Mapping[str, set[str]], old_ids: Sequ
     return edges
 
 
-def _decompose_bipartite_components(edges: Sequence[tuple[int, int, float]], n_old: int) -> list[list[tuple[int, int, float]]]:
+def _decompose_bipartite_components(
+    edges: Sequence[tuple[int, int, float]], n_old: int
+) -> list[list[tuple[int, int, float]]]:
     adj: dict[int, list[int]] = {}
     for eid, (old_i, new_j, _) in enumerate(edges):
         adj.setdefault(old_i, []).append(eid)
@@ -84,7 +73,9 @@ def _decompose_bipartite_components(edges: Sequence[tuple[int, int, float]], n_o
     return comps
 
 
-def _greedy_match_component(comp_edges: Sequence[tuple[int, int, float]], old_ids: Sequence[str], result: list[str | None]) -> None:
+def _greedy_match_component(
+    comp_edges: Sequence[tuple[int, int, float]], old_ids: Sequence[str], result: list[str | None]
+) -> None:
     used_old: set[int] = set()
     used_new: set[int] = set()
     for old_i, new_j, _ in sorted(comp_edges, key=lambda e: (-e[2], e[0], e[1])):
@@ -94,7 +85,13 @@ def _greedy_match_component(comp_edges: Sequence[tuple[int, int, float]], old_id
             result[new_j] = old_ids[old_i]
 
 
-def _solve_hungarian_component(comp_edges: Sequence[tuple[int, int, float]], old_ids: Sequence[str], result: list[str | None], *, max_component_size: int) -> None:
+def _solve_hungarian_component(
+    comp_edges: Sequence[tuple[int, int, float]],
+    old_ids: Sequence[str],
+    result: list[str | None],
+    *,
+    max_component_size: int,
+) -> None:
     if len(comp_edges) == 1:
         oi, nj, _ = comp_edges[0]
         result[nj] = old_ids[oi]
@@ -125,7 +122,9 @@ def _canonical_new_order(new_clusters: Sequence[set[str]]) -> list[int]:
     return sorted(range(len(new_clusters)), key=lambda j: (tuple(sorted(new_clusters[j])), j))
 
 
-def match_cluster_ids_hungarian(old_clusters: Mapping[str, set[str]], new_clusters: Sequence[set[str]], *, max_component_size: int = 10_000) -> list[str | None]:
+def match_cluster_ids_hungarian(
+    old_clusters: Mapping[str, set[str]], new_clusters: Sequence[set[str]], *, max_component_size: int = 10_000
+) -> list[str | None]:
     """Match new clusters to prior cluster IDs via component-wise exact maximum-overlap bipartite matching."""
     if _non_bool_int(max_component_size, "max_component_size") < 2:
         raise ValueError("max_component_size must be >= 2")
@@ -142,13 +141,6 @@ def match_cluster_ids_hungarian(old_clusters: Mapping[str, set[str]], new_cluste
     for canon_j, orig_j in enumerate(order):
         result[orig_j] = canon_res[canon_j]
     return result
-
-
-def _sigmoid(z: float) -> float:
-    if z >= 0.0:
-        return 1.0 / (1.0 + math.exp(-min(z, 60.0)))
-    ez = math.exp(max(z, -60.0))
-    return ez / (1.0 + ez)
 
 
 def _clean_vector(row: Sequence[float], dim: int, name: str = "vector") -> list[float]:
@@ -172,7 +164,9 @@ def _ref_moments(vectors: Sequence[Sequence[float]]) -> tuple[list[float], list[
     return means, scales
 
 
-def _logistic_step(samples: Sequence[tuple[list[float], float]], theta: list[float], bias: float, l2_reg: float, lr: float) -> tuple[list[float], float]:
+def _logistic_step(
+    samples: Sequence[tuple[list[float], float]], theta: list[float], bias: float, l2_reg: float, lr: float
+) -> tuple[list[float], float]:
     n = float(len(samples))
     d = len(theta)
     grad_w = [0.0] * d
@@ -187,7 +181,9 @@ def _logistic_step(samples: Sequence[tuple[list[float], float]], theta: list[flo
     return new_theta, bias - lr * (grad_b / n)
 
 
-def _fit_logistic_l2(x_pos: Sequence[list[float]], x_neg: Sequence[list[float]], *, l2_reg: float, lr: float = 0.5, epochs: int = 30) -> tuple[list[float], float]:
+def _fit_logistic_l2(
+    x_pos: Sequence[list[float]], x_neg: Sequence[list[float]], *, l2_reg: float, lr: float = 0.5, epochs: int = 30
+) -> tuple[list[float], float]:
     samples = [(v, 1.0) for v in x_pos] + [(v, 0.0) for v in x_neg]
     theta = [0.0] * len(samples[0][0])
     bias = 0.0
@@ -208,7 +204,9 @@ def _binomial_e_value(k: int, n: int, alternatives: Sequence[float]) -> float:
     return math.exp(min(_binomial_log_e_value(k, n, alternatives), 700.0))
 
 
-def _validate_ec2st_params(alpha: float, alternatives: Sequence[float], l2_reg: float, max_reference_size: int) -> tuple[float, tuple[float, ...], float, int]:
+def _validate_ec2st_params(
+    alpha: float, alternatives: Sequence[float], l2_reg: float, max_reference_size: int
+) -> tuple[float, tuple[float, ...], float, int]:
     alpha_f = _finite_float(alpha, "alpha")
     if not (0.0 < alpha_f < 1.0):
         raise ValueError("alpha must lie in (0, 1)")
@@ -226,7 +224,9 @@ def _validate_ec2st_params(alpha: float, alternatives: Sequence[float], l2_reg: 
     return alpha_f, alts, l2_f, cap
 
 
-def _reservoir_sample_reference(reference_vectors: Iterable[Sequence[float]], cap: int, rng: random.Random) -> tuple[list[list[float]], int]:
+def _reservoir_sample_reference(
+    reference_vectors: Iterable[Sequence[float]], cap: int, rng: random.Random
+) -> tuple[list[list[float]], int]:
     it = iter(reference_vectors)
     first = next(it, None)
     if first is None or not first:
@@ -345,13 +345,20 @@ class SequentialEC2STMonitor:
                 wins += 1
         return wins
 
-    def update(self, batch_vectors: Sequence[Sequence[float]], *, fresh_reference_vectors: Sequence[Sequence[float]] | None = None) -> DriftMonitorStep:
+    def update(
+        self,
+        batch_vectors: Sequence[Sequence[float]],
+        *,
+        fresh_reference_vectors: Sequence[Sequence[float]] | None = None,
+    ) -> DriftMonitorStep:
         """Evaluate predictable classifier on batch vs disjoint/fresh reference slice, then refit."""
         if not batch_vectors:
             if fresh_reference_vectors is not None:
                 for row in fresh_reference_vectors:
                     self._standardize(row)
-            return DriftMonitorStep(step=self.steps, e_value=1.0, wealth=self.wealth, accuracy=0.5, alarmed=self.alarmed)
+            return DriftMonitorStep(
+                step=self.steps, e_value=1.0, wealth=self.wealth, accuracy=0.5, alarmed=self.alarmed
+            )
         batch_std = [self._standardize(row) for row in batch_vectors]
         m = len(batch_std)
         if self._fitted:
@@ -369,7 +376,9 @@ class SequentialEC2STMonitor:
                 self._resolve_eval_ref(m, fresh_reference_vectors)
             e_val = 1.0
             acc = 0.5
-        self.theta, self.bias = _fit_logistic_l2(batch_std, self._sample_ref_slice(self._ref_train, m), l2_reg=self._l2_reg)
+        self.theta, self.bias = _fit_logistic_l2(
+            batch_std, self._sample_ref_slice(self._ref_train, m), l2_reg=self._l2_reg
+        )
         self._fitted = True
         self.steps += 1
         return DriftMonitorStep(step=self.steps, e_value=e_val, wealth=self.wealth, accuracy=acc, alarmed=self.alarmed)
@@ -377,11 +386,22 @@ class SequentialEC2STMonitor:
     def top_drift_features(self, k: int = 2) -> list[tuple[str, float]]:
         """Return top-k (feature_name, |theta|) pairs sorted by descending |theta|."""
         k_i = _non_bool_int(k, "k")
-        ranked = sorted(((name, abs(w)) for name, w in zip(self.feature_names, self.theta, strict=True)), key=lambda item: (-item[1], item[0]))
+        ranked = sorted(
+            ((name, abs(w)) for name, w in zip(self.feature_names, self.theta, strict=True)),
+            key=lambda item: (-item[1], item[0]),
+        )
         return ranked[: max(0, k_i)]
 
 
-def update_online_em_m_gated(m_hat: float, obs_rate: float, step: int, *, shock_threshold: float = 0.25, eta_floor: float = 0.10, alpha_decay: float = 0.6) -> tuple[float, bool]:
+def update_online_em_m_gated(
+    m_hat: float,
+    obs_rate: float,
+    step: int,
+    *,
+    shock_threshold: float = 0.25,
+    eta_floor: float = 0.10,
+    alpha_decay: float = 0.6,
+) -> tuple[float, bool]:
     """Cappe-Moulines gated stochastic approximation update for m-probabilities."""
     m_f = _finite_float(m_hat, "m_hat")
     obs_f = _finite_float(obs_rate, "obs_rate")

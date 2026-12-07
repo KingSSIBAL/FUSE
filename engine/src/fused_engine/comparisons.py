@@ -15,7 +15,10 @@ _SENTINEL_CALL_RE = re.compile(
     r'\b(jaro_winkler_similarity|jaro_similarity|damerau_levenshtein|levenshtein|jaccard)\s*\(\s*(CAST\(\s*"((?:[^"]|"")+)_l"\s+AS\s+VARCHAR\s*\)|"((?:[^"]|"")+)_l")\s*,\s*(CAST\(\s*"(?:\3|\4)_r"\s+AS\s+VARCHAR\s*\)|"(?:\3|\4)_r")\s*\)',
     re.IGNORECASE,
 )
-_JACCARD_SENTINEL_RE = re.compile(r'\bjaccard\s*\(\s*(CAST\(\s*"((?:[^"]|"")+)_l"\s+AS\s+VARCHAR\s*\)|"((?:[^"]|"")+)_l")\s*,\s*(CAST\(\s*"(?:\2|\3)_r"\s+AS\s+VARCHAR\s*\)|"(?:\2|\3)_r")\s*\)\s*=\s*-100', re.IGNORECASE)
+_JACCARD_SENTINEL_RE = re.compile(
+    r'\bjaccard\s*\(\s*(CAST\(\s*"((?:[^"]|"")+)_l"\s+AS\s+VARCHAR\s*\)|"((?:[^"]|"")+)_l")\s*,\s*(CAST\(\s*"(?:\2|\3)_r"\s+AS\s+VARCHAR\s*\)|"(?:\2|\3)_r")\s*\)\s*=\s*-100',
+    re.IGNORECASE,
+)
 
 
 def _strip_jaccard_sentinel(sql: str) -> str:
@@ -56,7 +59,9 @@ def _build_level_model(raw: dict[str, Any], sql_cond: str) -> ComparisonLevel:
         is_null_level=bool(raw.get("is_null_level", False)),
         tf_adjustment=bool(raw.get("tf_adjustment") or tf_col),
         tf_adjustment_column=tf_col,
-        tf_adjustment_weight=float(raw["tf_adjustment_weight"]) if raw.get("tf_adjustment_weight") is not None else None,
+        tf_adjustment_weight=float(raw["tf_adjustment_weight"])
+        if raw.get("tf_adjustment_weight") is not None
+        else None,
         tf_minimum_u_value=float(raw["tf_minimum_u_value"]) if raw.get("tf_minimum_u_value") is not None else None,
         disable_tf_exact_match_detection=bool(raw.get("disable_tf_exact_match_detection", False)),
         m_probability=float(raw["m_probability"]) if raw.get("m_probability") is not None else None,
@@ -69,7 +74,9 @@ def _build_level_model(raw: dict[str, Any], sql_cond: str) -> ComparisonLevel:
 def hoist_sentinel_null_level(comp_dict: dict[str, Any]) -> ComparisonConfig:
     raw_levels = [dict(lv) for lv in (comp_dict.get("comparison_levels") or ()) if isinstance(lv, dict)]
     norm_sqls = [normalize_custom_level_sql(str(lv.get("sql_condition") or "")) for lv in raw_levels]
-    middle_sqls = [sql for lv, sql in zip(raw_levels, norm_sqls, strict=True) if not lv.get("is_null_level") and sql != "ELSE"]
+    middle_sqls = [
+        sql for lv, sql in zip(raw_levels, norm_sqls, strict=True) if not lv.get("is_null_level") and sql != "ELSE"
+    ]
     sentinels = _extract_sentinel_predicates(middle_sqls)
     if raw_levels and raw_levels[0].get("is_null_level"):
         base_null = _strip_jaccard_sentinel(norm_sqls[0])
@@ -81,24 +88,54 @@ def hoist_sentinel_null_level(comp_dict: dict[str, Any]) -> ComparisonConfig:
         elif base_null != norm_sqls[0]:
             norm_sqls[0] = base_null
     levels = [_build_level_model(lv, sql) for lv, sql in zip(raw_levels, norm_sqls, strict=True)]
-    return ComparisonConfig(output_column_name=str(comp_dict.get("output_column_name") or ""), comparison_description=str(comp_dict.get("comparison_description") or ""), comparison_levels=levels)
+    return ComparisonConfig(
+        output_column_name=str(comp_dict.get("output_column_name") or ""),
+        comparison_description=str(comp_dict.get("comparison_description") or ""),
+        comparison_levels=levels,
+    )
 
 
 def list_builtin_templates() -> list[ComparisonTemplate]:
     person_cmps = [
-        hoist_sentinel_null_level(cl.ForenameSurnameComparison("first_name", "surname", jaro_winkler_thresholds=[0.92, 0.88]).create_comparison_dict("duckdb")),
-        hoist_sentinel_null_level(cl.DateOfBirthComparison("dob", input_is_string=True, invalid_dates_as_null=True).create_comparison_dict("duckdb")),
+        hoist_sentinel_null_level(
+            cl.ForenameSurnameComparison(
+                "first_name", "surname", jaro_winkler_thresholds=[0.92, 0.88]
+            ).create_comparison_dict("duckdb")
+        ),
+        hoist_sentinel_null_level(
+            cl.DateOfBirthComparison("dob", input_is_string=True, invalid_dates_as_null=True).create_comparison_dict(
+                "duckdb"
+            )
+        ),
         hoist_sentinel_null_level(cl.EmailComparison("email").create_comparison_dict("duckdb")),
     ]
     company_cmps = [
-        hoist_sentinel_null_level(cl.JaroWinklerAtThresholds("company_name", [0.92, 0.88]).create_comparison_dict("duckdb")),
-        hoist_sentinel_null_level(cl.NameComparison("contact_name", jaro_winkler_thresholds=[0.92, 0.88, 0.7]).create_comparison_dict("duckdb")),
+        hoist_sentinel_null_level(
+            cl.JaroWinklerAtThresholds("company_name", [0.92, 0.88]).create_comparison_dict("duckdb")
+        ),
+        hoist_sentinel_null_level(
+            cl.NameComparison("contact_name", jaro_winkler_thresholds=[0.92, 0.88, 0.7]).create_comparison_dict(
+                "duckdb"
+            )
+        ),
         hoist_sentinel_null_level(cl.PostcodeComparison("postcode").create_comparison_dict("duckdb")),
-        hoist_sentinel_null_level(cl.LevenshteinAtThresholds("registration_number", [1, 2]).create_comparison_dict("duckdb")),
+        hoist_sentinel_null_level(
+            cl.LevenshteinAtThresholds("registration_number", [1, 2]).create_comparison_dict("duckdb")
+        ),
     ]
     return [
-        ComparisonTemplate(id="person_template", name="Person Demographic Template", description="Standard template for matching individuals", columns=["first_name", "surname", "dob", "email"], comparisons=person_cmps),
         ComparisonTemplate(
-            id="company_template", name="Company Matching Template", description="Template for corporate entity deduplication", columns=["company_name", "contact_name", "postcode", "registration_number"], comparisons=company_cmps
+            id="person_template",
+            name="Person Demographic Template",
+            description="Standard template for matching individuals",
+            columns=["first_name", "surname", "dob", "email"],
+            comparisons=person_cmps,
+        ),
+        ComparisonTemplate(
+            id="company_template",
+            name="Company Matching Template",
+            description="Template for corporate entity deduplication",
+            columns=["company_name", "contact_name", "postcode", "registration_number"],
+            comparisons=company_cmps,
         ),
     ]

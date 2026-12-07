@@ -6,7 +6,8 @@ param(
     [switch]$SkipCargo = $false,
     [switch]$SkipWheelhouse = $false,
     [switch]$AllowVenvFallback = $false,
-    [switch]$RunTauriDriver = $false
+    [switch]$RunTauriDriver = $false,
+    [switch]$EnablePortableMode = $false
 )
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
@@ -26,7 +27,7 @@ $PythonEmbedUrl = $PinsManifest.PythonEmbedUrl
 $PythonEmbedSha256 = $PinsManifest.PythonEmbedSha256
 Assert-PinnedResources -ProjectRoot $ProjectRoot -PinnedFiles $PinsManifest.PinnedFiles
 
-$ResolvedDist = [System.IO.Path]::GetFullPath((if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $ProjectRoot $DistDir }))
+$ResolvedDist = [System.IO.Path]::GetFullPath($(if ([System.IO.Path]::IsPathRooted($DistDir)) { $DistDir } else { Join-Path $ProjectRoot $DistDir }))
 $StageDir = Join-Path $ResolvedDist "FUSE"
 if (Test-Path $StageDir) {
     Stop-StagedProcesses -RootDir $StageDir -Names @("FUSE", "python")
@@ -69,10 +70,13 @@ Copy-Item -LiteralPath (Join-Path $ProjectRoot "docs\licenses.md") -Destination 
 Set-Content -Path (Join-Path $StageDir "README-FIRST-RUN.txt") -Encoding UTF8 -Value @"
 FUSE: Offline Entity-Resolution Workbench
 1. Double-click FUSE.exe to launch (runs 100% offline).
-2. Projects and global settings live in %APPDATA%\FUSE.
+2. Projects and global settings live in %APPDATA%\FUSE. To run in self-contained USB/portable mode with zero host writes, create an empty portable.flag file beside FUSE.exe (all data, logs, and WebView2 state will stay inside .\data\).
 3. Licensed under GPL-3.0-or-later (see LICENSE, THIRD_PARTY_NOTICES.txt, and docs\licenses.md).
 4. Complete Corresponding Source and build scripts: https://github.com/KingSSIBAL/FUSE (see THIRD_PARTY_NOTICES.txt and sbom.cdx.json).
 "@
+if ($EnablePortableMode) {
+    Set-Content -Path (Join-Path $StageDir "portable.flag") -Encoding UTF8 -Value "Portable mode enabled: FUSE stores data, logs, and WebView2 state inside .\data\."
+}
 
 $PythonTargetDir = Join-Path $StageDir "python"
 New-Item -ItemType Directory -Path $PythonTargetDir -Force | Out-Null
@@ -81,8 +85,12 @@ $EmbedPy = Join-Path $PythonTargetDir "python.exe"
 $UsedUnpinnedPythonFallback = $false
 
 if (-not $SkipWheelhouse) {
-    $DefaultPyZip = Join-Path $ProjectRoot "tools\python-3.12.8-embed-amd64.zip"
-    $PyZip = @($DefaultPyZip, (Join-Path $ProjectRoot "resources\python-3.12.8-embed-amd64.zip"), (Join-Path $env:TEMP "python-3.12.8-embed-amd64.zip")) |
+    $PyZipName = [System.IO.Path]::GetFileName(([uri]$PythonEmbedUrl).AbsolutePath)
+    if ([string]::IsNullOrWhiteSpace($PyZipName)) {
+        throw "Could not derive Python embed archive filename from PythonEmbedUrl: $PythonEmbedUrl"
+    }
+    $DefaultPyZip = Join-Path $ProjectRoot "tools\$PyZipName"
+    $PyZip = @($DefaultPyZip, (Join-Path $ProjectRoot "resources\$PyZipName"), (Join-Path $env:TEMP $PyZipName)) |
         Where-Object { Test-Path $_ } | Select-Object -First 1
     if (-not $PyZip -and $PythonEmbedUrl) {
         $TmpPyZip = "$DefaultPyZip.tmp"
@@ -120,7 +128,7 @@ if (-not $SkipWheelhouse) {
         if ($LASTEXITCODE -ne 0 -or $VenvVer -ne "3.12") {
             throw "Python 3.12 required for portable fallback, found '$VenvVer' at $VenvPy"
         }
-        Write-Warning "Using unpinned host Python 3.12 fallback ($VenvPy); supply python-3.12.8-embed-amd64.zip for S-13 SHA-256 verification."
+        Write-Warning "Using unpinned host Python 3.12 fallback ($VenvPy); supply $PyZipName for S-13 SHA-256 verification."
         $BasePyDir = (Invoke-NativeAllowStderr { & $VenvPy -c "import sys; print(sys.base_prefix)" } | Out-String).Trim()
         Get-ChildItem -Path $BasePyDir -File | Where-Object { $_.Name -match '^(python.*\.(exe|dll)|vcruntime.*\.dll|LICENSE\.txt)$' } | Copy-Item -Destination $PythonTargetDir -Force
         if (Test-Path "$BasePyDir\DLLs") {
@@ -133,7 +141,7 @@ if (-not $SkipWheelhouse) {
             Get-ChildItem "$BasePyDir\Lib" | Where-Object { $Excl -notcontains $_.Name } | Copy-Item -Recurse -Destination "$PythonTargetDir\Lib" -Force
         }
     } else {
-        throw "Missing python-3.12.8-embed-amd64.zip and $VenvPy"
+        throw "Missing $PyZipName and $VenvPy"
     }
     Set-Content -Path "$PythonTargetDir\python312._pth" -Value ("python312.zip`r`nDLLs`r`nLib`r`n.`r`nLib\site-packages`r`nimport site") -Encoding ASCII
     $RuntimeReqs = Join-Path $StageDir "requirements.runtime.txt"

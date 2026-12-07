@@ -38,14 +38,27 @@ export interface HydratedJobSnapshot {
 }
 
 export interface SSEClientOptions {
-  baseDelayMs?: number | undefined; maxDelayMs?: number | undefined; maxRetries?: number | undefined; jobId?: string | undefined;
+  baseDelayMs?: number |
+  undefined;
+  maxDelayMs?: number |
+  undefined;
+  maxRetries?: number |
+  undefined;
+  jobId?: string |
+  undefined;
   onStatusChange?: ((status: SSEConnectionStatus, error?: Error | undefined) => void) | undefined;
   onJobsHydrated?: ((jobs: HydratedJobSnapshot[]) => void) | undefined;
 }
 
-export interface ConnectSSEConfig { baseUrl: string; token: string; onEvent: (e: JobEventEnvelope) => void; options?: SSEClientOptions | undefined; }
+export interface ConnectSSEConfig {
+  baseUrl: string;
+  token: string;
+  onEvent: (e: JobEventEnvelope) => void;
+  options?: SSEClientOptions |
+  undefined;
+}
 
-class FatalSSEError extends Error {}
+class FatalSSEError extends Error { }
 
 const MAX_SEEN_SSE_IDS = 256;
 const NUMERIC_SSE_ID_RE = /^\d+$/;
@@ -87,7 +100,7 @@ function createSseIdTracker() {
   return {
     accepts(rawId: string | undefined, eventType: string): boolean {
       const id = rawId?.trim() ?? '';
-      if (eventType === 'engine.restarted') {
+      if (eventType === 'engine.restarted' || eventType === 'engine.resync') {
         reset();
         if (id) {
           if (NUMERIC_SSE_ID_RE.test(id)) {
@@ -163,7 +176,16 @@ export function connectSSE(
 ): () => void {
   const cfg: ConnectSSEConfig = typeof baseUrlOrConfig === 'object'
     ? baseUrlOrConfig
-    : { baseUrl: baseUrlOrConfig, token: tokenOrUndef ?? '', onEvent: onEventOrUndef ?? (() => {}), ...(optionsOrUndef ? { options: optionsOrUndef } : {}) };
+    : {
+      baseUrl: baseUrlOrConfig,
+      token: tokenOrUndef ??
+        '',
+      onEvent: onEventOrUndef ??
+        (() => { }),
+      ...(optionsOrUndef
+        ? { options: optionsOrUndef }
+        : {})
+    };
   const base = cfg.baseUrl.replace(/\/+$/, ''), apiRoot = base.endsWith('/api/v1') ? base : `${base}/api/v1`;
   const url = new URL(`${apiRoot}/jobs/events`);
   if (cfg.options?.jobId) url.searchParams.set('job_id', cfg.options.jobId);
@@ -176,7 +198,9 @@ export function connectSSE(
   let markedConnected = false;
 
   const setStreamConnected = (live: boolean): void => {
-    if (cfg.options?.jobId || live === markedConnected) return;
+    if (cfg.options?.jobId) return;
+    if (live && ctrl.signal.aborted) return;
+    if (live === markedConnected) return;
     markedConnected = live;
     connectedStreamCount = Math.max(0, connectedStreamCount + (live ? 1 : -1));
     const nowConnected = connectedStreamCount > 0;
@@ -188,8 +212,10 @@ export function connectSSE(
     method: 'GET', headers, signal: ctrl.signal, openWhenHidden: true,
     fetch: (input, init) => globalThis.fetch(input, idTracker.applyHeaderFloor(init)),
     async onopen(res) {
+      if (ctrl.signal.aborted) return;
       if (res.status === 401 || res.status === 403) throw new FatalSSEError(`SSE HTTP Error ${res.status}`);
       if (!res.ok) throw new Error(`SSE HTTP Error ${res.status}`);
+      if (ctrl.signal.aborted) return;
       retries = 0;
       setStreamConnected(true);
       cfg.options?.onStatusChange?.('connected');
@@ -201,6 +227,7 @@ export function connectSSE(
       }
     },
     onmessage(msg) {
+      if (ctrl.signal.aborted) return;
       const ev = parseSSEMessage(msg);
       if (ev && idTracker.accepts(msg.id, ev.event_type)) cfg.onEvent(ev);
     },
@@ -212,10 +239,26 @@ export function connectSSE(
       setStreamConnected(false);
       if (ctrl.signal.aborted) return;
       const error = err instanceof Error ? err : new Error(String(err));
-      if (error instanceof FatalSSEError || retries >= (cfg.options?.maxRetries ?? Infinity)) { cfg.options?.onStatusChange?.('error', error); throw error; }
+      if (error instanceof FatalSSEError ||
+        retries >= (cfg.options?.maxRetries ??
+          Infinity)) {
+        cfg.options?.onStatusChange?.(
+          'error',
+          error
+        );
+        throw error;
+      }
       retries += 1;
       cfg.options?.onStatusChange?.('reconnecting', error);
-      return Math.min(cfg.options?.maxDelayMs ?? 30000, (cfg.options?.baseDelayMs ?? 1000) * Math.pow(1.5, retries - 1));
+      return Math.min(
+        cfg.options?.maxDelayMs ??
+        30000,
+        (cfg.options?.baseDelayMs ??
+          1000) * Math.pow(
+            1.5,
+            retries - 1
+          )
+      );
     },
   }).catch(() => {
     setStreamConnected(false);
