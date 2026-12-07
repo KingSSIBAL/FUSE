@@ -31,6 +31,8 @@ from fused_engine.splink_layer.em.probabilities import _project_bounded_simplex 
 from fused_engine.splink_layer.em.probabilities import _raw_level_m as _raw_level_m
 from fused_engine.splink_layer.em.probabilities import _validate_fixed_levels as _validate_fixed_levels
 from fused_engine.splink_layer.em.probabilities import clamp_linker_probabilities as clamp_linker_probabilities
+from fused_engine.splink_layer.em.probabilities import reconcile_em_session_medians as reconcile_em_session_medians
+from fused_engine.splink_layer.em.probabilities import stabilize_em_subfloor as stabilize_em_subfloor
 
 __all__ = [
     "PROB_EPSILON",
@@ -43,4 +45,6 @@ __all__ = [
     "estimate_probability_two_random_records_match",
     "estimate_u_using_random_sampling",
     "probe_em_rule_pair_count",
+    "reconcile_em_session_medians",
+    "stabilize_em_subfloor",
 ]

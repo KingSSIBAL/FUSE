@@ -3016,64 +3016,80 @@ def test_f102_missing_ckpt_after_em_done_reruns_both_u_and_em(tmp_path: Path, mo
             assert s.get(ModelVersion, "v1") is not None
 
 
-def test_run_em_sessions_clamps_underflow_between_sessions_and_merges_charts(
+def _seed_em_between_rows(con: Any) -> Any:
+    con.execute("CREATE TABLE f_under_t (unique_id INT, b1 VARCHAR, b2 VARCHAR, dval VARCHAR, tgt VARCHAR)")
+    rows = [
+        (
+            i,
+            f"b1_{p}" if p < 24 else f"b1_diff_{i}",
+            f"b2_{p}",
+            f"dv_{i}" if p < 24 else f"dv_same_{p}",
+            f"t_{p}" if (p % 5 != 0 or i % 2 == 0) else f"t_other_{i}",
+        )
+        for i in range(60)
+        for p in (i // 2,)
+    ]
+    con.executemany("INSERT INTO f_under_t VALUES (?, ?, ?, ?, ?)", rows)
+    comps: list[Any] = [cl.ExactMatch("b1"), cl.ExactMatch("b2"), cl.ExactMatch("dval"), cl.ExactMatch("tgt")]
+    lnk = create_splink_linker(
+        con,
+        "f_under_t",
+        {"link_type": "dedupe_only", "comparisons": comps, "max_iterations": 25},
+        validate_settings=False,
+    )
+    return splink_training.estimate_u_using_random_sampling(lnk, max_pairs=2000, seed=42)
+
+
+def test_run_em_sessions_preserves_unobserved_levels_and_f118_medians(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Verify _run_em_sessions clamps Session 0 sub-1e-6 EM parameters before Session 1 and preserves merged chart values."""
+    """Verify _run_em_sessions leaves unobserved/healthy sessions uncloned, preserving F-118 medians and f_under_t recovery."""
     with ProjectStore(tmp_path / "em_between_proj") as st:
         st.initialize_layout("EmBetween")
         con = st.get_duckdb_connection()
-        con.execute("CREATE TABLE f_under_t (unique_id INT, b1 VARCHAR, b2 VARCHAR, dval VARCHAR, tgt VARCHAR)")
-        rows = [
-            (
-                i,
-                f"b1_{p}" if p < 24 else f"b1_diff_{i}",
-                f"b2_{p}",
-                f"dv_{i}" if p < 24 else f"dv_same_{p}",
-                f"t_{p}" if (p % 5 != 0 or i % 2 == 0) else f"t_other_{i}",
-            )
-            for i in range(60)
-            for p in (i // 2,)
-        ]
-        con.executemany("INSERT INTO f_under_t VALUES (?, ?, ?, ?, ?)", rows)
-        comps: list[Any] = [cl.ExactMatch("b1"), cl.ExactMatch("b2"), cl.ExactMatch("dval"), cl.ExactMatch("tgt")]
-        lnk = create_splink_linker(
-            con,
-            "f_under_t",
-            {"link_type": "dedupe_only", "comparisons": comps, "max_iterations": 25},
-            validate_settings=False,
-        )
-        lnk = splink_training.estimate_u_using_random_sampling(lnk, max_pairs=2000, seed=42)
+        lnk = _seed_em_between_rows(con)
         with st.get_sqlite_session() as s:
             s.add(Job(id="j_em_between", kind="train_em", status="running", params_json={}))
             s.commit()
         ctx = JobContext("j_em_between", "train_em", {}, st, threading.Event())
         events: list[str] = []
-        orig_em, orig_clamp = (
+        pre_clamp_sessions: list[int] = []
+        orig_em, orig_clamp, orig_stab = (
             tr_mod.estimate_parameters_using_expectation_maximisation,
             splink_training.clamp_linker_probabilities,
+            splink_training.stabilize_em_subfloor,
         )
 
         def _em_spy(*a: Any, **kw: Any) -> Any:
             events.append("em")
             return orig_em(*a, **kw)
 
-        def _clamp_spy(*a: Any, **kw: Any) -> Any:
+        def _stab_spy(ln: Any) -> Any:
+            out = orig_stab(ln)
+            events.append("stab_clone" if out[2] else "stab_noop")
+            return out
+
+        def _clamp_spy(ln: Any) -> Any:
+            pre_clamp_sessions.append(len(getattr(ln, "_em_training_sessions", ())))
             events.append("clamp")
-            return orig_clamp(*a, **kw)
+            return orig_clamp(ln)
 
         with monkeypatch.context() as mp:
             mp.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", _em_spy)
+            mp.setattr(splink_training, "stabilize_em_subfloor", _stab_spy)
             mp.setattr(splink_training, "clamp_linker_probabilities", _clamp_spy)
             charts, trained = tr_mod._run_em_sessions(ctx, lnk, ["l.b1 = r.b1", "l.b2 = r.b2"], 2, 60, {})
-        assert events == ["em", "clamp", "em", "clamp"]
-        for comp in trained._settings_obj.comparisons:
-            for lv in comp._comparison_levels_excluding_null:
-                assert 1e-6 <= float(lv.m_probability or 0.0) <= 1.0 - 1e-6
-        pec = charts.get("parameter_estimate_comparisons_chart") or {}
-        vals = (pec.get("data") or {}).get("values") or []
-        comp_names = {v.get("comparison_name") for v in vals}
-        assert {"b1", "b2", "dval", "tgt"} <= comp_names
+        assert events == ["em", "stab_noop", "em", "clamp"]
+        assert pre_clamp_sessions == [2]
+        m_exact = {
+            c.output_column_name: float(c._comparison_levels_excluding_null[0].m_probability or 0.0)
+            for c in trained._settings_obj.comparisons
+        }
+        assert m_exact["b1"] == pytest.approx(0.80, abs=0.01)
+        assert m_exact["dval"] == pytest.approx(0.20, abs=0.01)
+        assert m_exact["tgt"] == pytest.approx(0.7958, abs=0.02)
+        vals = ((charts.get("parameter_estimate_comparisons_chart") or {}).get("data") or {}).get("values") or []
+        assert {"b1", "b2", "dval", "tgt"} <= {v.get("comparison_name") for v in vals}
         assert len(charts.get("sessions", [])) == 2
 
         sentinel = object()
@@ -3081,3 +3097,138 @@ def test_run_em_sessions_clamps_underflow_between_sessions_and_merges_charts(
         monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _ln: None)
         _, fallback_out = tr_mod._run_em_sessions(ctx, sentinel, ["l.b1 = r.b1", "l.b2 = r.b2"], 2, 10, {})
         assert fallback_out is sentinel
+
+
+def _seed_f118_med_table(con: Any) -> list[Any]:
+    con.execute("CREATE TABLE f118_med (unique_id INT, c1 VARCHAR, c2 VARCHAR, c3 VARCHAR)")
+    med_rows = [
+        (
+            i,
+            f"a_{p}" if p < 70 else f"ax_{i}",
+            f"b_{p}" if p >= 30 else f"bx_{i}",
+            f"z_{p}" if (p < 70 and p % 5 != 0) or (p >= 30 and p % 4 != 0) else f"zx_{i}",
+        )
+        for i in range(200)
+        for p in (i // 2,)
+    ]
+    con.executemany("INSERT INTO f118_med VALUES (?, ?, ?, ?)", med_rows)
+    return [cl.ExactMatch("c1"), cl.ExactMatch("c2"), cl.ExactMatch("c3")]
+
+
+def test_f118_cross_session_median_parity(tmp_path: Path) -> None:
+    """Verify F-118 exact native Splink cross-session median parity and session history retention."""
+    with ProjectStore(tmp_path / "em_f118_proj") as st:
+        st.initialize_layout("EmF118")
+        con = st.get_duckdb_connection()
+        med_comps = _seed_f118_med_table(con)
+        lnk_f = create_splink_linker(
+            con, "f118_med", {"link_type": "dedupe_only", "comparisons": med_comps}, validate_settings=False
+        )
+        lnk_n = create_splink_linker(
+            con, "f118_med", {"link_type": "dedupe_only", "comparisons": med_comps}, validate_settings=False
+        )
+        lnk_f = splink_training.estimate_u_using_random_sampling(lnk_f, max_pairs=5000, seed=7)
+        lnk_n.training.estimate_u_using_random_sampling(max_pairs=5000, seed=7)
+        lnk_n.training.estimate_parameters_using_expectation_maximisation("l.c1 = r.c1", fix_u_probabilities=True)
+        lnk_n.training.estimate_parameters_using_expectation_maximisation("l.c2 = r.c2", fix_u_probabilities=True)
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_f118_med", kind="train_em", status="running", params_json={}))
+            s.commit()
+        ctx = JobContext("j_f118_med", "train_em", {}, st, threading.Event())
+        _, trained_med = tr_mod._run_em_sessions(ctx, lnk_f, ["l.c1 = r.c1", "l.c2 = r.c2"], 2, 200, {})
+        c3_fused = trained_med._settings_obj.comparisons[2]._comparison_levels_excluding_null[0]
+        c3_native = lnk_n._settings_obj.comparisons[2]._comparison_levels_excluding_null[0]
+        assert len(trained_med._em_training_sessions) == 2
+        assert len(c3_fused._trained_m_probabilities) == 2
+        assert float(c3_fused.m_probability or 0.0) == pytest.approx(float(c3_native.m_probability or 0.0), abs=1e-9)
+
+
+def test_subfloor_stabilization_reconcile_and_pec_dedup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify genuine <1e-6 subfloor stabilization, reconcile_em_session_medians, and >=3 PEC key dedup."""
+    with ProjectStore(tmp_path / "em_sub_proj") as st:
+        st.initialize_layout("EmSub")
+        con = st.get_duckdb_connection()
+        med_comps = _seed_f118_med_table(con)
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_sub", kind="train_em", status="running", params_json={}))
+            s.commit()
+        ctx = JobContext("j_sub", "train_em", {}, st, threading.Event())
+        comp_sub = {
+            "output_column_name": "sub",
+            "comparison_levels": [
+                {"sql_condition": '"c1_l" = "c1_r"', "m_probability": 1e-12, "u_probability": 0.01},
+                {"sql_condition": "ELSE", "m_probability": 1.0 - 1e-12, "u_probability": 0.99},
+            ],
+        }
+        sub_lnk = create_splink_linker(
+            con,
+            "f118_med",
+            {"link_type": "dedupe_only", "comparisons": [comp_sub, cl.ExactMatch("c2"), cl.ExactMatch("c3")]},
+            validate_settings=False,
+        )
+        sub_lnk._settings_obj.comparisons[0]._comparison_levels_excluding_null[0]._m_probability = 1e-12
+        sub_lnk._settings_obj.comparisons[0]._comparison_levels_excluding_null[1]._m_probability = 1.0 - 1e-12
+        lnk_sub, _, did = splink_training.stabilize_em_subfloor(sub_lnk)
+        assert did is True
+        assert float(
+            lnk_sub._settings_obj.comparisons[0]._comparison_levels_excluding_null[0].m_probability or 0.0
+        ) == pytest.approx(1e-6, abs=1e-12)
+
+        c3_post = splink_training.estimate_u_using_random_sampling(
+            create_splink_linker(
+                con, "f118_med", {"link_type": "dedupe_only", "comparisons": med_comps}, validate_settings=False
+            ),
+            max_pairs=5000,
+            seed=7,
+        )
+        c3_post.training.estimate_parameters_using_expectation_maximisation("l.c2 = r.c2", fix_u_probabilities=True)
+        expected_c3 = (
+            0.90 + float(c3_post._settings_obj.comparisons[2]._comparison_levels_excluding_null[0].m_probability or 0.0)
+        ) / 2.0
+        reconciled = splink_training.reconcile_em_session_medians(c3_post, {("c3", 0, "m"): [0.90]})
+        assert float(
+            reconciled._settings_obj.comparisons[2]._comparison_levels_excluding_null[0].m_probability or 0.0
+        ) == pytest.approx(expected_c3, abs=1e-9)
+
+        # Exercise _run_em_sessions mid-loop clone + reconcile_em_session_medians + _pec_key >=3 dedup together
+        prior_spy_cnt = {"calls": 0}
+        orig_rec = splink_training.reconcile_em_session_medians
+
+        def _rec_spy(ln: Any, ps: Any) -> Any:
+            prior_spy_cnt["calls"] += 1
+            return orig_rec(ln, ps)
+
+        monkeypatch.setattr(splink_training, "reconcile_em_session_medians", _rec_spy)
+        sub_trained_lnk = splink_training.estimate_u_using_random_sampling(
+            create_splink_linker(
+                con, "f118_med", {"link_type": "dedupe_only", "comparisons": med_comps}, validate_settings=False
+            ),
+            max_pairs=5000,
+            seed=7,
+        )
+        monkeypatch.setattr(splink_training, "stabilize_em_subfloor", lambda ln: (ln, {("c3", 0, "m"): [0.90]}, True))
+        tr_mod._run_em_sessions(ctx, sub_trained_lnk, ["l.c1 = r.c1", "l.c2 = r.c2"], 2, 200, {})
+        assert prior_spy_cnt["calls"] == 1
+
+        # Verify _merge_prior_pec dedups by comparison_level_label / comparison_vector_value on >=3 sessions
+        r0 = {
+            "comparison_name": "c3",
+            "comparison_level_label": "Exact match",
+            "comparison_vector_value": 1,
+            "estimate_description": "s0",
+            "m_or_u": "m",
+        }
+        r0_b = {
+            "comparison_name": "c3",
+            "comparison_level_label": "All other",
+            "comparison_vector_value": 0,
+            "estimate_description": "s0",
+            "m_or_u": "m",
+        }
+        r1 = {**r0, "estimate_description": "s1"}
+        r2 = {**r0, "estimate_description": "s2"}
+        from fused_engine.training import training_runner as tr_runner
+
+        pec_spec: dict[str, Any] = {"data": {"values": [r2]}}
+        tr_runner._merge_prior_pec(pec_spec, [r0, r0_b, r0, r1, r0_b])
+        assert len(pec_spec["data"]["values"]) == 4

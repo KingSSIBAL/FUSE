@@ -160,8 +160,14 @@ def _pec_values(linker: Any) -> list[dict[str, Any]]:
     return [dict(v) for v in vals if isinstance(v, Mapping)] if isinstance(vals, list) else []
 
 
-def _pec_key(v: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
-    return (v.get("comparison_name"), v.get("label_for_charts"), v.get("estimate_description"), v.get("m_or_u"))
+def _pec_key(v: Mapping[str, Any]) -> tuple[Any, Any, Any, Any, Any]:
+    return (
+        v.get("comparison_name"),
+        v.get("comparison_level_label"),
+        v.get("comparison_vector_value"),
+        v.get("estimate_description"),
+        v.get("m_or_u"),
+    )
 
 
 def _merge_prior_pec(pec: dict[str, Any], prior_pec_values: list[dict[str, Any]] | None) -> None:
@@ -170,7 +176,13 @@ def _merge_prior_pec(pec: dict[str, Any], prior_pec_values: list[dict[str, Any]]
     raw_vals = data.get("values")
     cur_vals: list[Any] = raw_vals if isinstance(raw_vals, list) else []
     seen = {_pec_key(v) for v in cur_vals if isinstance(v, Mapping)}
-    if extra := [v for v in prior_pec_values if _pec_key(v) not in seen]:
+    extra: list[dict[str, Any]] = []
+    for v in prior_pec_values:
+        k = _pec_key(v)
+        if k not in seen:
+            seen.add(k)
+            extra.append(v)
+    if extra:
         data["values"] = [*extra, *cur_vals]
 
 
@@ -205,13 +217,19 @@ def _resolve_em_rule_max_pairs(linker: Any, rule: str, base_max: int | None, em_
     return max(1, round(p_hat * (em_prop**2)))
 
 
-def _prepare_next_em_linker(linker: Any, idx: int, prior_pec: list[dict[str, Any]]) -> Any:
+def _prepare_next_em_linker(
+    linker: Any, idx: int, prior_pec: list[dict[str, Any]], prior_samples: dict[tuple[str, int, str], list[float]]
+) -> Any:
     if idx == 0:
         return linker
+    st_lnk, sess_samples, did_clone = _st.stabilize_em_subfloor(linker)
+    if not did_clone:
+        return linker
+    for k, vs in sess_samples.items():
+        prior_samples.setdefault(k, []).extend(vs)
     if snap := _pec_values(linker):
         prior_pec.extend(snap)
-    # Prevent Session 1 sub-1e-6 parameters from collapsing Session 2 E-step while preserving Session 1 charts
-    return cast("Any", _st.clamp_linker_probabilities(linker)) or linker
+    return st_lnk
 
 
 def _run_em_sessions(
@@ -227,9 +245,10 @@ def _run_em_sessions(
         else bool(params["estimate_without_term_frequencies"])
     )
     ok, last_err, session_entries, prior_pec = 0, None, list[dict[str, Any]](), list[dict[str, Any]]()
+    prior_samples: dict[tuple[str, int, str], list[float]] = {}
     for idx, rule in enumerate(rules):
         ctx.check_cancelled()
-        linker = _prepare_next_em_linker(linker, idx, prior_pec)
+        linker = _prepare_next_em_linker(linker, idx, prior_pec, prior_samples)
         rule_max = _resolve_em_rule_max_pairs(linker, rule, em_max, em_prop)
         try:
             res = pkg.estimate_parameters_using_expectation_maximisation(
@@ -256,7 +275,9 @@ def _run_em_sessions(
         raise ValueError(
             f"All EM training sessions failed. Sample size or candidate pair counts too small: {last_err}"
         ) from last_err
-    charts_payload = _build_session_charts_payload(linker, session_entries, prior_pec)
+    charts_payload = _build_session_charts_payload(linker, session_entries, prior_pec or None)
+    if prior_samples:
+        linker = cast("Any", _st.reconcile_em_session_medians(linker, prior_samples)) or linker
     linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
     return charts_payload, linker
 

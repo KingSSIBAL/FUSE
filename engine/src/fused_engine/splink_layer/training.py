@@ -28,6 +28,8 @@ from .em import estimate_parameters_using_expectation_maximisation as estimate_p
 from .em import estimate_probability_two_random_records_match as estimate_probability_two_random_records_match
 from .em import estimate_u_using_random_sampling as estimate_u_using_random_sampling
 from .em import probe_em_rule_pair_count as probe_em_rule_pair_count
+from .em import reconcile_em_session_medians as reconcile_em_session_medians
+from .em import stabilize_em_subfloor as stabilize_em_subfloor
 from .evaluation import _build_holdout_band_join_sql as _build_holdout_band_join_sql
 from .evaluation import _compute_pr_auc as _compute_pr_auc
 from .evaluation import _holdout_band_select_expr as _holdout_band_select_expr
@@ -82,6 +84,8 @@ __all__ = [
     "generate_unlinkables_chart",
     "normalize_splink_chart_spec",
     "probe_em_rule_pair_count",
+    "reconcile_em_session_medians",
     "resolve_int_uid_sql_type",
     "score_holdout_labels_with_linker",
+    "stabilize_em_subfloor",
 ]

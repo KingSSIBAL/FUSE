@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import statistics
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, TypeGuard, cast
 
@@ -190,3 +191,80 @@ def clamp_linker_probabilities(linker: Linker) -> Linker:
         if patched != comps:
             overrides["comparisons"] = patched
     return cast("Linker", _c.clone_linker_with_settings(linker, **overrides)) if overrides else linker
+
+
+def _clamp_subfloor_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
+    cd = dict(comp)
+    if not isinstance(raw_levels := cd.get("comparison_levels"), list):
+        return cd
+    levels = [dict(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
+    nn = [lv for lv in levels if isinstance(lv, dict) and not lv.get("is_null_level")]
+    for key, fix_key in (("u_probability", "fix_u_probability"), ("m_probability", "fix_m_probability")):
+        fixed_mass = sum(float(lv[key]) for lv in nn if lv.get(fix_key) and _is_finite_num(lv.get(key)))
+        num_unfixed = [lv for lv in nn if not lv.get(fix_key) and _is_finite_num(lv.get(key))]
+        if num_unfixed and any(float(lv[key]) < PROB_EPSILON for lv in num_unfixed):
+            vals = [float(lv[key]) for lv in num_unfixed]
+            target = min(1.0 - fixed_mass, max(len(num_unfixed) * PROB_EPSILON, sum(vals)))
+            for lv, prob in zip(num_unfixed, _project_bounded_simplex(vals, target), strict=True):
+                lv[key] = prob
+    cd["comparison_levels"] = levels
+    return cd
+
+
+def stabilize_em_subfloor(linker: Linker) -> tuple[Linker, dict[tuple[str, int, str], list[float]], bool]:
+    """Clamp only comparisons with trained sub-epsilon numeric values between EM sessions without touching None levels."""
+    samples, subfloor_comps = _c.trained_prob_snapshots(linker, PROB_EPSILON)
+    if not subfloor_comps:
+        return linker, {}, False
+    raw = _c.linker_settings_dict(linker)
+    if not isinstance(comps := raw.get("comparisons"), list):
+        return linker, {}, False
+    patched = [
+        _clamp_subfloor_levels(c)
+        if isinstance(c, Mapping) and str(c.get("output_column_name") or "") in subfloor_comps
+        else c
+        for c in comps
+    ]
+    if patched == comps:
+        return linker, {}, False
+    return cast("Linker", _c.clone_linker_with_settings(linker, comparisons=patched)), samples, True
+
+
+def _merge_sample_map(
+    prior: Mapping[tuple[str, int, str], list[float]], current: Mapping[tuple[str, int, str], list[float]]
+) -> dict[tuple[str, int, str], list[float]]:
+    merged: dict[tuple[str, int, str], list[float]] = {k: list(vs) for k, vs in prior.items()}
+    for k, vs in current.items():
+        merged.setdefault(k, []).extend(vs)
+    return merged
+
+
+def _apply_median_probs(
+    comp: Mapping[str, Any], all_samples: Mapping[tuple[str, int, str], list[float]], shared_comps: set[str]
+) -> dict[str, Any]:
+    cname = str(comp.get("output_column_name") or "")
+    if cname not in shared_comps or not isinstance(raw_levels := comp.get("comparison_levels"), list):
+        return dict(comp)
+    cd = dict(comp)
+    levels = [dict(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
+    nn = [lv for lv in levels if isinstance(lv, dict) and not lv.get("is_null_level")]
+    for idx, lv in enumerate(nn):
+        if (ms := all_samples.get((cname, idx, "m"))) and not lv.get("fix_m_probability"):
+            lv["m_probability"] = statistics.median(ms)
+        if (us := all_samples.get((cname, idx, "u"))) and not lv.get("fix_u_probability"):
+            lv["u_probability"] = statistics.median(us)
+    cd["comparison_levels"] = levels
+    return cd
+
+
+def reconcile_em_session_medians(linker: Linker, prior_samples: Mapping[tuple[str, int, str], list[float]]) -> Linker:
+    """Reconcile cross-session median EM estimates when a recovery clone reset native Splink session history."""
+    if not prior_samples:
+        return linker
+    cur_samples, _ = _c.trained_prob_snapshots(linker, PROB_EPSILON)
+    merged = _merge_sample_map(prior_samples, cur_samples)
+    shared = {k[0] for k, vs in merged.items() if len(vs) > 1 and k in cur_samples and k in prior_samples}
+    if not shared or not isinstance(comps := _c.linker_settings_dict(linker).get("comparisons"), list):
+        return linker
+    patched = [_apply_median_probs(c, merged, shared) if isinstance(c, Mapping) else c for c in comps]
+    return cast("Linker", _c.clone_linker_with_settings(linker, comparisons=patched)) if patched != comps else linker
