@@ -14,7 +14,7 @@
     "dev": "vite",
     "build": "vite build",
     "lint": "eslint . --max-warnings=0",
-    "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit && tsc -p e2e-tauri/tsconfig.json --noEmit",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:mutate": "stryker run",

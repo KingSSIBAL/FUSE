@@ -98,22 +98,24 @@ try {
     $BeforeSnapshot = Get-DirectorySnapshot -RootDir $InstallDir
 
     Invoke-NativeAllowStderr {
-        & icacls.exe $InstallDir /grant "*${UserSid}:(OI)(CI)(RX)" /deny "*${UserSid}:(OI)(CI)(W,D,DC)" /T /C /Q | Out-Null
+        & icacls.exe $InstallDir /inheritance:r /grant:r "*${UserSid}:(OI)(CI)(RX)" "NT AUTHORITY\SYSTEM:(OI)(CI)(F)" /C /Q | Out-Null
     }
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to apply read-only NTFS ACL to $InstallDir (icacls exit=$LASTEXITCODE)"
     }
     $AclApplied = $true
 
-    # Prove the read-only NTFS lock rejects writes before running FUSE binaries.
-    $CanaryBlocked = $false
-    try {
-        [System.IO.File]::WriteAllText((Join-Path $InstallDir ".ro_canary"), "blocked")
-    } catch [System.UnauthorizedAccessException] {
-        $CanaryBlocked = $true
-    }
-    if (-not $CanaryBlocked) {
-        throw "Read-only NTFS ACL verification failed: canary write succeeded inside $InstallDir"
+    # Prove the read-only NTFS lock rejects writes in both root and nested dirs before running FUSE binaries.
+    foreach ($canaryPath in @((Join-Path $InstallDir ".ro_canary"), (Join-Path $InstallDir "python\.ro_canary"))) {
+        $canaryBlocked = $false
+        try {
+            [System.IO.File]::WriteAllText($canaryPath, "blocked")
+        } catch [System.UnauthorizedAccessException] {
+            $canaryBlocked = $true
+        }
+        if (-not $canaryBlocked) {
+            throw "Read-only NTFS ACL verification failed: canary write succeeded at $canaryPath"
+        }
     }
     Write-Host "Applied and verified read-only NTFS ACL on simulated Program Files dir: $InstallDir"
 
@@ -252,6 +254,7 @@ try {
     Stop-StagedProcesses -RootDir $InstallDir -Names @("FUSE", "python")
     Stop-ScopedWebView2Processes -Wv2DataDir $ExternalWv2
     if ($AclApplied -and (Test-Path -LiteralPath $InstallDir)) {
+        Invoke-NativeAllowStderr { & icacls.exe $InstallDir /inheritance:e /C /Q | Out-Null }
         Invoke-NativeAllowStderr { & icacls.exe $InstallDir /remove:d "*$UserSid" /T /C /Q | Out-Null }
         Invoke-NativeAllowStderr { & icacls.exe $InstallDir /reset /T /C /Q | Out-Null }
     }

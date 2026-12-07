@@ -41,6 +41,7 @@ __pycache__/
 target/
 src-tauri/target/
 **/src-tauri/gen/
+/apps/desktop/src-tauri/installer-stage/
 *.pdb
 *.dmp
 *.ilk

@@ -572,5 +572,6 @@ with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         throw "NFR-D3 violation: $ZipPath exceeds 250 MB ceiling ($((Get-Item -LiteralPath $ZipPath).Length) bytes)"
     }
     $ZipSha256 = (Get-FileHash -LiteralPath $ZipPath -Algorithm SHA256).Hash.ToLower()
-    [System.IO.File]::WriteAllText("$ZipPath.sha256", "$ZipSha256  FUSE-win-x64.zip`n", (New-Object System.Text.UTF8Encoding($false)))
+    $ZipFileName = [System.IO.Path]::GetFileName($ZipPath)
+    [System.IO.File]::WriteAllText("$ZipPath.sha256", "$ZipSha256  $ZipFileName`n", (New-Object System.Text.UTF8Encoding($false)))
 }

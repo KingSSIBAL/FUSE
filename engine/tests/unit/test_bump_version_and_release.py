@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import yaml
 
 if TYPE_CHECKING:
     from _pytest.capture import CaptureFixture
@@ -288,7 +289,7 @@ def test_release_notes_write_checksums_format_sorting_and_empty_error(
     dist.mkdir()
     artifacts = {
         "FUSE-0.7.0-win-x64.zip": b"zip-payload-v070",
-        "FUSE-0.7.0-setup.exe": b"nsis-installer-v070",
+        "FUSE-0.7.0-win-x64-setup.exe": b"nsis-installer-v070",
         "FUSE-0.7.0-sbom.cdx.json": b'{"bomFormat":"CycloneDX"}',
     }
     for name, payload in artifacts.items():
@@ -306,7 +307,7 @@ def test_release_notes_write_checksums_format_sorting_and_empty_error(
         assert b"\r\n" not in sidecar
         assert sidecar.decode("utf-8") == line
 
-    assert not (dist / "FUSE-0.7.0-x64.msi.sha256").exists()
+    assert not (dist / "FUSE-0.7.0-win-x64.msi.sha256").exists()
     assert not (dist / "unrelated.txt.sha256").exists()
     checksums_raw = (dist / "CHECKSUMS.txt").read_bytes()
     assert b"\r\n" not in checksums_raw
@@ -329,7 +330,7 @@ def test_sign_artifacts_ps1_ast_parse_dry_run_and_require_signature_guard(tmp_pa
     )
     assert ast_proc.returncode == 0, ast_proc.stderr
 
-    dummy_exe = tmp_path / "FUSE-0.7.0-setup.exe"
+    dummy_exe = tmp_path / "FUSE-0.7.0-win-x64-setup.exe"
     dummy_exe.write_bytes(b"MZ" + b"\x00" * 128)
 
     dry_proc = subprocess.run(
@@ -413,3 +414,63 @@ def test_sign_artifacts_ps1_ast_parse_dry_run_and_require_signature_guard(tmp_pa
     )
     assert partial_azure.returncode != 0
     assert "Incomplete Azure Trusted Signing configuration" in partial_azure.stderr
+
+
+def _assert_workflow_hardened(rel_wf: str) -> dict[Any, Any]:
+    sha_pin_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+    wf: dict[Any, Any] = yaml.safe_load((_REPO_ROOT / rel_wf).read_text(encoding="utf-8"))
+    assert isinstance(wf, dict)
+    assert "jobs" in wf
+    for jname, job in wf["jobs"].items():
+        for step in job.get("steps", []):
+            uses = step.get("uses")
+            if uses is not None:
+                assert sha_pin_re.fullmatch(uses), f"{rel_wf}:{jname} unpinned: {uses}"
+            run_body = step.get("run")
+            if run_body is not None:
+                assert "${{" not in str(run_body), f"{rel_wf}:{jname} interpolation in run"
+    return wf
+
+
+def test_wave3_release_and_ci_workflows_hardening_and_topology() -> None:
+    """Verify release.yml/ci.yml SHA pinning, zero run interpolation, publish-release gate, and run_e2e_tauri."""
+    rel_wf = _assert_workflow_hardened(".github/workflows/release.yml")
+    assert set(rel_wf["jobs"]) == {"verify-e2e", "build-portable", "publish-release"}
+    assert rel_wf["jobs"]["publish-release"]["needs"] == ["verify-e2e", "build-portable"]
+    assert rel_wf["jobs"]["publish-release"]["permissions"] == {"contents": "write"}
+
+    ci_wf = _assert_workflow_hardened(".github/workflows/ci.yml")
+    assert ci_wf[True]["workflow_dispatch"]["inputs"]["run_e2e_tauri"]["type"] == "boolean"
+    assert "verify-e2e-tauri" in ci_wf["jobs"]
+
+
+def test_wave3_build_portable_versioned_wiring_and_ast() -> None:
+    """Verify build_portable.ps1 versioned artifacts/switches and PowerShell AST validity."""
+    build_ps1 = (_REPO_ROOT / "tools/build_portable.ps1").read_text(encoding="utf-8")
+    for token in (
+        "FUSE-$Version-win-x64.zip",
+        "FUSE-$Version-sbom.cdx.json",
+        "FUSE-$Version-win-x64-setup.exe",
+        "FUSE-$Version-win-x64.msi",
+        "sign_artifacts.ps1",
+        "build_installers.ps1",
+        "smoke_readonly_ntfs.ps1",
+        "run_e2e_tauri.ps1",
+        "write-checksums",
+    ):
+        assert token in build_ps1
+
+    for script_rel in ("tools/build_portable.ps1", "tools/portable_helpers.ps1"):
+        script = _REPO_ROOT / script_rel
+        parse_cmd = (
+            f"$errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("
+            f"'{script}', [ref]$null, [ref]$errs); "
+            f"if ($errs.Count -gt 0) {{ $errs | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}"
+        )
+        proc = subprocess.run(
+            ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", parse_cmd],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stderr

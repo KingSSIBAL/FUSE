@@ -59,9 +59,7 @@ def expected_artifact_names(version: str) -> tuple[str, ...]:
     clean_ver = _validate_version(version)
     return (
         f"FUSE-{clean_ver}-win-x64.zip",
-        f"FUSE-{clean_ver}-setup.exe",
         f"FUSE-{clean_ver}-win-x64-setup.exe",
-        f"FUSE-{clean_ver}-x64.msi",
         f"FUSE-{clean_ver}-win-x64.msi",
         f"FUSE-{clean_ver}-sbom.cdx.json",
     )
