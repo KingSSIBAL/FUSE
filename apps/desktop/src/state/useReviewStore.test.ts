@@ -1,7 +1,16 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import fc from 'fast-check';
 import { useJobProgressStore } from './useJobProgressStore';
 import { useJobStore } from './useJobStore';
-import { useReviewStore, generatePairKey } from './useReviewStore';
+import {
+  useReviewStore,
+  generatePairKey,
+  derivePairsFromRecordIds,
+  formatTicketRecordId,
+  resolveRoundStabilization,
+  isLowFlipRate,
+  isSamePair,
+} from './useReviewStore';
 import { useUIStore } from './useUIStore';
 
 function resetStores(): void {
@@ -310,5 +319,134 @@ describe('useReviewStore: forward/backward clocks, newer-label guard & mixed ret
       }
     });
     expect(retried).toEqual(['3']);
+  });
+});
+
+describe('useReviewStore fast-check properties: derivePairsFromRecordIds & resolveRoundStabilization', () => {
+  it('round-trips formatted ticket record IDs with and without embedded colons', () => {
+    const safeToken = fc.stringMatching(/^[a-zA-Z0-9_-]{1,12}$/);
+    const uidWithOptionalColon = fc.oneof(
+      safeToken,
+      fc.tuple(safeToken, safeToken).map(([a, b]) => `${a}:${b}`),
+    );
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.record({
+            src_l: safeToken,
+            uid_l: uidWithOptionalColon,
+            src_r: safeToken,
+            uid_r: uidWithOptionalColon,
+          }),
+          { minLength: 1, maxLength: 8 },
+        ),
+        (pairs) => {
+          const tickets = pairs.map((p) => formatTicketRecordId(p));
+          const knownSources = Array.from(new Set(pairs.flatMap((p) => [p.src_l, p.src_r])));
+          const parsed = derivePairsFromRecordIds(tickets, knownSources);
+          expect(parsed).toHaveLength(pairs.length);
+          for (let i = 0; i < pairs.length; i += 1) {
+            expect(isSamePair(parsed[i]!, pairs[i]!)).toBe(true);
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+
+  it('handles arbitrary record ID strings, src_/norm_ tokens, and same-source colon splits without throwing', () => {
+    const seg = fc.stringMatching(/^[a-z0-9_]{1,8}$/);
+    fc.assert(
+      fc.property(
+        fc.array(
+          fc.oneof(
+            fc.string({ maxLength: 32 }),
+            fc.tuple(seg, seg, seg, seg, seg).map(([s, a, b, c, d]) => `${s}:${a}:${b}:${s}:${c}:${d}`),
+            fc.tuple(seg, seg, seg, seg).map(([a, b, c, d]) => `src_${a}:${b}:x:norm_${c}:${d}`),
+          ),
+          { maxLength: 10 },
+        ),
+        (rawIds) => {
+          const out = derivePairsFromRecordIds(rawIds, ['src_alpha', '   ', 'norm_beta']);
+          for (const p of out) {
+            expect(p.uid_l.length).toBeGreaterThan(0);
+            expect(typeof p.uid_r).toBe('string');
+            expect(Boolean(p.src_l)).toBe(true);
+            expect(Boolean(p.src_r)).toBe(true);
+          }
+        },
+      ),
+      { numRuns: 100 },
+    );
+  });
+});
+
+describe('useReviewStore fast-check properties: resolveRoundStabilization', () => {
+  it('enforces stabilization invariants across arbitrary round histories', () => {
+    const roundArb = fc.record({
+      id: fc.stringMatching(/^r_[0-9a-z]{1,6}$/),
+      label_set_id: fc.constantFrom('ls_a', 'ls_b', null),
+      status: fc.constantFrom('in_progress', 'completed', 'finished', 'retrained', 'failed'),
+      started_at: fc.constantFrom('2026-11-01T00:00:00Z', '2026-11-02T00:00:00Z', '2026-11-03T00:00:00Z', null),
+      round_number: fc.option(fc.integer({ min: 1, max: 20 }), { nil: undefined }),
+      model_out_version: fc.constantFrom('v1', 'v2', null),
+      pool_flip_rate: fc.oneof(
+        fc.double({ min: -0.05, max: 0.25, noNaN: true }),
+        fc.constant(Number.NaN),
+        fc.constant(null),
+      ),
+      is_holdout: fc.boolean(),
+      metrics_delta: fc.oneof(
+        fc.constant(null),
+        fc.record({
+          positive_labels: fc.integer({ min: 0, max: 12 }),
+          negative_labels: fc.integer({ min: 0, max: 12 }),
+        }),
+      ),
+    });
+
+    fc.assert(
+      fc.property(
+        fc.array(roundArb, { maxLength: 8 }),
+        fc.boolean(),
+        fc.boolean(),
+        fc.option(fc.double({ min: 0, max: 0.05, noNaN: true }), { nil: null }),
+        fc.option(
+          fc.record({
+            positive: fc.integer({ min: 0, max: 12 }),
+            negative: fc.integer({ min: 0, max: 12 }),
+          }),
+          { nil: null },
+        ),
+        (rounds, isHoldout, isBridgeMode, activeFlip, labelCounts) => {
+          const activeId = rounds[0]?.id ?? null;
+          const res = resolveRoundStabilization(
+            rounds,
+            activeId,
+            activeFlip,
+            isHoldout,
+            isBridgeMode,
+            'ls_a',
+            labelCounts,
+          );
+          if (isHoldout) {
+            expect(res.prevPoolFlipRate).toBeNull();
+            expect(res.convergedFlipRate).toBeNull();
+            return;
+          }
+          if (isBridgeMode) {
+            expect(res.convergedFlipRate).toBeNull();
+          }
+          if (res.convergedFlipRate !== null) {
+            expect(isLowFlipRate(res.convergedFlipRate)).toBe(true);
+            if (labelCounts !== null) {
+              expect(labelCounts.positive).toBeGreaterThanOrEqual(5);
+              expect(labelCounts.negative).toBeGreaterThanOrEqual(5);
+            }
+          }
+        },
+      ),
+      { numRuns: 150 },
+    );
   });
 });

@@ -551,3 +551,65 @@ describe('PredictClusterSlider threshold sync on external metadata updates', () 
     });
   });
 });
+
+describe('PredictClusterSlider link_only mode, auto-threshold fallback, and re-cluster failure', () => {
+  beforeEach(resetMatchingStore);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('defaults to single_best_links for link_only, handles sparse preflight, auto-threshold models failure, and re-cluster failure', async () => {
+    const user = userEvent.setup();
+    useUIStore.getState().setSelectedProject('proj_lo', {
+      id: 'proj_lo',
+      name: 'Link Only',
+      path: 'C:/lo',
+      linkMode: 'link_only',
+      activeModelVersion: null,
+      isModelApplied: false,
+      hasSources: true,
+      isProfiled: true,
+      isNormalized: true,
+      hasModel: true,
+      hasPredictions: true,
+      hasClusters: true,
+      labelCount: 0,
+      totalRows: 100,
+    });
+    let clusterCalls = 0;
+    server.use(
+      http.post('*/api/v1/predict/preflight', () => HttpResponse.json({ is_feasible: true })),
+      http.post('*/api/v1/predict', () => HttpResponse.json({ job_id: 'job_lo_p' })),
+      http.post('*/api/v1/predict/cluster', () => {
+        clusterCalls += 1;
+        return clusterCalls === 1
+          ? HttpResponse.json({ job_id: 'job_lo_c' })
+          : HttpResponse.json({ detail: 'Cluster error' }, { status: 400 });
+      }),
+      http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
+      http.get('*/api/v1/training/models', () => HttpResponse.json({ detail: 'No models' }, { status: 400 })),
+    );
+
+    renderWithProviders(<PredictClusterSlider />);
+    // Tie-breaking control visible in link_only -> single_best_links mode
+    expect(screen.getByRole('radio', { name: 'Drop' })).toBeInstanceOf(HTMLElement);
+    await user.click(screen.getByRole('radio', { name: 'Drop' }));
+
+    // Enable auto-threshold and run predict+cluster (listModels rejects -> caught cleanly)
+    await user.click(screen.getByLabelText('Auto threshold'));
+    await user.click(screen.getByTestId('run-predict-btn'));
+    await waitFor(() => expect(clusterCalls).toBe(1));
+
+    // Re-cluster Only fails with 400 -> error toast & button re-enabled
+    const reclBtn = screen.getByTestId('recluster-only-btn') as HTMLButtonElement;
+    await user.click(reclBtn);
+    await waitFor(() => {
+      expect(clusterCalls).toBe(2);
+      expect(reclBtn.disabled).toBe(false);
+    });
+
+    // Click View Clusters navigates to outputs/clusters
+    await user.click(screen.getByTestId('view-clusters-btn'));
+    expect(useUIStore.getState().activeStage).toBe('outputs');
+  });
+});

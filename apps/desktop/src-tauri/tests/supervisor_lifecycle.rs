@@ -323,3 +323,42 @@ fn test_supervisor_propagates_trimmed_fuse_log_dir() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn test_supervisor_rejects_pre_shutdown_and_missing_python_binary() -> TestResult {
+    use std::sync::atomic::AtomicBool;
+
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("sup_spawn_errors")?;
+    let logs_dir = dir.join("logs");
+    fs::create_dir_all(&logs_dir)?;
+
+    let res: TestResult = {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let shutting_down = AtomicBool::new(true);
+        let pre_shut = Supervisor::start_with_timeout_and_shutdown(
+            Duration::from_secs(1),
+            Some(&shutting_down),
+        );
+        assert!(matches!(pre_shut, Err(SupervisorError::ShuttingDown)));
+
+        let bad_bin = dir.join("not_an_executable.txt");
+        fs::write(&bad_bin, b"not a valid win32 executable")?;
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &bad_bin);
+        let spawn_err = Supervisor::start_with_timeout(Duration::from_secs(1));
+        assert!(matches!(spawn_err, Err(SupervisorError::Spawn { .. })));
+
+        // AppState::restart_sidecar rejects when shutting_down is set.
+        let state = AppState::default();
+        state
+            .shutting_down
+            .store(true, std::sync::atomic::Ordering::Release);
+        let restart_err = state.restart_sidecar();
+        assert!(matches!(restart_err, Err(SupervisorError::ShuttingDown)));
+        Ok(())
+    };
+    let _ = fs::remove_dir_all(&dir);
+    res
+}

@@ -7,7 +7,7 @@ import { useGlobalHotkeys } from '@/hooks/useGlobalHotkeys';
 import { useJobEventSync } from '@/hooks/useJobEventSync';
 import { useJobStore } from '@/state/useJobStore';
 import { useUIStore } from '@/state/useUIStore';
-import { DisplayZoomNotice, NextStepBanner, StalenessBanner, type StalenessBannerProps } from './Banners';
+import { DisplayZoomNotice, NextStepBanner, StalenessBanner } from './Banners';
 import { CommandPalette } from './CommandPalette';
 import { JobBar } from './JobBar';
 import { JobDrawer } from './JobDrawer';
@@ -19,7 +19,7 @@ const LazySqlConsoleModal = React.lazy(() => import('./SqlConsoleModal'));
 const LazyDocumentationDrawer = React.lazy(() => import('./DocumentationDrawer'));
 const LazyAboutModal = React.lazy(() => import('./AboutModal'));
 
-export { KeyboardShortcutsModal, NextStepBanner, StalenessBanner, TopBar, type StalenessBannerProps };
+export { KeyboardShortcutsModal, NextStepBanner, StalenessBanner, TopBar };
 
 const isEditableTarget = (el: EventTarget | null): boolean =>
   el instanceof HTMLElement && (['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName) || el.isContentEditable);

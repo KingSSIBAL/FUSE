@@ -166,4 +166,93 @@ describe('SurvivorshipEditor concurrent seq refs (F-086)', () => {
     expect(saveBtn.disabled).toBe(false);
     expect((screen.getByTestId('survivorship-refresh-btn') as HTMLButtonElement).disabled).toBe(false);
   });
+
+  it('covers formatCell variants, switches, FD textarea, per-column overrides, and load/save errors', async () => {
+    let failNext = true;
+    server.use(
+      http.get('*/api/v1/outputs/survivorship', () => {
+        if (failNext) {
+          failNext = false;
+          return new HttpResponse(null, { status: 500 });
+        }
+        return HttpResponse.json({
+          config: {
+            enabled: false,
+            default_strategy: 'medoid',
+            source_priority: [],
+            column_strategies: { city: 'most_recent' },
+            fd_groups: [],
+            conflict_audit: false,
+          },
+          available_columns: ['city'],
+          available_sources: [],
+          preview: [
+            {
+              cluster_id: 'c_mix',
+              cluster_size: 2,
+              golden_record: { n: null, b: true, o: { a: 1 } },
+              conflict_count: 2,
+              conflicts: [
+                { column: 'o', strategy: 'medoid', chosen: { a: 1 }, candidates: [null, { a: 1 }] },
+              ],
+            },
+            { cluster_id: 'c_empty', cluster_size: 1, golden_record: {}, conflict_count: 0, conflicts: [] },
+          ],
+        });
+      }),
+      http.put('*/api/v1/outputs/survivorship', () => new HttpResponse(null, { status: 500 })),
+    );
+
+    renderWithProviders(<SurvivorshipEditor />);
+    const refreshBtn = (await screen.findByTestId('survivorship-refresh-btn')) as HTMLButtonElement;
+    await waitFor(() => expect(refreshBtn.disabled).toBe(false));
+    fireEvent.click(refreshBtn);
+    await waitFor(() => expect(screen.getByTestId('survivorship-preview-table').textContent).toContain('c_mix'));
+    expect(screen.getByTestId('survivorship-conflict-badge').textContent).toContain('2 conflicts');
+
+    fireEvent.click(screen.getByTestId('survivorship-enabled-switch'));
+    fireEvent.click(screen.getByTestId('survivorship-conflict-audit-switch'));
+    fireEvent.change(screen.getByTestId('survivorship-fd-groups'), { target: { value: 'a, b\nsingle\nc, d' } });
+    fireEvent.click(screen.getByTestId('survivorship-save-btn'));
+    await waitFor(() => expect((screen.getByTestId('survivorship-save-btn') as HTMLButtonElement).disabled).toBe(false));
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_surv_2');
+    });
+  });
+});
+
+describe('SurvivorshipEditor sparse payload and column strategy override clearing', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('proj_surv_sparse');
+  });
+
+  it('handles sparse undefined fields in response and per-column override selection/reset', async () => {
+    server.use(
+      http.get('*/api/v1/outputs/survivorship', () =>
+        HttpResponse.json({
+          config: { enabled: false },
+          available_columns: ['city'],
+          preview: [{ cluster_id: 'c_s', cluster_size: 2, conflict_count: 1 }],
+        }),
+      ),
+    );
+    renderWithProviders(<SurvivorshipEditor />);
+    await waitFor(() => expect(screen.getByTestId('survivorship-preview-table').textContent).toContain('c_s'));
+
+    // Change default strategy & per-column override then reset to __default__
+    const defSelect = screen.getByRole('textbox', { name: 'Default Survivorship Strategy' });
+    fireEvent.click(defSelect);
+    const mostRecentOpts = await screen.findAllByText('Most Recent');
+    fireEvent.click(mostRecentOpts[0]!);
+
+    const colSelect = screen.getByRole('textbox', { name: 'Strategy for city' });
+    fireEvent.click(colSelect);
+    const mostFreqOpts = await screen.findAllByText('Most Frequent');
+    fireEvent.click(mostFreqOpts.at(-1)!);
+
+    fireEvent.click(colSelect);
+    const inheritOpts = await screen.findAllByText(/Inherit \(most_recent\)/);
+    fireEvent.click(inheritOpts[0]!);
+  });
 });

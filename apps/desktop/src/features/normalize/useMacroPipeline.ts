@@ -22,7 +22,6 @@ import {
   DERIVED_STEP_SUFFIX,
   hasInvalidPostDmeta,
   MACRO_STEP_CATALOG,
-  type MacroPreset,
   type MacroStepConfig,
   type MacroStepType,
   paramStr,
@@ -33,7 +32,7 @@ import {
   STEP_DESCRIPTIONS,
 } from './macroCatalog';
 
-export type { ColumnNormalizationMeta, MacroPreset, MacroStepConfig, MacroStepType };
+export type { ColumnNormalizationMeta, MacroStepConfig, MacroStepType };
 export {
   cloneParams,
   DERIVED_STEP_SUFFIX,

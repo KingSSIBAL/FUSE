@@ -34,8 +34,6 @@ import {
 } from './blockingRuleSql';
 import { MetablockingPanel } from './MetablockingPanel';
 
-export type { BlockingRuleItem };
-
 export function BlockingEditor({ disabled = false }: { disabled?: boolean | undefined } = {}): React.JSX.Element {
   const { client } = useEngine();
   const projectCols = useProjectColumns(client);

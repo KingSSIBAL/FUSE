@@ -153,3 +153,136 @@ fn manual_restart_mid_backoff_resets_watchdog_consecutive_restarts() {
     assert_eq!(armed_gen, 2);
     assert_eq!(restarts, 9);
 }
+
+#[test]
+fn park_watchdog_until_rearmed_handles_rearm_shutdown_and_stop_signal() {
+    let (_stop_tx, stop_rx) = sync_channel::<()>(1);
+    let manual_gen = AtomicU64::new(3);
+    let shutting_down = AtomicBool::new(false);
+
+    // Already re-armed generation returns true immediately.
+    assert!(park_watchdog_until_rearmed(
+        &stop_rx,
+        &manual_gen,
+        &shutting_down,
+        2,
+        Duration::from_millis(5),
+    ));
+
+    // Shutting down flag returns false.
+    shutting_down.store(true, Ordering::Release);
+    assert!(!park_watchdog_until_rearmed(
+        &stop_rx,
+        &manual_gen,
+        &shutting_down,
+        3,
+        Duration::from_millis(5),
+    ));
+
+    // Explicit stop signal returns false while not shutting down.
+    let (explicit_tx, explicit_rx) = sync_channel::<()>(1);
+    let active_flag = AtomicBool::new(false);
+    assert!(explicit_tx.try_send(()).is_ok());
+    assert!(!park_watchdog_until_rearmed(
+        &explicit_rx,
+        &manual_gen,
+        &active_flag,
+        3,
+        Duration::from_millis(5),
+    ));
+
+    // Disconnected stop channel returns false.
+    let (dropped_tx, closed_rx) = sync_channel::<()>(1);
+    drop(dropped_tx);
+    assert!(!park_watchdog_until_rearmed(
+        &closed_rx,
+        &manual_gen,
+        &active_flag,
+        3,
+        Duration::from_millis(5),
+    ));
+
+    // Concurrent manual_restart_gen advance wakes parked watchdog and returns true.
+    let (_keep_tx, wait_rx) = sync_channel::<()>(1);
+    let gen_shared = Arc::new(AtomicU64::new(10));
+    let gen_bg = Arc::clone(&gen_shared);
+    let bumper = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(15));
+        gen_bg.fetch_add(1, Ordering::Release);
+    });
+    assert!(park_watchdog_until_rearmed(
+        &wait_rx,
+        &gen_shared,
+        &active_flag,
+        10,
+        Duration::from_millis(5),
+    ));
+    assert!(bumper.join().is_ok());
+}
+
+#[test]
+fn try_trip_circuit_breaker_returns_lock_poisoned_when_mutex_is_poisoned() {
+    let poisoned = Arc::new(Mutex::new(()));
+    let p_clone = Arc::clone(&poisoned);
+    let _ = std::thread::spawn(move || {
+        let _guard = p_clone.lock();
+        panic!("poison for try_trip_circuit_breaker");
+    })
+    .join();
+    let restart_gen = AtomicU64::new(0);
+    let shutting_down = AtomicBool::new(false);
+    let res = try_trip_circuit_breaker(&poisoned, &restart_gen, &shutting_down, 0, || {
+        unreachable!("must not emit on poisoned lock");
+    });
+    assert_eq!(res, Err(WatchdogExitReason::LockPoisoned));
+}
+
+#[test]
+fn manual_restart_while_lock_held_skips_auto_restart_and_resets_misses() {
+    let (stop_tx, stop_rx) = sync_channel::<()>(1);
+    let (third_miss_tx, third_miss_rx) = sync_channel::<()>(1);
+    let lock = Arc::new(Mutex::new(()));
+    let manual_gen = Arc::new(AtomicU64::new(0));
+    let lock_bg = Arc::clone(&lock);
+    let gen_bg = Arc::clone(&manual_gen);
+
+    let held = lock.lock().expect("unpoisoned");
+    let worker = std::thread::spawn(move || {
+        let mut polls = 0usize;
+        let mut restarts = 0usize;
+        let res = run_health_watchdog_inner(
+            &stop_rx,
+            Duration::from_millis(1),
+            Duration::from_secs(10),
+            &lock_bg,
+            Some(&gen_bg),
+            || {
+                polls += 1;
+                if polls == 3 {
+                    let _ = third_miss_tx.try_send(());
+                }
+                if polls >= 4 {
+                    let _ = stop_tx.try_send(());
+                    return true;
+                }
+                false
+            },
+            |()| false,
+            |()| restarts += 1,
+        );
+        (res, restarts, polls)
+    });
+    // Wait deterministically until poll #3 has failed (misses == 3) and the worker is about
+    // to contend on `supervisor_lock`, then bump `manual_gen` and release the lock.
+    third_miss_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker reached poll #3");
+    manual_gen.fetch_add(1, Ordering::Release);
+    drop(held);
+
+    let ((exit, observed_gen), restarts, polls) = worker.join().expect("worker joined");
+    assert_eq!(exit, WatchdogExitReason::Stopped);
+    assert_eq!(observed_gen, 1);
+    assert_eq!(restarts, 0);
+    assert!(polls >= 4);
+}

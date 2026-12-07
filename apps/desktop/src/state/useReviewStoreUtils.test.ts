@@ -485,4 +485,36 @@ describe('derivePairsFromRecordIds knownSources & fallback prefix boundaries', (
       { src_l: 'a', uid_l: 'a', src_r: 'b', uid_r: 'c' },
     ]);
   });
+
+  it('covers negative/NaN metric counts, default sources in isSamePair, and empty-segment pair IDs', () => {
+    const badMeta = [
+      {
+        id: 'r2',
+        status: 'completed',
+        model_out_version: 'v2',
+        pool_flip_rate: 0.001,
+        metrics_delta: { positive_labels: -1, negative_labels: Number.NaN },
+      },
+      {
+        id: 'r1',
+        status: 'completed',
+        model_out_version: 'v1',
+        pool_flip_rate: 0.002,
+        metrics_delta: { positive_labels: '5', negative_labels: 10 },
+      },
+    ];
+    expect(resolveRoundStabilization(badMeta, 'r2', 0.001)).toEqual({
+      prevPoolFlipRate: null,
+      convergedFlipRate: null,
+    });
+
+    expect(isSamePair({ uid_l: '1', uid_r: '2' }, { uid_l: '2', uid_r: '1' })).toBe(true);
+    expect(isSamePair({ uid_l: '1', uid_r: '2', src_l: '', src_r: '' }, { uid_l: '1', uid_r: '2' })).toBe(true);
+
+    expect(derivePairsFromRecordIds([':::1::::::2', ':1::2', ':only_r', ':::'])).toEqual([
+      { src_l: 'default', uid_l: '1', src_r: 'default', uid_r: '2' },
+      { src_l: 'default', uid_l: '1', src_r: 'default', uid_r: '2' },
+      { src_l: 'default', uid_l: ':only_r', src_r: 'default', uid_r: 'only_r' },
+    ]);
+  });
 });

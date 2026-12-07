@@ -418,3 +418,62 @@ fn test_diagnostics_bundle_plain_text_and_http_error_snapshots() -> TestResult {
     let _ = fs::remove_dir_all(&dir);
     Ok(())
 }
+
+#[test]
+fn test_diagnostics_bundle_handles_snapshot_body_read_timeout_and_eof() -> TestResult {
+    use std::io::Write as _;
+
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("snap_body_errs")?;
+    let logs_dir = dir.join("logs");
+    fs::create_dir_all(&logs_dir)?;
+
+    // Server sends 200 OK header with Content-Length > sent bytes and stalls -> body read timeout.
+    let (done_tx, done_rx) = channel::<()>();
+    let done_rx = Arc::new(std::sync::Mutex::new(done_rx));
+    let stall_body_srv = MockHttpServer::spawn_stream(move |mut stream, _stop| {
+        let _ = stream.write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\n\r\n{\"partial\":",
+        );
+        let _ = stream.flush();
+        if let Ok(rx) = done_rx.lock() {
+            let _ = rx.recv_timeout(Duration::from_secs(5));
+        }
+    })?;
+    let timeout_zip = dir.join("body_timeout.zip");
+    build_diagnostics_bundle_with_timeout(
+        &timeout_zip,
+        &logs_dir,
+        Some(&stall_body_srv.endpoint("tok_body_to", 3)),
+        Duration::from_millis(200),
+    )?;
+    let _ = done_tx.send(());
+    drop(stall_body_srv);
+    let to_entries = read_zip_entries(&timeout_zip)?;
+    let to_mf: serde_json::Value = serde_json::from_str(&to_entries["manifest.json"])?;
+    assert_eq!(to_mf["engine_reachable"], serde_json::Value::Bool(false));
+    assert_eq!(to_mf["engine_error"], "timed out");
+
+    // Server sends 200 OK header with invalid chunked body and closes -> non-timeout body error.
+    let eof_body_srv = MockHttpServer::spawn_stream(move |mut stream, _stop| {
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nZZZZ\r\n");
+        let _ = stream.flush();
+    })?;
+    let eof_zip = dir.join("body_eof.zip");
+    build_diagnostics_bundle_with_timeout(
+        &eof_zip,
+        &logs_dir,
+        Some(&eof_body_srv.endpoint("tok_body_eof", 4)),
+        Duration::from_secs(1),
+    )?;
+    drop(eof_body_srv);
+    let eof_entries = read_zip_entries(&eof_zip)?;
+    let eof_mf: serde_json::Value = serde_json::from_str(&eof_entries["manifest.json"])?;
+    assert_eq!(eof_mf["engine_reachable"], serde_json::Value::Bool(false));
+    assert!(eof_mf["engine_error"].is_string());
+
+    let _ = fs::remove_dir_all(&dir);
+    Ok(())
+}

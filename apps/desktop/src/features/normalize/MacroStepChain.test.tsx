@@ -409,3 +409,90 @@ describe('MacroStepChain modal guard for fuse:save-active (F-007)', () => {
     await waitFor(() => expect(putCount).toBe(1));
   });
 });
+
+describe('MacroStepChain clear, quick-add, custom step, delete, and run failure branches', () => {
+  beforeEach(resetMacroEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('adds quick chip + custom step, clears steps, deletes derived col, and handles normalize POST error', async () => {
+    const user = userEvent.setup();
+    let failNormalize = true;
+    seedProj('proj_macro_extra');
+
+    server.use(
+      getListMacrosApiV1NormalizeMacrosGetMockHandler(() => [
+        buildMacroDefinition({
+          id: 'm_base',
+          name: 'first_name',
+          input_column: 'first_name',
+          output_column: 'first_name',
+          steps: [{ type: 'trim', enabled: true }],
+        }),
+        buildMacroDefinition({
+          id: 'm_dm',
+          name: 'first_name_dmeta',
+          input_column: 'first_name',
+          output_column: 'first_name_dmeta',
+          steps: [{ type: 'double_metaphone', enabled: true }],
+        }),
+      ]),
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() =>
+        buildProjectConfig({
+          sources: [
+            { name: 's1', columns: ['first_name', 'last_name'] },
+            { name: 's2', columns: ['first_name', 'city'] },
+          ],
+        }),
+      ),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(() =>
+        buildTableSchemaResponse({
+          columns: [
+            { name: 'first_name', type: 'VARCHAR', nullable: true, primary_key: false },
+            { name: 'last_name', type: 'VARCHAR', nullable: true, primary_key: false },
+          ],
+        }),
+      ),
+      getGetProfileApiV1ProfileGetMockHandler(() => buildProfileResponse()),
+      getPreviewSourceApiV1SourcesSourceNamePreviewGetMockHandler(() => buildSourcePreviewResponse()),
+      getPreviewMacroApiV1NormalizeMacrosPreviewPostMockHandler(() => buildMacroPreviewResponse()),
+      getPutMacrosApiV1NormalizeMacrosPutMockHandler(async ({ request }) => {
+        return (await request.json()) as Array<ReturnType<typeof buildMacroDefinition>>;
+      }),
+      http.post('*/api/v1/normalize', () =>
+        failNormalize
+          ? typedProblemResponse({ status: 400, detail: 'Normalize failed' })
+          : HttpResponse.json(buildJobSubmitResponse({ job_id: 'job_norm_ok' }), { status: 202 }),
+      ),
+    );
+
+    renderWithProviders(<MacroStepChain />);
+    expect(await screen.findByTestId('derived-columns-bar')).toBeInstanceOf(HTMLElement);
+
+    // Add duplicate double_metaphone -> warning toast
+    fireEvent.change(screen.getByLabelText('Add built-in macro preset'), { target: { value: 'double_metaphone' } });
+
+    // Add custom step and clear steps
+    await user.click(screen.getByRole('button', { name: 'Add Custom Step' }));
+    const clearBtn = screen.getByRole('button', { name: 'Clear Steps' }) as HTMLButtonElement;
+    expect(clearBtn.disabled).toBe(false);
+    await user.click(clearBtn);
+    expect(clearBtn.disabled).toBe(true);
+
+    // Delete derived column chip
+    await user.click(screen.getByRole('button', { name: 'Delete derived column first_name_dmeta' }));
+    await waitFor(() => expect(screen.queryByTestId('derived-columns-bar')).toBeNull());
+
+    // Run normalization failure then success
+    const runBtn = screen.getByRole('button', { name: 'Run Normalization' }) as HTMLButtonElement;
+    await user.click(runBtn);
+    await waitFor(() => expect(runBtn.disabled).toBe(false));
+
+    failNormalize = false;
+    await user.click(runBtn);
+    await waitFor(() => {
+      expect(useJobProgressStore.getState().activeJobId).toBe('job_norm_ok');
+    });
+  });
+});

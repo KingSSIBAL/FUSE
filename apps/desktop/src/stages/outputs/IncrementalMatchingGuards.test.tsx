@@ -560,3 +560,102 @@ describe('IncrementalMatchingView stale response handling', () => {
     await waitFor(() => expect(resolvePostCount).toBe(2));
   });
 });
+
+describe('IncrementalMatchingView session restore, model selection, focus mode & errors', () => {
+  beforeEach(() => {
+    resetOutputsTestState();
+  });
+
+  it('restores snapshot, handles model selector change, bridges error, and job failure with jobId', async () => {
+    setIncProject('proj_snap');
+    useUIStore.getState().setIncrementalSession({
+      projectId: 'proj_snap',
+      bridges: [
+        {
+          id: 'br_old',
+          incomingRecordId: 'rec_old',
+          sourceDataset: 'delta',
+          recordSummary: 'Record rec_old',
+          candidateClusters: [{ id: 'C1', matchWeight: 4.0 }],
+          status: 'resolved',
+          resolution: 'attach',
+          modelVersion: 'v2',
+        },
+      ],
+      stats: { newRecordsIngested: 2, directlyAttached: 1, bridgeItemsQueued: 0, newSingletons: 0 },
+      filePath: 'C:/delta_saved.parquet',
+      sourceName: 'delta',
+      modelVersion: '',
+      userPickedModel: false,
+      hasRunStats: true,
+    });
+
+    server.use(
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json({ sources: [{ name: 'delta' }, { name: 'base' }] }),
+      ),
+      http.get('*/api/v1/training/models', () =>
+        HttpResponse.json({ rows: [{ version: 'v2', applied: true }, { version: 'v1', applied: false }] }),
+      ),
+      http.get('*/api/v1/outputs/bridges', ({ request }) => {
+        const mv = new URL(request.url).searchParams.get('model_version');
+        if (mv === 'v1') return HttpResponse.json({ detail: 'Bridges unavailable' }, { status: 400 });
+        return HttpResponse.json({
+          items: [{ id: 'br_2', record_id: 'rec_2', candidate_cluster_ids: ['C1', 'C2'], match_weights: { C1: 5.0 } }],
+        });
+      }),
+      http.post('*/api/v1/outputs/incremental', () => HttpResponse.json({ job_id: 'job_inc_fail' })),
+      http.get('*/api/v1/jobs/job_inc_fail', () => HttpResponse.json({ status: 'failed', error: 'OOM in subgraph' })),
+    );
+
+    renderWithProviders(<IncrementalMatchingView />);
+    expect(await screen.findByText('Cluster C1')).toBeInstanceOf(HTMLElement);
+
+    // Switch model version -> triggers bridges error banner
+    const modelSel = await screen.findByLabelText(/Model Version/i);
+    fireEvent.change(modelSel, { target: { value: 'v1' } });
+    expect(await screen.findByText(/Incremental Matching Error:/i)).toBeInstanceOf(HTMLElement);
+
+    // Run incremental with failing jobId -> updates jobProgressStore with failed status
+    fireEvent.click(screen.getByRole('button', { name: /Run Incremental Match/i }));
+    await waitFor(() => {
+      expect(screen.getByText(/OOM in subgraph/i)).toBeInstanceOf(HTMLElement);
+    });
+  });
+
+  it('hydrates bridge pairs into Focus Mode and warns on partial cluster failures', async () => {
+    setIncProject('proj_focus');
+    useUIStore.getState().updateProjectMetadata({ hasPredictions: false });
+    server.use(
+      http.get('*/api/v1/outputs/bridges', () =>
+        HttpResponse.json([
+          {
+            id: 'br_focus',
+            record_id: 'rec_focus',
+            source_dataset: 'delta',
+            candidate_cluster_ids: ['C_OK', 'C_FAIL'],
+            match_weights: { C_OK: 6.2, C_FAIL: 5.1 },
+          },
+        ]),
+      ),
+      http.get('*/api/v1/outputs/tombstones', () => HttpResponse.json({ total: 0, items: [] })),
+      http.get('*/api/v1/outputs/clusters/:cid', ({ params }) => {
+        if (params.cid === 'C_FAIL') return HttpResponse.json({ detail: 'Missing' }, { status: 404 });
+        return HttpResponse.json({
+          cluster_id: 'C_OK',
+          records: [{ unique_id: 'm1', source_dataset: 'base', first_name: 'Alice' }],
+        });
+      }),
+    );
+
+    renderWithProviders(<IncrementalMatchingView />);
+    const inspectBtn = await screen.findByRole('button', { name: /Inspect in Focus Mode/i });
+    fireEvent.click(inspectBtn);
+
+    await waitFor(() => {
+      expect(useUIStore.getState().isFocusMode).toBe(true);
+      expect(useUIStore.getState().activeStage).toBe('review');
+      expect(useUIStore.getState().projectMetadata?.hasPredictions).toBe(true);
+    });
+  });
+});

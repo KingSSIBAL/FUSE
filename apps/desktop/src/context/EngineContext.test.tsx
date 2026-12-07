@@ -469,3 +469,79 @@ describe('EngineContext listener error logging & watchdog events (F-045)', () =>
     errSpy.mockRestore();
   });
 });
+
+describe('EngineContext query-param resolution, error states, and NaN watchdog payload', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    window.history.replaceState({}, '', '/');
+    resetAll();
+  });
+
+  it('resolves non-Tauri endpoint from ?port= and ?token= query params and falls into error on health failure', async () => {
+    window.history.replaceState({}, '', '/?port=8001&token=qp-tok');
+    let healthOk = true;
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/health', () =>
+        healthOk ? HttpResponse.json(buildHealthResponse()) : new HttpResponse(null, { status: 503 }),
+      ),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const { result, unmount } = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(result.current.status).toBe('online');
+      expect(result.current.endpoint?.port).toBe(8001);
+      expect(result.current.endpoint?.token).toBe('qp-tok');
+    });
+
+    // Retry while health fails -> transitions to error
+    healthOk = false;
+    await act(async () => {
+      await result.current.retryConnect();
+    });
+    expect(result.current.status).toBe('error');
+    expect(result.current.endpoint).toBeNull();
+    unmount();
+  });
+
+  it('handles ?engine_url= ending with /api/v1, Tauri getEngineEndpoint+restartEngine error, and NaN watchdog payload', async () => {
+    window.history.replaceState({}, '', '/?engine_url=http://127.0.0.1:8001/api/v1/');
+    server.use(http.get('http://127.0.0.1:8001/api/v1/health', () => HttpResponse.json(buildHealthResponse())));
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+
+    const first = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(first.result.current.status).toBe('online');
+      expect(first.result.current.endpoint?.baseUrl).toBe('http://127.0.0.1:8001/api/v1');
+    });
+    first.unmount();
+
+    // Tauri mode: getEngineEndpoint returns error AND restartEngine returns error
+    let onTripped: ((ev: { payload: number }) => void) | undefined;
+    tauriMocks.isTauri.mockReturnValue(true);
+    tauriMocks.getEngineEndpoint.mockResolvedValue({ status: 'error', error: 'no sidecar' });
+    tauriMocks.restartEngine.mockResolvedValue({ status: 'error', error: 'spawn failed' });
+    tauriMocks.listen.mockImplementation(async (evt, cb) => {
+      if (evt === 'engine-watchdog-tripped') onTripped = cb as (ev: { payload: number }) => void;
+      return () => {};
+    });
+
+    const second = renderHook(() => useEngine(), { wrapper });
+    await waitFor(() => {
+      expect(second.result.current.status).toBe('error');
+      expect(second.result.current.error?.message).toContain('spawn failed');
+      expect(onTripped).toBeTypeOf('function');
+    });
+
+    // NaN payload defaults to 5 attempts
+    await act(async () => {
+      onTripped?.({ payload: Number.NaN });
+    });
+    expect(second.result.current.error?.message).toContain('5 restart attempts');
+    second.unmount();
+  });
+});

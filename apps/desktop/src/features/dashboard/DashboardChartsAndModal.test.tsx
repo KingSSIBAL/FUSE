@@ -318,3 +318,59 @@ describe('WaterfallChartViewer pair selection, lookup & blind holdout quarantine
     );
   });
 });
+
+describe('WaterfallChartViewer multi-source & PairwiseLabelImportModal holdout round', () => {
+  beforeEach(resetDashboardEnv);
+
+  it('handles multi-source dataset selectors, custom lookup error alert, and holdout label import with roundId', async () => {
+    const user = userEvent.setup();
+    const importBodies: Array<Record<string, unknown>> = [];
+    server.use(
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json({ sources: [{ name: 'hospital_a' }, { name: 'hospital_b' }] }),
+      ),
+      getPreviewScoredPairsApiV1PredictPairsGetMockHandler(() => buildPairsPreviewResponse([])),
+      http.post('*/api/v1/charts/score-pair', () =>
+        typedProblemResponse({ status: 404, title: 'Not Found', detail: 'Pair not found in sources' }),
+      ),
+      http.post('*/api/v1/sources/preview', () =>
+        HttpResponse.json(buildSourcePreviewResponse({ columns: ['unique_id_l', 'unique_id_r', 'clerical_match_score'] })),
+      ),
+      http.post('*/api/v1/review/labels/import', async ({ request }) => {
+        importBodies.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json(buildLabelImportResponse({ imported_count: 5, positive_count: 2, negative_count: 3 }));
+      }),
+    );
+
+    const { unmount } = renderWithProviders(<WaterfallChartViewer />);
+    const srcL = (await screen.findByLabelText('Left source dataset')) as HTMLSelectElement;
+    const srcR = screen.getByLabelText('Right source dataset') as HTMLSelectElement;
+    fireEvent.change(srcL, { target: { value: 'hospital_b' } });
+    fireEvent.change(srcR, { target: { value: 'hospital_a' } });
+    fireEvent.change(screen.getByLabelText('Lookup left record ID'), { target: { value: '900' } });
+    fireEvent.change(screen.getByLabelText('Lookup right record ID'), { target: { value: '901' } });
+    await user.click(screen.getByRole('button', { name: 'Inspect Pair' }));
+    expect(await screen.findByRole('alert')).toBeInstanceOf(HTMLElement);
+    unmount();
+
+    // Holdout import with roundId and targetKind toggle
+    const onClose = vi.fn();
+    const client = createApiClient(TEST_ENDPOINT);
+    renderWithProviders(
+      <PairwiseLabelImportModal open={true} onClose={onClose} client={client} defaultKind="holdout" roundId="r_ho_7" />,
+    );
+    fireEvent.change(screen.getByTestId('import-file-path-input'), { target: { value: 'C:/ho.csv' } });
+    await user.click(screen.getByRole('button', { name: 'Detect Columns' }));
+    await waitFor(() => expect(screen.getByLabelText('Left ID Column').tagName).toBe('SELECT'));
+    fireEvent.change(screen.getByTestId('import-target-kind-select'), { target: { value: 'imported' } });
+    fireEvent.change(screen.getByTestId('import-target-kind-select'), { target: { value: 'holdout' } });
+    await user.click(screen.getByTestId('submit-import-labels-btn'));
+    await waitFor(() => {
+      expect(importBodies[0]).toMatchObject({
+        kind: 'holdout',
+        round_id: 'r_ho_7',
+        label_set_name: 'Holdout Measuring Set',
+      });
+    });
+  });
+});

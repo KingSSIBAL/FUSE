@@ -274,3 +274,146 @@ fn test_ipc_spawn_health_watchdog_spares_live_busy_sidecar_until_exit() -> TestR
     let _ = fs::remove_dir_all(&dir);
     res
 }
+
+#[test]
+fn test_ipc_spawn_health_watchdog_poisoned_lock_and_stop_while_parked() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("watchdog_poison_and_park")?;
+    let logs_dir = dir.join("logs");
+    fs::create_dir_all(&logs_dir)?;
+
+    let failing_wrapper = write_platform_script(
+        &dir,
+        "park_fail",
+        "@echo park_fail 1>&2\r\n@exit /b 4\r\n",
+        "#!/bin/sh\necho park_fail >&2\nexit 4\n",
+    )?;
+
+    let res = (|| -> TestResult {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &failing_wrapper);
+
+        // 1. Poisoned supervisor mutex halts watchdog cleanly and records startup_error.log.
+        let (app_poison, _wv_poison) = build_mock_app()?;
+        let state_p = app_poison.state::<AppState>();
+        let sup_arc = std::sync::Arc::clone(&state_p.supervisor);
+        let _ = std::thread::spawn(move || {
+            let _g = sup_arc.lock();
+            panic!("intentional supervisor poison");
+        })
+        .join();
+        let (poison_send, poison_recv) = std::sync::mpsc::sync_channel::<()>(1);
+        let _guard_p = WatchdogStopGuard(poison_send);
+        spawn_health_watchdog(
+            app_poison.handle().clone(),
+            &state_p,
+            poison_recv,
+            Duration::from_millis(5),
+        );
+        let err_log = logs_dir.join("startup_error.log");
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !err_log.is_file() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let body = fs::read_to_string(&err_log)?;
+        assert!(body.contains("Engine health watchdog halted"));
+
+        // 2. Circuit breaker trips, parks, and exits cleanly on stop signal without re-arming.
+        let (app_park, _wv_park) = build_mock_app()?;
+        let (tripped_tx, tripped_rx) = std::sync::mpsc::channel::<usize>();
+        let l_trip = app_park.listen("engine-watchdog-tripped", move |ev| {
+            if let Ok(n) = serde_json::from_str::<usize>(ev.payload()) {
+                let _ = tripped_tx.send(n);
+            }
+        });
+        let (park_send, park_recv) = std::sync::mpsc::sync_channel::<()>(1);
+        let state_k = app_park.state::<AppState>();
+        spawn_health_watchdog(
+            app_park.handle().clone(),
+            &state_k,
+            park_recv,
+            Duration::from_millis(4),
+        );
+        let attempts = tripped_rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(attempts, 5);
+        // Stop while parked -> park_watchdog_until_rearmed returns false and breaks loop.
+        let _ = park_send.try_send(());
+        let park_deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::sync::Arc::strong_count(&state_k.shutting_down) > 1
+            && std::time::Instant::now() < park_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(std::sync::Arc::strong_count(&state_k.shutting_down), 1);
+        app_park.unlisten(l_trip);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn test_ipc_spawn_health_watchdog_shutting_down_swallows_error_and_exits() -> TestResult {
+    use std::sync::atomic::Ordering;
+
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("watchdog_shutting_down")?;
+    let shut_logs_dir = dir.join("logs_shut");
+    fs::create_dir_all(&shut_logs_dir)?;
+
+    let res = (|| -> TestResult {
+        let _shut_log_g = EnvVarGuard::set("FUSE_LOG_DIR", &shut_logs_dir);
+
+        let (app_shut, _wv_shut) = build_mock_app()?;
+        let (shut_trip_tx, shut_trip_rx) = std::sync::mpsc::channel::<String>();
+        let l_shut_trip = app_shut.listen("engine-watchdog-tripped", move |ev| {
+            let _ = shut_trip_tx.send(ev.payload().to_owned());
+        });
+        let (shut_restart_tx, shut_restart_rx) = std::sync::mpsc::channel::<String>();
+        let l_shut_restart = app_shut.listen("engine-restarted", move |ev| {
+            let _ = shut_restart_tx.send(ev.payload().to_owned());
+        });
+        let (shut_send, shut_recv) = std::sync::mpsc::sync_channel::<()>(1);
+        let state_s = app_shut.state::<AppState>();
+        state_s.shutting_down.store(true, Ordering::Release);
+        let baseline_refs = std::sync::Arc::strong_count(&state_s.shutting_down);
+        spawn_health_watchdog(
+            app_shut.handle().clone(),
+            &state_s,
+            shut_recv,
+            Duration::from_millis(1),
+        );
+        // Wait deterministically for the watchdog thread to traverse the ShuttingDown restart
+        // path, exit on the shutting_down circuit-breaker guard, and drop its Arc<AtomicBool>.
+        let shut_deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::sync::Arc::strong_count(&state_s.shutting_down) > baseline_refs
+            && std::time::Instant::now() < shut_deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            std::sync::Arc::strong_count(&state_s.shutting_down),
+            baseline_refs,
+            "watchdog thread must exit cleanly when shutting_down is true"
+        );
+        assert!(matches!(
+            shut_send.try_send(()),
+            Err(std::sync::mpsc::TrySendError::Disconnected(()))
+        ));
+        assert!(shut_trip_rx.try_recv().is_err());
+        assert!(shut_restart_rx.try_recv().is_err());
+        assert!(
+            !shut_logs_dir.join("startup_error.log").exists(),
+            "ShuttingDown must not write startup_error.log"
+        );
+        app_shut.unlisten(l_shut_trip);
+        app_shut.unlisten(l_shut_restart);
+        Ok(())
+    })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}

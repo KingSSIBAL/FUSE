@@ -271,5 +271,101 @@ describe('PreIngestPreviewModal stability across background loadSources updates'
     expect((screen.getByTestId('preview-unique-id-select') as HTMLSelectElement).value).toBe('custom_pk');
     expect((screen.getByTestId('preview-truth-col-select') as HTMLSelectElement).value).toBe('truth_col');
   });
+});
 
+describe('PreIngestPreviewModal validation, cell formatting, and fallback branches', () => {
+  beforeEach(resetIngestEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('validates invalid identifier and duplicate source names, formats null/boolean/object cells, and handles empty rows', async () => {
+    const user = userEvent.setup();
+    seedProj('proj_preview_val', { hasSources: false });
+
+    server.use(
+      http.get('*/api/v1/projects/config', () => HttpResponse.json(buildProjectConfig({ sources: [] }))),
+      http.post('*/api/v1/sources/preview', async ({ request }) => {
+        const body = (await request.json()) as { file_path?: string };
+        if (body.file_path?.includes('empty')) {
+          return HttpResponse.json({
+            name: 'empty',
+            columns: ['id', 'flag', 'meta', 'missing'],
+            types: { id: 'BIGINT' },
+            rows: [],
+            total_rows: 0,
+          });
+        }
+        return HttpResponse.json({
+          name: 'rich',
+          columns: ['id', 'flag', 'meta', 'missing'],
+          types: { id: 'BIGINT', flag: 'BOOLEAN', meta: 'JSON' },
+          rows: [{ id: 1, flag: true, meta: { a: 1 }, missing: null }],
+          total_rows: 1,
+        });
+      }),
+    );
+
+    vi.mocked(open).mockResolvedValueOnce(['C:/data/rich.csv', 'C:/data/empty.csv']);
+    renderWithProviders(<FilePickerIngest />);
+    await user.click(await screen.findByRole('button', { name: /Upload data files dropzone/i }));
+    expect(await screen.findByTestId('pre-ingest-preview-modal')).toBeInstanceOf(HTMLElement);
+
+    // Rich cell formatting: boolean, JSON object, null, and default 'id' resolution
+    expect(await screen.findByText('true')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('{"a":1}')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('null')).toBeInstanceOf(HTMLElement);
+    expect((screen.getByTestId('preview-unique-id-select') as HTMLSelectElement).value).toBe('id');
+
+    // Invalid identifier error
+    const nameInput = screen.getByTestId('preview-source-name-input');
+    await user.clear(nameInput);
+    await user.type(nameInput, '123-bad');
+    expect(screen.getByText(/Use letters, numbers, and underscores/i)).toBeInstanceOf(HTMLElement);
+    expect((screen.getByTestId('confirm-ingest-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    // Duplicate source name error across tabs
+    await user.clear(nameInput);
+    await user.type(nameInput, 'empty');
+    expect(screen.getByText('Source names must be unique.')).toBeInstanceOf(HTMLElement);
+    expect((screen.getByTestId('confirm-ingest-btn') as HTMLButtonElement).disabled).toBe(true);
+
+    // Switch to second tab to exercise empty rows message & fallback VARCHAR type badge
+    await user.click(screen.getByTestId('preview-file-tab-1'));
+    expect(await screen.findByText('No sample rows available.')).toBeInstanceOf(HTMLElement);
+    expect(screen.getByText('missing: VARCHAR')).toBeInstanceOf(HTMLElement);
+  });
+
+  it('keeps __row default when preferred uniqueIdCol is __row and shows error icon on failed multi-file tab', async () => {
+    const user = userEvent.setup();
+    seedProj('proj_preview_row', { hasSources: false });
+
+    server.use(
+      http.get('*/api/v1/projects/config', () => HttpResponse.json(buildProjectConfig({ sources: [] }))),
+      http.post('*/api/v1/sources/preview', async ({ request }) => {
+        const body = (await request.json()) as { file_path?: string };
+        if (body.file_path?.includes('broken')) {
+          return typedProblemResponse({ status: 400, title: 'BAD_FILE', detail: 'Corrupt parquet' });
+        }
+        return HttpResponse.json({
+          name: 'good',
+          columns: ['id', 'label'],
+          types: { id: 'BIGINT', label: 'VARCHAR' },
+          rows: [{ id: 1, label: 'ok' }],
+          total_rows: 1,
+        });
+      }),
+    );
+
+    vi.mocked(open).mockResolvedValueOnce(['C:/data/good.csv', 'C:/data/broken.parquet']);
+    renderWithProviders(<FilePickerIngest />);
+    const uidInput = await screen.findByTestId('unique-id-input');
+    await user.clear(uidInput);
+    await user.type(uidInput, '__row');
+
+    await user.click(screen.getByRole('button', { name: /Upload data files dropzone/i }));
+    expect(await screen.findByText('ok')).toBeInstanceOf(HTMLElement);
+    expect((screen.getByTestId('preview-unique-id-select') as HTMLSelectElement).value).toBe('__row');
+    expect((screen.getByTestId('confirm-ingest-btn') as HTMLButtonElement).disabled).toBe(true);
+  });
 });

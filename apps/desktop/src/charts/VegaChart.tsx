@@ -153,9 +153,10 @@ export function VegaChart({
     },
     [spec]
   );
+  const isDefaultOpts = options === DEFAULT_OPTS;
   const optionsKey = useMemo(
     () => {
-      if (options === DEFAULT_OPTS)
+      if (isDefaultOpts)
         return '';
       try {
         return JSON.stringify(options);
@@ -163,10 +164,34 @@ export function VegaChart({
         return '';
       }
     },
-    [options]
+    [options, isDefaultOpts]
   );
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  const stableOpts = useMemo(() => options, [optionsKey, options === DEFAULT_OPTS]);
+  const stableSpecRef = useRef<{ key: string; hasSpec: boolean; value: VegaChartProps['spec'] }>({
+    key: specKey,
+    hasSpec: Boolean(spec),
+    value: spec,
+  });
+  if (
+    stableSpecRef.current.key !== specKey ||
+    stableSpecRef.current.hasSpec !== Boolean(spec) ||
+    (specKey === '' && stableSpecRef.current.value !== spec)
+  ) {
+    stableSpecRef.current = { key: specKey, hasSpec: Boolean(spec), value: spec };
+  }
+  const stableSpec = stableSpecRef.current.value;
+  const stableOptsRef = useRef<{ key: string; isDefault: boolean; value: EmbedOptions }>({
+    key: optionsKey,
+    isDefault: isDefaultOpts,
+    value: options,
+  });
+  if (
+    stableOptsRef.current.key !== optionsKey ||
+    stableOptsRef.current.isDefault !== isDefaultOpts ||
+    (!isDefaultOpts && optionsKey === '' && stableOptsRef.current.value !== options)
+  ) {
+    stableOptsRef.current = { key: optionsKey, isDefault: isDefaultOpts, value: options };
+  }
+  const stableOpts = stableOptsRef.current.value;
   const offset = title || description ? 60 : 0;
   const chartHeight = typeof height === 'number' ? Math.max(1, height - offset) : undefined;
 
@@ -183,12 +208,12 @@ export function VegaChart({
     };
     cleanup();
     if (el) el.innerHTML = '';
-    if (!spec || !el || pausedByMemory) { setRenderError(null); setIsRendering(false); return; }
+    if (!stableSpec || !el || pausedByMemory) { setRenderError(null); setIsRendering(false); return; }
     setIsRendering(true);
     setRenderError(null);
     let parsedObj: Record<string, unknown>;
     try {
-      const raw: unknown = typeof spec === 'string' ? JSON.parse(spec) : spec;
+      const raw: unknown = typeof stableSpec === 'string' ? JSON.parse(stableSpec) : stableSpec;
       if (!raw ||
         typeof raw !== 'object' ||
         Array.isArray(raw))
@@ -254,8 +279,7 @@ export function VegaChart({
       setIsRendering(false); setRenderError(e.message || 'Failed to render Vega chart'); onErrRef.current?.(e);
     });
     return () => { cancelled = true; cleanup(); if (el) el.innerHTML = ''; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [specKey, stableOpts, height, actions, isDark, title, description, pausedByMemory]);
+  }, [stableSpec, stableOpts, chartHeight, actions, isDark, pausedByMemory]);
 
   useEffect(() => {
     const el = containerRef.current;
