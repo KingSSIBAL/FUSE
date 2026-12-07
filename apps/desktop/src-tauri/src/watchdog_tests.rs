@@ -240,6 +240,7 @@ fn try_trip_circuit_breaker_returns_lock_poisoned_when_mutex_is_poisoned() {
 #[test]
 fn manual_restart_while_lock_held_skips_auto_restart_and_resets_misses() {
     let (stop_tx, stop_rx) = sync_channel::<()>(1);
+    let (third_miss_tx, third_miss_rx) = sync_channel::<()>(1);
     let lock = Arc::new(Mutex::new(()));
     let manual_gen = Arc::new(AtomicU64::new(0));
     let lock_bg = Arc::clone(&lock);
@@ -257,6 +258,9 @@ fn manual_restart_while_lock_held_skips_auto_restart_and_resets_misses() {
             Some(&gen_bg),
             || {
                 polls += 1;
+                if polls == 3 {
+                    let _ = third_miss_tx.try_send(());
+                }
                 if polls >= 4 {
                     let _ = stop_tx.try_send(());
                     return true;
@@ -266,14 +270,19 @@ fn manual_restart_while_lock_held_skips_auto_restart_and_resets_misses() {
             |()| false,
             |()| restarts += 1,
         );
-        (res, restarts)
+        (res, restarts, polls)
     });
-    std::thread::sleep(Duration::from_millis(20));
+    // Wait deterministically until poll #3 has failed (misses == 3) and the worker is about
+    // to contend on `supervisor_lock`, then bump `manual_gen` and release the lock.
+    third_miss_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("worker reached poll #3");
     manual_gen.fetch_add(1, Ordering::Release);
     drop(held);
 
-    let ((exit, observed_gen), restarts) = worker.join().expect("worker joined");
+    let ((exit, observed_gen), restarts, polls) = worker.join().expect("worker joined");
     assert_eq!(exit, WatchdogExitReason::Stopped);
     assert_eq!(observed_gen, 1);
     assert_eq!(restarts, 0);
+    assert!(polls >= 4);
 }

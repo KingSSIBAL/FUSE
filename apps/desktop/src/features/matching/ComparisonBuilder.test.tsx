@@ -540,3 +540,68 @@ describe('ComparisonBuilder roving listbox keyboard navigation', () => {
     expect(await axe(container)).toHaveNoViolations();
   });
 });
+
+describe('ComparisonBuilder error paths, empty compile, and fuse:save-active shortcut', () => {
+  beforeEach(resetComparisonMocks);
+
+  it('handles GET error, empty/failed compile, settings-json error + close, and fuse:save-active shortcut', async () => {
+    const user = userEvent.setup();
+    const probSpy = vi.spyOn(showToast, 'problem');
+    const errSpy = vi.spyOn(showToast, 'error');
+
+    // Initial GET failure surfaces problem toast
+    h.cols = ['first_name', 'city'];
+    h.get.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/comparisons') throw new Error('load failed');
+      if (url === '/api/v1/comparisons/settings-json') throw new Error('json failed');
+      return [];
+    });
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_err_cmp');
+    });
+    const { unmount } = render(<ComparisonBuilder />);
+    await waitFor(() => expect(probSpy).toHaveBeenCalledWith('Failed to load comparisons', expect.any(Error)));
+
+    // Open Splink JSON modal -> error path -> close modal
+    await user.click(screen.getByTestId('view-splink-json-btn'));
+    await waitFor(() => expect(screen.getByText(/json failed/i)).toBeInstanceOf(HTMLElement));
+    await user.click(screen.getByRole('button', { name: /Close/i }));
+    unmount();
+
+    // Empty compile result, failed compile, and fuse:save-active event
+    h.cols = ['first_name', 'surname'];
+    h.get.mockImplementation(async (url: string) => {
+      if (url === '/api/v1/comparisons') {
+        return [
+          {
+            output_column_name: 'first_name',
+            comparison_levels: [{ sql_condition: 'ELSE', label_for_charts: 'Else' }],
+          },
+        ];
+      }
+      if (url === '/api/v1/profile') return { columns: [{ name: 'first_name', dtype: 'VARCHAR' }] };
+      return [];
+    });
+    h.post.mockResolvedValueOnce({ comparison_levels: [] }).mockRejectedValueOnce(new Error('compile boom'));
+
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_save_evt');
+    });
+    render(<ComparisonBuilder />);
+    await waitFor(() => expect(screen.getByTestId('level-count').textContent).toBe('1'));
+
+    await user.click(screen.getByRole('button', { name: 'Compile Comparator' }));
+    await waitFor(() =>
+      expect(errSpy).toHaveBeenCalledWith('Compiled comparator returned no comparison levels.'),
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Compile Comparator' }));
+    await waitFor(() => expect(probSpy).toHaveBeenCalledWith('Failed to compile comparator', expect.any(Error)));
+
+    // Trigger fuse:save-active -> persists current levels via PUT
+    const ev = new Event('fuse:save-active', { cancelable: true });
+    window.dispatchEvent(ev);
+    expect(ev.defaultPrevented).toBe(true);
+    await waitFor(() => expect(h.put).toHaveBeenCalledTimes(1));
+  });
+});

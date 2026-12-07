@@ -134,3 +134,84 @@ describe('useMacroPipeline: discovery, derived columns, sync, copy & flush', () 
     unmount();
   });
 });
+
+describe('useMacroPipeline: non-derived copy, array syncMacros, clean/in-flight flush & unmount', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('p_mac_extra');
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('handles non-prefixed derived copy, array syncMacros, direct setSteps, clean flush, and unmount flush', async () => {
+    let putCount = 0;
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/normalize/macros', () =>
+        HttpResponse.json([
+          { id: 'm_a', name: 'email', input_column: 'email', output_column: '', steps: [{ op: 'lowercase' }] },
+          { id: 'm_alt', name: 'alt_code', input_column: 'email', output_column: 'alt_code', steps: [{ op: 'trim' }] },
+        ]),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/projects/config', () =>
+        HttpResponse.json({
+          sources: [{ name: 'only_prof', columns: [] }],
+        }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/tables/:tbl/schema', () => new HttpResponse(null, { status: 404 })),
+      http.get('http://127.0.0.1:8001/api/v1/profile', () =>
+        HttpResponse.json({
+          source: 'only_prof',
+          columns: [{ columnName: 'phone', semantic_type: 'phone' }],
+        }),
+      ),
+      http.put('http://127.0.0.1:8001/api/v1/normalize/macros', () => {
+        putCount += 1;
+        return HttpResponse.json({ ok: true });
+      }),
+    );
+
+    const { get, unmount } = mountMacroPipeline();
+    await waitFor(() => expect(get().columns).toContain('phone'));
+
+    // Clean flushSave returns true without PUT
+    let cleanOk = false;
+    await act(async () => {
+      cleanOk = await get().flushSave();
+    });
+    expect(cleanOk).toBe(true);
+    expect(putCount).toBe(0);
+
+    // Non-derived copy + empty copy no-op
+    act(() => {
+      get().setTargetColumn('email');
+    });
+    act(() => {
+      get().copyStepsToColumns([]);
+      get().copyStepsToColumns(['phone', 'alt_code']);
+    });
+    await waitFor(() => expect(putCount).toBe(1));
+    expect(get().macrosByColumn['phone']?.length).toBe(1);
+
+    // Non-prefixed derived copy (`alt_code` derived from `email` -> `phone_alt_code`)
+    act(() => {
+      get().setTargetColumn('alt_code');
+    });
+    act(() => {
+      get().copyStepsToColumns(['phone']);
+    });
+    await waitFor(() => expect(putCount).toBe(2));
+    expect(get().columns).toContain('phone_alt_code');
+
+    // Array overload of syncMacros + direct array setSteps + unmount flush
+    const step: MacroStepConfig = { id: 's_arr', stepType: 'case_transform', label: 'Upper', enabled: true, params: {} };
+    act(() => {
+      get().syncMacros([step]);
+    });
+    await waitFor(() => expect(putCount).toBe(3));
+
+    act(() => {
+      get().setSteps([step]);
+    });
+    unmount();
+    await waitFor(() => expect(putCount).toBe(4));
+  });
+});

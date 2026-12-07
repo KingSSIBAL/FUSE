@@ -376,3 +376,147 @@ describe('useReviewMutations: bridge failure, existing note clear & cancelled ap
     expect(useJobProgressStore.getState().status).toBe('cancelled');
   });
 });
+
+const LINK_ONLY_META = {
+  id: 'p_mut5',
+  name: 'Link Only',
+  path: 'C:/p5',
+  linkMode: 'link_only' as const,
+  activeModelVersion: 4,
+  isModelApplied: false,
+  hasSources: true,
+  isProfiled: true,
+  isNormalized: true,
+  hasModel: true,
+  hasPredictions: true,
+  hasClusters: true,
+  labelCount: 2,
+};
+
+const IFRAME_UPDATE_ROWS = [
+  {
+    uid_l: '10',
+    uid_r: '20',
+    src_l: 'a',
+    src_r: 'b',
+    clerical_match_score: 0.0,
+    reviewer: 'rev',
+    queue_source: 'bridge' as const,
+    note: 'changed',
+    scores_visible: false,
+  },
+  {
+    uid_l: '99',
+    uid_r: '100',
+    src_l: '',
+    src_r: '',
+    clerical_match_score: 1.0,
+    reviewer: 'rev',
+    queue_source: 'bridge' as const,
+    note: null,
+    scores_visible: false,
+  },
+];
+
+describe('useReviewMutations: bridge set creation, iframe edits, whitespace notes & link_only apply', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('p_mut5');
+    useReviewStore.getState().resetReviewStore();
+    useJobProgressStore.getState().resetProgress();
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('creates bridge label set, updates existing iframe label, clears whitespace notes, and applies link_only model', async () => {
+    const onPostDecision = vi.fn();
+    let createdLabelSet = false;
+    let lastClusterMethod = '';
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/review/label-sets', () =>
+        HttpResponse.json([{ id: 'ls_imp', name: 'Imported', kind: 'imported' }]),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/review/label-sets', () => {
+        createdLabelSet = true;
+        return HttpResponse.json({ id: 'ls_new_bridge' });
+      }),
+      http.post('http://127.0.0.1:8001/api/v1/review/labels', () => HttpResponse.json({ label_id: 'lbl_99' })),
+      http.put('http://127.0.0.1:8001/api/v1/review/rounds/:id/cursor', () => HttpResponse.json({ ok: true })),
+      http.post('http://127.0.0.1:8001/api/v1/training/models/:ver/apply', () => HttpResponse.json({})),
+      http.post('http://127.0.0.1:8001/api/v1/predict', () => HttpResponse.json({ job_id: 'j_p5' })),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/j_p5', () =>
+        HttpResponse.json({ id: 'j_p5', kind: 'predict', status: 'done', progress: 1 }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/predict/cluster', async ({ request }) => {
+        const body = (await request.json()) as { method?: string };
+        lastClusterMethod = body.method ?? '';
+        return HttpResponse.json({ job_id: 'j_c5' });
+      }),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/j_c5', () =>
+        HttpResponse.json({ id: 'j_c5', kind: 'cluster', status: 'done', progress: 1 }),
+      ),
+    );
+
+    useUIStore.setState({ currentProjectId: 'p_mut5', selectedProject: 'p_mut5', projectMetadata: LINK_ONLY_META });
+    useReviewStore.getState().startBridgeInspection({
+      bridgeId: 'b_create',
+      labelSetId: null,
+      pairs: [
+        { uid_l: '10', uid_r: '20', src_l: 'a', src_r: 'b' },
+        { uid_l: '30', uid_r: '40', src_l: 'a', src_r: 'b' },
+      ],
+    });
+    useReviewStore.setState({ activeRoundId: 'r_b5', notesByPairKey: { 'a:::10:::b:::20': '   ' } });
+
+    const { wrapper, props } = makeCtx({
+      activeRoundData: null,
+      activeModelVer: 'v4',
+      isBlindLocked: true,
+      totalPairs: 2,
+      onPostDecision,
+    });
+    const { result } = renderHook(() => useReviewMutations(props), { wrapper });
+
+    act(() => {
+      result.current.handleDecision('match');
+    });
+    await waitFor(() => expect(createdLabelSet).toBe(true));
+    expect(onPostDecision).toHaveBeenCalledWith(
+      expect.objectContaining({ uid_l: '10', uid_r: '20', decision: 'match', scores_visible: false }),
+    );
+    expect(useReviewStore.getState().activePairIndex).toBe(1);
+
+    act(() => {
+      result.current.advancePrev();
+    });
+    expect(useReviewStore.getState().activePairIndex).toBe(0);
+
+    act(() => {
+      result.current.handleIframeLabels(IFRAME_UPDATE_ROWS);
+    });
+    await waitFor(() => expect(Object.keys(useReviewStore.getState().pendingSubmissions)).toHaveLength(0));
+
+    await act(async () => {
+      await result.current.handleApplyModel(true);
+    });
+    expect(lastClusterMethod).toBe('single_best_links');
+    expect(useUIStore.getState().activeStage).toBe('outputs');
+  });
+});
+
+describe('useReviewMutations: null-client guards', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('p_mut6');
+  });
+
+  it('allows handleApplyModel with null client and handles null-client handleStartRound no-op', async () => {
+    const { wrapper, props } = makeCtx({ client: null, activeRoundData: null });
+    const { result } = renderHook(() => useReviewMutations(props), { wrapper });
+    await act(async () => {
+      await result.current.handleStartRound();
+      await result.current.handleApplyModel(false);
+    });
+    expect(props.setIsApplying).toHaveBeenLastCalledWith(false);
+  });
+});
