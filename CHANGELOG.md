@@ -2,6 +2,15 @@
 
 All notable changes to **FUSE** are documented in this file.
 
+## [0.5.0] - 2026-12-07
+
+### Highlights
+- **Comprehensive Track A Audit Remediation (`F-001`–`F-126` Track A Closure):**
+  - Closed all mathematical, Splink 5 EM, holdout quarantine, meta-blocking, streaming export, incremental clustering, storage/concurrency, defensive security, React UI accessibility/Okabe-Ito/lifecycle, and Rust shell/packaging findings across Waves 1–4.
+  - Resolved Hypothesis state-machine `inc_j_8` unbacked candidate-link detachment in `cluster/incremental_subgraph/edges.py`.
+- **Modular Architecture & Strict Lint Parity:**
+  - Enforced 120-character formatting (`engine/pyproject.toml` Ruff `line-length = 120`, ESLint `max-len: 120`), eliminated Orval `as unknown as` casts (`F-032`), eliminated banned UI/dataset import gaps (`F-044`), and decomposed all Python, Rust, TypeScript, CSS, and test monoliths into focused `<= 500`-LOC domain modules with zero `# noqa: C901` suppressions.
+
 ## [0.4.0] - 2026-12-05
 
 ### Highlights

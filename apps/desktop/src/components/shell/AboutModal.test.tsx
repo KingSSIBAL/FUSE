@@ -36,7 +36,7 @@ const DARK_TEST_THEME = createTheme({
 
 function mockOnlineEngine(overrides: Partial<EngineContextValue> = {}): ReturnType<typeof vi.spyOn> {
   const resolvedEndpoint =
-    overrides.endpoint === undefined ? { ...TEST_ENDPOINT, version: '0.4.0' } : overrides.endpoint;
+    overrides.endpoint === undefined ? { ...TEST_ENDPOINT, version: '0.5.0' } : overrides.endpoint;
   return vi.spyOn(EngineContextMod, 'useEngine').mockReturnValue({
     endpoint: resolvedEndpoint,
     status: 'online',
@@ -103,7 +103,7 @@ describe('AboutModal Overview tab, attribution, clipboard payloads & actions', (
     server.use(
       getSystemInfoApiV1SystemInfoGetMockHandler(() =>
         buildSystemInfoResponse({
-          version: '0.4.0',
+          version: '0.5.0',
           threads: 8,
           duckdb_memory_limit_bytes: 6 * 1024 ** 3,
           ram_total_bytes: 16 * 1024 ** 3,
@@ -129,7 +129,7 @@ describe('AboutModal Overview tab, attribution, clipboard payloads & actions', (
     renderWithProviders(<AboutModal opened onClose={onClose} onOpenDocs={onOpenDocs} />);
 
     expect(screen.getByText('About FUSE')).toBeInstanceOf(HTMLElement);
-    expect(screen.getByTestId('about-version-pill').textContent).toBe('v0.4.0');
+    expect(screen.getByTestId('about-version-pill').textContent).toBe('v0.5.0');
     expect(screen.getByText('GPL-3.0-or-later')).toBeInstanceOf(HTMLElement);
     expect(screen.getByText('Reijel C. Agub')).toBeInstanceOf(HTMLElement);
     expect(screen.getByText('@KingSSIBAL')).toBeInstanceOf(HTMLElement);
@@ -143,7 +143,7 @@ describe('AboutModal Overview tab, attribution, clipboard payloads & actions', (
       '@software{agub2026fuse,',
       '  author = {Agub, Reijel C.},',
       '  title = {FUSE: Offline Desktop Entity-Resolution Workbench},',
-      '  version = {0.4.0},',
+      '  version = {0.5.0},',
       '  year = {2026},',
       '  license = {GPL-3.0-or-later},',
       '  url = {https://github.com/KingSSIBAL/FUSE}',
@@ -180,7 +180,7 @@ describe('AboutModal Overview tab, attribution, clipboard payloads & actions', (
 
       renderWithProviders(<LazyAboutModal opened onClose={vi.fn()} />);
 
-      expect(screen.getByTestId('about-version-pill').textContent).toBe('v0.4.0');
+      expect(screen.getByTestId('about-version-pill').textContent).toBe('v0.5.0');
       expect(screen.queryByRole('button', { name: 'Open documentation' })).toBeNull();
 
       await user.click(screen.getByRole('button', { name: 'Copy repo URL' }));
@@ -206,7 +206,7 @@ describe('AboutModal Runtime & licenses tab and WCAG 2.2 AA axe checks (light & 
     server.use(
       getSystemInfoApiV1SystemInfoGetMockHandler(() =>
         buildSystemInfoResponse({
-          version: '0.4.0',
+          version: '0.5.0',
           threads: 8,
           duckdb_memory_limit_bytes: 6 * 1024 ** 3,
           ram_total_bytes: 16 * 1024 ** 3,
@@ -261,7 +261,7 @@ describe('AboutModal Runtime & licenses tab and WCAG 2.2 AA axe checks (light & 
     const summaryText = copySpy.mock.calls[0]?.[0] ?? '';
     expect(summaryText).toBe(
       [
-        'FUSE v0.4.0-dev (GPL-3.0-or-later)',
+        'FUSE v0.5.0-dev (GPL-3.0-or-later)',
         'Stack: Splink 5.0.0 · DuckDB 1.5.6 · Python 3.12 · Tauri 2',
         'Engine status: online',
         'Worker threads: 8',

@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.4.x` | :white_check_mark: Yes |
-| `< 0.4.0` | :x: No |
+| `0.5.x` | :white_check_mark: Yes |
+| `< 0.5.0` | :x: No |
 
 ## Offline Desktop Security Model
 
@@ -25,6 +25,6 @@ Instead, report vulnerabilities confidentially using **GitHub Private Vulnerabil
 
 1. Navigate to the repository's **Security** tab on GitHub.
 2. Select **Advisories** and click **Report a vulnerability**.
-3. Provide a clear description of the issue, affected version (`0.4.x`), reproduction steps or proof of concept, and potential impact.
+3. Provide a clear description of the issue, affected version (`0.5.x`), reproduction steps or proof of concept, and potential impact.
 
 We aim to acknowledge new reports within **72 hours** and provide an initial assessment and remediation plan within **7 days**. Please allow reasonable time for a coordinated fix and advisory publication before public disclosure.

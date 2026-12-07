@@ -379,13 +379,13 @@ describe('EngineContext provider binding, error guard, and newer-sidecar race (F
     });
     tauriMocks.getEngineEndpoint.mockImplementation(async () => {
       await listenersReady;
-      return { status: 'ok', data: { port: 8001, token: 'dead-e0', pid: 400, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.4.0' } };
+      return { status: 'ok', data: { port: 8001, token: 'dead-e0', pid: 400, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.5.0' } };
     });
     tauriMocks.restartEngine.mockImplementation(async () => {
       e1Restarted = true;
       return {
         status: 'ok',
-        data: { port: 8001, token: 'e1-tok', pid: 401, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.4.0' },
+        data: { port: 8001, token: 'e1-tok', pid: 401, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.5.0' },
       };
     });
 
@@ -398,7 +398,7 @@ describe('EngineContext provider binding, error guard, and newer-sidecar race (F
 
     await act(async () => {
       onRestarted?.({
-        payload: { port: 8001, token: 'e2-tok', pid: 402, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.4.0' },
+        payload: { port: 8001, token: 'e2-tok', pid: 402, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.5.0' },
       });
     });
 
@@ -431,7 +431,7 @@ describe('EngineContext listener error logging & watchdog events (F-045)', () =>
     tauriMocks.isTauri.mockReturnValue(true);
     tauriMocks.getEngineEndpoint.mockResolvedValue({
       status: 'ok',
-      data: { port: 8001, token: 'tok-f045', pid: 500, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.4.0' },
+      data: { port: 8001, token: 'tok-f045', pid: 500, base_url: 'http://127.0.0.1:8001/api/v1', version: '0.5.0' },
     });
     tauriMocks.listen.mockRejectedValueOnce(new Error('ipc listen unavailable'));
 

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.4.0
+ * OpenAPI spec version: 0.5.0
  */
 
 export type SurvivorshipConfigColumnStrategies = {[key: string]: 'medoid' | 'fd_mpd' | 'source_priority' | 'most_frequent' | 'most_complete' | 'most_recent'};

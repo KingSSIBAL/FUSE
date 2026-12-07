@@ -392,7 +392,7 @@ describe('workspacePersistence: cache eviction & rapid rollback baselines', () =
     qc.setQueryData(queryKeys.tables.all, [{ name: 'raw_a' }]);
     qc.setQueryData(queryKeys.outputs.all, [{ cluster_id: 'c1' }]);
     qc.setQueryData(['get', '/api/v1/comparisons', undefined], [{ column: 'first_name' }]);
-    qc.setQueryData(queryKeys.system.info(), { version: '0.4.0' });
+    qc.setQueryData(queryKeys.system.info(), { version: '0.5.0' });
     qc.setQueryData(queryKeys.projects.list(), []);
     qc.setQueryData(['get', '/api/v1/projects/datasets', undefined], [{ id: 'fake_1000' }]);
 
@@ -434,7 +434,7 @@ describe('workspacePersistence: cache eviction & rapid rollback baselines', () =
     expect(qc.getQueryData(queryKeys.tables.all)).toBeUndefined();
     expect(qc.getQueryData(queryKeys.outputs.all)).toBeUndefined();
     expect(qc.getQueryData(['get', '/api/v1/comparisons', undefined])).toBeUndefined();
-    expect(qc.getQueryData(queryKeys.system.info())).toEqual({ version: '0.4.0' });
+    expect(qc.getQueryData(queryKeys.system.info())).toEqual({ version: '0.5.0' });
     expect(qc.getQueryData(['get', '/api/v1/projects/datasets', undefined])).toEqual([{ id: 'fake_1000' }]);
   });
 });

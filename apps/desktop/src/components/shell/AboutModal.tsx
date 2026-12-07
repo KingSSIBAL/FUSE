@@ -50,7 +50,7 @@ export function AboutModal({ opened, onClose, onOpenDocs }: AboutModalProps): Re
   });
   const sysInfo = sysQuery.data?.status === 200 ? sysQuery.data.data : undefined;
 
-  const version = endpoint?.version ?? sysInfo?.version ?? '0.4.0';
+  const version = endpoint?.version ?? sysInfo?.version ?? '0.5.0';
   const threadsLabel = formatInt(sysInfo?.threads, '—');
   const duckdbMemoryLabel = formatBytes(sysInfo?.duckdb_memory_limit_bytes, 1, '—');
   const hostRamLabel = formatBytes(sysInfo?.ram_total_bytes, 1, '—');
