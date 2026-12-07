@@ -182,6 +182,42 @@ async def test_stack_c_noise_beta_and_ltt_end_to_end(tmp_path: Path, monkeypatch
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_stack_c_ltt_weighted_max_weight_and_seed_api(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify LTT endpoint enforces max_weight for non-uniform weights and label-noise honors project seed."""
+    monkeypatch.setenv("FUSED_TOKEN", _TOKEN)
+    app = create_app()
+    with ProjectStore.open_project(tmp_path / "stack_c_mw_proj") as store:
+        ls_id = _seed_stack_c_project(store, n_per_class=150, plant_mislabels=0)
+        store.write_config({**store.read_config(), "seed": 123})
+        set_active_store(store)
+        try:
+            async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
+                non_unif_w = [1.0 if i % 2 == 0 else 2.0 for i in range(300)]
+                missing_mw = await client.post(
+                    "/api/v1/review/ltt-thresholds",
+                    json={"label_set_id": ls_id, "weights": non_unif_w, "use_beta_calibration": False},
+                    headers=_HEADERS,
+                )
+                assert missing_mw.status_code == 422
+
+                ok_mw = await client.post(
+                    "/api/v1/review/ltt-thresholds",
+                    json={
+                        "label_set_id": ls_id,
+                        "weights": non_unif_w,
+                        "max_weight": 2.0,
+                        "use_beta_calibration": False,
+                    },
+                    headers=_HEADERS,
+                )
+                assert ok_mw.status_code == 200
+                assert ok_mw.json()["certified"] is True
+        finally:
+            set_active_store(None)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 async def test_stack_c_empty_labels_edge_cases(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("FUSED_TOKEN", _TOKEN)
     app = create_app()

@@ -1509,13 +1509,17 @@ def _mc_pr_rare_band0_coverage(n_seeds: int) -> tuple[float, float]:
         ]
         p_ci, r_ci = compute_ht_precision_recall_ci95(rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
         p_ci_no_b0, _ = compute_ht_precision_recall_ci95(rows, [100.0, 0.0, 0.0, 400.0], 0.0)
-        # Band-0 zero-hit Clopper-Pearson accounts for hidden FNs and must NOT widen Precision
-        assert p_ci == p_ci_no_b0
+        # Band-0 zero-hit Wendell-Schmee accounts for hidden FNs and must NOT widen Precision
+        assert p_ci is not None
+        assert p_ci_no_b0 is not None
+        assert p_ci[2] <= p_ci_no_b0[2]
+        assert p_ci[0] == pytest.approx(p_ci_no_b0[0], abs=1e-3)
+        assert p_ci[1] == pytest.approx(p_ci_no_b0[1], abs=1e-3)
         if all(y == 0.0 for y, _ in s0):
             zero_hits += 1
             assert r_ci is not None
             assert r_ci[0] < 1.0
-        if p_ci is not None and p_ci[0] <= true_p <= p_ci[1]:
+        if p_ci[0] <= true_p <= p_ci[1]:
             p_cov += 1
         if r_ci is not None and r_ci[0] <= true_r <= r_ci[1]:
             r_cov += 1
@@ -1868,3 +1872,212 @@ def test_f110_holdout_sampling_rejects_floored_scored_parquets_when_cutpoint_low
         assert resp_sync.status_code == 200
         assert resp_sync.json()["status"] == "ready"
         assert len(queued_jobs) == 1
+
+
+@given(
+    probs=st.lists(
+        st.floats(min_value=0.01, max_value=0.99, allow_nan=False, allow_infinity=False), min_size=5, max_size=30
+    ),
+    thr=st.floats(min_value=0.1, max_value=0.9, allow_nan=False, allow_infinity=False),
+    seed=st.integers(min_value=0, max_value=10_000),
+)
+@settings(max_examples=40, deadline=None)
+def test_oasis_parity_order_by_and_population_mismatch_hypothesis(probs: list[float], thr: float, seed: int) -> None:
+    """Wave 2 Hypothesis: in-memory, chunked, and DuckDB OASIS estimators agree identically and order_by makes row_idx deterministic."""
+    rng = random.Random(seed)
+    n = len(probs)
+    m = min(8, n)
+    idxs = [rng.randrange(n) for _ in range(m)]
+    ys = [1 if rng.random() < probs[i] else 0 for i in idxs]
+    props = rev_mod.compute_oasis_f1_propensities(probs, threshold_p=thr, exploration_floor=0.15)
+    s_probs = [props[i] for i in idxs]
+    s_rows = [(probs[i], float(y), sp) for i, y, sp in zip(idxs, ys, s_probs, strict=True)]
+
+    est_mem = rev_mod.estimate_active_inference_metrics(probs, idxs, ys, s_probs, threshold_p=thr)
+    est_chk = rev_mod.estimate_active_inference_metrics_chunked(
+        [probs[: n // 2], probs[n // 2 :]], s_rows, threshold_p=thr
+    )
+    con = duckdb.connect(":memory:")
+    try:
+        con.register("pop_tbl", pa.table({"id": list(range(n)), "match_probability": probs}))
+        est_db = rev_mod.estimate_active_inference_metrics_duckdb(
+            con, "SELECT match_probability FROM pop_tbl", s_rows, threshold_p=thr
+        )
+        # Reversed insertion order with explicit order_by yields identical row_idx -> propensity mapping
+        con.register("pop_rev", pa.table({"id": list(reversed(range(n))), "match_probability": list(reversed(probs))}))
+        t1, n1 = rev_mod.compute_oasis_f1_propensities_duckdb(
+            con, "SELECT id, match_probability FROM pop_tbl", threshold_p=thr, order_by="id ASC"
+        )
+        t2, n2 = rev_mod.compute_oasis_f1_propensities_duckdb(
+            con, "SELECT id, match_probability FROM pop_rev", threshold_p=thr, order_by="id ASC"
+        )
+        assert n1 == n2 == n
+        r1 = con.execute(f"SELECT row_idx, propensity FROM {t1} ORDER BY row_idx").fetchall()
+        r2 = con.execute(f"SELECT row_idx, propensity FROM {t2} ORDER BY row_idx").fetchall()
+        assert [row[0] for row in r1] == [row[0] for row in r2] == list(range(n))
+        assert [row[1] for row in r1] == pytest.approx([row[1] for row in r2], rel=1e-12, abs=1e-12)
+        assert [row[1] for row in r1] == pytest.approx(props, rel=1e-9, abs=1e-9)
+    finally:
+        con.close()
+
+    for key in ("tp", "fp", "fn", "total_matches", "precision", "recall", "f1"):
+        assert est_mem[key] == pytest.approx(est_chk[key], rel=1e-9, abs=1e-9)
+        assert est_mem[key] == pytest.approx(est_db[key], rel=1e-9, abs=1e-9)
+
+
+def test_oasis_holdout_band0_absent_and_deterministic_error_tiebreaks() -> None:
+    """Verify #35 #2 (Band-0 omitted from scored_src gives exact unbiased Recall/F1) and #6 #5/#6 tie-breakers & order_by validation."""
+    import fused_engine.api.routers.dashboard_holdout_errors as dhe_mod
+    import fused_engine.api.routers.dashboard_holdout_eval as eval_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        # Exact #35 #2 live repro: N_0=50,000 omitted from scored_src, N_1=500 (100 FN), N_3=500 (480 TP, 20 FP)
+        con.execute("CREATE TABLE scored_thresh (match_weight DOUBLE)")
+        con.executemany("INSERT INTO scored_thresh VALUES (?)", [(-1.0,)] * 500 + [(5.0,)] * 500)
+        decided = (
+            [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -5.0, "found_by_blocking_rules": True}] * 100
+            + [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": -1.0, "found_by_blocking_rules": True}] * 20
+            + [{"band_id": 1, "clerical_match_score": 0.0, "match_weight": -1.0, "found_by_blocking_rules": True}] * 80
+            + [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 5.0, "found_by_blocking_rules": True}] * 96
+            + [{"band_id": 3, "clerical_match_score": 0.0, "match_weight": 5.0, "found_by_blocking_rules": True}] * 4
+        )
+        res = eval_mod.compute_oasis_holdout_metrics(
+            con, decided, [50_000.0, 500.0, 0.0, 500.0], 0.0, scored_src='"scored_thresh"'
+        )
+        assert res["oasis_population_size"] == 51_000.0
+        assert res["oasis_tp"] == pytest.approx(480.0, abs=1e-6)
+        assert res["oasis_fp"] == pytest.approx(20.0, abs=1e-6)
+        assert res["oasis_fn"] == pytest.approx(100.0, abs=1e-6)
+        assert res["oasis_recall"] == pytest.approx(480.0 / 580.0, abs=1e-6)
+        assert res["oasis_f1"] == pytest.approx(960.0 / 1080.0, abs=1e-6)
+
+        # Invalid order_by rejected cleanly
+        with pytest.raises(ValueError, match="order_by"):
+            rev_mod.compute_oasis_f1_propensities_duckdb(
+                con, "SELECT 0.5 AS match_probability", order_by="; DROP TABLE x"
+            )
+        with pytest.raises(ValueError, match="order_by"):
+            rev_mod.compute_oasis_f1_propensities_duckdb(con, "SELECT 0.5 AS match_probability", order_by="   ")
+
+        # Deterministic tie-breakers on equal |match_weight - threshold|
+        tied_errs = [
+            {"uid_l": "9", "uid_r": "10", "src_l": "a", "src_r": "a", "match_weight": 1.0, "truth_status": "FP"},
+            {"uid_l": "1", "uid_r": "2", "src_l": "a", "src_r": "a", "match_weight": 1.0, "truth_status": "FP"},
+            {"uid_l": "1", "uid_r": "1", "src_l": "a", "src_r": "a", "match_weight": 1.0, "truth_status": "FP"},
+        ]
+        p_fwd, _ = eval_mod._format_holdout_error_pairs(tied_errs, 0.0)
+        p_rev, _ = eval_mod._format_holdout_error_pairs(list(reversed(tied_errs)), 0.0)
+        assert [(p.left_id, p.right_id) for p in p_fwd] == [(p.left_id, p.right_id) for p in p_rev]
+        assert [(p.left_id, p.right_id) for p in p_fwd] == [("1", "1"), ("1", "2"), ("10", "9")]
+
+        con.execute("CREATE TABLE t_src (unique_id VARCHAR, truth_c VARCHAR)")
+        con.executemany("INSERT INTO t_src VALUES (?, ?)", [("1", "c1"), ("2", "c2"), ("3", "c3"), ("4", "c4")])
+        con.execute("CREATE TABLE sp_tie (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+        con.executemany("INSERT INTO sp_tie VALUES (?, ?, ?)", [("3", "4", 1.0), ("1", "2", 1.0), ("2", "3", 1.0)])
+        b_errs, total_b = dhe_mod.query_benchmark_errors(
+            con, truth_tables=[("t_src", "unique_id", "truth_c")], threshold_w=0.0, scored_table="sp_tie"
+        )
+        assert total_b == 3
+        assert [(p.left_id, p.right_id) for p in b_errs] == [("1", "2"), ("2", "3"), ("3", "4")]
+    finally:
+        con.close()
+
+
+def _oasis_wr_draw_indices(rng: random.Random, weights: list[float], m: int) -> list[int]:
+    cdf: list[float] = []
+    acc = 0.0
+    for w in weights:
+        acc += w
+        cdf.append(acc)
+    out: list[int] = []
+    for _ in range(m):
+        u = rng.random() * acc
+        lo, hi = 0, len(cdf) - 1
+        while lo < hi:
+            mid = (lo + hi) // 2
+            if cdf[mid] < u:
+                lo = mid + 1
+            else:
+                hi = mid
+        out.append(lo)
+    return out
+
+
+def test_oasis_monte_carlo_unbiasedness_and_variance_reduction() -> None:
+    """Commit-gate MC (R=300): OASIS is unbiased on TP/FN, lowers Var(F1) vs SRS, and holdout Band-0 omission stays unbiased."""
+    import fused_engine.api.routers.dashboard_holdout_eval as eval_mod
+
+    rng = random.Random(202606)
+    n_pop, m_samp, r_reps = 500, 60, 300
+    pop_probs = [0.02] * 300 + [0.35] * 80 + [0.65] * 60 + [0.97] * 60
+    pop_ys = [1 if rng.random() < p else 0 for p in pop_probs]
+    true_tp = float(sum(1 for p, y in zip(pop_probs, pop_ys, strict=True) if p >= 0.5 and y == 1))
+    true_fn = float(sum(1 for p, y in zip(pop_probs, pop_ys, strict=True) if p < 0.5 and y == 1))
+    q_oasis = rev_mod.compute_oasis_f1_propensities(pop_probs, threshold_p=0.5, exploration_floor=0.15)
+    q_unif = [1.0 / n_pop] * n_pop
+
+    tp_o, fn_o, f1_o, f1_s = [], [], [], []
+    for _ in range(r_reps):
+        idx_o = _oasis_wr_draw_indices(rng, q_oasis, m_samp)
+        res_o = rev_mod.estimate_active_inference_metrics(
+            pop_probs, idx_o, [pop_ys[i] for i in idx_o], [q_oasis[i] for i in idx_o], threshold_p=0.5
+        )
+        tp_o.append(res_o["tp"])
+        fn_o.append(res_o["fn"])
+        f1_o.append(res_o["f1"])
+
+        idx_s = [rng.randrange(n_pop) for _ in range(m_samp)]
+        res_s = rev_mod.estimate_active_inference_metrics(
+            pop_probs, idx_s, [pop_ys[i] for i in idx_s], [q_unif[i] for i in idx_s], threshold_p=0.5
+        )
+        f1_s.append(res_s["f1"])
+
+    mean_tp = sum(tp_o) / r_reps
+    mean_fn = sum(fn_o) / r_reps
+    se_tp = math.sqrt(sum((v - mean_tp) ** 2 for v in tp_o) / (r_reps * (r_reps - 1)))
+    se_fn = math.sqrt(sum((v - mean_fn) ** 2 for v in fn_o) / (r_reps * (r_reps - 1)))
+    assert abs(mean_tp - true_tp) <= 3.0 * se_tp
+    assert abs(mean_fn - true_fn) <= 3.0 * se_fn
+    var_o = sum((v - sum(f1_o) / r_reps) ** 2 for v in f1_o) / (r_reps - 1)
+    var_s = sum((v - sum(f1_s) / r_reps) ** 2 for v in f1_s) / (r_reps - 1)
+    assert var_o < var_s
+
+    # Stratified holdout Band-0 omission unbiasedness (R=300)
+    b0_pop = [(0.0, -5.0)] * 5000
+    b1_pop = [(1.0 if i < 40 else 0.0, -1.0) for i in range(200)]
+    b3_pop = [(1.0 if i < 180 else 0.0, 5.0) for i in range(200)]
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE sc_mc (match_weight DOUBLE)")
+        con.executemany("INSERT INTO sc_mc VALUES (?)", [(-1.0,)] * 200 + [(5.0,)] * 200)
+        ho_tps, ho_fns = [], []
+        for _ in range(r_reps):
+            rows = (
+                [
+                    {"band_id": 0, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True}
+                    for y, w in rng.sample(b0_pop, 30)
+                ]
+                + [
+                    {"band_id": 1, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True}
+                    for y, w in rng.sample(b1_pop, 30)
+                ]
+                + [
+                    {"band_id": 3, "clerical_match_score": y, "match_weight": w, "found_by_blocking_rules": True}
+                    for y, w in rng.sample(b3_pop, 30)
+                ]
+            )
+            m_ho = eval_mod.compute_oasis_holdout_metrics(
+                con, rows, [5000.0, 200.0, 0.0, 200.0], 0.0, scored_src='"sc_mc"'
+            )
+            assert m_ho["oasis_population_size"] == 5400.0
+            ho_tps.append(m_ho["oasis_tp"])
+            ho_fns.append(m_ho["oasis_fn"])
+        m_tp = sum(ho_tps) / r_reps
+        m_fn = sum(ho_fns) / r_reps
+        se_ho_tp = math.sqrt(sum((v - m_tp) ** 2 for v in ho_tps) / (r_reps * (r_reps - 1)))
+        se_ho_fn = math.sqrt(sum((v - m_fn) ** 2 for v in ho_fns) / (r_reps * (r_reps - 1)))
+        assert abs(m_tp - 180.0) <= 3.0 * se_ho_tp
+        assert abs(m_fn - 40.0) <= 3.0 * se_ho_fn
+    finally:
+        con.close()

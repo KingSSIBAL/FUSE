@@ -287,16 +287,20 @@ def test_dashboard_and_review_round_oasis_fields(tmp_path: Path) -> None:
         )
         con.execute("CREATE TABLE review_pool AS SELECT * FROM scored_pairs")
 
-        # Direct unit check of compute_oasis_holdout_metrics (with and without scored_src)
+        # Direct unit check of compute_oasis_holdout_metrics (matched population, mismatched guard, and None fallback)
         decided = [
             {"clerical_match_score": 1.0, "found_by_blocking_rules": True, "match_weight": 5.0, "band_id": 1},
             {"clerical_match_score": 0.0, "found_by_blocking_rules": True, "match_weight": -3.0, "band_id": 0},
         ]
-        m_with_src = compute_oasis_holdout_metrics(con, decided, [10.0, 10.0], 0.0, scored_src='"scored_pairs"')
-        assert m_with_src["oasis_population_size"] == 3.0
-        assert 0.0 <= m_with_src["oasis_f1"] <= 1.0
+        m_matched = compute_oasis_holdout_metrics(con, decided, [1.0, 2.0], 0.0, scored_src='"scored_pairs"')
+        assert m_matched["oasis_population_size"] == 3.0
+        assert 0.0 <= m_matched["oasis_f1"] <= 1.0
+        m_mismatch = compute_oasis_holdout_metrics(con, decided, [10.0, 10.0], 0.0, scored_src='"scored_pairs"')
+        assert m_mismatch["oasis_population_size"] == 20.0
+        assert 0.0 <= m_mismatch["oasis_f1"] <= 1.0
         m_fallback = compute_oasis_holdout_metrics(con, decided, [10.0, 10.0], 0.0, scored_src=None)
         assert m_fallback["oasis_sample_size"] == 2.0
+        assert m_fallback["oasis_population_size"] == 20.0
         assert compute_oasis_holdout_metrics(con, [], [], 0.0) == {}
 
     store.write_config(
@@ -436,8 +440,10 @@ def test_oasis_weight_only_pool_and_non_holdout_kpis(tmp_path: Path) -> None:
         con.execute("CREATE TABLE review_pool AS SELECT * FROM scored_mw_only")
         # Also test match_weight-only scored_src in compute_oasis_holdout_metrics
         decided = [{"clerical_match_score": 1.0, "found_by_blocking_rules": True, "match_weight": 3.5, "band_id": 0}]
-        mw_res = compute_oasis_holdout_metrics(con, decided, [5.0], 0.0, scored_src='"scored_mw_only"')
+        mw_res = compute_oasis_holdout_metrics(con, decided, [1.0], 0.0, scored_src='"scored_mw_only"')
         assert mw_res["oasis_population_size"] == 1.0
+        mw_mismatch = compute_oasis_holdout_metrics(con, decided, [5.0], 0.0, scored_src='"scored_mw_only"')
+        assert mw_mismatch["oasis_population_size"] == 5.0
 
     store.write_config(
         {

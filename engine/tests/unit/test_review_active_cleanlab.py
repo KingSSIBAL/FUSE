@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import math
 import random
+from typing import TYPE_CHECKING
 
 import pytest
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -506,17 +510,17 @@ def test_certify_ltt_configurable_grid_skewed_thresholds_and_importance_weights(
     assert res_custom is not None
     assert 0.05 <= res_custom[0] <= res_custom[1] == pytest.approx(0.35)
 
-    # Importance-weighted stratified holdout (non-uniform Horvitz-Thompson weights)
+    # Importance-weighted stratified holdout (non-uniform Horvitz-Thompson weights require deterministic max_weight >= max(weights))
     wt_probs = [0.05] * 120 + [0.50] * 20 + [0.95] * 120
     wt_labels = [0] * 120 + [i % 2 for i in range(20)] + [1] * 120
     wt_vals = [1.0] * 60 + [2.0] * 60 + [1.5] * 20 + [1.0] * 60 + [2.0] * 60
-    res_wt = certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=wt_vals)
+    res_wt = certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=wt_vals, max_weight=2.0)
     assert res_wt is not None
     assert 0.0 < res_wt[0] <= res_wt[1] < 1.0
 
     # Single massive-weight outlier collapses effective sample size -> refuses to certify
     dom_weights = [1000.0] + [1.0] * 119 + [1.0] * 20 + [1000.0] + [1.0] * 119
-    assert certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=dom_weights) is None
+    assert certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=dom_weights, max_weight=1000.0) is None
 
     # IEEE 754 complement boundary: 1.0 - 0.07 == 0.9299999999999999 < 0.93 must NOT drop p = 0.07
     p07_probs = [0.07] * 100 + [0.08] * 30 + [0.92] * 30 + [0.93] * 100
@@ -543,7 +547,27 @@ def test_certify_ltt_configurable_grid_skewed_thresholds_and_importance_weights(
     # High-weight error in auto-accept zone exceeds weighted alpha_fdr -> refuses to certify
     err_labels = [0] * 120 + [i % 2 for i in range(20)] + [0] + [1] * 119
     err_weights = [1.0] * 120 + [1.0] * 20 + [50.0] + [1.0] * 119
-    assert certify_ltt_3zone_thresholds(wt_probs, err_labels, weights=err_weights) is None
+    assert certify_ltt_3zone_thresholds(wt_probs, err_labels, weights=err_weights, max_weight=50.0) is None
+
+
+def test_certify_ltt_max_weight_validation_and_direct_lower_tail() -> None:
+    """Verify #35 #1/#12: non-uniform weights require max_weight >= max(weights) and upper_grid=(0.93,) keeps p=0.07."""
+    wt_probs = [0.05] * 120 + [0.95] * 120
+    wt_labels = [0] * 120 + [1] * 120
+    wt_vals = [1.0] * 120 + [2.0] * 120
+    with pytest.raises(ValueError, match="max_weight is required"):
+        certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=wt_vals)
+    with pytest.raises(ValueError, match="max_weight must be >= max"):
+        certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=wt_vals, max_weight=1.5)
+    with pytest.raises(ValueError, match="strictly positive"):
+        certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=wt_vals, max_weight=0.0)
+
+    p07_probs = [0.07] * 100 + [0.08] * 30 + [0.92] * 30 + [0.93] * 100
+    p07_labels = [0] * 100 + [1] * 30 + [0] * 30 + [1] * 100
+    res_p07_upper_only = certify_ltt_3zone_thresholds(p07_probs, p07_labels, upper_grid=(0.93,))
+    assert res_p07_upper_only is not None
+    assert res_p07_upper_only[0] == pytest.approx(0.07)
+    assert res_p07_upper_only[1] == pytest.approx(0.93)
 
 
 @given(
@@ -573,3 +597,203 @@ def test_property_oasis_beta_calibration_and_ltt_invariants(
     if ltt_res is not None:
         tau_lo, tau_hi = ltt_res
         assert 0.0 <= tau_lo < tau_hi <= 1.0
+
+
+@given(
+    scale_exp=st.floats(min_value=-100.0, max_value=160.0, allow_nan=False, allow_infinity=False),
+    l2=st.sampled_from([0.0, 0.5, 2.0]),
+    seed=st.integers(min_value=0, max_value=5000),
+    collinear=st.booleans(),
+)
+@settings(max_examples=40, deadline=None)
+def test_cleanlab_scale_collinear_and_seed_hypothesis(scale_exp: float, l2: float, seed: int, collinear: bool) -> None:
+    """Wave 2 Hypothesis: Cleanlab produces finite self_conf in [0, 1] across 1e-100..1e160, collinear columns, l2=0, and seeds."""
+    scale = 10.0**scale_exp
+    base = [-2.0, -1.5, -1.0, -0.5, 0.5, 1.0, 1.5, 2.0]
+    feats = [[b * scale, (2.0 * b * scale) if collinear else (b * b)] for b in base]
+    labels = [0, 0, 0, 0, 1, 1, 1, 1]
+    mask1, conf1 = detect_noisy_labels_confident_learning(feats, labels, folds=3, l2=l2, seed=seed)
+    mask2, conf2 = detect_noisy_labels_confident_learning(feats, labels, folds=3, l2=l2, seed=seed)
+    assert mask1 == mask2
+    assert conf1 == conf2
+    assert len(conf1) == len(labels)
+    assert all(math.isfinite(c) and 0.0 <= c <= 1.0 for c in conf1)
+
+
+@given(
+    raw_probs=st.lists(
+        st.floats(min_value=0.01, max_value=0.99, allow_nan=False, allow_infinity=False), min_size=12, max_size=30
+    ),
+    max_eta=st.floats(min_value=0.0, max_value=0.4, allow_nan=False, allow_infinity=False),
+    seed=st.integers(min_value=0, max_value=5000),
+)
+@settings(max_examples=30, deadline=None)
+def test_beta_calibration_and_ltt_permutation_hypothesis(raw_probs: list[float], max_eta: float, seed: int) -> None:
+    """Wave 2 Hypothesis: Beta calibration beats identity NLL and stays monotone; LTT is permutation-invariant and refuses dominated max_weight."""
+    import fused_engine.review.calibration as cal_mod
+
+    rng = random.Random(seed)
+    ys = [1 if p >= 0.5 else 0 for p in raw_probs]
+    a, b, c, eta = fit_noise_aware_beta_calibration(raw_probs, ys, max_eta=max_eta)
+    assert a >= 0.0
+    assert b >= 0.0
+    assert 0.0 <= eta <= max_eta + 1e-12
+    clipped = [review_mod._clip_prob(p) for p in raw_probs]
+    lp = [math.log(p) for p in clipped]
+    l1p = [math.log(1.0 - p) for p in clipped]
+    yf = [float(y) for y in ys]
+    assert (
+        cal_mod._beta_nll((a, b, c, eta), lp, l1p, yf, max_eta)
+        <= cal_mod._beta_nll((1.0, 1.0, 0.0, 0.0), lp, l1p, yf, max_eta) + 1e-7
+    )
+    sorted_p = sorted(raw_probs)
+    cal_sorted = apply_beta_calibration(sorted_p, a, b, c)
+    assert all(cal_sorted[i] <= cal_sorted[i + 1] + 1e-12 for i in range(len(cal_sorted) - 1))
+
+    # LTT permutation invariance on weighted data & refusal under massive max_weight
+    probs_w = [0.05] * 120 + [0.95] * 120
+    labels_w = [0] * 120 + [1] * 120
+    weights_w = [1.0] * 60 + [2.0] * 60 + [1.0] * 60 + [2.0] * 60
+    order = list(range(len(probs_w)))
+    rng.shuffle(order)
+    res_orig = certify_ltt_3zone_thresholds(probs_w, labels_w, weights=weights_w, max_weight=2.0)
+    res_perm = certify_ltt_3zone_thresholds(
+        [probs_w[i] for i in order], [labels_w[i] for i in order], weights=[weights_w[i] for i in order], max_weight=2.0
+    )
+    assert res_orig == res_perm
+    assert res_orig is not None
+    assert 0.0 < res_orig[0] <= res_orig[1] < 1.0
+    assert certify_ltt_3zone_thresholds(probs_w, labels_w, weights=weights_w, max_weight=10_000.0) is None
+
+
+def _draw_ltt_rare_heavy_null(rng: random.Random) -> tuple[list[float], list[int], list[float]]:
+    ps, ys, ws = [0.05] * 100, [0] * 100, [100.0] * 100
+    for _ in range(100):
+        ps.append(0.95)
+        if rng.random() < 0.005:
+            ws.append(100.0)
+            ys.append(0)
+        else:
+            ws.append(1.0 if rng.random() < 0.5 else 1.01)
+            ys.append(1)
+    return ps, ys, ws
+
+
+def _draw_ltt_boundary_weighted_null(rng: random.Random) -> tuple[list[float], list[int], list[float]]:
+    ps, ys, ws = [0.05] * 120, [0] * 120, [20.0] * 120
+    # W in {1, 20} (p=0.5 each => E[W]=10.5), P(E=1|W=20)=0.0525 => true FDR = 0.05
+    for _ in range(200):
+        ps.append(0.95)
+        w = 20.0 if rng.random() < 0.5 else 1.0
+        err = 1 if (w == 20.0 and rng.random() < 0.0525) else 0
+        ws.append(w)
+        ys.append(1 - err)
+    return ps, ys, ws
+
+
+def _mc_ltt_rate(
+    r_reps: int, draw_fn: Callable[[], tuple[list[float], list[int], list[float] | None, float | None]], delta: float
+) -> float:
+    hits = 0
+    for _ in range(r_reps):
+        ps, ys, ws, mw = draw_fn()
+        if (
+            certify_ltt_3zone_thresholds(ps, ys, alpha_fdr=0.05, alpha_fnr=0.05, delta=delta, weights=ws, max_weight=mw)
+            is not None
+        ):
+            hits += 1
+    return hits / r_reps
+
+
+def test_ltt_weighted_monte_carlo_fwer_heterogeneous_nulls() -> None:
+    """Commit-gate MC (R=300): weighted LTT satisfies FWER<=delta+3*SE on heterogeneous/boundary nulls and >=0.90 power on clean data."""
+    rng = random.Random(202607)
+    r_reps = 300
+    delta = 0.05
+    se = math.sqrt(delta * (1.0 - delta) / r_reps)
+
+    fa_rare = _mc_ltt_rate(r_reps, lambda: (*_draw_ltt_rare_heavy_null(rng), 100.0), delta)
+    assert fa_rare <= delta + 3.0 * se
+
+    fa_bnd = _mc_ltt_rate(r_reps, lambda: (*_draw_ltt_boundary_weighted_null(rng), 20.0), delta)
+    assert fa_bnd <= delta + 3.0 * se
+
+    fa_unw = _mc_ltt_rate(
+        r_reps,
+        lambda: (
+            [0.05] * 150 + [0.95] * 150,
+            [1 if rng.random() < 0.05 else 0 for _ in range(150)]
+            + [0 if rng.random() < 0.05 else 1 for _ in range(150)],
+            None,
+            None,
+        ),
+        delta,
+    )
+    assert fa_unw <= delta + 3.0 * se
+
+    power = _mc_ltt_rate(
+        r_reps,
+        lambda: (
+            [0.05] * 140 + [0.95] * 140,
+            [0] * 140 + [1] * 140,
+            [1.0 if rng.random() < 0.5 else 2.0 for _ in range(280)],
+            2.0,
+        ),
+        delta,
+    )
+    assert power >= 0.90
+
+
+def _brier_and_ece(probs: list[float], ys: list[int], bins: int = 10) -> tuple[float, float]:
+    n = len(probs)
+    brier = sum((p - y) ** 2 for p, y in zip(probs, ys, strict=True)) / n
+    bkts: list[list[tuple[float, int]]] = [[] for _ in range(bins)]
+    for p, y in zip(probs, ys, strict=True):
+        bkts[min(bins - 1, max(0, int(p * bins)))].append((p, y))
+    ece = sum((len(b) / n) * abs(sum(p for p, _ in b) / len(b) - sum(y for _, y in b) / len(b)) for b in bkts if b)
+    return brier, ece
+
+
+def test_cleanlab_and_beta_calibration_monte_carlo_recovery() -> None:
+    """Commit-gate MC (R=200): Cleanlab recalls >=75% of 15% flipped labels and noise-aware Beta calibration lowers OOS ECE/Brier."""
+    rng = random.Random(202608)
+    r_reps = 200
+    recalls: list[float] = []
+    fprs: list[float] = []
+    brier_raw_sum = brier_cal_sum = ece_raw_sum = ece_cal_sum = 0.0
+
+    for _ in range(r_reps):
+        n_half = 80
+        feats = [[rng.gauss(-3.0, 0.7)] for _ in range(n_half)] + [[rng.gauss(3.0, 0.7)] for _ in range(n_half)]
+        y_true = [0] * n_half + [1] * n_half
+        flipped = [rng.random() < 0.15 for _ in range(2 * n_half)]
+        y_obs = [1 - y if fl else y for y, fl in zip(y_true, flipped, strict=True)]
+        keep_mask, _ = detect_noisy_labels_confident_learning(feats, y_obs, folds=5, l2=1.0, seed=rng.randrange(10_000))
+        n_flip = sum(flipped)
+        n_clean = len(flipped) - n_flip
+        if n_flip > 0:
+            recalls.append(sum(1 for k, fl in zip(keep_mask, flipped, strict=True) if (not k) and fl) / n_flip)
+        if n_clean > 0:
+            fprs.append(sum(1 for k, fl in zip(keep_mask, flipped, strict=True) if (not k) and (not fl)) / n_clean)
+
+        # Noise-aware Beta calibration on miscalibrated probabilities (true a=2.5, b=1.5, c=-1.2, eta=0.10)
+        raw_tr = [rng.uniform(0.05, 0.95) for _ in range(70)]
+        q_tr = apply_beta_calibration(raw_tr, 2.5, 1.5, -1.2)
+        y_tr = [1 if rng.random() < (0.90 * q + 0.10 * (1.0 - q)) else 0 for q in q_tr]
+        a_hat, b_hat, c_hat, _ = fit_noise_aware_beta_calibration(raw_tr, y_tr, max_eta=0.25)
+
+        raw_te = [rng.uniform(0.05, 0.95) for _ in range(80)]
+        q_te = apply_beta_calibration(raw_te, 2.5, 1.5, -1.2)
+        y_te = [1 if rng.random() < q else 0 for q in q_te]
+        cal_te = apply_beta_calibration(raw_te, a_hat, b_hat, c_hat)
+        br_r, ec_r = _brier_and_ece(raw_te, y_te)
+        br_c, ec_c = _brier_and_ece(cal_te, y_te)
+        brier_raw_sum += br_r
+        brier_cal_sum += br_c
+        ece_raw_sum += ec_r
+        ece_cal_sum += ec_c
+
+    assert (sum(recalls) / len(recalls)) >= 0.75
+    assert (sum(fprs) / len(fprs)) <= 0.12
+    assert (brier_cal_sum / r_reps) < (brier_raw_sum / r_reps)
+    assert (ece_cal_sum / r_reps) < (ece_raw_sum / r_reps)

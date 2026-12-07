@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import random
 import tempfile
 import threading
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from sqlglot import exp
 from fused_engine.splink_layer import _compat, evaluation, predict, training, type_align
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from pathlib import Path
 
     import duckdb
@@ -2020,3 +2022,204 @@ def test_tf_cache_bypasses_repeated_updates_and_same_shape_registered_relations(
         "Delta": pytest.approx(1.0 / 3.0),
         "Epsilon": pytest.approx(1.0 / 3.0),
     }
+
+
+def _make_shrink_comp(k: int, fixed_idx: int | None, fixed_val: float) -> dict[str, Any]:
+    lvs: list[dict[str, Any]] = [{"sql_condition": "NULL", "is_null_level": True}]
+    for i in range(k):
+        lv: dict[str, Any] = {"sql_condition": f"lvl_{i}", "m_probability": 1.0 / k, "u_probability": 1.0 / k}
+        if fixed_idx == i:
+            lv["m_probability"] = fixed_val
+            lv["fix_m_probability"] = True
+        lvs.append(lv)
+    return {"output_column_name": "c_hyp", "comparison_levels": lvs}
+
+
+@hyp_settings(max_examples=50, deadline=None)
+@given(
+    k=st.integers(min_value=2, max_value=5),
+    raw_priors=st.lists(
+        st.floats(min_value=0.05, max_value=10.0, allow_nan=False, allow_infinity=False), min_size=5, max_size=5
+    ),
+    raw_counts=st.lists(st.integers(min_value=0, max_value=50), min_size=5, max_size=5),
+    alpha_0=st.floats(min_value=0.0, max_value=200.0, allow_nan=False, allow_infinity=False),
+    use_fixed=st.booleans(),
+    fixed_val=st.floats(min_value=0.05, max_value=0.5, allow_nan=False, allow_infinity=False),
+)
+def test_shrink_comparison_m_dict_hypothesis_invariants(
+    k: int, raw_priors: list[float], raw_counts: list[int], alpha_0: float, use_fixed: bool, fixed_val: float
+) -> None:
+    """Wave 2 Hypothesis: Dirichlet m-shrinkage preserves fixed levels, simplex sum=1, [1e-6, 1-1e-6], zero-count prior, and monotonicity."""
+    from fused_engine.splink_layer.em import estimation as em_est
+
+    priors = raw_priors[:k]
+    counts = raw_counts[:k]
+    cv_vals = list(range(k - 1, -1, -1))
+    fixed_idx = 0 if use_fixed else None
+    comp = _make_shrink_comp(k, fixed_idx, fixed_val)
+    lvl_counts = {("c_hyp", cv): float(c) for cv, c in zip(cv_vals, counts, strict=True)}
+    comp_counts = {"c_hyp": float(sum(counts))}
+
+    out = em_est._shrink_comparison_m_dict(
+        comp,
+        cv_vals,
+        priors,
+        has_mu=True,
+        level_counts=lvl_counts,
+        comp_counts=comp_counts,
+        pos_cnt=max(1, sum(counts)),
+        alpha_0=alpha_0,
+    )
+    nn = [lv for lv in out["comparison_levels"] if not lv.get("is_null_level")]
+    ms = [float(lv["m_probability"]) for lv in nn]
+    assert sum(ms) == pytest.approx(1.0, abs=1e-9)
+    assert all(1e-6 - 1e-12 <= m <= 1.0 - 1e-6 + 1e-12 for m in ms)
+    if fixed_idx is not None:
+        assert ms[fixed_idx] == pytest.approx(fixed_val, abs=1e-12)
+
+    # Zero unfixed counts recover normalized prior on residual mass
+    zero_out = em_est._shrink_comparison_m_dict(
+        comp, cv_vals, priors, has_mu=True, level_counts={}, comp_counts={"c_hyp": 0.0}, pos_cnt=1, alpha_0=20.0
+    )
+    z_nn = [lv for lv in zero_out["comparison_levels"] if not lv.get("is_null_level")]
+    unfixed_idxs = [i for i in range(k) if i != fixed_idx]
+    p_sum = sum(priors[i] for i in unfixed_idxs)
+    res_mass = 1.0 - (fixed_val if fixed_idx is not None else 0.0)
+    for i in unfixed_idxs:
+        exp_m = max(1e-6, res_mass * priors[i] / p_sum)
+        assert float(z_nn[i]["m_probability"]) == pytest.approx(exp_m, rel=1e-4, abs=1e-5)
+
+    # Monotonicity toward prior as alpha_0 grows (when counts > 0 and no clamping interference)
+    if sum(counts[i] for i in unfixed_idxs) > 0:
+        out_hi = em_est._shrink_comparison_m_dict(
+            comp,
+            cv_vals,
+            priors,
+            has_mu=True,
+            level_counts=lvl_counts,
+            comp_counts=comp_counts,
+            pos_cnt=max(1, sum(counts)),
+            alpha_0=alpha_0 + 50.0,
+        )
+        m_hi = [float(lv["m_probability"]) for lv in out_hi["comparison_levels"] if not lv.get("is_null_level")]
+        prior_vec = [float(lv["m_probability"]) for lv in z_nn]
+        d_lo = sum((a - b) ** 2 for a, b in zip(ms, prior_vec, strict=True))
+        d_hi = sum((a - b) ** 2 for a, b in zip(m_hi, prior_vec, strict=True))
+        assert d_hi <= d_lo + 1e-9
+
+    for bad_a in (float("nan"), float("inf"), float("-inf"), -1.0):
+        with pytest.raises(ValueError, match="alpha_0"):
+            em_est._shrink_comparison_m_dict(
+                comp, cv_vals, priors, has_mu=True, level_counts={}, comp_counts={}, pos_cnt=1, alpha_0=bad_a
+            )
+
+
+@hyp_settings(max_examples=50, deadline=None)
+@given(
+    vals=st.lists(
+        st.floats(min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False), min_size=2, max_size=5
+    ),
+    scale_exp=st.floats(min_value=-100.0, max_value=307.0, allow_nan=False, allow_infinity=False),
+    floor_k1=st.floats(min_value=1e-6, max_value=0.4, allow_nan=False, allow_infinity=False),
+    mass_k1=st.floats(min_value=0.0, max_value=1.0, allow_nan=False, allow_infinity=False),
+)
+def test_clamp_subfloor_apply_median_and_simplex_scale_hypothesis_invariants(
+    vals: list[float], scale_exp: float, floor_k1: float, mass_k1: float
+) -> None:
+    """Wave 2 Hypothesis: _clamp_subfloor_levels, _apply_median_probs, and _project_bounded_simplex maintain [1e-6, 1-1e-6], sum<=1, scale invariance, and k==1 floor."""
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    comp = {
+        "output_column_name": "c_prob",
+        "comparison_levels": [
+            {"is_null_level": True, "sql_condition": "NULL"},
+            *[{"sql_condition": f"l_{i}", "m_probability": v, "u_probability": v} for i, v in enumerate(vals)],
+        ],
+    }
+    clamped = em_prob._clamp_subfloor_levels(comp)
+    nn_c = [lv for lv in clamped["comparison_levels"] if not lv.get("is_null_level")]
+    for key in ("m_probability", "u_probability"):
+        ps = [float(lv[key]) for lv in nn_c]
+        assert all(1e-6 - 1e-12 <= p <= 1.0 - 1e-6 + 1e-12 for p in ps)
+        assert sum(ps) <= 1.0 + 1e-9
+
+    samples = {("c_prob", i, "m"): [v, v * 0.5, min(1.0, v + 0.1)] for i, v in enumerate(vals)}
+    med_out = em_prob._apply_median_probs(comp, samples, {"c_prob"})
+    nn_m = [lv for lv in med_out["comparison_levels"] if not lv.get("is_null_level")]
+    ms = [float(lv["m_probability"]) for lv in nn_m]
+    assert all(1e-6 - 1e-12 <= p <= 1.0 - 1e-6 + 1e-12 for p in ms)
+    assert sum(ms) == pytest.approx(1.0, abs=1e-9)
+
+    pos_w = [max(1e-3, v) for v in vals]
+    base_proj = em_prob._project_bounded_simplex(pos_w, 1.0)
+    scaled_w = [w * (10.0**scale_exp) for w in pos_w]
+    if all(math.isfinite(w) and w > 0.0 for w in scaled_w):
+        scaled_proj = em_prob._project_bounded_simplex(scaled_w, 1.0)
+        assert scaled_proj == pytest.approx(base_proj, rel=1e-7, abs=1e-12)
+    assert em_prob._project_bounded_simplex([1e308, 1e308], 1.0) == pytest.approx([0.5, 0.5], abs=1e-12)
+    res_k1 = em_prob._project_bounded_simplex([1.0], mass_k1, floor=floor_k1)
+    assert res_k1[0] >= floor_k1 - 1e-12
+    assert res_k1[0] <= max(floor_k1, 1.0 - 1e-6) + 1e-12
+
+
+def _multinomial_draw(rng: random.Random, n: int, probs: Sequence[float]) -> list[int]:
+    counts = [0] * len(probs)
+    cdf: list[float] = []
+    acc = 0.0
+    for p in probs:
+        acc += p
+        cdf.append(acc)
+    for _ in range(n):
+        u = rng.random()
+        idx = next((i for i, c in enumerate(cdf) if u <= c), len(probs) - 1)
+        counts[idx] += 1
+    return counts
+
+
+def test_dirichlet_m_shrinkage_monte_carlo_mse_vs_mle() -> None:
+    """Commit-gate MC (R=300): Dirichlet m-shrinkage beats MLE MSE at small n_pos and converges to true m at large n_pos."""
+    from fused_engine.splink_layer.em import estimation as em_est
+
+    m_true = [0.75, 0.20, 0.05]
+    m_prior = [0.70, 0.22, 0.08]
+    cv_vals = [2, 1, 0]
+    comp = _make_shrink_comp(3, None, 0.0)
+    rng = random.Random(202604)
+
+    for n_pos in (10, 20):
+        mse_shrunk = 0.0
+        mse_mle = 0.0
+        for _ in range(300):
+            cnts = _multinomial_draw(rng, n_pos, m_true)
+            lmap = {("c_hyp", cv): float(c) for cv, c in zip(cv_vals, cnts, strict=True)}
+            cmap = {"c_hyp": float(n_pos)}
+            out_s = em_est._shrink_comparison_m_dict(
+                comp, cv_vals, m_prior, has_mu=True, level_counts=lmap, comp_counts=cmap, pos_cnt=n_pos, alpha_0=20.0
+            )
+            out_m = em_est._shrink_comparison_m_dict(
+                comp, cv_vals, m_prior, has_mu=True, level_counts=lmap, comp_counts=cmap, pos_cnt=n_pos, alpha_0=0.0
+            )
+            ms_s = [float(lv["m_probability"]) for lv in out_s["comparison_levels"] if not lv.get("is_null_level")]
+            ms_m = [float(lv["m_probability"]) for lv in out_m["comparison_levels"] if not lv.get("is_null_level")]
+            mse_shrunk += sum((a - b) ** 2 for a, b in zip(ms_s, m_true, strict=True)) / 300.0
+            mse_mle += sum((a - b) ** 2 for a, b in zip(ms_m, m_true, strict=True)) / 300.0
+        assert mse_shrunk < mse_mle
+
+    # Large-n convergence to m_true
+    err_500 = 0.0
+    for _ in range(300):
+        cnts = _multinomial_draw(rng, 500, m_true)
+        lmap = {("c_hyp", cv): float(c) for cv, c in zip(cv_vals, cnts, strict=True)}
+        out_l = em_est._shrink_comparison_m_dict(
+            comp,
+            cv_vals,
+            m_prior,
+            has_mu=True,
+            level_counts=lmap,
+            comp_counts={"c_hyp": 500.0},
+            pos_cnt=500,
+            alpha_0=20.0,
+        )
+        ms_l = [float(lv["m_probability"]) for lv in out_l["comparison_levels"] if not lv.get("is_null_level")]
+        err_500 += math.sqrt(sum((a - b) ** 2 for a, b in zip(ms_l, m_true, strict=True))) / 300.0
+    assert err_500 < 0.05
