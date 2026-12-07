@@ -415,3 +415,28 @@ def test_portable_directory_move_invariance_after_migration(tmp_path: Path) -> N
         cfg = ProjectConfigV1.model_validate(st_moved.read_config())
         assert cfg.sources[0].path == "sources/people.parquet"
         assert "orig_location" not in json.dumps(st_moved.read_config())
+
+
+@pytest.mark.integration
+def test_corrupt_legacy_pool_parquet_and_sidecar_do_not_brick_project_open(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify corrupt review_pool Parquet (ArrowInvalid) or non-UTF8 .link_type sidecar logs warning without bricking open_project()."""
+    proj = _copy_fixture(V04_ROOT / "single_dedupe", tmp_path / "corrupt_pool_v04")
+    pool_dir = proj / "pairs" / "1111222233334444" / "pool"
+    corrupt_pq = pool_dir / "review_pool_v1.parquet"
+    corrupt_sidecar = corrupt_pq.with_suffix(".link_type")
+    corrupt_pq.write_bytes(b"TRUNCATED_NOT_PARQUET")
+    corrupt_sidecar.write_text("dedupe_only|42", encoding="utf-8")
+    bad_utf8_sidecar = pool_dir / "review_pool_v2.link_type"
+    bad_utf8_sidecar.write_bytes(b"\xff\xfe\xfd")
+
+    caplog.set_level("WARNING", logger="fused_engine.storage.manifest")
+    with ProjectStore.open_project(proj) as st:
+        _assert_manifest_v1(proj)
+        assert st.read_config()["schema_version"] == "1.0.0"
+        assert corrupt_sidecar.is_file()
+        assert bad_utf8_sidecar.is_file()
+    warn_msgs = [r.getMessage() for r in caplog.records]
+    assert any("review_pool_v1.link_type" in m for m in warn_msgs)
+    assert any("review_pool_v2.link_type" in m for m in warn_msgs)

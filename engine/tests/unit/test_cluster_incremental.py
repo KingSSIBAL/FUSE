@@ -3005,3 +3005,59 @@ def test_incremental_unbacked_candidate_link_member_not_detached_on_second_touch
             assert len({by_uid["1"], by_uid["3"], by_uid["inc_j_1"], by_uid["inc_j_2"]}) == 1
         finally:
             con.close()
+
+
+def test_link_only_bridge_refresh_does_not_leak_same_source_clusters(tmp_path: Path) -> None:
+    """Verify _refresh_bridges_after_rescore preserves is_link_only=True so same-source clusters never enter bridge candidates."""
+    with ProjectStore(tmp_path / "inc_link_only_br") as st:
+        st.initialize_layout("IncLinkOnlyBridge")
+        st.write_config({**st.read_config(), "link_mode": "link_only"})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, source_dataset VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES "
+                "('c0_same_src', 'crm', 'crm_0'), "
+                "('c1', 'erp', 'erp_1'), "
+                "('c2', 'erp', 'erp_2'), "
+                "('c_sib', 'erp', 'erp_sib'); "
+                "CREATE TABLE scored_pairs ("
+                "source_dataset_l VARCHAR, unique_id_l VARCHAR, "
+                "source_dataset_r VARCHAR, unique_id_r VARCHAR, "
+                "match_weight DOUBLE, match_probability DOUBLE);"
+            )
+            res = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [
+                    {
+                        "unique_id": "crm_br",
+                        "source_dataset": "crm",
+                        "candidate_links": [
+                            {"target_uid": "crm_0", "target_source_dataset": "crm", "match_weight": 9.0},
+                            {"target_uid": "erp_1", "target_source_dataset": "erp", "match_weight": 5.0},
+                            {"target_uid": "erp_2", "target_source_dataset": "erp", "match_weight": 5.0},
+                        ],
+                    },
+                    {
+                        "unique_id": "crm_sib",
+                        "source_dataset": "crm",
+                        "candidate_links": [
+                            {"target_uid": "erp_sib", "target_source_dataset": "erp", "match_weight": 6.0}
+                        ],
+                    },
+                ],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=1.0,
+                method="connected_components",
+            )
+            assert len(res["bridges_queued"]) == 1
+            br = res["bridges_queued"][0]
+            assert "c0_same_src" not in br["candidate_cluster_ids"]
+            assert set(br["candidate_cluster_ids"]) == {"c1", "c2"}
+            assert br["cluster_id_a"] in {"c1", "c2"}
+            assert br["cluster_id_b"] in {"c1", "c2"}
+            assert br["cluster_id_a"] != br["cluster_id_b"]
+        finally:
+            con.close()

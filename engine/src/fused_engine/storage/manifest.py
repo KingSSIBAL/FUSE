@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import uuid
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 from sqlalchemy import text
 
@@ -22,6 +24,7 @@ if TYPE_CHECKING:
     from sqlalchemy import Connection
 
 CURRENT_FORMAT_VERSION = "1.0.0"
+logger = logging.getLogger(__name__)
 CURRENT_BLOB_SCHEMA_VERSION = "1.0.0"
 MANIFEST_FILENAME = "manifest.json"
 POOL_META_KEY = b"fuse_pool_meta"
@@ -167,12 +170,14 @@ def migrate_legacy_pool_sidecars(pairs_dir: Path) -> int:
         if not sidecar.is_file():
             continue
         pq_path = sidecar.with_suffix(".parquet")
-        with suppress(OSError):
+        try:
             payload = _parse_sidecar_pool_meta(sidecar.read_text(encoding="utf-8"))
             if payload and pq_path.is_file():
                 _embed_pool_meta_in_parquet(pq_path, payload)
                 migrated += 1
             sidecar.unlink(missing_ok=True)
+        except (OSError, UnicodeDecodeError, pa.ArrowException) as exc:
+            logger.warning("Skipping legacy pool sidecar migration for %s: %s", sidecar, exc)
     return migrated
 
 

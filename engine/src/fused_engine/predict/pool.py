@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import re
 import uuid
 from pathlib import Path
@@ -215,7 +216,8 @@ def write_pool_link_type(pool_path: Path, link_type: str, seed: int = 42) -> Non
         su.replace_atomic(tmp, pool_path)
         with contextlib.suppress(OSError):
             pool_path.with_suffix(".link_type").unlink(missing_ok=True)
-    except Exception:
+    except Exception as exc:
+        logging.getLogger(__name__).warning("Failed to embed fuse_pool_meta into %s: %s", pool_path, exc)
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
 

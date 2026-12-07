@@ -28,7 +28,9 @@ export const JobDrawer: React.FC = () => {
   const filteredJobs = useJobStore(useShallow((s) => (!isDrawerOpen ? [] : selectFilteredJobs(s))));
   const activeTotal = useJobStore(selectRunningCount) + useJobStore(selectQueuedCount);
   const failedOrCancelledCount = useJobStore((s) =>
-    Object.values(s.jobs).filter((j) => j.status === 'failed' || j.status === 'cancelled').length,
+    Object.values(s.jobs).filter(
+      (j) => j.status === 'failed' || j.status === 'cancelled' || j.status === 'interrupted',
+    ).length,
   );
   const [cancellingAll, setCancellingAll] = useState(false);
 
@@ -61,7 +63,9 @@ export const JobDrawer: React.FC = () => {
   const handleClearFailed = useCallback((): void => {
     useJobStore.setState((s) => {
       const jobs = Object.fromEntries(
-        Object.entries(s.jobs).filter(([, j]) => j.status !== 'failed' && j.status !== 'cancelled'),
+        Object.entries(s.jobs).filter(
+          ([, j]) => j.status !== 'failed' && j.status !== 'cancelled' && j.status !== 'interrupted',
+        ),
       );
       return {
         jobs,

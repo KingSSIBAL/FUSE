@@ -558,3 +558,25 @@ describe('exportSupportBundle & useGlobalHotkeys shortcuts', () => {
     }
   });
 });
+
+describe('JobDrawer Clear Failed includes interrupted jobs', () => {
+  beforeEach(resetWidgetsEnv);
+  afterEach(cleanupWidgetsEnv);
+
+  it('enables Clear Failed for interrupted jobs and removes failed, cancelled, and interrupted entries', () => {
+    useJobStore.getState().hydrateJobs([
+      { id: 'j_int', kind: 'train_em', status: 'interrupted', progress: 0.4, created_at: '2026-12-07T00:00:00Z' },
+      { id: 'j_ok', kind: 'profile', status: 'completed', progress: 1, created_at: '2026-12-07T00:00:01Z' },
+    ]);
+    useJobStore.getState().setDrawerOpen(true);
+
+    renderWithProviders(<JobDrawer />);
+    const clearFailedBtn = screen.getByRole('button', { name: 'Clear failed and cancelled jobs' }) as HTMLButtonElement;
+    expect(clearFailedBtn.disabled).toBe(false);
+    fireEvent.click(clearFailedBtn);
+
+    const remaining = useJobStore.getState().jobs;
+    expect(remaining['j_int']).toBeUndefined();
+    expect(remaining['j_ok']?.status).toBe('completed');
+  });
+});
