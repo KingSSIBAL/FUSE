@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 import duckdb
 import pytest
@@ -17,6 +20,8 @@ from fused_engine.blocking import (
     build_arcs_metablocking_sql,
     count_comparisons,
     prune_candidate_pairs_metablocking,
+    split_metablocking_rule_keys,
+    split_metablocking_rules,
 )
 
 
@@ -456,5 +461,35 @@ def test_f073_arcs_link_only_uses_clean_clean_cross_source_cardinality() -> None
         )
         pairs3 = _fetch_ms_pairs(con, res3.output_table)
         assert [(sr, ur) for sl, ul, sr, ur in pairs3 if sl == "a" and ul == 1] == [("b", 500)]
+    finally:
+        con.close()
+
+
+def test_compound_and_block_keys_prune_with_arcs_and_cbs(tmp_path: Path) -> None:
+    """Verify compound AND equality rules map to composite ARCS/CBS keys with max_block_size and Parquet spill."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE cmp_recs (unique_id BIGINT, zip VARCHAR, yr BIGINT, sdx VARCHAR)")
+        rows = [(1, "Z1", 2000, "S1"), (2, "Z1", 2000, "S1")] + [(10 + i, "Z_BIG", 1990, "S_OTHER") for i in range(4)]
+        con.executemany("INSERT INTO cmp_recs VALUES (?, ?, ?, ?)", rows)
+        rules = [
+            {"id": "r1", "rule_sql": "l.zip = r.zip AND l.yr = r.yr", "enabled": True},
+            {"id": "r2", "rule_sql": "l.sdx = r.sdx", "enabled": True},
+        ]
+        legacy_cols, legacy_pass = split_metablocking_rules(con, "cmp_recs", rules)
+        assert legacy_cols == ["sdx"]
+        assert legacy_pass == ["l.zip = r.zip AND l.yr = r.yr"]
+
+        specs, passthrough = split_metablocking_rule_keys(con, "cmp_recs", rules)
+        assert specs == [("yr", "zip"), "sdx"]
+        assert passthrough == []
+        _assert_spillable_no_star(build_arcs_metablocking_sql("cmp_recs", specs))
+
+        pq_out = tmp_path / "mb_cmp.parquet"
+        res = prune_candidate_pairs_metablocking(
+            con, "cmp_recs", specs, mode="arcs_rcnp", k=2, max_block_size=3, output_parquet=pq_out
+        )
+        assert res.pair_count == 1
+        assert pq_out.is_file()
     finally:
         con.close()

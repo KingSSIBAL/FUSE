@@ -13,12 +13,14 @@ from fused_engine.blocking.counts import count_comparisons as count_comparisons
 from fused_engine.blocking.counts import count_comparisons_with_records as count_comparisons_with_records
 from fused_engine.blocking.counts import count_or_rule_union as count_or_rule_union
 from fused_engine.blocking.counts import detect_block_skew as detect_block_skew
+from fused_engine.blocking.metablocking import BlockKeySpec as BlockKeySpec
 from fused_engine.blocking.metablocking import MetaBlockingLinkType as MetaBlockingLinkType
 from fused_engine.blocking.metablocking import MetaBlockingMode as MetaBlockingMode
 from fused_engine.blocking.metablocking import MetaBlockingResult as MetaBlockingResult
 from fused_engine.blocking.metablocking import build_arcs_metablocking_sql as build_arcs_metablocking_sql
 from fused_engine.blocking.metablocking import has_array_explode_rules as has_array_explode_rules
 from fused_engine.blocking.metablocking import prune_candidate_pairs_metablocking as prune_candidate_pairs_metablocking
+from fused_engine.blocking.metablocking import split_metablocking_rule_keys as split_metablocking_rule_keys
 from fused_engine.blocking.metablocking import split_metablocking_rules as split_metablocking_rules
 from fused_engine.blocking.rules import BlockSkewResult as BlockSkewResult
 from fused_engine.blocking.rules import ComparisonCountResult as ComparisonCountResult
@@ -38,6 +40,7 @@ from fused_engine.splink_layer.training import (
 )
 
 __all__ = [
+    "BlockKeySpec",
     "BlockSkewResult",
     "ComparisonCountResult",
     "MetaBlockingLinkType",
@@ -62,6 +65,7 @@ __all__ = [
     "is_rule_enabled",
     "normalize_sql_ast",
     "prune_candidate_pairs_metablocking",
+    "split_metablocking_rule_keys",
     "split_metablocking_rules",
     "split_top_level_or_rules",
     "total_pairs_from_counts",

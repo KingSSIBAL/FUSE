@@ -27,6 +27,7 @@ from fused_engine import blocking as bc
 from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
+from fused_engine.predict.pool import read_pool_link_type
 from fused_engine.schemas import PreflightRequest
 from fused_engine.splink_layer import predict as splink_predict_mod
 from fused_engine.splink_layer.predict import create_splink_linker
@@ -1662,15 +1663,16 @@ def test_m03_review_pool_pair_id_tiebreaker_and_l01_atomic_link_type(
     assert got_fwd == got_rev
 
     pool_file = tmp_path / "pool_atomic.parquet"
-    pool_file.write_bytes(b"PAR1")
+    con.execute(f"COPY (SELECT 1::BIGINT AS pair_id) TO {su.sql_str(pool_file)} (FORMAT PARQUET)")
     pred_mod.write_pool_link_type(pool_file, "link_only", seed=42)
-    meta_path = pool_file.with_suffix(".link_type")
-    assert meta_path.read_text(encoding="utf-8") == "link_only|42"
+    assert read_pool_link_type(pool_file) == ("link_only", 42)
+    assert not pool_file.with_suffix(".link_type").exists()
     assert list(tmp_path.glob("*.tmp")) == []
 
     monkeypatch.setattr(su, "replace_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
     pred_mod.write_pool_link_type(pool_file, "link_and_dedupe", seed=99)
-    assert meta_path.read_text(encoding="utf-8") == "link_only|42"
+    assert read_pool_link_type(pool_file) == ("link_only", 42)
+    assert not pool_file.with_suffix(".link_type").exists()
     assert list(tmp_path.glob("*.tmp")) == []
 
 

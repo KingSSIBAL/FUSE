@@ -172,9 +172,10 @@ class _ResourceMonitor:
 
 def _build_synth_query(rows: int, seed: int, duplicate_rate: float) -> str:
     n_ent = max(1, round(rows * (1.0 - duplicate_rate)))
-    hot = max(4, min(200, rows // 250))
-    mid = max(20, min(5000, rows // 25))
-    tail = max(100, min(90000, rows // 4))
+    mega = max(2, min(50, rows // 50_000))
+    hot = max(4, rows // 250)
+    mid = max(20, rows // 25)
+    tail = max(100, rows // 4)
     s0, s1, s2, s3 = seed, seed + 1, seed + 2, seed + 3
     fnames = "['Robert','William','John','Katherine','Stephen','Maria','Jose','Elena','David','Sarah','Michael','Sophia','Daniel','Hannah','Lucas','Claire']"
     snames = "['Smith','Miller','Johnson','Garcia','Brown','Wilson','Taylor','Clark','Lewis','Walker','Hall','Young','Allen','King','Wright','Scott']"
@@ -193,16 +194,17 @@ def _build_synth_query(rows: int, seed: int, duplicate_rate: float) -> str:
                           || chr(97 + CAST(((hash(cluster, CAST({s0} AS BIGINT)) // 16) % 26) AS INTEGER))
                           || chr(97 + CAST(((hash(cluster, CAST({s0} AS BIGINT)) // 416) % 26) AS INTEGER)) END AS fn_base,
                 CASE WHEN skew_pct < 25 THEN list_extract({snames}, 1 + CAST((hash(cluster, CAST({s1} AS BIGINT)) % 16) AS INTEGER))
-                     ELSE list_extract({snames}, 1 + CAST((hash(cluster, CAST({s1} AS BIGINT)) % 16) AS INTEGER))
-                          || chr(97 + CAST(((hash(cluster, CAST({s1} AS BIGINT)) // 16) % 26) AS INTEGER))
-                          || chr(97 + CAST(((hash(cluster, CAST({s1} AS BIGINT)) // 416) % 26) AS INTEGER)) END AS sn_base,
+                     ELSE chr(97 + CAST(((hash(cluster, CAST({s1} AS BIGINT)) // 16) % 26) AS INTEGER))
+                          || chr(97 + CAST(((hash(cluster, CAST({s1} AS BIGINT)) // 416) % 26) AS INTEGER))
+                          || list_extract({snames}, 1 + CAST((hash(cluster, CAST({s1} AS BIGINT)) % 16) AS INTEGER)) END AS sn_base,
                 CASE WHEN skew_pct < 25 THEN 1980 + CAST((hash(cluster, CAST({s2} AS BIGINT)) % 10) AS INTEGER)
                      ELSE 1945 + CAST((hash(cluster, CAST({s2} AS BIGINT)) % 60) AS INTEGER) END AS yr_base,
                 1 + CAST(((hash(cluster, CAST({s2} AS BIGINT)) // 60) % 12) AS INTEGER) AS mo_base,
                 1 + CAST(((hash(cluster, CAST({s2} AS BIGINT)) // 720) % 28) AS INTEGER) AS dy_base,
-                CASE WHEN skew_pct < 15 THEN LPAD(CAST(10001 + (hash(cluster, CAST({s3} AS BIGINT)) % {hot}) AS VARCHAR), 5, '0')
-                     WHEN skew_pct < 60 THEN LPAD(CAST(20001 + (hash(cluster, CAST({s3} AS BIGINT)) % {mid}) AS VARCHAR), 5, '0')
-                     ELSE LPAD(CAST(50001 + (hash(cluster, CAST({s3} AS BIGINT)) % {tail}) AS VARCHAR), 5, '0') END AS zip_code
+                CASE WHEN skew_pct < 1 THEN '0' || LPAD(CAST((hash(cluster, CAST({s3} AS BIGINT)) % {mega}) AS VARCHAR), 4, '0')
+                     WHEN skew_pct < 15 THEN '1' || LPAD(CAST((hash(cluster, CAST({s3} AS BIGINT)) % {hot}) AS VARCHAR), 6, '0')
+                     WHEN skew_pct < 60 THEN '2' || LPAD(CAST((hash(cluster, CAST({s3} AS BIGINT)) % {mid}) AS VARCHAR), 7, '0')
+                     ELSE '5' || LPAD(CAST((hash(cluster, CAST({s3} AS BIGINT)) % {tail}) AS VARCHAR), 7, '0') END AS zip_code
             FROM base
         ), perturbed AS (
             SELECT unique_id, cluster, mo_base, dy_base, zip_code,

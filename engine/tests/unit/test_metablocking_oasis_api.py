@@ -914,3 +914,31 @@ def test_f116_f099_f078_multisource_join_key_metablocking_presym_and_no_select_s
                 parsed = sqlglot.parse_one(q, read="duckdb")
                 assert list(parsed.find_all(exp.Star)) == []
                 assert ("UNION" in q) is (not sym)
+
+
+def test_parquet_spilled_semi_join_handles_reversed_pairs_and_cleans_temp(tmp_path: Path) -> None:
+    """Verify output_dir runs spill mb pairs to temporary Parquet, keep reversed (r, l) pairs via SEMI JOIN, and unlink temp files."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE t_ss (unique_id VARCHAR, surname VARCHAR, zip VARCHAR)")
+        con.executemany(
+            "INSERT INTO t_ss VALUES (?, ?, ?)",
+            [("1", "Ada", "Z1"), ("2", "Ada", "Z1"), ("3", "Bob", "Z9"), ("4", "Bob", "Z9")],
+        )
+        bf_ss = tmp_path / "chunk_ss.parquet"
+        # Reversed ("2", "1") must match canonical ("1", "2") cleanly without 2x UNION TEMP TABLE
+        pq.write_table(pa.table({"unique_id_l": ["2", "9"], "unique_id_r": ["1", "3"]}), bf_ss)
+        out_ss = tmp_path / "out_ss"
+        pruned_ss = apply_metablocking_to_blocked_files(
+            con,
+            {"p": "t_ss"},
+            ["l.surname = r.surname AND l.zip = r.zip"],
+            [bf_ss],
+            uid_col="unique_id",
+            link_type="dedupe_only",
+            output_dir=out_ss,
+        )
+        assert pq.read_table(pruned_ss[0]).to_pylist() == [{"unique_id_l": "2", "unique_id_r": "1"}]
+        assert list(out_ss.glob("._fuse_mb_*.parquet")) == []
+    finally:
+        con.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, NamedTuple
 
 from sqlglot import exp as e
@@ -24,6 +25,7 @@ if TYPE_CHECKING:
 
 MetaBlockingMode = Literal["arcs_rcnp", "cbs_cnp"]
 MetaBlockingLinkType = Literal["dedupe_only", "link_and_dedupe", "link_only"]
+BlockKeySpec = str | tuple[str, ...]
 
 
 class MetaBlockingResult(NamedTuple):
@@ -90,13 +92,47 @@ def _build_exact_rule_selects(
     return selects
 
 
+def _normalize_block_key_specs(block_columns: Sequence[BlockKeySpec | Sequence[str]]) -> list[tuple[str, ...]]:
+    out: list[tuple[str, ...]] = []
+    for item in block_columns:
+        parts = (item,) if isinstance(item, str) else tuple(item)
+        if (
+            spec := tuple(sorted(dict.fromkeys(su.escape_identifier(c) for c in parts if str(c).strip())))
+        ) and spec not in out:
+            out.append(spec)
+    return out
+
+
+def _block_key_expr_and_filter(spec: tuple[str, ...]) -> tuple[str, str]:
+    if len(spec) == 1:
+        c = spec[0]
+        return f"CAST({c} AS VARCHAR)", f"{c} IS NOT NULL AND TRIM(CAST({c} AS VARCHAR)) <> ''"
+    parts = ", '|', ".join(f"LENGTH(CAST({c} AS VARCHAR)), ':', CAST({c} AS VARCHAR)" for c in spec)
+    filt = " AND ".join(f"{c} IS NOT NULL AND TRIM(CAST({c} AS VARCHAR)) <> ''" for c in spec)
+    return f"CONCAT({parts})", filt
+
+
+def _block_union_sql(q_tbl: str, q_specs: Sequence[tuple[str, ...]], extra_cols: str, extra_notnull: str) -> str:
+    clauses = []
+    for idx, spec in enumerate(q_specs):
+        key_expr, key_notnull = _block_key_expr_and_filter(spec)
+        clauses.append(
+            f"SELECT DISTINCT {idx} AS _b_rule, {key_expr} AS _b_key, {extra_cols} FROM {q_tbl} "  # noqa: S608
+            f"WHERE {extra_notnull} AND {key_notnull}"
+        )
+    return "\n    UNION ALL\n    ".join(clauses)
+
+
 def _build_single_source_mb_cte(
-    q_tbl: str, q_uid: str, q_cols: Sequence[str], *, valid_mode: MetaBlockingMode, k: int, max_block_size: int
+    q_tbl: str,
+    q_uid: str,
+    q_specs: Sequence[tuple[str, ...]],
+    *,
+    valid_mode: MetaBlockingMode,
+    k: int,
+    max_block_size: int,
 ) -> str:
-    block_unions = "\n    UNION ALL\n    ".join(
-        f"SELECT DISTINCT {idx} AS _b_rule, CAST({q_col} AS VARCHAR) AS _b_key, {q_uid} AS _uid FROM {q_tbl} WHERE {q_uid} IS NOT NULL AND {q_col} IS NOT NULL AND TRIM(CAST({q_col} AS VARCHAR)) <> ''"  # noqa: S608
-        for idx, q_col in enumerate(q_cols)
-    )
+    block_unions = _block_union_sql(q_tbl, q_specs, f"{q_uid} AS _uid", f"{q_uid} IS NOT NULL")
     weight_expr = (
         "SUM(1.0 / (CAST(l.sz AS DOUBLE) * (l.sz - 1) / 2.0)) AS arcs"
         if valid_mode == "arcs_rcnp"
@@ -149,17 +185,15 @@ def _build_multisource_mb_cte(
     q_tbl: str,
     q_uid: str,
     q_src: str,
-    q_cols: Sequence[str],
+    q_specs: Sequence[tuple[str, ...]],
     *,
     valid_mode: MetaBlockingMode,
     valid_lt: MetaBlockingLinkType,
     k: int,
     max_block_size: int,
 ) -> str:
-    block_unions = "\n    UNION ALL\n    ".join(
-        f"SELECT DISTINCT {idx} AS _b_rule, CAST({q_col} AS VARCHAR) AS _b_key, {q_src} AS _src, {q_uid} AS _uid FROM {q_tbl} "  # noqa: S608
-        f"WHERE {q_src} IS NOT NULL AND {q_uid} IS NOT NULL AND {q_col} IS NOT NULL AND TRIM(CAST({q_col} AS VARCHAR)) <> ''"
-        for idx, q_col in enumerate(q_cols)
+    block_unions = _block_union_sql(
+        q_tbl, q_specs, f"{q_src} AS _src, {q_uid} AS _uid", f"{q_src} IS NOT NULL AND {q_uid} IS NOT NULL"
     )
     grp_cols = "_b_rule, _b_key, _src" if valid_lt == "dedupe_only" else "_b_rule, _b_key"
     join_valid = (
@@ -238,7 +272,7 @@ def _build_multisource_mb_cte(
 
 def build_arcs_metablocking_sql(
     input_table: str,
-    block_columns: Sequence[str],
+    block_columns: Sequence[BlockKeySpec | Sequence[str]],
     *,
     unique_id_col: str = "unique_id",
     source_dataset_col: str | None = None,
@@ -253,17 +287,17 @@ def build_arcs_metablocking_sql(
     valid_lt, q_src = _validate_metablocking_link_type(link_type, source_dataset_col)
     q_tbl = su.escape_identifier(input_table)
     q_uid = su.escape_identifier(unique_id_col)
-    q_cols = list(dict.fromkeys(su.escape_identifier(c) for c in block_columns))
+    q_specs = _normalize_block_key_specs(block_columns)
     exact_selects = _build_exact_rule_selects(q_tbl, q_uid, q_src, valid_lt, exact_key_rules)
-    if not q_cols and not exact_selects:
+    if not q_specs and not exact_selects:
         raise ValueError("At least one block_column or exact_key_rule is required")
-    if not q_cols:
+    if not q_specs:
         return "\nUNION\n".join(exact_selects)
     cte_sql = (
-        _build_single_source_mb_cte(q_tbl, q_uid, q_cols, valid_mode=valid_mode, k=k, max_block_size=max_block_size)
+        _build_single_source_mb_cte(q_tbl, q_uid, q_specs, valid_mode=valid_mode, k=k, max_block_size=max_block_size)
         if q_src is None
         else _build_multisource_mb_cte(
-            q_tbl, q_uid, q_src, q_cols, valid_mode=valid_mode, valid_lt=valid_lt, k=k, max_block_size=max_block_size
+            q_tbl, q_uid, q_src, q_specs, valid_mode=valid_mode, valid_lt=valid_lt, k=k, max_block_size=max_block_size
         )
     )
     return "\nUNION\n".join([cte_sql, *exact_selects]) if exact_selects else cte_sql
@@ -272,7 +306,7 @@ def build_arcs_metablocking_sql(
 def prune_candidate_pairs_metablocking(
     con: Any,
     input_table: str,
-    block_columns: Sequence[str],
+    block_columns: Sequence[BlockKeySpec | Sequence[str]],
     *,
     unique_id_col: str = "unique_id",
     source_dataset_col: str | None = None,
@@ -282,8 +316,9 @@ def prune_candidate_pairs_metablocking(
     max_block_size: int = 400,
     exact_key_rules: Sequence[str] | None = None,
     output_table: str | None = None,
+    output_parquet: Path | str | None = None,
 ) -> MetaBlockingResult:
-    """Execute pre-Splink meta-blocking in DuckDB and materialize pruned pairs to a temp table."""
+    """Execute pre-Splink meta-blocking in DuckDB and materialize pruned pairs to a temp table or parquet."""
     _tables(con, input_table)
     sql = build_arcs_metablocking_sql(
         input_table,
@@ -296,6 +331,13 @@ def prune_candidate_pairs_metablocking(
         max_block_size=max_block_size,
         exact_key_rules=exact_key_rules,
     )
+    if output_parquet is not None:
+        import pyarrow.parquet as pq
+
+        pq_path = Path(output_parquet).resolve()
+        su.copy_parquet_atomic(con, sql, pq_path)
+        pair_count = int(pq.read_metadata(pq_path).num_rows) if pq_path.is_file() else 0
+        return MetaBlockingResult(pair_count=pair_count, output_table=str(pq_path), mode=mode, sql=sql)
     target = output_table or f"_fuse_mb_{uuid.uuid4().hex[:8]}"
     q_out = su.escape_identifier(target)
     con.execute(f"CREATE OR REPLACE TEMP TABLE {q_out} AS {sql}")
@@ -317,13 +359,32 @@ def _plain_eq_column(ast: Any, avail: Mapping[str, str]) -> str | None:
     return avail[low] if low == right.name.lower() and low in avail else None
 
 
-def split_metablocking_rules(con: Any, input_table: str, rules: Sequence[Any]) -> tuple[list[str], list[str]]:
-    """Split enabled rules into plain exact-column block keys and non-exact/compound passthrough rules."""
+def _conjunctive_eq_columns(ast: Any, avail: Mapping[str, str]) -> list[str] | None:
+    stack: list[Any] = [ast]
+    cols: list[str] = []
+    seen: set[str] = set()
+    while stack:
+        cur = stack.pop()
+        cur = cur.unnest() if hasattr(cur, "unnest") else cur
+        if isinstance(cur, e.And):
+            stack.extend((cur.right, cur.left))
+            continue
+        if (col := _plain_eq_column(cur, avail)) is None:
+            return None
+        if col.lower() not in seen:
+            seen.add(col.lower())
+            cols.append(col)
+    return cols or None
+
+
+def _collect_rule_keys(
+    con: Any, input_table: str, rules: Sequence[Any], *, allow_compound: bool
+) -> tuple[list[BlockKeySpec], list[str]]:
     avail = {c.lower(): c for c in su.describe_cols(con, input_table) if c}
     if not avail:
         return [], []
-    cols: list[str] = []
-    seen_cols: set[str] = set()
+    keys: list[BlockKeySpec] = []
+    seen: set[BlockKeySpec] = set()
     passthrough: list[str] = []
     avail_keys = set(avail)
     for r in rules:
@@ -331,15 +392,38 @@ def split_metablocking_rules(con: Any, input_table: str, rules: Sequence[Any]) -
             continue
         has_arrays = bool(extract_rule_arrays(r))
         for branch in split_top_level_or_rules(raw_sql):
-            ast = su.normalize_lr_suffix_ast(branch, avail_keys)
-            col = None if (has_arrays or ast is None) else _plain_eq_column(ast, avail)
-            if col is not None:
-                if col.lower() not in seen_cols:
-                    seen_cols.add(col.lower())
-                    cols.append(col)
+            ast = None if has_arrays else su.normalize_lr_suffix_ast(branch, avail_keys)
+            matched = (
+                None
+                if ast is None
+                else (
+                    _conjunctive_eq_columns(ast, avail)
+                    if allow_compound
+                    else ([c] if (c := _plain_eq_column(ast, avail)) else None)
+                )
+            )
+            if matched is not None:
+                spec: BlockKeySpec = matched[0] if len(matched) == 1 else tuple(sorted(matched, key=str.lower))
+                norm = spec.lower() if isinstance(spec, str) else tuple(c.lower() for c in spec)
+                if norm not in seen:
+                    seen.add(norm)
+                    keys.append(spec)
             elif branch.strip():
                 passthrough.append(branch.strip())
-    return cols, passthrough
+    return keys, passthrough
+
+
+def split_metablocking_rules(con: Any, input_table: str, rules: Sequence[Any]) -> tuple[list[str], list[str]]:
+    """Split enabled rules into plain exact-column block keys and non-exact/compound passthrough rules."""
+    keys, passthrough = _collect_rule_keys(con, input_table, rules, allow_compound=False)
+    return [k for k in keys if isinstance(k, str)], passthrough
+
+
+def split_metablocking_rule_keys(
+    con: Any, input_table: str, rules: Sequence[Any]
+) -> tuple[list[BlockKeySpec], list[str]]:
+    """Split enabled rules into single/composite exact-column block keys (for ARCS/CBS pruning) and passthrough SQL."""
+    return _collect_rule_keys(con, input_table, rules, allow_compound=True)
 
 
 def has_array_explode_rules(rules: Sequence[Any]) -> bool:

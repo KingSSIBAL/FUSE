@@ -1884,6 +1884,51 @@ def test_hypothesis_differential_cc_incremental_oracle(
             con.close()
 
 
+@pytest.mark.parametrize("is_rescore", [True, False])
+def test_bridge_candidates_refresh_on_sibling_subgraph_reassign(is_rescore: bool) -> None:
+    """Regression: queued bridges refresh candidate cluster IDs when another batch record reassigns a target cluster in sg_ass."""
+    nodes = {f"n{i}" for i in range(5)}
+    edges: set[tuple[str, str]] = set()
+    with ProjectStore(":memory:") as st:
+        st.initialize_layout("bridge_refresh_reg")
+        con = st.get_duckdb_cursor()
+        try:
+            _seed_oracle_graph(con, nodes, edges)
+            if is_rescore:
+                batch = [_lnk("n0", ("n1", 5.0), ("n3", 5.0)), _lnk("n2", ("n3", 5.0))]
+                expected_sets = {frozenset({"n0", "n1", "n2", "n3"}), frozenset({"n4"})}
+            else:
+                batch = [_lnk("a_joiner", ("n3", 5.0)), _lnk("z_bridge", ("n1", 5.0), ("n3", 5.0))]
+                expected_sets = {
+                    frozenset({"a_joiner", "z_bridge", "n1", "n3"}),
+                    frozenset({"n0"}),
+                    frozenset({"n2"}),
+                    frozenset({"n4"}),
+                }
+            res = incremental.match_incremental_subgraph(
+                con,
+                st,
+                batch,
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                model_version="v1",
+                persist=True,
+                force_rescore=is_rescore,
+            )
+            cands = res["bridges_queued"][0]["candidate_cluster_ids"]
+            assert len(cands) == 2
+            if is_rescore:
+                assert "n3" not in cands
+                assert set(cands) == {"n1", "n2"}
+            for item in outputs.list_bridge_items(store=st):
+                outputs.resolve_bridge(bridge_id=item.id, req=BridgeResolveRequest(action="merge"), store=st)
+            post_map = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert _partition_sets(post_map) == expected_sets
+        finally:
+            con.close()
+
+
 def _naive_single_source_sbl(nodes: list[str], raw_edges: list[tuple[str, str, float]]) -> set[frozenset[str]]:
     best_e: dict[tuple[str, str], float] = {}
     for u, v, w in raw_edges:

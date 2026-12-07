@@ -10,12 +10,13 @@ from fastapi import HTTPException, status
 
 from fused_engine.api.deps import parse_blocking_rules
 from fused_engine.blocking import (
+    BlockKeySpec,
     MetaBlockingLinkType,
     compute_total_possible_pairs,
     count_comparisons_with_records,
     has_array_explode_rules,
     prune_candidate_pairs_metablocking,
-    split_metablocking_rules,
+    split_metablocking_rule_keys,
 )
 from fused_engine.schemas import BlockingRule
 from fused_engine.schemas.matching_models import MetablockingPreviewRequest, MetablockingPreviewResponse
@@ -33,7 +34,7 @@ from fused_engine.sqlutil import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Sequence
 
     from fused_engine.api.deps import DuckCon
 
@@ -155,7 +156,7 @@ def _prepare_mb_preview_table(
 
 def _resolve_mb_preview_inputs(
     con: DuckCon, in_tbl: str, req: MetablockingPreviewRequest, rules: list[BlockingRule], cfg: dict[str, Any]
-) -> tuple[list[str], list[str]]:
+) -> tuple[Sequence[BlockKeySpec], list[str]]:
     avail = {c.lower(): c for c in describe_cols(con, in_tbl) if c}
     if req.block_columns:
         cleaned = [c.strip() for c in req.block_columns if c.strip()]
@@ -165,7 +166,7 @@ def _resolve_mb_preview_inputs(
                 detail=f"Unknown block_columns for meta-blocking preview: {missing}",
             )
         return [avail[c.lower()] for c in cleaned], []
-    block_cols, exact_rules = split_metablocking_rules(con, in_tbl, rules)
+    block_cols, exact_rules = split_metablocking_rule_keys(con, in_tbl, rules)
     if block_cols or exact_rules:
         return block_cols, exact_rules
     excluded = _excluded_suggestion_cols(cfg)
@@ -212,6 +213,7 @@ def _compute_mb_preview(
             [
                 BlockingRule(id=f"mb_{i}", rule_sql=f"l.{escape_identifier(c)} = r.{escape_identifier(c)}")
                 for i, c in enumerate(block_cols)
+                if isinstance(c, str)
             ]
             if (use_explicit_cols or not enabled_rules)
             else validate_rules(enabled_rules)

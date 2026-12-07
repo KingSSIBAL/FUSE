@@ -125,6 +125,19 @@ def _resolve_non_subgraph_cid_collisions(
     return used_cids
 
 
+def _post_subgraph_cluster_map(
+    existing_cl: Mapping[str, str], sg_ass: Sequence[Mapping[str, Any]], rescored_prior_cids: AbstractSet[str]
+) -> tuple[dict[str, str], set[str]]:
+    post_cl = dict(existing_cl)
+    changed_cids = set(rescored_prior_cids)
+    for a in sg_ass:
+        au, acid = str(a["unique_id"]), str(a["cluster_id"])
+        if (old_cid := existing_cl.get(au)) is not None and str(old_cid) != acid:
+            changed_cids.add(str(old_cid))
+        post_cl[au] = acid
+    return post_cl, changed_cids
+
+
 def _refresh_bridges_after_rescore(
     bridges: list[dict[str, Any]],
     recs: Sequence[dict[str, Any]],
@@ -140,14 +153,13 @@ def _refresh_bridges_after_rescore(
     threshold_weight: float,
     pending_bridge_uids: AbstractSet[str],
     in_job_new_cids: AbstractSet[str],
+    touched_cids: set[str] | None = None,
 ) -> None:
-    if (
-        not bridges
-        or not sg_ass
-        or not any(cid in rescored_prior_cids for b in bridges for cid in b.get("candidate_cluster_ids", ()))
-    ):
+    if not bridges or not sg_ass:
         return
-    post_cl = {**existing_cl, **{str(a["unique_id"]): str(a["cluster_id"]) for a in sg_ass}}
+    post_cl, changed_cids = _post_subgraph_cluster_map(existing_cl, sg_ass, rescored_prior_cids)
+    if not any(str(cid) in changed_cids for b in bridges for cid in b.get("candidate_cluster_ids", ())):
+        return
     staged, new_cids_by_idx = _stage_partition_inputs(
         recs,
         edges_by_uid,
@@ -174,6 +186,8 @@ def _refresh_bridges_after_rescore(
             b["candidate_cluster_ids"] = matched
             b["match_weights"] = {cid: round(float(mw[cid]), 4) for cid in matched}
             b["cluster_id_a"], b["cluster_id_b"] = matched[0], matched[1]
+            if touched_cids is not None:
+                touched_cids.update(matched)
 
 
 def _validate_explicit_incremental_model_version(store: ProjectStore | None, model_version: str) -> None:
@@ -350,6 +364,7 @@ def match_incremental_subgraph(
             threshold_weight=threshold_weight,
             pending_bridge_uids=pending_bridge_uids,
             in_job_new_cids=in_job_new_cids,
+            touched_cids=touched_cids,
         )
     update_active = _should_mount_active_clusters(store, clusters_table, model_version)
     telemetry_out: dict[str, Any] = {}

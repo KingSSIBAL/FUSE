@@ -151,23 +151,44 @@ def _copy_passthrough_blocked_files(pairs: Sequence[tuple[Path, Path]], ctx: Job
     return out
 
 
-def _get_or_materialize_sym_mb(
-    con: duckdb.DuckDBPyConnection, mb_tbl: str, mode: str, sym_tables: dict[str, str]
+def _pack_src_uid_expr(src_expr: str, uid_expr: str) -> str:
+    return f"CONCAT(LENGTH(CAST({src_expr} AS VARCHAR)), ':', CAST({src_expr} AS VARCHAR), '|', CAST({uid_expr} AS VARCHAR))"
+
+
+def _canonical_mb_semi_join_sql(
+    bf: Path, m_source_sql: str, cols: Sequence[str], *, preferred_uid: str | None, has_src: bool
 ) -> str:
-    if mode not in sym_tables:
-        sym_name = f"_fuse_mb_sym_{mode}_{uuid.uuid4().hex[:8]}"
-        con.execute(
-            f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(sym_name)} AS {_symmetrized_mb_select_sql(mb_tbl, mode)}"
-        )
-        sym_tables[mode] = sym_name
-    return sym_tables[mode]
+    mode = _mb_filter_mode(cols, has_src=has_src)
+    b_proj = ", ".join(f"b.{su.escape_identifier(c)}" for c in cols)
+    col_map = {c.lower(): c for c in cols}
+    if mode == "join_key":
+        b_l = f"CAST(b.{su.escape_identifier(col_map['join_key_l'])} AS VARCHAR)"
+        b_r = f"CAST(b.{su.escape_identifier(col_map['join_key_r'])} AS VARCHAR)"
+        m_l = 'CAST(m."source_dataset_l" AS VARCHAR) || \'-__-\' || CAST(m."unique_id_l" AS VARCHAR)'
+        m_r = 'CAST(m."source_dataset_r" AS VARCHAR) || \'-__-\' || CAST(m."unique_id_r" AS VARCHAR)'
+    else:
+        uid_l = su.resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
+        uid_r = su.resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
+        q_ul, q_ur = su.escape_identifier(uid_l), su.escape_identifier(uid_r)
+        if mode == "src_uid":
+            q_sl, q_sr = (
+                su.escape_identifier(col_map["source_dataset_l"]),
+                su.escape_identifier(col_map["source_dataset_r"]),
+            )
+            b_l, b_r = _pack_src_uid_expr(f"b.{q_sl}", f"b.{q_ul}"), _pack_src_uid_expr(f"b.{q_sr}", f"b.{q_ur}")
+            m_l = _pack_src_uid_expr('m."source_dataset_l"', 'm."unique_id_l"')
+            m_r = _pack_src_uid_expr('m."source_dataset_r"', 'm."unique_id_r"')
+        else:
+            b_l, b_r = f"CAST(b.{q_ul} AS VARCHAR)", f"CAST(b.{q_ur} AS VARCHAR)"
+            m_l, m_r = 'CAST(m."unique_id_l" AS VARCHAR)', 'CAST(m."unique_id_r" AS VARCHAR)'
+    pred = f"LEAST({b_l}, {b_r}) = LEAST({m_l}, {m_r}) AND GREATEST({b_l}, {b_r}) = GREATEST({m_l}, {m_r})"
+    return f"SELECT {b_proj} FROM read_parquet({su.sql_str(bf)}) AS b SEMI JOIN {m_source_sql} AS m ON {pred}"  # noqa: S608
 
 
 def _filter_pending_mb_chunks(
     con: duckdb.DuckDBPyConnection,
     pending: Sequence[tuple[Path, Path]],
-    mb_tbl: str,
-    sym_tables: dict[str, str],
+    m_source_sql: str,
     *,
     uid_col: str,
     has_src: bool,
@@ -179,9 +200,7 @@ def _filter_pending_mb_chunks(
             ctx.check_cancelled()
         t0 = time.perf_counter()
         cols = list(pq.read_schema(rf).names)
-        mode = _mb_filter_mode(cols, has_src=has_src)
-        sym_tbl = _get_or_materialize_sym_mb(con, mb_tbl, mode, sym_tables)
-        q = build_metablocking_filter_sql(rf, sym_tbl, cols, preferred_uid=uid_col, has_src=has_src, symmetrized=True)
+        q = _canonical_mb_semi_join_sql(rf, m_source_sql, cols, preferred_uid=uid_col, has_src=has_src)
         tf.parent.mkdir(parents=True, exist_ok=True)
         su.copy_parquet_atomic(con, q, tf)
         if record_ckpt and ctx is not None:
@@ -235,14 +254,17 @@ def apply_metablocking_to_blocked_files(
     if not pending:
         return [tf for _, tf in pairs]
     mb_views: list[str] = []
-    sym_tables: dict[str, str] = {}
+    mb_tmp_pq: Path | None = None
     mb_tbl: str | None = None
     try:
         in_tbl, src_col = _prepare_metablocking_input(con, aligned_tables, mb_views)
-        block_cols, exact_rules = bc.split_metablocking_rules(con, in_tbl, rules)
+        block_cols, exact_rules = bc.split_metablocking_rule_keys(con, in_tbl, rules)
         if not block_cols and not exact_rules:
             return _copy_passthrough_blocked_files(pairs, ctx) if out_dir is not None else bfiles
         mb_lt = _mb_link_type_for_predict(src_col, link_type)
+        if out_dir is not None:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            mb_tmp_pq = out_dir / f"._fuse_mb_{uuid.uuid4().hex[:8]}.parquet"
         mb_res = bc.prune_candidate_pairs_metablocking(
             con,
             in_tbl,
@@ -254,13 +276,18 @@ def apply_metablocking_to_blocked_files(
             k=k,
             max_block_size=max_block_size,
             exact_key_rules=exact_rules or None,
+            output_parquet=mb_tmp_pq,
         )
-        mb_tbl = mb_res.output_table
+        mb_tbl = None if mb_tmp_pq is not None else mb_res.output_table
+        m_source_sql = (
+            f"read_parquet({su.sql_str(mb_tmp_pq)})"
+            if mb_tmp_pq is not None
+            else su.escape_identifier(mb_res.output_table)
+        )
         _filter_pending_mb_chunks(
             con,
             pending,
-            mb_tbl,
-            sym_tables,
+            m_source_sql,
             uid_col=uid_col,
             has_src=src_col is not None,
             record_ckpt=out_dir is not None,
@@ -268,8 +295,9 @@ def apply_metablocking_to_blocked_files(
         )
         return [tf for _, tf in pairs]
     finally:
-        for sym_tbl in sym_tables.values():
-            su.drop_rel(con, sym_tbl)
+        if mb_tmp_pq is not None:
+            with contextlib.suppress(OSError):
+                mb_tmp_pq.unlink(missing_ok=True)
         if mb_tbl is not None:
             su.drop_rel(con, mb_tbl)
         drop_temp_views(con, mb_views)
