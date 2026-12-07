@@ -3249,9 +3249,16 @@ def test_trained_prob_snapshots_and_clamp_subfloor_edges() -> None:
     lv_ok = SimpleNamespace(
         is_null_level=False,
         _m_probability=1e-6,
-        _u_probability=0.1,
+        _u_probability=1e-6,
         _trained_m_probabilities=[{"probability": 0.5}],
         _trained_u_probabilities=[{"probability": 0.1}],
+    )
+    lv_high = SimpleNamespace(
+        is_null_level=False,
+        _m_probability=0.5,
+        _u_probability=0.5,
+        _trained_m_probabilities=None,
+        _trained_u_probabilities=None,
     )
     lv_u_sub = SimpleNamespace(
         is_null_level=False,
@@ -3264,12 +3271,12 @@ def test_trained_prob_snapshots_and_clamp_subfloor_edges() -> None:
         _settings_obj=SimpleNamespace(
             comparisons=[
                 SimpleNamespace(output_column_name="", _comparison_levels_excluding_null=[lv_u_sub]),
-                SimpleNamespace(output_column_name="ok_boundary", _comparison_levels_excluding_null=[lv_ok]),
+                SimpleNamespace(output_column_name="ok_boundary", _comparison_levels_excluding_null=[lv_ok, lv_high]),
                 SimpleNamespace(output_column_name="u_sub", _comparison_levels_excluding_null=[lv_u_sub]),
             ]
         )
     )
-    snaps, subs = compat.trained_prob_snapshots(fake_lnk, 1e-6)
+    snaps, subs = compat.trained_prob_snapshots(fake_lnk)
     assert snaps == {("ok_boundary", 0, "m"): [0.5], ("ok_boundary", 0, "u"): [0.1]}
     assert subs == {"u_sub"}
 
@@ -3293,6 +3300,14 @@ def test_trained_prob_snapshots_and_clamp_subfloor_edges() -> None:
     assert lvs_m[3]["m_probability"] == pytest.approx(1e-6)
     assert lvs_m[4]["m_probability"] == pytest.approx(1e-6)
     assert lvs_m[4]["u_probability"] == pytest.approx(0.5)
+    comp_at_floor = {
+        "output_column_name": "floor",
+        "comparison_levels": [
+            {"sql_condition": "A", "m_probability": 1e-6, "u_probability": 0.5},
+            {"sql_condition": "ELSE", "m_probability": 1.0 - 1e-6, "u_probability": 0.5},
+        ],
+    }
+    assert em_prob._clamp_subfloor_levels(comp_at_floor) == comp_at_floor
 
 
 def test_stabilize_reconcile_and_pec_edge_branches(monkeypatch: pytest.MonkeyPatch) -> None:
