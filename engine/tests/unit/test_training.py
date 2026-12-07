@@ -3014,3 +3014,48 @@ def test_f102_missing_ckpt_after_em_done_reruns_both_u_and_em(tmp_path: Path, mo
         assert counts == {"u": 1, "em": 1}
         with st.get_sqlite_session() as s:
             assert s.get(ModelVersion, "v1") is not None
+
+
+def test_run_em_sessions_clamps_underflow_between_sessions_and_merges_charts(tmp_path: Path) -> None:
+    """Verify _run_em_sessions clamps Session 0 sub-1e-6 EM parameters before Session 1 and preserves merged chart values."""
+    import splink.comparison_library as cl
+
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    with ProjectStore(tmp_path / "em_between_proj") as st:
+        st.initialize_layout("EmBetween")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE f_under_t (unique_id INT, b1 VARCHAR, b2 VARCHAR, dval VARCHAR, tgt VARCHAR)")
+        rows = [
+            (
+                i,
+                f"b1_{p}" if p < 24 else f"b1_diff_{i}",
+                f"b2_{p}",
+                f"dv_{i}" if p < 24 else f"dv_same_{p}",
+                f"t_{p}" if (p % 5 != 0 or i % 2 == 0) else f"t_other_{i}",
+            )
+            for i in range(60)
+            for p in (i // 2,)
+        ]
+        con.executemany("INSERT INTO f_under_t VALUES (?, ?, ?, ?, ?)", rows)
+        comps: list[Any] = [cl.ExactMatch("b1"), cl.ExactMatch("b2"), cl.ExactMatch("dval"), cl.ExactMatch("tgt")]
+        lnk = create_splink_linker(
+            con,
+            "f_under_t",
+            {"link_type": "dedupe_only", "comparisons": comps, "max_iterations": 25},
+            validate_settings=False,
+        )
+        lnk = splink_training.estimate_u_using_random_sampling(lnk, max_pairs=2000, seed=42)
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_em_between", kind="train_em", status="running", params_json={}))
+            s.commit()
+        ctx = JobContext("j_em_between", "train_em", {}, st, threading.Event())
+        charts, trained = tr_mod._run_em_sessions(ctx, lnk, ["l.b1 = r.b1", "l.b2 = r.b2"], 2, 60, {})
+        for comp in trained._settings_obj.comparisons:
+            for lv in comp._comparison_levels_excluding_null:
+                assert 1e-6 <= float(lv.m_probability or 0.0) <= 1.0 - 1e-6
+        pec = charts.get("parameter_estimate_comparisons_chart") or {}
+        vals = (pec.get("data") or {}).get("values") or []
+        comp_names = {v.get("comparison_name") for v in vals}
+        assert {"b1", "b2", "dval", "tgt"} <= comp_names
+        assert len(charts.get("sessions", [])) == 2
