@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import os
 import tempfile
 import threading
 import zipfile
@@ -1798,15 +1799,11 @@ def test_copy_tabular_to_parquet_guards_preserve_insertion_order_for_file_row_nu
 
 
 def test_f053_validate_local_file_path_rejects_unc_and_device_before_resolve(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Verify F-053: validate_local_file_path and _resolve_ingest_source_path reject UNC/mixed-slash/device prefixes before expanduser/resolve/exists."""
+    """Verify F-053: validate_local_file_path and _resolve_ingest_source_path reject UNC/mixed-slash/device prefixes before expanduser/realpath/exists."""
     from fused_engine.ingest import _resolve_ingest_source_path, validate_local_file_path
 
-    def _boom(_self: Path, *_a: Any, **_kw: Any) -> Any:
-        raise AssertionError("Filesystem resolve/exists must not run on UNC or device paths")
-
-    monkeypatch.setattr(Path, "expanduser", _boom)
-    monkeypatch.setattr(Path, "resolve", _boom)
-    monkeypatch.setattr(Path, "exists", _boom)
+    def _boom(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Filesystem expanduser/realpath/exists must not run on UNC or device paths")
 
     bad_paths = (
         r"\\evil\share\data.csv",
@@ -1819,22 +1816,28 @@ def test_f053_validate_local_file_path_rejects_unc_and_device_before_resolve(mon
         r"\??\UNC\evil\share\data.csv",
         r"\??\C:\data.csv",
     )
-    for bad in bad_paths:
-        with pytest.raises(FuseProblemError) as exc_info:
-            validate_local_file_path(bad)
-        assert exc_info.value.status_code == 400
-        assert exc_info.value.code == "INVALID_FILE_PATH"
-        with pytest.raises(ValueError, match="UNC or Windows device"):
-            _resolve_ingest_source_path("people", bad)
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "expanduser", _boom)
+        mp.setattr(os.path, "realpath", _boom)
+        mp.setattr(Path, "exists", _boom)
+        for bad in bad_paths:
+            with pytest.raises(FuseProblemError) as exc_info:
+                validate_local_file_path(bad)
+            assert exc_info.value.status_code == 400
+            assert exc_info.value.code == "INVALID_FILE_PATH"
+            with pytest.raises(ValueError, match="UNC or Windows device"):
+                _resolve_ingest_source_path("people", bad)
 
     # Post-resolve guard catches symlinks that resolve to UNC paths before exists()
-    monkeypatch.setattr(Path, "expanduser", lambda self: self)
-    monkeypatch.setattr(Path, "resolve", lambda _self: Path(r"\\evil\share\resolved.csv"))
-    with pytest.raises(FuseProblemError) as exc_post:
-        validate_local_file_path("local_link.csv")
-    assert exc_post.value.code == "INVALID_FILE_PATH"
-    with pytest.raises(ValueError, match="local filesystem"):
-        _resolve_ingest_source_path("people", "local_link.csv")
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "expanduser", lambda p: str(p))
+        mp.setattr(os.path, "realpath", lambda _p: r"\\evil\share\resolved.csv")
+        mp.setattr(Path, "exists", _boom)
+        with pytest.raises(FuseProblemError) as exc_post:
+            validate_local_file_path("local_link.csv")
+        assert exc_post.value.code == "INVALID_FILE_PATH"
+        with pytest.raises(ValueError, match=r"local drive|local filesystem"):
+            _resolve_ingest_source_path("people", "local_link.csv")
 
 
 def test_f090_f091_reingest_clears_norm_counts_hydrated_views_and_uses_update_config(

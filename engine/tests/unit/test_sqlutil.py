@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -1261,6 +1262,7 @@ def test_f026_f027_match_probability_source_view_and_path_confinement(tmp_path: 
     root.mkdir()
     inside = su.confine_path_to_root("sub/a.parquet", root, subject="Parquet output", root_label="project dir")
     assert inside == (root / "sub" / "a.parquet").resolve()
+    assert su.confine_path_to_root(root, root, strict_inside=False) == root.resolve()
     assert su.is_within_dir(root, root, strict_inside=False) is True
     assert su.is_within_dir(root, root, strict_inside=True) is False
     with pytest.raises(ValueError, match="drive-relative"):
@@ -1291,3 +1293,42 @@ def test_normalize_project_rel_posix_boundaries(tmp_path: Path) -> None:
     assert su.normalize_project_rel_posix("Z:/old_host/sources/sub/sources/a.parquet", proj) == "sources/a.parquet"
     assert su.normalize_project_rel_posix("C:/external/other.parquet", None) == "C:/external/other.parquet"
     assert su.normalize_project_rel_posix("C:/external/other.parquet", proj) == "C:/external/other.parquet"
+
+
+def test_resolve_local_abs_path_expand_user_and_confine_case_and_roots(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify expand_user tilde/UNC handling and confine_path_to_root case-folding and drive/POSIX roots."""
+    home_dir = tmp_path / "home"
+    home_dir.mkdir()
+    monkeypatch.setenv("USERPROFILE", str(home_dir))
+    monkeypatch.setenv("HOME", str(home_dir))
+
+    expanded = su.resolve_local_abs_path("~/sub/data.csv", expand_user=True)
+    assert expanded == (home_dir / "sub" / "data.csv").resolve()
+
+    # Roaming UNC home rejects expanded UNC path before os.path.realpath runs
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "expanduser", lambda _p: r"\\evil\roaming\data.csv")
+        mp.setattr(os.path, "realpath", lambda _p: (_ for _ in ()).throw(AssertionError("realpath called on UNC")))
+        with pytest.raises(ValueError, match="local drive root"):
+            su.resolve_local_abs_path("~/data.csv", expand_user=True)
+
+    # Case-mismatched Windows prefix normalization under confine_path_to_root
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            os.path, "realpath", lambda p: r"C:\RootDir" if str(p) == "ROOT_SENTINEL" else r"c:\rootdir\sub\out.parquet"
+        )
+        mp.setattr(os.path, "normpath", lambda p: str(p))
+        mp.setattr(os.path, "normcase", lambda p: str(p).lower())
+        confined = su.confine_path_to_root(r"c:\rootdir\sub\out.parquet", "ROOT_SENTINEL")
+        assert str(confined) == r"C:\RootDir\sub\out.parquet"
+
+    # Drive root (Windows) and POSIX root prefix formatting
+    with monkeypatch.context() as mp:
+        mp.setattr(os.path, "realpath", lambda p: str(p))
+        mp.setattr(os.path, "normpath", lambda p: str(p))
+        if os.name == "nt":
+            assert str(su.confine_path_to_root(r"C:\sub\out.parquet", "C:\\")) == r"C:\sub\out.parquet"
+        else:
+            assert str(su.confine_path_to_root("/sub/out.parquet", "/")) == "/sub/out.parquet"

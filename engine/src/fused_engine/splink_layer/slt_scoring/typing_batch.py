@@ -41,6 +41,7 @@ type _Con = duckdb.DuckDBPyConnection
 
 _SKIP_PFX = ("tf_", "gamma_", "bf_", "__row")
 _FIXED_ARRAY_RE = re.compile(r"\[\d+\]$")
+_SQL_SIDE_COL_RE = re.compile(r"\b([A-Za-z0-9_]+)_(?:l|r)\b")
 _FIXED_ARRAY_FNS = frozenset(
     {
         "array_cosine_similarity",
@@ -347,7 +348,7 @@ def _extract_level_columns(lv: Any, mc: list[str]) -> None:
         return
     if isinstance(tfc := lv.get("tf_adjustment_column"), str) and tfc and tfc not in mc:
         mc.append(tfc)
-    for m in re.findall(r'"?([A-Za-z0-9_]+)_(?:l|r)"?', str(lv.get("sql_condition") or "")):
+    for m in _SQL_SIDE_COL_RE.findall(str(lv.get("sql_condition") or "")):
         if m not in mc and not m.startswith(_SKIP_PFX[:3]):
             mc.append(m)
 

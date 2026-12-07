@@ -45,6 +45,12 @@ def is_within_dir(target_real: str | Path, root_real: str | Path, *, strict_insi
     return t_norm.startswith(prefix)
 
 
+def _fold_case_prefix(resolved: str, root_real: str, prefix: str) -> str:
+    if not resolved.startswith(prefix) and os.path.normcase(resolved).startswith(os.path.normcase(prefix)):
+        return root_real + resolved[len(root_real) :]
+    return resolved
+
+
 def confine_path_to_root(
     raw_target: Path | str,
     allowed_root: Path | str,
@@ -61,23 +67,35 @@ def confine_path_to_root(
     resolved = os.path.normpath(os.path.realpath(candidate))
     if not is_within_dir(resolved, root_real, strict_inside=strict_inside):
         raise ValueError(f"{subject} must remain inside the {root_label}.")
-    prefix = root_real if root_real.endswith(os.sep) else root_real + os.sep
-    if not resolved.startswith(prefix) and os.path.normcase(resolved).startswith(os.path.normcase(prefix)):
-        resolved = root_real + resolved[len(root_real) :]
+    if not strict_inside and os.path.normcase(resolved) == os.path.normcase(root_real):
+        return Path(root_real)
+    prefix = f"{root_real.rstrip(os.sep)}{os.sep}"
+    resolved = os.path.normpath(_fold_case_prefix(resolved, root_real, prefix))
+    if not resolved.startswith(prefix):
+        raise ValueError(f"{subject} must remain inside the {root_label}.")
     return Path(resolved)
 
 
-def resolve_local_abs_path(raw: Path | str, *, subject: str = "Path") -> Path:
-    if is_unc_or_device_path(raw):
+def _assert_not_unc(val: Path | str, subject: str) -> None:
+    if is_unc_or_device_path(val):
         raise ValueError(f"{subject} must reside on a local drive root.")
-    resolved_abs = os.path.normpath(os.path.realpath(raw))
-    if is_unc_or_device_path(resolved_abs):
-        raise ValueError(f"{subject} must reside on a local drive root.")
-    if os.name == "nt":
-        if not resolved_abs.startswith(_WIN_DRIVE_PREFIXES):
-            raise ValueError(f"{subject} must reside on a local drive root.")
-    elif not resolved_abs.startswith(os.sep):
-        raise ValueError(f"{subject} must reside under the local filesystem root.")
+
+
+def resolve_local_abs_path(raw: Path | str, *, subject: str = "Path", expand_user: bool = False) -> Path:
+    _assert_not_unc(raw, subject)
+    expanded: Path | str = os.path.expanduser(str(raw)) if expand_user else raw  # noqa: PTH111
+    if expand_user:
+        _assert_not_unc(expanded, subject)
+    resolved_abs = os.path.normpath(os.path.realpath(expanded))
+    _assert_not_unc(resolved_abs, subject)
+    allowed_prefix: str | tuple[str, ...] = _WIN_DRIVE_PREFIXES if os.name == "nt" else os.sep
+    if not resolved_abs.startswith(allowed_prefix):
+        msg = (
+            f"{subject} must reside on a local drive root."
+            if os.name == "nt"
+            else f"{subject} must reside under the local filesystem root."
+        )
+        raise ValueError(msg)
     return Path(resolved_abs)
 
 

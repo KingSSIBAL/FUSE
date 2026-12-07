@@ -229,8 +229,8 @@ def _copy_default_value(val: Any) -> Any:
     return dict(val) if isinstance(val, dict) else val
 
 
-def _upcast_draft_config(raw: Any, project_dir: Path | None) -> dict[str, Any]:
-    cfg = _parse_json_dict(raw)
+def upcast_draft_config_dict(raw: dict[str, Any], project_dir: Path | None = None) -> dict[str, Any]:
+    cfg = dict(raw)
     if not cfg:
         return {}
     _check_blob_schema_version(cfg.get("schema_version"), "draft_config_json")
@@ -241,6 +241,10 @@ def _upcast_draft_config(raw: Any, project_dir: Path | None) -> dict[str, Any]:
         cfg["sources"] = _normalize_source_entries(srcs, project_dir)
     cfg["schema_version"] = CURRENT_BLOB_SCHEMA_VERSION
     return cfg
+
+
+def _upcast_draft_config(raw: Any, project_dir: Path | None) -> dict[str, Any]:
+    return upcast_draft_config_dict(_parse_json_dict(raw), project_dir)
 
 
 def upcast_table_counts(raw: Any) -> dict[str, int]:

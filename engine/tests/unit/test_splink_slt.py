@@ -1121,3 +1121,32 @@ def test_m04_slt_postmessage_target_origin_binding_no_wildcard(monkeypatch: pyte
     posted = json.loads(proc.stdout.strip())
     assert [p["type"] for p in posted] == ["FUSE.columns", "FUSE.labels", "label_decision", "FUSE.hotkey"]
     assert all(p["orig"] == "https://tauri.localhost" for p in posted)
+
+
+def test_extract_model_columns_word_boundaries_and_linear_time() -> None:
+    """Verify _extract_model_columns handles Splink SQL column patterns, skips interior/meta prefixes, and avoids ReDoS."""
+    import time
+
+    from fused_engine.splink_layer.slt_scoring import typing_batch
+
+    settings: dict[str, Any] = {
+        "comparisons": [
+            {
+                "output_column_name": "name_cmp",
+                "comparison_levels": [
+                    {"sql_condition": '"first_name_l" = "first_name_r" AND _x_l = _x_r'},
+                    {"sql_condition": 'jaro_winkler("city_l", "city_r") >= 0.9 AND l.col_2_r IS NOT NULL'},
+                    {"sql_condition": "foo_l_r = foo_l_bar AND tf_city_l > 0 AND gamma_x_l = 1 AND bf_y_r > 0"},
+                    {"sql_condition": "0" * 20_000 + " " + "_" * 20_000, "tf_adjustment_column": "postcode"},
+                ],
+            }
+        ]
+    }
+    t0 = time.perf_counter()
+    cols = typing_batch._extract_model_columns(settings)
+    elapsed = time.perf_counter() - t0
+
+    assert elapsed < 0.5
+    assert cols == ["name_cmp", "first_name", "_x", "city", "col_2", "foo_l", "postcode"]
+    assert "foo" not in cols
+    assert not any(c.startswith(("tf_", "gamma_", "bf_")) for c in cols)

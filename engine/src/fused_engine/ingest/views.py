@@ -60,13 +60,7 @@ def validate_local_file_path(file_path: str | Path, *, label: str = "Source file
     s = str(file_path)
     raw_p = _check_local_file_lexical(s, label)
     try:
-        path = raw_p.expanduser().resolve()
-        if su.is_unc_or_device_path(path):
-            _prob(
-                "INVALID_FILE_PATH",
-                f"{label} path must reside on a local filesystem: {s}",
-                f"Provide a local filesystem path to a valid {label.lower()}.",
-            )
+        path = su.resolve_local_abs_path(raw_p, subject=f"{label} path", expand_user=True)
         path_exists = path.exists()
         path_is_file = path_exists and path.is_file()
     except (ValueError, OSError) as exc:
@@ -117,9 +111,7 @@ def _resolve_ingest_source_path(source_name: str, file_path: Path | str) -> Path
     raw_s = str(file_path).strip()
     if su.is_unc_or_device_path(raw_s):
         raise ValueError(f"Source file path cannot use UNC or Windows device prefixes: {raw_s}")
-    src_path = Path(raw_s).expanduser().resolve()
-    if su.is_unc_or_device_path(src_path):
-        raise ValueError(f"Source file path must reside on a local filesystem: {raw_s}")
+    src_path = su.resolve_local_abs_path(raw_s, subject="Source file path", expand_user=True)
     if not src_path.is_file():
         raise FileNotFoundError(f"Source file not found: {src_path}")
     return src_path
