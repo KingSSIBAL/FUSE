@@ -600,6 +600,7 @@ def test_worker_releases_lock_across_mark_status_and_runs_cleanup_once(temp_proj
 
         inv_counts = 0
         with (
+            patch.object(st.governor, "is_low_memory", return_value=False),
             patch.object(JobContext, "cleanup", _spy_cleanup),
             patch.object(manager_mod, "invalidate_cache_sync", side_effect=_spy_inv),
         ):
