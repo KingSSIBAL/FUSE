@@ -3016,12 +3016,10 @@ def test_f102_missing_ckpt_after_em_done_reruns_both_u_and_em(tmp_path: Path, mo
             assert s.get(ModelVersion, "v1") is not None
 
 
-def test_run_em_sessions_clamps_underflow_between_sessions_and_merges_charts(tmp_path: Path) -> None:
+def test_run_em_sessions_clamps_underflow_between_sessions_and_merges_charts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify _run_em_sessions clamps Session 0 sub-1e-6 EM parameters before Session 1 and preserves merged chart values."""
-    import splink.comparison_library as cl
-
-    from fused_engine.splink_layer.predict import create_splink_linker
-
     with ProjectStore(tmp_path / "em_between_proj") as st:
         st.initialize_layout("EmBetween")
         con = st.get_duckdb_connection()
@@ -3050,7 +3048,25 @@ def test_run_em_sessions_clamps_underflow_between_sessions_and_merges_charts(tmp
             s.add(Job(id="j_em_between", kind="train_em", status="running", params_json={}))
             s.commit()
         ctx = JobContext("j_em_between", "train_em", {}, st, threading.Event())
-        charts, trained = tr_mod._run_em_sessions(ctx, lnk, ["l.b1 = r.b1", "l.b2 = r.b2"], 2, 60, {})
+        events: list[str] = []
+        orig_em, orig_clamp = (
+            tr_mod.estimate_parameters_using_expectation_maximisation,
+            splink_training.clamp_linker_probabilities,
+        )
+
+        def _em_spy(*a: Any, **kw: Any) -> Any:
+            events.append("em")
+            return orig_em(*a, **kw)
+
+        def _clamp_spy(*a: Any, **kw: Any) -> Any:
+            events.append("clamp")
+            return orig_clamp(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", _em_spy)
+            mp.setattr(splink_training, "clamp_linker_probabilities", _clamp_spy)
+            charts, trained = tr_mod._run_em_sessions(ctx, lnk, ["l.b1 = r.b1", "l.b2 = r.b2"], 2, 60, {})
+        assert events == ["em", "clamp", "em", "clamp"]
         for comp in trained._settings_obj.comparisons:
             for lv in comp._comparison_levels_excluding_null:
                 assert 1e-6 <= float(lv.m_probability or 0.0) <= 1.0 - 1e-6
@@ -3059,3 +3075,9 @@ def test_run_em_sessions_clamps_underflow_between_sessions_and_merges_charts(tmp
         comp_names = {v.get("comparison_name") for v in vals}
         assert {"b1", "b2", "dval", "tgt"} <= comp_names
         assert len(charts.get("sessions", [])) == 2
+
+        sentinel = object()
+        monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", lambda ln, **_k: (None, ln))
+        monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _ln: None)
+        _, fallback_out = tr_mod._run_em_sessions(ctx, sentinel, ["l.b1 = r.b1", "l.b2 = r.b2"], 2, 10, {})
+        assert fallback_out is sentinel

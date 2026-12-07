@@ -164,7 +164,7 @@ def _pec_key(v: Mapping[str, Any]) -> tuple[Any, Any, Any, Any]:
     return (v.get("comparison_name"), v.get("label_for_charts"), v.get("estimate_description"), v.get("m_or_u"))
 
 
-def _merge_prior_pec(pec: dict[str, Any], prior_pec_values: list[dict[str, Any]]) -> None:
+def _merge_prior_pec(pec: dict[str, Any], prior_pec_values: list[dict[str, Any]] | None) -> None:
     if not prior_pec_values or not isinstance(data := pec.get("data"), dict):
         return
     raw_vals = data.get("values")
@@ -183,8 +183,7 @@ def _build_session_charts_payload(
     if (vis := getattr(linker, "visualisations", None)) is not None and (
         pec := _capture_chart_spec(vis, "parameter_estimate_comparisons_chart")
     ) is not None:
-        if prior_pec_values:
-            _merge_prior_pec(pec, prior_pec_values)
+        _merge_prior_pec(pec, prior_pec_values)
         payload["parameter_estimate_comparisons_chart"] = pec
     return payload
 
@@ -207,7 +206,7 @@ def _resolve_em_rule_max_pairs(linker: Any, rule: str, base_max: int | None, em_
 
 
 def _prepare_next_em_linker(linker: Any, idx: int, prior_pec: list[dict[str, Any]]) -> Any:
-    if idx <= 0:
+    if idx == 0:
         return linker
     if snap := _pec_values(linker):
         prior_pec.extend(snap)
