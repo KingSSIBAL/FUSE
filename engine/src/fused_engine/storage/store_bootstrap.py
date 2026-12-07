@@ -15,7 +15,7 @@ from sqlalchemy.exc import OperationalError
 
 from fused_engine import __version__
 from fused_engine.governor import MemoryGovernor
-from fused_engine.storage.database import CURRENT_SCHEMA_VERSION
+from fused_engine.storage.database import CURRENT_BLOB_SCHEMA_VERSION, CURRENT_SCHEMA_VERSION, upcast_meta_payloads
 from fused_engine.storage.models import AuditLog, Meta
 from fused_engine.storage.staleness import default_stage_state
 
@@ -94,23 +94,30 @@ def _ensure_calibration(store: Any, cfg: dict[str, Any]) -> bool:
 
 
 def _load_existing_meta(store: Any, meta: Meta) -> tuple[dict[str, Any], bool]:
-    cfg = dict(meta.draft_config_json or {})
-    cfg_dirty = False
+    orig_cfg = dict(meta.draft_config_json or {})
+    orig_stage = meta.stage_state_json
+    orig_counts = meta.table_counts_json
+    cfg = dict(orig_cfg)
     if not cfg and not store.in_memory and (disk := _read_yaml_dict(store.yaml_path)):
         cfg = dict(disk)
-        cfg_dirty = True
-    if _ensure_calibration(store, cfg):
-        cfg_dirty = True
+    proj_dir = None if store.in_memory else store.project_dir
+    cfg, stage, counts = upcast_meta_payloads(cfg, orig_stage, orig_counts, project_dir=proj_dir)
+    _ensure_calibration(store, cfg)
+    cfg_dirty = cfg != orig_cfg
     if cfg_dirty:
         meta.draft_config_json = cfg
-    stage_dirty = not meta.stage_state_json
+    stage_dirty = stage != orig_stage
     if stage_dirty:
-        meta.stage_state_json = default_stage_state()
-    return cfg, cfg_dirty or stage_dirty
+        meta.stage_state_json = stage
+    counts_dirty = counts != orig_counts
+    if counts_dirty:
+        meta.table_counts_json = counts
+    return cfg, cfg_dirty or stage_dirty or counts_dirty
 
 
 def _seed_or_load_meta(store: Any, project_name: str) -> dict[str, Any]:
     def_cfg: dict[str, Any] = {
+        "schema_version": CURRENT_BLOB_SCHEMA_VERSION,
         "name": project_name,
         "description": "",
         "link_mode": "dedupe",
@@ -120,9 +127,11 @@ def _seed_or_load_meta(store: Any, project_name: str) -> dict[str, Any]:
         "comparisons": [],
     }
     counts: dict[str, int] = {}
+    proj_dir = None if store.in_memory else store.project_dir
     with store.get_sqlite_session() as s:
         if not (meta := s.get(Meta, 1)):
-            cfg = dict((None if store.in_memory else _read_yaml_dict(store.yaml_path)) or def_cfg)
+            raw_cfg = dict((None if store.in_memory else _read_yaml_dict(store.yaml_path)) or def_cfg)
+            cfg, _, _ = upcast_meta_payloads(raw_cfg, None, None, project_dir=proj_dir)
             _ensure_calibration(store, cfg)
             s.add(_new_meta(cfg))
             s.add(AuditLog(actor="system", action="project_created", target=project_name))

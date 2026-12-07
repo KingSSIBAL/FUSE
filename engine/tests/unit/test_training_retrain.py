@@ -413,7 +413,10 @@ def test_update_round_on_retrain_respects_prev_pool_link_type(
     prev.with_suffix(".link_type").write_text("link_only|777", encoding="utf-8")
     tr_mod._update_round_on_retrain(con, t_store, lnk_lo, "rnd_lt", "v3", 1.5, prev_thr=0.5, seed=777)
     assert len(calls) == 2
-    assert (pdir / "review_pool_v3.link_type").read_text(encoding="utf-8") == "link_only|777"
+    from fused_engine.predict.pool import read_pool_link_type
+
+    assert read_pool_link_type(pdir / "review_pool_v3.parquet") == ("link_only", 777)
+    assert not (pdir / "review_pool_v3.link_type").exists()
     assert flip_kwargs[-1]["threshold_weight"] == pytest.approx(1.5)
     assert flip_kwargs[-1]["prev_threshold_weight"] == pytest.approx(0.5)
 

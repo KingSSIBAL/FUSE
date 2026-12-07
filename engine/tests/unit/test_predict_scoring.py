@@ -626,6 +626,7 @@ def test_pool_mode_rescores_existing_pool_without_full_reblock(tmp_path: Path, m
             ),
             v1_pool,
         )
+        pred_mod.write_pool_link_type(v1_pool, "dedupe_only", seed=42)
 
         monkeypatch.setattr(
             pred_mod,
@@ -914,8 +915,14 @@ def test_pool_mode_resamples_when_project_seed_changes_and_parses_legacy_sidecar
         )
         bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
         pdir = st.project_dir / "pairs" / bhash / "pool"
-        assert (pdir / "review_pool_v1.link_type").read_text(encoding="utf-8") == "dedupe_only|42"
+        from fused_engine.predict.pool import read_pool_link_type
 
+        p1_pq = pdir / "review_pool_v1.parquet"
+        assert read_pool_link_type(p1_pq) == ("dedupe_only", 42)
+        assert not p1_pq.with_suffix(".link_type").exists()
+
+        # Strip Parquet schema metadata and place a legacy .link_type sidecar to verify legacy seed=42 fallback
+        pq.write_table(pq.read_table(p1_pq).replace_schema_metadata({}), p1_pq)
         (pdir / "review_pool_v1.link_type").write_text("dedupe_only", encoding="utf-8")
         orig_block = pred_mod.block_pairs_chunked
         monkeypatch.setattr(
@@ -928,7 +935,8 @@ def test_pool_mode_resamples_when_project_seed_changes_and_parses_legacy_sidecar
                 "j_ps_2", "score_pool", {"mode": "pool", "model_version": "v2", "pool_size": 2}, st, threading.Event()
             )
         )
-        assert (pdir / "review_pool_v2.link_type").read_text(encoding="utf-8") == "dedupe_only|42"
+        assert read_pool_link_type(pdir / "review_pool_v2.parquet") == ("dedupe_only", 42)
+        assert not (pdir / "review_pool_v2.link_type").exists()
 
         monkeypatch.setattr(pred_mod, "block_pairs_chunked", orig_block)
         reblocked = 0
@@ -950,7 +958,8 @@ def test_pool_mode_resamples_when_project_seed_changes_and_parses_legacy_sidecar
             )
         )
         assert reblocked == 1
-        assert (pdir / "review_pool_v3.link_type").read_text(encoding="utf-8") == "dedupe_only|999"
+        assert read_pool_link_type(pdir / "review_pool_v3.parquet") == ("dedupe_only", 999)
+        assert not (pdir / "review_pool_v3.link_type").exists()
 
 
 def test_single_source_pool_rescore_canonical_pair_id_and_left_join_flips(
@@ -1318,8 +1327,12 @@ def test_resolve_predict_model_prior_pool_and_settings_edge_cases(
     for p in (p1, p2, p3):
         pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), p)
         pred_mod.write_pool_link_type(p, "dedupe_only")
-    assert p1.with_suffix(".link_type").read_text(encoding="utf-8") == "dedupe_only|42"
+    from fused_engine.predict.pool import read_pool_link_type
+
+    assert read_pool_link_type(p1) == ("dedupe_only", 42)
+    assert not p1.with_suffix(".link_type").exists()
     assert pred_mod._pool_link_type_matches(p1, "dedupe_only", seed=43) is False
+    pq.write_table(pq.read_table(p1).replace_schema_metadata({}), p1)
     p1.with_suffix(".link_type").write_text("dedupe_only|badseed", encoding="utf-8")
     assert pred_mod._pool_link_type_matches(p1, "dedupe_only", seed=42) is False
     mv_missing_parent = ModelVersion(version="v3", parent_version="v99", kind="labels", applied=True)

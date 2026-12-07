@@ -11,7 +11,7 @@ from sqlalchemy import delete
 from sqlalchemy.exc import OperationalError
 
 from fused_engine.sqlutil import drop_rel, invalidate_tf_cache
-from fused_engine.storage.database import retriable_uow
+from fused_engine.storage.database import _normalize_source_entries, retriable_uow
 from fused_engine.storage.models import BlockingCache, Meta, ModelVersion, _utc_now, resolve_model_version
 from fused_engine.storage.staleness import DEFAULT_STALE_REASONS
 from fused_engine.storage.store_bootstrap import _is_missing_sqlite_table, _new_meta
@@ -197,6 +197,8 @@ def read_config(store: Any) -> dict[str, Any]:
 
 def write_config(store: Any, config: dict[str, Any]) -> None:
     payload = copy.deepcopy(config)
+    if not store.in_memory and isinstance(srcs := payload.get("sources"), list):
+        payload["sources"] = _normalize_source_entries(srcs, store.project_dir)
 
     @retriable_uow()
     def _save() -> None:

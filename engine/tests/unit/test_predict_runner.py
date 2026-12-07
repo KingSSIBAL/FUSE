@@ -264,15 +264,18 @@ def test_run_predict_job_in_memory_pool_mode_generates_review_pool() -> None:
 
 
 def test_pool_link_type_sidecar_matching(tmp_path: Path) -> None:
-    """Verify _pool_link_type_matches requires .link_type sidecar unless expected_link_type is None."""
+    """Verify _pool_link_type_matches reads Parquet schema metadata (zero .link_type sidecars) unless expected_link_type is None."""
+    import pyarrow as pa
+
     # Arrange
     orphan_pool = tmp_path / "review_pool_v1.parquet"
-    orphan_pool.write_bytes(b"")
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), orphan_pool)
 
     # Act & Assert
     assert pred_mod._pool_link_type_matches(orphan_pool, "dedupe_only") is False
     assert pred_mod._pool_link_type_matches(orphan_pool, None) is True
     pred_mod._write_pool_link_type(orphan_pool, "link_dedupe")
+    assert not orphan_pool.with_suffix(".link_type").exists()
     assert pred_mod._pool_link_type_matches(orphan_pool, "link_and_dedupe") is True
     assert pred_mod._pool_link_type_matches(orphan_pool, "link_only") is False
 

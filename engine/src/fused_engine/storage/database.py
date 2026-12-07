@@ -5,10 +5,11 @@ from __future__ import annotations
 import functools
 import logging
 import random
+import shutil
 import sqlite3
 import time
 import uuid
-from contextlib import suppress
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
 
@@ -20,6 +21,14 @@ from tenacity.wait import wait_base
 
 from fused_engine.errors import FuseProblemError
 from fused_engine.sqlutil import replace_atomic as replace_atomic
+from fused_engine.storage.manifest import CURRENT_BLOB_SCHEMA_VERSION as CURRENT_BLOB_SCHEMA_VERSION
+from fused_engine.storage.manifest import _has_table
+from fused_engine.storage.manifest import _normalize_source_entries as _normalize_source_entries
+from fused_engine.storage.manifest import normalize_project_rel_posix as normalize_project_rel_posix
+from fused_engine.storage.manifest import upcast_database_json_blobs as upcast_database_json_blobs
+from fused_engine.storage.manifest import upcast_meta_payloads as upcast_meta_payloads
+from fused_engine.storage.manifest import upcast_model_version_payloads as upcast_model_version_payloads
+from fused_engine.storage.manifest import upcast_table_counts as upcast_table_counts
 from fused_engine.storage.models import CREATE_LABELS_CURRENT_VIEW_SQL, Base
 
 if TYPE_CHECKING:
@@ -228,10 +237,42 @@ def _vtuple(v: str) -> tuple[int, ...]:
     return tuple(int("".join(c for c in t if c.isascii() and c.isdigit()) or "0") for t in v.strip().split("."))
 
 
-def _read_existing_schema_version(engine: Engine) -> str | None:
+def validate_existing_schema_version(sqlite_path: Path | None) -> str | None:
+    """Read-only probe of project.sqlite schema_version, failing closed if > CURRENT_SCHEMA_VERSION before any mutation."""
+    if sqlite_path is None or str(sqlite_path) == ":memory:" or not sqlite_path.is_file():
+        return None
+    cur: str | None = None
+    with (
+        suppress(sqlite3.Error, OSError),
+        closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con,
+    ):
+        has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+        if has_meta is not None:
+            row = con.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()
+            cur = None if row is None else str(row[0] or "1.0.0")
+    if cur is not None and _vtuple(cur) > _vtuple(CURRENT_SCHEMA_VERSION):
+        raise FuseProblemError(
+            409,
+            f"Project schema {cur} is newer than engine schema {CURRENT_SCHEMA_VERSION}.",
+            code="PROJECT_SCHEMA_NEWER_THAN_APP",
+            remediation="Upgrade FUSE to open this project.",
+        )
+    return cur
+
+
+def _read_existing_schema_version(engine: Engine, sqlite_path: Path | None = None) -> str | None:
+    if sqlite_path is not None and str(sqlite_path) != ":memory:" and sqlite_path.is_file():
+        with (
+            suppress(sqlite3.Error, OSError),
+            closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con,
+        ):
+            has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
+            if has_meta is None:
+                return None
+            row = con.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()
+            return None if row is None else str(row[0] or "1.0.0")
     with engine.connect() as conn:
-        has_meta = conn.execute(text("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'")).fetchone()
-        if has_meta is None:
+        if not _has_table(conn, "meta"):
             return None
         row = conn.execute(text("SELECT schema_version FROM meta WHERE id = 1")).fetchone()
         return None if row is None else str(row[0] or "1.0.0")
@@ -252,8 +293,56 @@ def _backup_before_migration(engine: Engine, sqlite_path: Path | None) -> None:
         ) from exc
 
 
+def _snapshot_pre_migrate_raw(sqlite_path: Path | None) -> Path | None:
+    if sqlite_path is None or str(sqlite_path) == ":memory:" or not sqlite_path.is_file():
+        return None
+    wal_path = sqlite_path.with_name(f"{sqlite_path.name}-wal")
+    if wal_path.is_file() and wal_path.stat().st_size > 0:
+        return None
+    snap = sqlite_path.with_name(f".{sqlite_path.name}.{uuid.uuid4().hex[:8]}.rollback")
+    shutil.copyfile(sqlite_path, snap)
+    return snap
+
+
+def _restore_sqlite_after_failed_migration(engine: Engine, sqlite_path: Path | None, raw_snap: Path | None) -> None:
+    if sqlite_path is None or str(sqlite_path) == ":memory:":
+        return
+    engine.dispose()
+    for suf in ("-wal", "-shm"):
+        with suppress(OSError):
+            sqlite_path.with_name(f"{sqlite_path.name}{suf}").unlink(missing_ok=True)
+    if raw_snap is not None and raw_snap.is_file():
+        replace_atomic(raw_snap, sqlite_path)
+        return
+    pre_bak = sqlite_path.with_name("project.sqlite.pre_migrate.bak")
+    if pre_bak.is_file():
+        tmp = sqlite_path.with_name(f".{sqlite_path.name}.{uuid.uuid4().hex[:8]}.restore")
+        try:
+            shutil.copyfile(pre_bak, tmp)
+            replace_atomic(tmp, sqlite_path)
+        finally:
+            with suppress(OSError):
+                tmp.unlink(missing_ok=True)
+
+
+def upgrade_legacy_sqlite_payloads(engine: Engine, sqlite_path: Path, project_dir: Path) -> None:
+    """Create pre_migrate.bak (fail-closed) and atomically upcast legacy pre-1.0.0 SQLite JSON blobs on a 1.3.0 DB."""
+    raw_snap = _snapshot_pre_migrate_raw(sqlite_path)
+    try:
+        _backup_before_migration(engine, sqlite_path)
+        with engine.begin() as conn:
+            upcast_database_json_blobs(conn, project_dir=project_dir)
+    except Exception:
+        _restore_sqlite_after_failed_migration(engine, sqlite_path, raw_snap)
+        raise
+    finally:
+        if raw_snap is not None:
+            with suppress(OSError):
+                raw_snap.unlink(missing_ok=True)
+
+
 def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:
-    cur = _read_existing_schema_version(engine)
+    cur = _read_existing_schema_version(engine, sqlite_path)
     if cur is None:
         Base.metadata.create_all(bind=engine)
         with engine.begin() as tx:
@@ -268,12 +357,23 @@ def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:
         )
     if _vtuple(cur) == _vtuple(CURRENT_SCHEMA_VERSION):
         return cur
-    _backup_before_migration(engine, sqlite_path)
-    Base.metadata.create_all(bind=engine)
-    with engine.begin() as conn:
-        for tv in sorted(MIGRATIONS, key=_vtuple):
-            if _vtuple(tv) > _vtuple(cur):
-                MIGRATIONS[tv](conn)
-                cur = tv
-        conn.execute(text("UPDATE meta SET schema_version = :ver WHERE id = 1"), {"ver": CURRENT_SCHEMA_VERSION})
+    raw_snap = _snapshot_pre_migrate_raw(sqlite_path)
+    try:
+        _backup_before_migration(engine, sqlite_path)
+        proj_dir = sqlite_path.parent if sqlite_path is not None and str(sqlite_path) != ":memory:" else None
+        with engine.begin() as conn:
+            Base.metadata.create_all(bind=conn)
+            for tv in sorted(MIGRATIONS, key=_vtuple):
+                if _vtuple(tv) > _vtuple(cur):
+                    MIGRATIONS[tv](conn)
+                    cur = tv
+            upcast_database_json_blobs(conn, project_dir=proj_dir)
+            conn.execute(text("UPDATE meta SET schema_version = :ver WHERE id = 1"), {"ver": CURRENT_SCHEMA_VERSION})
+    except Exception:
+        _restore_sqlite_after_failed_migration(engine, sqlite_path, raw_snap)
+        raise
+    finally:
+        if raw_snap is not None:
+            with suppress(OSError):
+                raw_snap.unlink(missing_ok=True)
     return CURRENT_SCHEMA_VERSION
