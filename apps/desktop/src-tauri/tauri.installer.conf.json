@@ -1,0 +1,38 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "publisher": "Reijel C. Agub",
+    "homepage": "https://github.com/KingSSIBAL/FUSE",
+    "copyright": "Copyright (c) 2026 Reijel C. Agub",
+    "license": "GPL-3.0-or-later",
+    "licenseFile": "../../../LICENSE",
+    "shortDescription": "Offline desktop entity-resolution and record-linkage workbench",
+    "longDescription": "FUSE is an offline Windows x64 desktop entity-resolution workbench powered by DuckDB, Splink 5, and Tauri 2 for probabilistic record linkage, deduplication, clerical review, and survivorship.",
+    "resources": {
+      "../../../resources/": null,
+      "installer-stage/python/": "python/",
+      "installer-stage/resources/": "resources/",
+      "installer-stage/sbom.cdx.json": "sbom.cdx.json",
+      "installer-stage/LICENSE": "LICENSE",
+      "installer-stage/THIRD_PARTY_NOTICES.txt": "THIRD_PARTY_NOTICES.txt",
+      "installer-stage/docs/licenses.md": "docs/licenses.md"
+    },
+    "windows": {
+      "webviewInstallMode": {
+        "type": "skip"
+      },
+      "nsis": {
+        "installMode": "currentUser",
+        "displayLanguageSelector": false,
+        "compression": "lzma",
+        "startMenuFolder": "FUSE"
+      },
+      "wix": {
+        "language": "en-US",
+        "upgradeCode": "eee67766-1918-5c80-8587-14f8c9b74a23"
+      }
+    }
+  }
+}
