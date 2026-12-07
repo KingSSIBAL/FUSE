@@ -44,9 +44,10 @@ COMPARE_METRIC_KEYS: tuple[str, ...] = ("f1", "precision", "recall", "f0_5", "f2
 
 def _ht_zero_hit_fn_upper_95(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> float:
     total = 0.0
-    for b, (n_h, a_h, m_h) in counts.items():
+    for b, (n_h, tp_h, fp_h, fn_h) in counts.items():
         n_pop = pops.get(b, 0.0)
-        if n_pop > n_h and a_h == 0 and m_h == 0 and n_h > 0:
+        tn_h = n_h - tp_h - fp_h - fn_h
+        if n_pop > n_h and tn_h > 0 and fn_h == 0 and n_h > 0:
             total += _wendell_schmee_zero_hit_upper_95(n_pop, n_h)
     return total
 
@@ -125,7 +126,7 @@ def compute_ht_f1_ci95_bounds(
         ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom) if (tp_hat > 0.0 and err_hat > 0.0) else 0.0
     )
     kg_bounds = _korn_graubard_ci95(f1_hat, var_f1, n_tot, len(counts), df=_incomplete_strata_df(pops, counts))
-    e_zero_fn = _ht_zero_hit_fn_upper_95(pops, counts)
+    e_zero_fn = _ht_zero_hit_fn_upper_95(pops, conf_counts)
     d_tp, d_tn = _ht_zero_hit_fp_split(pops, conf_counts)
     has_ws = (e_zero_fn + d_tp + d_tn) > 0.0
     ws_denom = denom - d_tp + d_tn + e_zero_fn
@@ -167,9 +168,7 @@ def _compute_recall_ci95(
     n_tot = sum(c[0] for c in counts.values())
     var_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat) if (tp_hat > 0.0 and fn_hat > 0.0) else 0.0
     kg_bounds = _korn_graubard_ci95(r_hat, var_r, n_tot, len(counts), df=_incomplete_strata_df(pops, counts))
-    e_zero = _ht_zero_hit_fn_upper_95(
-        pops, {b: [c[0], c[1], c[3]] for b, c in counts.items() if (c[0] - c[1] - c[2] - c[3]) > 0}
-    )
+    e_zero = _ht_zero_hit_fn_upper_95(pops, counts)
     ws_lo = (tp_hat / (denom_r + e_zero)) if e_zero > 0.0 else None
     has_inc_fn = _has_incomplete_count(pops, counts, 3)
     return _combine_kg_and_ws_bounds(r_hat, tp_hat, kg_bounds, ws_lo, has_inc_fn)[1]
