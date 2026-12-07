@@ -77,6 +77,23 @@ def _record_hydrated_view(store: Any, view_name: str) -> None:
             views.add(view_name)
 
 
+def _warn_missing_configured_sources(cfg_srcs: list[dict[str, Any]], mounted: list[str]) -> None:
+    mounted_set = set(mounted)
+    for src in cfg_srcs:
+        sname = str(src.get("name") or "").strip()
+        if not sname:
+            continue
+        vn = sname if sname.startswith("src_") else f"src_{sname}"
+        if vn not in mounted_set:
+            artifact = str(src.get("parquet_path") or src.get("path") or f"sources/{sname}.parquet")
+            logger.warning(
+                "Configured source view %s could not be hydrated from %s",
+                vn,
+                artifact,
+                extra={"structured_data": {"view": vn, "artifact": artifact, "reason": "missing_or_corrupt"}},
+            )
+
+
 def _hydrate_sources(tc: duckdb.DuckDBPyConnection, sdir: Path, cfg: dict[str, Any], mounted: list[str]) -> None:
     cfg_srcs = [s for s in (cfg.get("sources") or []) if isinstance(s, dict)]
     for pq_f in sorted(_valid_pqs(sdir)):
@@ -97,6 +114,7 @@ def _hydrate_sources(tc: duckdb.DuckDBPyConnection, sdir: Path, cfg: dict[str, A
                 exc,
                 extra={"structured_data": {"view": vn, "artifact": str(rpq)}},
             )
+    _warn_missing_configured_sources(cfg_srcs, mounted)
 
 
 def _active_ver(cfg: dict[str, Any]) -> str:

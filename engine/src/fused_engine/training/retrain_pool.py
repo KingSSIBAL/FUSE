@@ -12,6 +12,7 @@ import pyarrow.parquet as pq
 
 from fused_engine import sqlutil as su
 from fused_engine.predict import write_pool_link_type
+from fused_engine.predict.pool import read_pool_link_type
 from fused_engine.splink_layer._compat import linker_link_type
 from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import ReviewRound, canonical_model_version_id
@@ -27,11 +28,8 @@ logger = logging.getLogger(__name__)
 
 
 def _prev_pool_link_type(prev: Path, in_mv_lt: Any) -> tuple[str | None, bool]:
-    sidecar = prev.with_suffix(".link_type")
-    if sidecar.is_file():
-        with contextlib.suppress(OSError):
-            if lt_raw := sidecar.read_text(encoding="utf-8").strip().partition("|")[0].strip():
-                return su.normalize_link_mode(lt_raw), True
+    if (parsed := read_pool_link_type(prev)) is not None:
+        return parsed[0], True
     return (su.normalize_link_mode(in_mv_lt), False) if in_mv_lt else (None, False)
 
 

@@ -403,7 +403,12 @@ def test_chained_em_predict_cluster_review_and_retrain_flow(trained_people_store
     assert (store.project_dir / "project.sqlite.bak").is_file()
     pool_v2_files = list(store.project_dir.glob("pairs/**/pool/review_pool_v2.parquet"))
     assert len(pool_v2_files) == 1
-    assert pool_v2_files[0].with_suffix(".link_type").read_text(encoding="utf-8").startswith("dedupe_only|")
+    from fused_engine.predict.pool import read_pool_link_type
+
+    pool_v2_meta = read_pool_link_type(pool_v2_files[0])
+    assert pool_v2_meta is not None
+    assert pool_v2_meta[0] == "dedupe_only"
+    assert not pool_v2_files[0].with_suffix(".link_type").exists()
     with store.get_sqlite_session() as sess:
         v2 = sess.scalar(select(ModelVersion).where(ModelVersion.version == "v2"))
         assert v2 is not None

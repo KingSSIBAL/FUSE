@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 from fused_engine import sqlutil as su
 from fused_engine.predict.preflight import _PROGRESS_TOTAL, _part_sort_key, _pkg_attr, _valid_parquet_files
 from fused_engine.splink_layer import predict as _sp
+from fused_engine.storage.manifest import POOL_META_KEY
 from fused_engine.storage.models import ModelVersion, canonical_model_version_id
 
 if TYPE_CHECKING:
@@ -163,32 +164,58 @@ def generate_review_pool(
     return target_path
 
 
+def _parse_pool_meta_value(raw: str) -> tuple[str, int] | None:
+    lt_raw, sep, seed_raw = raw.strip().partition("|")
+    if not lt_raw.strip():
+        return None
+    try:
+        stored_seed = int(seed_raw.strip()) if sep else 42
+    except ValueError:
+        return None
+    return su.normalize_link_mode(lt_raw), stored_seed
+
+
+def read_pool_link_type(pool_path: Path) -> tuple[str, int] | None:
+    """Read (link_type, seed) from Parquet schema metadata, falling back to legacy .link_type sidecars."""
+    if pool_path.is_file():
+        with contextlib.suppress(Exception):
+            schema_meta = pq.read_schema(pool_path).metadata or {}
+            if (raw_bytes := schema_meta.get(POOL_META_KEY)) is not None:
+                return _parse_pool_meta_value(raw_bytes.decode("utf-8"))
+    sidecar = pool_path.with_suffix(".link_type")
+    if sidecar.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError):
+            return _parse_pool_meta_value(sidecar.read_text(encoding="utf-8"))
+    return None
+
+
 def _pool_link_type_matches(pool_path: Path, expected_link_type: str | None, *, seed: int | None = None) -> bool:
     if expected_link_type is None and seed is None:
         return True
-    meta_path = pool_path.with_suffix(".link_type")
-    if not meta_path.is_file():
+    if (parsed := read_pool_link_type(pool_path)) is None:
         return False
-    with contextlib.suppress(OSError, ValueError):
-        lt_raw, sep, seed_raw = meta_path.read_text(encoding="utf-8").strip().partition("|")
-        stored_seed = int(seed_raw) if sep else 42
-        lt_ok = expected_link_type is None or su.normalize_link_mode(lt_raw) == su.normalize_link_mode(
-            expected_link_type
-        )
-        seed_ok = seed is None or stored_seed == su.resolve_project_seed(override_seed=seed)
-        return lt_ok and seed_ok
-    return False
+    stored_lt, stored_seed = parsed
+    lt_ok = expected_link_type is None or stored_lt == su.normalize_link_mode(expected_link_type)
+    seed_ok = seed is None or stored_seed == su.resolve_project_seed(override_seed=seed)
+    return lt_ok and seed_ok
 
 
 def write_pool_link_type(pool_path: Path, link_type: str, seed: int = 42) -> None:
+    """Embed normalized '<link_type>|<seed>' into Parquet schema metadata (zero .link_type text sidecars)."""
     eff_seed = su.resolve_project_seed(override_seed=seed)
-    sidecar = pool_path.with_suffix(".link_type")
-    tmp = sidecar.with_name(f".{sidecar.name}.{uuid.uuid4().hex[:8]}.tmp")
+    payload = f"{su.normalize_link_mode(link_type)}|{eff_seed}".encode()
+    if not pool_path.is_file():
+        return
+    tmp = pool_path.with_name(f".{pool_path.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        sidecar.parent.mkdir(parents=True, exist_ok=True)
-        tmp.write_text(f"{su.normalize_link_mode(link_type)}|{eff_seed}", encoding="utf-8")
-        su.replace_atomic(tmp, sidecar)
-    except OSError:
+        tbl = pq.read_table(pool_path)
+        meta = dict(tbl.schema.metadata or {})
+        meta[POOL_META_KEY] = payload
+        pq.write_table(tbl.replace_schema_metadata(meta), tmp, compression="zstd", row_group_size=122_880)
+        su.replace_atomic(tmp, pool_path)
+        with contextlib.suppress(OSError):
+            pool_path.with_suffix(".link_type").unlink(missing_ok=True)
+    except Exception:
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
 

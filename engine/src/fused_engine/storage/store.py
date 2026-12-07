@@ -23,6 +23,7 @@ from fused_engine.storage.database import (
     create_sqlite_engine,
     retriable_uow,
     run_migrations,
+    upcast_database_json_blobs,
 )
 from fused_engine.storage.duckdb_runtime import _active_ver as _active_ver
 from fused_engine.storage.duckdb_runtime import _bind_ver as _bind_ver
@@ -64,7 +65,13 @@ from fused_engine.storage.locking import ProjectStoreClosedError as ProjectStore
 from fused_engine.storage.locking import acquire_project_lock as acquire_project_lock
 from fused_engine.storage.locking import is_path_locked_in_process as is_path_locked_in_process
 from fused_engine.storage.locking import release_project_lock as release_project_lock
-from fused_engine.storage.manifest import validate_existing_manifest, validate_or_create_manifest
+from fused_engine.storage.manifest import (
+    CURRENT_FORMAT_VERSION,
+    migrate_legacy_pool_sidecars,
+    parse_semver,
+    validate_existing_manifest,
+    validate_or_create_manifest,
+)
 from fused_engine.storage.models import Meta, ModelVersion, _utc_now
 from fused_engine.storage.parquet_backup import ParquetBackupStage as ParquetBackupStage
 from fused_engine.storage.staleness import DEFAULT_STALE_REASONS as DEFAULT_STALE_REASONS
@@ -128,6 +135,7 @@ class ProjectStore:
         self._closed = False
         self._holds_lock = False
         self._spills_cleaned = False
+        self._skip_wal_checkpoint_on_close = False
         self._hydrated_views: set[str] = set()
         mem = Path(":memory:")
         root = mem if self.in_memory else Path(project_dir).resolve()
@@ -193,14 +201,24 @@ class ProjectStore:
     def clean_orphan_spills(self) -> None:
         clean_orphan_spills(self)
 
+    def _upgrade_legacy_format_artifacts(self, existing_manifest: dict[str, str] | None) -> None:
+        if existing_manifest is not None and parse_semver(existing_manifest["format_version"]) >= parse_semver(
+            CURRENT_FORMAT_VERSION
+        ):
+            return
+        with self.get_sqlite_engine().begin() as conn:
+            upcast_database_json_blobs(conn, project_dir=self.project_dir)
+        migrate_legacy_pool_sidecars(self.pairs_dir)
+
     def initialize_layout(self, project_name: str = "Untitled Project") -> None:
         self._ensure_open()
         had_lock = self._holds_lock
         if not self.in_memory:
             self.acquire_lock(allow_reentrant=True)
         try:
+            existing_manifest: dict[str, str] | None = None
             if not self.in_memory:
-                validate_existing_manifest(self.project_dir)
+                existing_manifest = validate_existing_manifest(self.project_dir)
                 dirs = (self.sources_dir, self.cache_dir, self.temp_dir, self.pairs_dir)
                 for d in (*dirs, self.models_dir, self.libraries_dir, self.exports_dir, self.logs_dir):
                     d.mkdir(parents=True, exist_ok=True)
@@ -208,9 +226,11 @@ class ProjectStore:
                     self.clean_orphan_spills()
             run_migrations(self.get_sqlite_engine(), None if self.in_memory else self.sqlite_path)
             if not self.in_memory:
+                self._upgrade_legacy_format_artifacts(existing_manifest)
                 validate_or_create_manifest(self.project_dir, schema_version=CURRENT_SCHEMA_VERSION)
             _seed_or_load_meta(self, project_name)
         except Exception:
+            self._skip_wal_checkpoint_on_close = True
             if not had_lock:
                 release_project_lock(self)
             raise
@@ -417,7 +437,7 @@ class ProjectStore:
                 logger.warning("Failed to close DuckDB connection during ProjectStore.close(): %s", exc)
             self._duckdb_con = None
         if self._sqlite_engine is not None:
-            if not self.in_memory:
+            if not self.in_memory and not self._skip_wal_checkpoint_on_close:
                 try:
                     with self._sqlite_engine.connect() as conn:
                         conn.execution_options(isolation_level="AUTOCOMMIT").execute(

@@ -70,7 +70,7 @@ def test_manifest_creation_and_fail_closed_on_newer_versions(tmp_path: Path) -> 
         assert data["schema_version"] == sdb.CURRENT_SCHEMA_VERSION
         assert st.manifest_path == mpath
 
-    for newer in ("0.5.1", "0.6.0", "1.0.0"):
+    for newer in ("1.0.1", "1.1.0", "2.0.0"):
         bad_proj = tmp_path / f"proj_{newer.replace('.', '_')}"
         bad_proj.mkdir()
         (bad_proj / MANIFEST_FILENAME).write_text(
@@ -117,7 +117,9 @@ def test_project_config_v1_and_v04_upcaster() -> None:
     }
     cfg = upcast_project_config(legacy_v04)
     assert isinstance(cfg, ProjectConfigV1)
-    assert cfg.schema_version == "0.5.0"
+    assert cfg.schema_version == "1.0.0"
+    for leg_ver in ("0.3.0", "0.4.0", "0.5.0", "1.0.0"):
+        assert upcast_project_config({"schema_version": leg_ver, "name": "Up"}).schema_version == "1.0.0"
     assert cfg.name == "Untitled Project"
     assert cfg.description == ""
     assert cfg.link_mode == "dedupe"
@@ -368,3 +370,107 @@ def test_preview_fallback_resolves_relative_file_path_outside_cwd(
         preview = get_source_preview(st, source_name="customers", limit=10)
         assert len(preview.rows) == 2
         assert preview.rows[0]["name"] == "Alice"
+
+
+def test_json_blob_upcasters_and_path_normalization(tmp_path: Path) -> None:
+    """Verify explicit Meta/ModelVersion JSON blob upcasters and POSIX path normalization."""
+    from fused_engine.storage.manifest import (
+        normalize_project_rel_posix,
+        upcast_meta_payloads,
+        upcast_model_version_payloads,
+    )
+
+    proj = tmp_path / "upcast_proj"
+    (proj / "sources").mkdir(parents=True)
+    pq_src = proj / "sources" / "people.parquet"
+    pq.write_table(pa.table({"unique_id": [1]}), pq_src)
+
+    assert normalize_project_rel_posix("", proj) == ""
+    assert normalize_project_rel_posix(":memory:", proj) == ":memory:"
+    assert normalize_project_rel_posix("virtual_table", proj) == "virtual_table"
+    assert normalize_project_rel_posix(r".\sources\people.parquet", proj) == "sources/people.parquet"
+    assert normalize_project_rel_posix(str(pq_src), proj) == "sources/people.parquet"
+    assert (
+        normalize_project_rel_posix(r"C:\old_machine\old_proj\sources\people.parquet", proj) == "sources/people.parquet"
+    )
+    ext = tmp_path / "external.csv"
+    assert normalize_project_rel_posix(str(ext), proj) == str(ext)
+
+    cfg, stage, counts = upcast_meta_payloads(
+        {"name": None, "sources": [{"name": "people", "path": r"sources\people.parquet"}, "raw_str"]},
+        '{"ingest": {"status": "done"}}',
+        {"src_people": "4", "bad_bool": True, "bad_none": None, "bad_str": "nan"},
+        project_dir=proj,
+    )
+    assert cfg["schema_version"] == "1.0.0"
+    assert cfg["name"] == "Untitled Project"
+    assert cfg["sources"][0]["path"] == "sources/people.parquet"
+    assert stage["ingest"]["status"] == "done"
+    assert counts == {"src_people": 4}
+
+    with pytest.raises(FuseProblemError) as bad_cfg_exc:
+        upcast_meta_payloads({"schema_version": "2.0.0"}, {}, {})
+    assert bad_cfg_exc.value.code == "PROJECT_SCHEMA_NEWER_THAN_APP"
+
+    sdict, mdict, ldict = upcast_model_version_payloads(
+        {"link_type": "link_dedupe"}, {"f1": 0.9}, {"schema_version": "1.1.0", "tool": "FUSE"}
+    )
+    assert sdict == {"link_type": "link_and_dedupe", "__fuse_splink_version": "5.0.0"}
+    assert mdict == {"f1": 0.9, "schema_version": "1.0.0"}
+    assert ldict == {"schema_version": "1.1.0", "tool": "FUSE"}
+
+    bad_cases: tuple[tuple[dict[str, Any], dict[str, Any], dict[str, Any]], ...] = (
+        ({"__fuse_splink_version": "6.0.0"}, {}, {}),
+        ({}, {"schema_version": "2.0.0"}, {}),
+        ({}, {}, {"schema_version": "2.0.0"}),
+    )
+    for args in bad_cases:
+        with pytest.raises(FuseProblemError) as exc_info:
+            upcast_model_version_payloads(*args)
+        assert exc_info.value.code == "PROJECT_SCHEMA_NEWER_THAN_APP"
+
+    upcast_cfg = upcast_project_config(
+        {
+            "sources": [
+                {"name": "s1", "path": r".\sources\people.parquet", "parquet_path": str(pq_src), "file_path": ""},
+                {"name": "s2", "path": str(ext)},
+            ]
+        },
+        project_dir=proj,
+    )
+    assert upcast_cfg.sources[0].path == "sources/people.parquet"
+    assert upcast_cfg.sources[0].parquet_path == "sources/people.parquet"
+    assert upcast_cfg.sources[0].file_path == ""
+    assert upcast_cfg.sources[1].path == str(ext)
+    assert upcast_project_config({"sources": [{"name": "s3", "path": str(ext)}]}).sources[0].path == str(ext)
+    with pytest.raises(ValueError, match="Unsupported project config schema_version"):
+        upcast_project_config({"schema_version": "0.5.beta"})
+
+
+def test_pool_parquet_metadata_and_legacy_sidecar_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Parquet schema metadata write, atomic failure cleanup, and legacy .link_type sidecar migration."""
+    from fused_engine import sqlutil as su
+    from fused_engine.predict.pool import read_pool_link_type, write_pool_link_type
+    from fused_engine.storage.manifest import migrate_legacy_pool_sidecars
+
+    proj = tmp_path / "pool_meta_proj"
+    pool_dir = proj / "pairs" / "abcd" / "pool"
+    pool_dir.mkdir(parents=True)
+    pool_pq = pool_dir / "review_pool_v1.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1.0]}), pool_pq)
+    assert read_pool_link_type(pool_pq) is None
+    write_pool_link_type(pool_pq, "link_only", seed=42)
+    assert read_pool_link_type(pool_pq) == ("link_only", 42)
+    assert not pool_pq.with_suffix(".link_type").exists()
+
+    monkeypatch.setattr(su, "replace_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    write_pool_link_type(pool_pq, "dedupe_only", seed=99)
+    assert read_pool_link_type(pool_pq) == ("link_only", 42)
+    assert list(pool_dir.glob("*.tmp")) == []
+    monkeypatch.undo()
+
+    pool_pq.with_suffix(".link_type").write_text("link_only|42", encoding="utf-8")
+    (pool_dir / "bad.link_type").write_text("dedupe_only|notanint", encoding="utf-8")
+    assert migrate_legacy_pool_sidecars(proj / "pairs") == 1
+    assert list((proj / "pairs").rglob("*.link_type")) == []
+    assert migrate_legacy_pool_sidecars(proj / "nonexistent_pairs") == 0
