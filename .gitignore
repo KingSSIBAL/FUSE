@@ -177,6 +177,9 @@ graphify-out/
 /GEMINI.md
 /docs/*
 !/docs/licenses.md
+!/docs/perf/
+/docs/perf/*
+!/docs/perf/math_mc_10k.json
 /3.12/
 /temp_spill/
 

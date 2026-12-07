@@ -10,4 +10,5 @@ export interface ProjectCreateRequest {
   name: string;
   path: string;
   description?: string;
+  seed?: number | null;
 }

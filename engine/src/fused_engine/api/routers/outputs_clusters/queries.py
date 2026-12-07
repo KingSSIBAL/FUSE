@@ -105,6 +105,8 @@ def _enrich_page_cluster_topology(
     m_uid: str,
     sp_info: tuple[list[str], str, str, str],
     threshold: float,
+    *,
+    seed: int = 42,
 ) -> None:
     elig_sizes = _classify_page_topology_rows(rows)
     if not elig_sizes:
@@ -125,7 +127,7 @@ def _enrich_page_cluster_topology(
     for r in rows:
         if (cid := str(r["cluster_id"])) in elig_sizes:
             r["is_ktruss_hairball"], r["maxst_bottleneck_confidence"] = compute_cluster_topology_diagnostics(
-                elig_sizes[cid], edges_by_cid.get(cid, [])
+                elig_sizes[cid], edges_by_cid.get(cid, []), seed=seed
             )
 
 
@@ -307,13 +309,18 @@ def _compute_detail_topology(
     uid_l_col: str | None = None,
     uid_r_col: str | None = None,
     src_canon_map: Mapping[str, str] | None = None,
+    seed: int = 42,
 ) -> tuple[bool, float | None]:
     if total_records <= 1:
         return False, 1.0
     if total_records > MAX_KTRUSS_NODES or total_edges > MAX_KTRUSS_EDGES:
         return True, 0.0
     if topo_edges is not None:
-        return (False, None) if not topo_edges else compute_cluster_topology_diagnostics(total_records, topo_edges)
+        return (
+            (False, None)
+            if not topo_edges
+            else compute_cluster_topology_diagnostics(total_records, topo_edges, seed=seed)
+        )
     if not edges:
         return False, None
     w_edges: list[tuple[str, str, float]] = []
@@ -322,4 +329,4 @@ def _compute_detail_topology(
         ur = _qualify_detail_endpoint(e, "r", uid_col=uid_r_col, src_canon_map=src_canon_map)
         if ul and ur:
             w_edges.append((ul, ur, _detail_edge_prob(e)))
-    return compute_cluster_topology_diagnostics(total_records, w_edges)
+    return compute_cluster_topology_diagnostics(total_records, w_edges, seed=seed)

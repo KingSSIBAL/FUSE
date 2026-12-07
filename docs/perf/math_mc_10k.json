@@ -1,0 +1,300 @@
+{
+  "schema_version": 1,
+  "generated_at_utc": "2026-12-07T17:40:36.331168+00:00",
+  "seed_base": 20260700,
+  "replications": 10000,
+  "workers": 12,
+  "elapsed_seconds": 130.193,
+  "all_passed": true,
+  "suites": {
+    "1_stratified_ht_ci": {
+      "passed": true,
+      "replications": 10000,
+      "dense_3band": {
+        "f1_cov95": 0.9627,
+        "precision_cov95": 0.9816,
+        "recall_cov95": 0.9807,
+        "f1_bias": 0.000406,
+        "f1_mc_se": 0.000434,
+        "precision_bias": -0.000548,
+        "precision_mc_se": 0.000538,
+        "recall_bias": 0.00441,
+        "recall_mc_se": 0.000591
+      },
+      "rare_band0_zero_hit": {
+        "f1_cov95": 0.9979,
+        "recall_cov95": 0.9971,
+        "zero_hit_band0_rate": 0.949,
+        "f1_bias": 0.00639,
+        "f1_mc_se": 0.000728,
+        "recall_bias": 0.020954,
+        "recall_mc_se": 0.001066
+      },
+      "zero_fp_precision_boundary": {
+        "precision_cov95": 0.9974,
+        "zero_fp_rate": 0.0725,
+        "precision_bias": 0.00087,
+        "precision_mc_se": 0.001301
+      },
+      "near_census_neff_1e11": {
+        "cov95": 0.9487,
+        "bias": -1.14e-08,
+        "mc_se": 1.58e-08
+      },
+      "elapsed_seconds": 17.854
+    },
+    "2_oasis_active_inference": {
+      "passed": true,
+      "replications": 10000,
+      "scenarios": {
+        "1pct": {
+          "passed": true,
+          "true_tp": 8.0,
+          "tp_bias": -0.01325,
+          "tp_mc_se": 0.02154,
+          "true_fn": 2.0,
+          "fn_bias": -0.01977,
+          "fn_mc_se": 0.03643,
+          "tp_ci95_cov": 0.9305,
+          "f1_var_oasis": 0.01616288,
+          "f1_var_srs": 0.09382782,
+          "variance_reduction_ratio": 5.8051
+        },
+        "10pct": {
+          "passed": true,
+          "true_tp": 80.0,
+          "tp_bias": 0.04888,
+          "tp_mc_se": 0.07025,
+          "true_fn": 20.0,
+          "fn_bias": 0.07352,
+          "fn_mc_se": 0.10605,
+          "tp_ci95_cov": 0.9345,
+          "f1_var_oasis": 0.00327692,
+          "f1_var_srs": 0.00891017,
+          "variance_reduction_ratio": 2.7191
+        },
+        "50pct": {
+          "passed": true,
+          "true_tp": 420.0,
+          "tp_bias": 0.04223,
+          "tp_mc_se": 0.16479,
+          "true_fn": 80.0,
+          "fn_bias": 0.04246,
+          "fn_mc_se": 0.17113,
+          "tp_ci95_cov": 0.9379,
+          "f1_var_oasis": 0.00056742,
+          "f1_var_srs": 0.00085934,
+          "variance_reduction_ratio": 1.5145
+        }
+      },
+      "elapsed_seconds": 4.794
+    },
+    "3_ltt_3zone_fwer": {
+      "passed": true,
+      "replications": 10000,
+      "scenarios": {
+        "rare_heavy_100": {
+          "passed": true,
+          "empirical_fwer": 0.0,
+          "nominal_delta": 0.05,
+          "mc_se": 0.0,
+          "upper_bound": 0.05654
+        },
+        "hetero_boundary_20": {
+          "passed": true,
+          "empirical_fwer": 0.0047,
+          "nominal_delta": 0.05,
+          "mc_se": 0.00068,
+          "upper_bound": 0.05654
+        },
+        "unweighted_boundary": {
+          "passed": true,
+          "empirical_fwer": 0.0004,
+          "nominal_delta": 0.05,
+          "mc_se": 0.0002,
+          "upper_bound": 0.05654
+        },
+        "clean_power": {
+          "passed": true,
+          "empirical_power": 1.0,
+          "mc_se": 0.0
+        }
+      },
+      "elapsed_seconds": 10.053
+    },
+    "4_sequential_ec2st_drift": {
+      "passed": true,
+      "replications": 10000,
+      "scenarios": {
+        "h0_finite_pool": {
+          "passed": true,
+          "false_alarm_rate": 0.0003,
+          "fa_upper_bound": 0.05654,
+          "mean_wealth": 0.99926,
+          "wealth_mc_se": 0.0119
+        },
+        "h0_fresh_ref": {
+          "passed": true,
+          "false_alarm_rate": 0.0009,
+          "fa_upper_bound": 0.05654,
+          "mean_wealth": 0.99114,
+          "wealth_mc_se": 0.01527
+        },
+        "h0_telemetry_multibatch": {
+          "passed": true,
+          "false_alarm_rate": 0.0054,
+          "fa_upper_bound": 0.05654,
+          "mean_wealth": 0.98197,
+          "wealth_mc_se": 0.03023
+        },
+        "h1_telemetry_shift_power": {
+          "passed": true,
+          "empirical_power": 1.0,
+          "mc_se": 0.0
+        }
+      },
+      "elapsed_seconds": 66.853
+    },
+    "5_posterior_mi_barnard_rubin": {
+      "passed": true,
+      "replications": 10000,
+      "br99_n15_m3": {
+        "passed": true,
+        "cov95_br99": 0.9491,
+        "cov95_normal_196": 0.8891,
+        "mc_se": 0.0022
+      },
+      "br99_n30_m5": {
+        "passed": true,
+        "cov95_br99": 0.9555,
+        "cov95_normal_196": 0.9245,
+        "mc_se": 0.00206
+      },
+      "bidirectional_edge_inclusion": {
+        "p_0.2": {
+          "passed": true,
+          "true_p": 0.2,
+          "emp_p": 0.1958,
+          "bias": -0.0042,
+          "mc_se": 0.004
+        },
+        "p_0.5": {
+          "passed": true,
+          "true_p": 0.5,
+          "emp_p": 0.5039,
+          "bias": 0.0039,
+          "mc_se": 0.005
+        },
+        "p_0.8": {
+          "passed": true,
+          "true_p": 0.8,
+          "emp_p": 0.8041,
+          "bias": 0.0041,
+          "mc_se": 0.004
+        }
+      },
+      "elapsed_seconds": 15.87
+    },
+    "6_org_simhash_s2br": {
+      "passed": true,
+      "replications": 10000,
+      "cosines": {
+        "cos_0.00": {
+          "passed": true,
+          "theoretical_p": 0.5,
+          "empirical_mean": 0.500323,
+          "bias": 0.000323,
+          "mc_se": 0.000442,
+          "emp_var": 0.00194,
+          "theo_var": 0.0019531,
+          "var_ratio": 0.9933
+        },
+        "cos_0.20": {
+          "passed": true,
+          "theoretical_p": 0.564094,
+          "empirical_mean": 0.564064,
+          "bias": -3e-05,
+          "mc_se": 0.000438,
+          "emp_var": 0.0019267,
+          "theo_var": 0.001921,
+          "var_ratio": 1.003
+        },
+        "cos_0.50": {
+          "passed": true,
+          "theoretical_p": 0.666667,
+          "empirical_mean": 0.666407,
+          "bias": -0.00026,
+          "mc_se": 0.000417,
+          "emp_var": 0.0017087,
+          "theo_var": 0.0017361,
+          "var_ratio": 0.9842
+        },
+        "cos_0.80": {
+          "passed": true,
+          "theoretical_p": 0.795167,
+          "empirical_mean": 0.794709,
+          "bias": -0.000458,
+          "mc_se": 0.000357,
+          "emp_var": 0.0012884,
+          "theo_var": 0.0012725,
+          "var_ratio": 1.0125
+        },
+        "cos_0.95": {
+          "passed": true,
+          "theoretical_p": 0.898917,
+          "empirical_mean": 0.899273,
+          "bias": 0.000355,
+          "mc_se": 0.000266,
+          "emp_var": 0.0007162,
+          "theo_var": 0.0007099,
+          "var_ratio": 1.0089
+        }
+      },
+      "bit_diagnostics": {
+        "passed": true,
+        "balance_chi2_df128": 137.7724,
+        "max_bit_prob_dev": 0.0115,
+        "max_pairwise_abs_corr": 0.03874
+      },
+      "elapsed_seconds": 3.532
+    },
+    "7_cleanlab_dirichlet_shrinkage": {
+      "passed": true,
+      "replications": 10000,
+      "cleanlab_symmetric_15pct": {
+        "passed": true,
+        "mean_recall": 0.93473,
+        "recall_mc_se": 0.00079,
+        "mean_false_flag_rate": 0.0,
+        "false_flag_mc_se": 0.0
+      },
+      "dirichlet_m_shrinkage": {
+        "n_pos_10": {
+          "passed": true,
+          "mse_shrunk": 0.005994,
+          "mse_shrunk_mc_se": 7.8e-05,
+          "mse_mle": 0.038966,
+          "mse_mle_mc_se": 0.000465,
+          "mse_reduction_pct": 84.62
+        },
+        "n_pos_25": {
+          "passed": true,
+          "mse_shrunk": 0.005694,
+          "mse_shrunk_mc_se": 7.2e-05,
+          "mse_mle": 0.015874,
+          "mse_mle_mc_se": 0.000189,
+          "mse_reduction_pct": 64.13
+        },
+        "n_pos_100": {
+          "passed": true,
+          "mse_shrunk": 0.002863,
+          "mse_shrunk_mc_se": 3.5e-05,
+          "mse_mle": 0.003991,
+          "mse_mle_mc_se": 4.8e-05,
+          "mse_reduction_pct": 28.26
+        }
+      },
+      "elapsed_seconds": 10.834
+    }
+  }
+}

@@ -11215,6 +11215,18 @@
               }
             ],
             "title": "Weights"
+          },
+          "max_weight": {
+            "anyOf": [
+              {
+                "type": "number",
+                "exclusiveMinimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Max Weight"
           }
         },
         "additionalProperties": false,
@@ -12726,6 +12738,19 @@
             "type": "string",
             "title": "Description",
             "default": ""
+          },
+          "seed": {
+            "anyOf": [
+              {
+                "type": "integer",
+                "maximum": 2147483647.0,
+                "minimum": 0.0
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seed"
           }
         },
         "additionalProperties": false,
