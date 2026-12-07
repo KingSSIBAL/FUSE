@@ -24,13 +24,14 @@ export interface DataGridProps<TData> {
 }
 
 const SKELETONS = [0, 1, 2, 3, 4, 5];
+const EMPTY_SORTING: SortingState = [];
+const EMPTY_ARRAY: never[] = [];
 
 export function DataGrid<TData extends Record<string, unknown>>(props: DataGridProps<TData>): React.JSX.Element {
   const {
-    data = [],
-    columns = [],
-    totalRows = (data ??
-      []).length,
+    data = EMPTY_ARRAY,
+    columns = EMPTY_ARRAY,
+    totalRows = (data ?? EMPTY_ARRAY).length,
     pageIndex = 0,
     pageSize = 50,
     isLoading = false,
@@ -97,7 +98,7 @@ export function DataGrid<TData extends Record<string, unknown>>(props: DataGridP
     Boolean(onSortingChange);
   const canSortGrid = !isServerPaged || Boolean(onSortingChange);
 
-  const activeSorting = sortingProp ?? (canSortGrid ? localSorting : []);
+  const activeSorting = sortingProp ?? (canSortGrid ? localSorting : EMPTY_SORTING);
   const isSorted = activeSorting.length > 0;
   const isCappedBySort = isSorted && totalRows > maxOffsetCap;
 
@@ -106,6 +107,8 @@ export function DataGrid<TData extends Record<string, unknown>>(props: DataGridP
     columns: safeCols,
     enableSorting: canSortGrid,
     manualSorting: Boolean(onSortingChange),
+    manualPagination: true,
+    autoResetPageIndex: false,
     state: { sorting: activeSorting },
     onSortingChange: handleSortingChange,
     getCoreRowModel: getCoreRowModel(),

@@ -392,22 +392,35 @@ describe('DataGrid keyboard navigation, clipboard sanitization & WCAG 2.2 AA axe
     expect(await axe(container)).toHaveNoViolations();
   });
 
-  it('disables sorting and omits 10k sort-cap warning when server-paginated without onSortingChange (F-009)', async () => {
+  it('disables sorting and avoids TanStack resetPageIndex render loop on server-paged grids (F-009)', async () => {
     const user = userEvent.setup();
+    const onRowClick = vi.fn<(row: DemoRow) => void>();
     const rows: DemoRow[] = [
       { id: 'r1', name: 'Zed', score: 1.0 },
       { id: 'r2', name: 'Amy', score: 9.0 },
     ];
-    renderWithMantine(
-      <DataGrid
-        data={rows}
-        columns={DEMO_COLUMNS}
-        totalRows={20_000}
-        pageIndex={0}
-        pageSize={10}
-        onPageChange={() => {}}
-      />,
-    );
+    let renders = 0;
+    function Harness({ tick }: { tick: number }) {
+      renders += 1;
+      return (
+        <div data-tick={tick}>
+          <DataGrid
+            data={rows}
+            columns={DEMO_COLUMNS}
+            totalRows={20_000}
+            pageIndex={0}
+            pageSize={10}
+            onPageChange={() => {}}
+            onRowClick={onRowClick}
+          />
+        </div>
+      );
+    }
+    const { rerender } = renderWithMantine(<Harness tick={0} />);
+    await Promise.resolve();
+    rerender(<Harness tick={1} />);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(renders).toBeLessThan(10);
 
     expect(screen.queryByRole('alert')).toBeNull();
     expect(screen.queryByRole('button', { name: /Sort by/i })).toBeNull();
