@@ -520,6 +520,7 @@ describe('Wave 1 macro catalog parsing & terminal guards', () => {
       ['b1_idf', 'rare_token_idf'],
       ['simhash_128', 'org_simhash_128'],
       ['s2_br', 'org_simhash_128'],
+      ['  rare_token_idf  ', 'rare_token_idf'],
     ] as const) {
       const parsed = parseRawMacroStep({ type: alias, enabled: true, params: {} }, 0);
       expect(parsed.stepType).toBe(expected);
@@ -641,6 +642,83 @@ describe('Wave 1 macro UI wiring (strip_dba_boilerplate, rare_token_idf, org_sim
         'strip_dba_boilerplate',
         'org_simhash_128',
         'lower',
+      ]);
+    });
+
+    // Reordering org_simhash_128 above enabled strip_dba_boilerplate warns and blocks reorder
+    warnSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: 'Move Org SimHash (S2_br) up' }));
+    expect(warnSpy).toHaveBeenCalledWith('Array and signature steps must remain the last enabled step.');
+  });
+});
+
+describe('Wave 1 macro derived-column insertion order', () => {
+  beforeEach(resetMacroEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('inserts derived step before an existing enabled terminal step while skipping disabled terminal steps', async () => {
+    const savedPayloads: Array<
+      Array<{ input_column: string; output_column: string; steps: Array<{ type: string; enabled: boolean }> }>
+    > = [];
+    seedProj('proj_w1_derived_insert');
+    server.use(
+      getListMacrosApiV1NormalizeMacrosGetMockHandler(() => [
+        buildMacroDefinition({
+          id: 'm_org',
+          name: 'org_name',
+          input_column: 'org_name',
+          output_column: 'org_name',
+          steps: [{ type: 'trim', enabled: true }],
+        }),
+        buildMacroDefinition({
+          id: 'm_sorted',
+          name: 'org_name_sorted',
+          input_column: 'org_name',
+          output_column: 'org_name_sorted',
+          steps: [
+            { type: 'trim', enabled: true },
+            { type: 'double_metaphone', enabled: false },
+            { type: 'rare_token_idf', enabled: true },
+          ],
+        }),
+      ]),
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() =>
+        buildProjectConfig({ sources: [{ name: 's1', columns: ['org_name'] }] }),
+      ),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(() =>
+        buildTableSchemaResponse({
+          columns: [{ name: 'org_name', type: 'VARCHAR', nullable: true, primary_key: false }],
+        }),
+      ),
+      getGetProfileApiV1ProfileGetMockHandler(() => buildProfileResponse()),
+      getPreviewSourceApiV1SourcesSourceNamePreviewGetMockHandler(() => buildSourcePreviewResponse()),
+      getPreviewMacroApiV1NormalizeMacrosPreviewPostMockHandler(() => buildMacroPreviewResponse()),
+      getPutMacrosApiV1NormalizeMacrosPutMockHandler(async ({ request }) => {
+        const body = (await request.json()) as typeof savedPayloads[number];
+        savedPayloads.push(body);
+        return body.map((m) =>
+          buildMacroDefinition({
+            name: m.output_column,
+            input_column: m.input_column,
+            output_column: m.output_column,
+          }),
+        );
+      }),
+    );
+
+    renderWithProviders(<MacroStepChain />);
+    expect(await screen.findByText('trim_whitespace')).toBeInstanceOf(HTMLElement);
+
+    fireEvent.change(screen.getByLabelText('Add built-in macro preset'), { target: { value: 'token_sort' } });
+    await waitFor(() => {
+      const latest = savedPayloads.at(-1) ?? [];
+      expect(latest.find((m) => m.output_column === 'org_name_sorted')?.steps.map((s) => s.type)).toEqual([
+        'trim',
+        'double_metaphone',
+        'token_sort',
+        'rare_token_idf',
       ]);
     });
   });

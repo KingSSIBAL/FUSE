@@ -381,3 +381,160 @@ describe('BlockingEditor B1 + plain Jaro-Winkler warning banner', () => {
     expect(screen.queryByTestId('blocking-rare-token-jw-warning')).toBeNull();
   });
 });
+
+describe('BlockingEditor custom rare_token_idf macros & pure edge cases', () => {
+  beforeEach(resetProject);
+
+  it('detects custom-named rare_token_idf macro columns from project config', async () => {
+    mockBlockingProject({
+      columns: ['org_name', 'custom_rt_col'],
+      comparisons: JW_ONLY_COMPARISONS,
+      macros: [
+        {
+          id: 'm_custom_rt',
+          name: 'Custom rare tokens',
+          input_column: 'org_name',
+          output_column: ' custom_rt_col ',
+          steps: [
+            { type: 'lower', enabled: true },
+            { type: ' rare_token_idf ', enabled: true },
+          ],
+        },
+        {
+          id: 'm_disabled_rt',
+          name: 'Disabled rare tokens',
+          input_column: 'org_name',
+          output_column: 'disabled_rt_col',
+          steps: [{ type: 'rare_token_idf', enabled: false }],
+        },
+      ],
+      rules: [
+        {
+          id: 'blk_custom_rt',
+          rule_sql: 'l."custom_rt_col" = r."custom_rt_col"',
+          description: 'Custom rare-token rule',
+          enabled: true,
+          is_equi_join_anchored: true,
+          arrays_to_explode: ['custom_rt_col'],
+          cached_pairs_count: 15,
+        },
+      ],
+    });
+
+    renderWithProviders(<BlockingEditor />);
+    const alert = await screen.findByTestId('blocking-rare-token-jw-warning');
+    expect(alert.textContent).toContain('custom_rt_col');
+  });
+});
+
+describe('detectRareTokenJwWarning macro and order-invariant edge cases', () => {
+  it('handles multi-step/disabled macros, order-invariant cols, and non-dmeta array_intersect', () => {
+    const macros = [
+      {
+        id: 'm1',
+        name: 'custom_rt',
+        input_column: 'org_name',
+        output_column: ' custom_rt ',
+        steps: [
+          { type: 'lower', enabled: true },
+          { type: ' rare_token_idf ', enabled: true },
+        ],
+      },
+      {
+        id: 'm2',
+        name: 'disabled_rt',
+        input_column: 'org_name',
+        output_column: 'disabled_rt',
+        steps: [{ type: 'rare_token_idf', enabled: false }],
+      },
+      {
+        id: 'm3',
+        name: 'my_sig',
+        input_column: 'org_name',
+        output_column: ' my_sig ',
+        steps: [{ type: ' org_simhash_128 ', enabled: true }],
+      },
+      {
+        id: 'm4',
+        name: 'phon_key',
+        input_column: 'org_name',
+        output_column: 'phon_key',
+        steps: [{ type: 'double_metaphone', enabled: true }],
+      },
+    ];
+    const mkRule = (
+      id: string,
+      sql: string,
+      arraysToExplode?: string[],
+    ): BlockingRuleItem => ({
+      id,
+      sql,
+      description: id,
+      enabled: true,
+      isEquiJoinAnchored: true,
+      cachedPairsCount: 0,
+      ...(arraysToExplode ? { arraysToExplode } : {}),
+    });
+    expect(detectRareTokenJwWarning([mkRule('r1', 'l."city" = r."city"', ['city'])], JW_ONLY_COMPARISONS, macros)).toBeNull();
+    expect(
+      detectRareTokenJwWarning([mkRule('r2', 'l."disabled_rt" = r."disabled_rt"')], JW_ONLY_COMPARISONS, macros),
+    ).toBeNull();
+    expect(
+      detectRareTokenJwWarning(
+        [mkRule('r3', 'l."custom_rt" = r."custom_rt"', [' custom_rt ', 'CUSTOM_RT'])],
+        JW_ONLY_COMPARISONS,
+        macros,
+      )?.columns,
+    ).toEqual(['custom_rt']);
+    expect(
+      detectRareTokenJwWarning(
+        [mkRule('r4', 'l."custom_rt" = r."custom_rt"', ['custom_rt'])],
+        [
+          ...JW_ONLY_COMPARISONS,
+          { output_column_name: ' My_Sig ', comparison_levels: [{ sql_condition: '"x_l" = "x_r"' }] },
+        ],
+        macros,
+      ),
+    ).toBeNull();
+    expect(
+      detectRareTokenJwWarning(
+        [mkRule('r5', 'len(array_intersect(l."org_name_rare_tokens", r."org_name_rare_tokens")) > 0')],
+        [
+          ...JW_ONLY_COMPARISONS,
+          {
+            output_column_name: 'plain_col',
+            comparison_levels: [{ sql_condition: 'jaccard("a_l", "a_r") >= 0.6' }],
+          },
+        ],
+        [],
+      ),
+    ).toBeNull();
+    expect(
+      detectRareTokenJwWarning(
+        [mkRule('r6', 'len(array_intersect(l."org_name_rare_tokens", r."org_name_rare_tokens")) > 0')],
+        [
+          ...JW_ONLY_COMPARISONS,
+          {
+            output_column_name: 'plain_col',
+            comparison_levels: [{ sql_condition: '"a_l" = "a_r"', label_for_charts: 'token_sort match' }],
+          },
+        ],
+        [],
+      ),
+    ).toBeNull();
+    // Non-dmeta array_intersect suppresses warning even when another column has a dmeta macro
+    expect(
+      detectRareTokenJwWarning(
+        [mkRule('r7', 'len(array_intersect(l."org_name_rare_tokens", r."org_name_rare_tokens")) > 0')],
+        [
+          ...JW_ONLY_COMPARISONS,
+          {
+            output_column_name: 'other_tokens',
+            comparison_levels: [{ sql_condition: 'len(array_intersect("other_tokens_l", "other_tokens_r")) > 0' }],
+          },
+        ],
+        macros,
+      ),
+    ).toBeNull();
+  });
+});

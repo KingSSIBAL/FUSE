@@ -76,6 +76,8 @@ export default defineConfig({
           'src/features/review/labelValidator.test.ts',
           'src/hooks/useGlobalHotkeys.test.ts',
           'src/lib/columnUtils.test.ts',
+          'src/features/matching/**/*.test.{ts,tsx}',
+          'src/features/normalize/**/*.test.{ts,tsx}',
         ]
       : ['src/**/*.{test,spec}.{ts,tsx}'],
     setupFiles: ['./src/test/setup.ts'],

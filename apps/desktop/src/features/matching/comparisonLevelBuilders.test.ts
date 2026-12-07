@@ -59,6 +59,10 @@ describe('org_simhash_branch opt-in preset and SQL builders', () => {
     expect(alreadySuffixed[0]?.sqlCondition).toContain('"org_name_s2br_l" IS NULL');
     expect(alreadySuffixed[0]?.sqlCondition).not.toContain('_s2br_s2br');
 
+    const nonS2brPartner = buildPresetComparisonLevels('org_simhash_branch', 'org_name', 'postcode');
+    expect(nonS2brPartner[0]?.sqlCondition).toContain('"org_name_s2br_l" IS NULL');
+    expect(nonS2brPartner[0]?.sqlCondition).not.toContain('postcode');
+
     expect(buildBranchNumberExtractSql('"company_name_l"')).toContain("regexp_replace(regexp_extract(");
   });
 
@@ -68,7 +72,7 @@ describe('org_simhash_branch opt-in preset and SQL builders', () => {
       {
         id: ORG_SIMHASH_BRANCH_TEMPLATE_ID,
         name: 'Org S2_br',
-        description: 'Custom org scope note',
+        description: '  Custom org scope note  ',
         columns: [],
         comparisons: [],
       },
@@ -77,5 +81,21 @@ describe('org_simhash_branch opt-in preset and SQL builders', () => {
     expect(getComparisonTemplateScopeNote('person_template', templates)).toBeNull();
     expect(getComparisonTemplateScopeNote(ORG_SIMHASH_BRANCH_TEMPLATE_ID, templates)).toBe('Custom org scope note');
     expect(getComparisonTemplateScopeNote(ORG_SIMHASH_BRANCH_TEMPLATE_ID, [])).toBe(ORG_SIMHASH_BRANCH_SCOPE_NOTE);
+    expect(
+      getComparisonTemplateScopeNote(ORG_SIMHASH_BRANCH_TEMPLATE_ID, [
+        { id: ORG_SIMHASH_BRANCH_TEMPLATE_ID, name: 'Blank', description: '   ', columns: [], comparisons: [] },
+      ]),
+    ).toBe(ORG_SIMHASH_BRANCH_SCOPE_NOTE);
+    expect(
+      getComparisonTemplateScopeNote(ORG_SIMHASH_BRANCH_TEMPLATE_ID, [
+        {
+          id: ORG_SIMHASH_BRANCH_TEMPLATE_ID,
+          name: 'Undef',
+          description: undefined as unknown as string,
+          columns: [],
+          comparisons: [],
+        },
+      ]),
+    ).toBe(ORG_SIMHASH_BRANCH_SCOPE_NOTE);
   });
 });

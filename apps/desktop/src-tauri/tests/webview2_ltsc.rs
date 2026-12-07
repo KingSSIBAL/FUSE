@@ -335,24 +335,46 @@ fn ensure_webview2_available_respects_simulation_env_and_drop_in_env() -> TestRe
             assert_eq!(rt, WebView2Runtime::DropIn(drop_in));
         }
 
-        // Exercise default_evergreen_install_dirs and query_registry_pv against a missing key.
-        let dirs = default_evergreen_install_dirs();
-        assert!(
-            dirs.iter().all(|p| p.ends_with(
-                PathBuf::from("Microsoft")
-                    .join("EdgeWebView")
-                    .join("Application")
-            )),
-            "unexpected evergreen candidate dirs: {dirs:?}"
-        );
+        // Exercise default_evergreen_install_dirs filtering blank env vars and building expected paths.
+        {
+            let _pf86 = EnvVarGuard::set("ProgramFiles(x86)", r"C:\PF86");
+            let _pf = EnvVarGuard::set("ProgramFiles", "   ");
+            let _local = EnvVarGuard::set("LOCALAPPDATA", r"C:\LocalApp");
+            let dirs = default_evergreen_install_dirs();
+            assert_eq!(
+                dirs,
+                vec![
+                    PathBuf::from(r"C:\PF86")
+                        .join("Microsoft")
+                        .join("EdgeWebView")
+                        .join("Application"),
+                    PathBuf::from(r"C:\LocalApp")
+                        .join("Microsoft")
+                        .join("EdgeWebView")
+                        .join("Application"),
+                ],
+                "default_evergreen_install_dirs must skip blank vars and preserve order"
+            );
+        }
         assert_eq!(
             query_registry_pv(r"HKCU\Software\FUSE_NONEXISTENT_WEBVIEW2_KEY_9F3A"),
             None
         );
         // Exercise registry query success path on Windows hosts with Evergreen installed.
-        let _ = EVERGREEN_REGISTRY_KEYS
+        let found_pv = EVERGREEN_REGISTRY_KEYS
             .iter()
             .find_map(|key| query_registry_pv(key));
+        #[cfg(windows)]
+        {
+            let pv =
+                found_pv.ok_or("expected Evergreen WebView2 pv version in Windows registry")?;
+            assert!(
+                is_valid_webview2_version(&pv),
+                "expected valid registry pv version, got: {pv:?}"
+            );
+        }
+        #[cfg(not(windows))]
+        let _ = found_pv;
         Ok(())
     })();
     let _ = fs::remove_dir_all(&dir);
