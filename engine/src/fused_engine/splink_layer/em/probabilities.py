@@ -197,15 +197,13 @@ def _clamp_subfloor_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
     cd = dict(comp)
     if not isinstance(raw_levels := cd.get("comparison_levels"), list):
         return cd
-    levels = [dict(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
-    nn = [lv for lv in levels if isinstance(lv, dict) and not lv.get("is_null_level")]
+    levels = [dict(lv) for lv in raw_levels if isinstance(lv, Mapping)]
+    nn = [lv for lv in levels if not lv.get("is_null_level")]
     for key, fix_key in (("u_probability", "fix_u_probability"), ("m_probability", "fix_m_probability")):
         num = [lv for lv in nn if not lv.get(fix_key) and _is_finite_num(lv.get(key))]
         if any(float(lv[key]) < PROB_EPSILON for lv in num):
             vals = [float(lv[key]) for lv in num]
-            for lv, prob in zip(
-                num, _project_bounded_simplex(vals, max(len(num) * PROB_EPSILON, sum(vals))), strict=True
-            ):
+            for lv, prob in zip(num, _project_bounded_simplex(vals, sum(vals)), strict=True):
                 lv[key] = prob
     cd["comparison_levels"] = levels
     return cd
@@ -217,9 +215,7 @@ def stabilize_em_subfloor(linker: Linker) -> tuple[Linker, dict[tuple[str, int, 
     if not subfloor_comps or not isinstance(comps := _c.linker_settings_dict(linker).get("comparisons"), list):
         return linker, {}, False
     patched = [
-        _clamp_subfloor_levels(c) if str(c.get("output_column_name") or "") in subfloor_comps else c
-        for c in comps
-        if isinstance(c, Mapping)
+        _clamp_subfloor_levels(c) if str(c.get("output_column_name") or "") in subfloor_comps else c for c in comps
     ]
     if patched == comps:
         return linker, {}, False
@@ -242,8 +238,8 @@ def _apply_median_probs(
     if cname not in shared_comps or not isinstance(raw_levels := comp.get("comparison_levels"), list):
         return dict(comp)
     cd = dict(comp)
-    levels = [dict(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
-    nn = [lv for lv in levels if isinstance(lv, dict) and not lv.get("is_null_level")]
+    levels = [dict(lv) for lv in raw_levels if isinstance(lv, Mapping)]
+    nn = [lv for lv in levels if not lv.get("is_null_level")]
     for idx, lv in enumerate(nn):
         for tag, key, fix_key in (
             ("m", "m_probability", "fix_m_probability"),

@@ -3363,6 +3363,22 @@ def test_stabilize_reconcile_and_pec_edge_branches(monkeypatch: pytest.MonkeyPat
         assert c1_lv["m_probability"] == pytest.approx(0.6)
         assert c1_lv["u_probability"] == pytest.approx(0.4)
 
+        # When all shared levels are fixed or already at median, patched == comps and no clone happens
+        fixed_shared = [
+            {
+                "output_column_name": "c1",
+                "comparison_levels": [
+                    {"m_probability": 0.4, "fix_m_probability": True, "u_probability": 0.2, "fix_u_probability": True}
+                ],
+            }
+        ]
+        mp.setattr(compat, "linker_settings_dict", lambda _l: {"comparisons": fixed_shared})
+        captured.clear()
+        assert (
+            em_prob.reconcile_em_session_medians(fake_lnk, {("c1", 0, "m"): [0.8], ("c1", 0, "u"): [0.6]}) is fake_lnk
+        )
+        assert captured == {}
+
     assert tr_runner._pec_values(object()) == []
     vis_none = SimpleNamespace(visualisations=SimpleNamespace(parameter_estimate_comparisons_chart=lambda: None))
     assert tr_runner._pec_values(vis_none) == []
