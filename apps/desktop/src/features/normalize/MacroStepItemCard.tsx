@@ -40,7 +40,7 @@ export function MacroStepItemCard({
   return (
     <div
       className={`p-2.5 rounded-lg border border-border flex items-center justify-between gap-2 ${
-        step.enabled ? 'bg-card' : 'bg-muted/40 opacity-60'
+        step.enabled ? 'bg-card' : 'bg-muted/40 border-dashed'
       }`}
     >
       <Group gap="xs" wrap="nowrap" className="min-w-0 flex-1">

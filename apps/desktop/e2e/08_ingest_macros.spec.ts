@@ -153,7 +153,7 @@ test.describe('Stage 1 Ingest — Macro Step Chain, Derived Phonetic Columns & S
     await derivedBar.getByRole('button', { name: 'first_name_dmeta', exact: true }).click();
     expect((await dmetaPreviewPromise).status()).toBe(200);
     await expect(page.getByText('first_name → first_name_dmeta')).toBeVisible();
-    await expect(page.getByText('Derived Column')).toBeVisible();
+    await expect(page.getByText('Derived Column', { exact: true })).toBeVisible();
 
     // 6. Stage 2 is locked while normalization is stale; `Run Normalization` unlocks Stage 2 and materializes `norm_fake_1000`
     await expect(page.getByTestId('stage-nav-matching')).toBeDisabled();

@@ -299,7 +299,7 @@ export function ColumnMappingEditor(): React.JSX.Element {
                 data-testid="column-mapping-row"
                 className={
                   'p-2 rounded-lg border border-border flex items-center justify-between gap-2 ' +
-                  (m.isMapped ? 'bg-card' : 'bg-muted/40 opacity-60')
+                  (m.isMapped ? 'bg-card' : 'bg-muted/40 border-dashed')
                 }
               >
                 <Group gap="xs" wrap="wrap">
