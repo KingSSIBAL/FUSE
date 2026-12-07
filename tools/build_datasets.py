@@ -33,7 +33,11 @@ corp:Corporation:corp,corp.,corporation,corporate | inc:Incorporated:inc,inc.,in
 ltd:Limited:ltd,ltd.,limited | co:Company:co,co.,company,cie | plc:Public Limited Company:plc,p.l.c.,public limited company | gmbh:Gesellschaft mit beschränkter Haftung:gmbh,g.m.b.h.,ges.m.b.h. |
 ag:Aktiengesellschaft:ag,a.g. | sa:Société Anonyme:sa,s.a. | sas:Société par actions simplifiée:sas,s.a.s. | sarl:Société à responsabilité limitée:sarl,s.a.r.l. |
 lp:Limited Partnership:lp,l.p.,limited partnership | llp:Limited Liability Partnership:llp,l.l.p.,limited liability partnership | pc:Professional Corporation:pc,p.c.,professional corporation |
-pllc:Professional Limited Liability Company:pllc,p.l.l.c. | bv:Besloten Vennootschap:bv,b.v. | nv:Naamloze Vennootschap:nv,n.v. | pty ltd:Proprietary Limited:pty ltd,pty. ltd.,proprietary limited"""
+pllc:Professional Limited Liability Company:pllc,p.l.l.c. | bv:Besloten Vennootschap:bv,b.v. | nv:Naamloze Vennootschap:nv,n.v. | pty ltd:Proprietary Limited:pty ltd,pty. ltd.,proprietary limited |
+opc:One Person Corporation:opc,o.p.c.,one person corporation,one person corp | phils:Philippines:phils,phils.,phil,phil.,philippines | enterprises:Enterprises:ent,ent.,enterprise,enterprises |
+holdings:Holdings:hldg,hldgs,hldg.,hldgs.,holding,holdings | gen mdse:General Merchandise:gen mdse,gen. mdse.,gen mdse.,general merchandise,gen merchandise |
+const:Construction:const,const.,constr,constr.,construction | mktg:Marketing:mktg,mktg.,marketing | trdg:Trading:trdg,trdg.,trading |
+mfg:Manufacturing:mfg,mfg.,mftg,manufacturing | branch:Branch:br,br.,brch,branch"""
 
 _PERSON_SEED = """\
 bob:Robert:bob,bobby,rob,robbie,robert,bert | bill:William:bill,billy,will,willy,william,liam | jim:James:jim,jimmy,jamie,james,jem | dick:Richard:dick,dicky,rich,richie,rick,ricky,richard |

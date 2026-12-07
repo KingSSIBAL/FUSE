@@ -429,10 +429,8 @@ def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: 
     )
 
     bad_sha_pins = tmp_path / "bad_sha_pins.toml"
-    bad_sha_pins.write_text(
-        real_pins.replace("1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3", "not_a_sha256"),
-        encoding="utf-8",
-    )
+    company_seed_sha = tomllib.loads(real_pins)["libraries"]["resources/libraries/seed/company_legal_forms.csv"]
+    bad_sha_pins.write_text(real_pins.replace(company_seed_sha, "not_a_sha256"), encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid SHA-256 digest"):
         sbom._collect_pinned(bad_sha_pins)
 
