@@ -910,3 +910,25 @@ def test_precision_zero_fp_mc_coverage_boundary() -> None:
             covered += 1
     assert zero_fp_seen >= 5
     assert (covered / 300.0) >= 0.92
+
+
+def test_straddling_stratum_zero_fn_guards_recall_and_f1_ci95() -> None:
+    """Verify incomplete strata straddling threshold_w (tp > 0, tn > 0, fn == 0) apply Wendell-Schmee to Recall & F1 CIs."""
+    # Incomplete straddling band (N=20, n=10): 4 TP, 1 FP, 0 FN, 5 TN -> unseen FNs can hide among TNs
+    straddling = (
+        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 1.5, "found_by_blocking_rules": True}] * 4
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.5, "found_by_blocking_rules": True}] * 1
+        + [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -1.5, "found_by_blocking_rules": True}] * 5
+    )
+    _, r_ci = compute_ht_precision_recall_ci95(straddling, [20.0], 0.0)
+    assert r_ci is not None
+    ws_fn = ds_mod._wendell_schmee_zero_hit_upper_95(20.0, 10)
+    assert r_ci[0] == pytest.approx(round(8.0 / (8.0 + ws_fn), 4), abs=1e-4)
+    assert r_ci[1] == 1.0
+
+    # F1 CI must also incorporate ws_fn so its lower bound is strictly tighter/more conservative than ignoring unseen FNs
+    _, f1_ci = compute_ht_f1_ci95_bounds(straddling, [20.0], 0.0)
+    assert f1_ci is not None
+    ws_f1_lo = round(16.0 / (16.0 + 2.0 + ws_fn), 4)
+    assert f1_ci[0] <= ws_f1_lo + 1e-4
+    assert 0.0 < f1_ci[0] < f1_ci[1] <= 1.0
