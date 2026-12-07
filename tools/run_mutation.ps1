@@ -92,13 +92,13 @@ function Resolve-DynamicModuleMap([string]$RepoRoot) {
             continue
         }
         $candidate = $null
-        if ($m -like "cluster/incremental_*") {
+        if ($m -like "cluster/incremental*") {
             $candidate = $domainTestMap["cluster/incremental"]
-        } elseif ($m -in @("splink_layer/em", "splink_layer/evaluation", "splink_layer/training", "splink_layer/type_align")) {
+        } elseif ($m -in @("splink_layer/em", "splink_layer/evaluation", "splink_layer/training", "splink_layer/type_align") -or $m -like "splink_layer/em/*" -or $m -like "splink_layer/evaluation/*") {
             $candidate = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py"
         } elseif ($m -like "api/routers/*") {
             $leaf = $m.Substring("api/routers/".Length)
-            $rootPrefix = $leaf.Split('_')[0]
+            $rootPrefix = $leaf.Split('/')[0].Split('_')[0]
             $routerKey = "api/routers/$rootPrefix"
             if ($domainTestMap.ContainsKey($routerKey)) {
                 $candidate = $domainTestMap[$routerKey]
@@ -110,10 +110,14 @@ function Resolve-DynamicModuleMap([string]$RepoRoot) {
             }
         }
         if (-not $candidate) {
-            $topPkg = $m.Split('/')[0]
+            $parts = $m.Split('/')
+            $topPkg = $parts[0]
+            $parentPkg = if ($parts.Count -ge 2) { "$($parts[0])/$($parts[1])" } else { $topPkg }
             $directTest = "tests/unit/test_$($m -replace '/', '_').py"
             if (Test-Path -LiteralPath (Join-Path $engRoot $directTest) -PathType Leaf) {
                 $candidate = $directTest
+            } elseif ($domainTestMap.ContainsKey($parentPkg)) {
+                $candidate = $domainTestMap[$parentPkg]
             } elseif ($domainTestMap.ContainsKey($topPkg)) {
                 $candidate = $domainTestMap[$topPkg]
             } else {
