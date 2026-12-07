@@ -1135,3 +1135,97 @@ def test_f098_compute_pool_flip_rate_canonicalizes_swapped_lr_without_pair_id(
     flips_ms, rate_ms = predict.compute_pool_flip_rate(con, ms_prev, ms_curr, threshold_weight=0.0)
     assert flips_ms == 1
     assert rate_ms == pytest.approx(0.5)
+
+
+def test_tf_generation_counters_and_parquet_view_fingerprints(tmp_path: Path) -> None:
+    """Verify O(1) TF generation counters and Parquet view fingerprints."""
+    from fused_engine.splink_layer import tf as splink_tf
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert splink_tf.track_table_mutation(42, "tbl") == 0  # type: ignore[arg-type]
+        assert splink_tf._table_mutation_gen(42, "tbl") == (0, 0)  # type: ignore[arg-type]
+
+        assert splink_tf._table_mutation_gen(con, "cities") == (0, 0)
+        assert splink_tf.track_table_mutation(con, '"Cities"') == 1
+        assert splink_tf.track_table_mutation(con, "cities") == 2
+        assert splink_tf._table_mutation_gen(con, "cities") == (0, 2)
+        splink_tf.invalidate_tf_cache(con)
+        splink_tf.invalidate_tf_cache(con)
+        assert splink_tf._table_mutation_gen(con, "cities") == (2, 2)
+        splink_tf.invalidate_tf_cache(con, "cities")
+        assert splink_tf._table_mutation_gen(con, "cities") == (2, 3)
+
+        pq_path = tmp_path / "tf_gen.parquet"
+        pq.write_table(pa.table({"unique_id": [1, 2], "city": ["A", "B"]}), pq_path)
+        con.execute(f"CREATE VIEW v_pq AS SELECT * FROM read_parquet('{pq_path.as_posix()}')")
+        view_sqls = splink_tf._load_view_sqls(con)
+        fp_pq0 = splink_tf._table_col_fingerprint(con, "v_pq", "city", '"city"', view_sqls)
+        assert fp_pq0[:2] == (2, 2)
+        assert fp_pq0[2].endswith(":2:0")
+        splink_tf.track_table_mutation(con, "v_pq")
+        fp_pq1 = splink_tf._table_col_fingerprint(con, "v_pq", "city", '"city"', view_sqls)
+        assert fp_pq1[:2] == fp_pq0[:2]
+        assert fp_pq1[2].endswith(":2:1")
+        assert fp_pq1[2] != fp_pq0[2]
+
+        con_clean = duckdb.connect(":memory:")
+        try:
+            con_clean.execute(f"CREATE VIEW v_pq AS SELECT * FROM read_parquet('{pq_path.as_posix()}')")
+            fp_clean = splink_tf._table_col_fingerprint(
+                con_clean, "v_pq", "city", '"city"', splink_tf._load_view_sqls(con_clean)
+            )
+            assert not fp_clean[2].endswith(":0:0")
+        finally:
+            con_clean.close()
+    finally:
+        con.close()
+
+
+def test_tf_base_table_nested_view_and_unregistered_fingerprints() -> None:
+    """Verify base-table metadata, nested view fallback, and unregistered relation bypass."""
+    from fused_engine.splink_layer import tf as splink_tf
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.register("ephem_rel", pa.table({"unique_id": [1, 2], "city": ["X", "Y"]}))
+        fp_u1 = splink_tf._table_col_fingerprint(con, "ephem_rel", "city", '"city"', {})
+        fp_u2 = splink_tf._table_col_fingerprint(con, "ephem_rel", "city", '"city"', {})
+        assert fp_u1[:2] == (0, 0)
+        assert fp_u1[2].startswith("unregistered:")
+        assert fp_u1[2] != fp_u2[2]
+
+        con.execute("CREATE TABLE base_t (id BIGINT, city VARCHAR); INSERT INTO base_t VALUES (1, 'A'), (2, 'B');")
+        con.execute("CREATE TABLE empty_t (id BIGINT, city VARCHAR);")
+        tmeta = splink_tf._load_table_meta(con)
+        assert tmeta["base_t"][0] > 0
+        assert tmeta["base_t"][1] == 2
+        assert tmeta["empty_t"][1] == 0
+        assert "CREATE TABLE" in tmeta["base_t"][2].upper()
+        rg, dirty = splink_tf._storage_col_meta(con, "base_t", "city")
+        assert dirty is False
+        assert len(rg) >= 1
+        assert rg[0][0] == 0
+        assert rg[0][1] == 2
+        assert isinstance(rg[0][2], str)
+        assert "A" in rg[0][3]
+        assert "B" in rg[0][3]
+        assert rg[0][4] is False
+        assert splink_tf._storage_col_meta(con, "missing_table_xyz", "city") == ([], False)
+
+        fp_base_auto = splink_tf._table_col_fingerprint(con, "base_t", "city", '"city"', {})
+        fp_base_pass = splink_tf._table_col_fingerprint(con, "base_t", "city", '"city"', {}, table_meta=tmeta)
+        assert fp_base_auto == fp_base_pass
+
+        con.execute("CREATE VIEW v_mid AS SELECT id, upper(city) AS city FROM base_t WHERE id > 0")
+        con.execute("CREATE VIEW v_top AS SELECT id, city FROM v_mid")
+        v_sqls = splink_tf._load_view_sqls(con)
+        assert splink_tf._relation_describe_sig(con, "v_top") == [("id", "BIGINT"), ("city", "VARCHAR")]
+        fp_top1 = splink_tf._table_col_fingerprint(con, "v_top", "city", '"city"', v_sqls)
+        assert fp_top1[:2] == (0, 0)
+        assert len(fp_top1[2]) == 64
+        con.execute("UPDATE base_t SET city = 'Z' WHERE id = 1")
+        fp_top2 = splink_tf._table_col_fingerprint(con, "v_top", "city", '"city"', v_sqls)
+        assert fp_top2[2] != fp_top1[2]
+    finally:
+        con.close()

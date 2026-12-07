@@ -493,3 +493,408 @@ def test_project_config_v1_validates_all_six_bundled_presets() -> None:
         assert upcasted.deterministic_recall == pytest.approx(preset["deterministic_recall"])
         assert validated.truth_col == preset["truth_col"] == "cluster"
         assert upcasted.truth_col == preset["truth_col"] == "cluster"
+
+
+def test_schema_probe_and_raw_snapshot_wal_guard(tmp_path: Path) -> None:
+    """Verify read-only schema probe and raw-snapshot WAL size guard."""
+    assert sdb.validate_existing_schema_version(None) is None
+    assert sdb.validate_existing_schema_version(Path(":memory:")) is None
+    assert sdb.validate_existing_schema_version(tmp_path / "missing.sqlite") is None
+
+    db_empty = tmp_path / "empty.sqlite"
+    sqlite3.connect(db_empty).close()
+    assert sdb.validate_existing_schema_version(db_empty) is None
+
+    db_cur = tmp_path / "cur.sqlite"
+    with sqlite3.connect(db_cur) as c:
+        c.execute("CREATE TABLE meta (id INTEGER PRIMARY KEY, schema_version TEXT)")
+        assert sdb.validate_existing_schema_version(db_cur) is None
+        c.execute("INSERT INTO meta (id, schema_version) VALUES (1, '')")
+        c.commit()
+    assert sdb.validate_existing_schema_version(db_cur) == "1.0.0"
+
+    with sqlite3.connect(db_cur) as c:
+        c.execute("UPDATE meta SET schema_version = ? WHERE id = 1", (sdb.CURRENT_SCHEMA_VERSION,))
+        c.commit()
+    assert sdb.validate_existing_schema_version(db_cur) == sdb.CURRENT_SCHEMA_VERSION
+
+    with sqlite3.connect(db_cur) as c:
+        c.execute("UPDATE meta SET schema_version = '2.0.0' WHERE id = 1")
+        c.commit()
+    with pytest.raises(FuseProblemError) as hi_exc:
+        sdb.validate_existing_schema_version(db_cur)
+    assert hi_exc.value.status_code == 409
+    assert hi_exc.value.code == "PROJECT_SCHEMA_NEWER_THAN_APP"
+
+    assert sdb._snapshot_pre_migrate_raw(None) is None
+    assert sdb._snapshot_pre_migrate_raw(Path(":memory:")) is None
+    assert sdb._snapshot_pre_migrate_raw(tmp_path / "absent.sqlite") is None
+    wal = db_cur.with_name(f"{db_cur.name}-wal")
+    wal.write_bytes(b"x")
+    assert sdb._snapshot_pre_migrate_raw(db_cur) is None
+    wal.write_bytes(b"")
+    snap = sdb._snapshot_pre_migrate_raw(db_cur)
+    assert snap is not None
+    assert snap.is_file()
+    snap.unlink()
+
+    # _read_existing_schema_version falls back to engine.connect() for :memory: DBs
+    mem_eng = sdb.create_sqlite_engine(":memory:")
+    try:
+        with mem_eng.begin() as conn:
+            conn.execute(text("CREATE TABLE meta (id INTEGER PRIMARY KEY, schema_version TEXT)"))
+            conn.execute(text("INSERT INTO meta (id, schema_version) VALUES (1, '1.2.0')"))
+        assert sdb._read_existing_schema_version(mem_eng, Path(":memory:")) == "1.2.0"
+    finally:
+        mem_eng.dispose()
+
+
+def test_failed_migration_restore_and_legacy_payload_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify pre_migrate.bak fallback restore and rollback on upgrade_legacy_sqlite_payloads failure."""
+    from fused_engine.storage.manifest import upcast_database_json_blobs
+
+    proj = tmp_path / "restore_proj"
+    proj.mkdir()
+    db_path = proj / "project.sqlite"
+    eng = sdb.create_sqlite_engine(db_path)
+    try:
+        sdb.run_migrations(eng, db_path)
+        sdb._restore_sqlite_after_failed_migration(eng, None, None)
+        sdb._restore_sqlite_after_failed_migration(eng, Path(":memory:"), None)
+        sdb.backup_sqlite(eng, proj / "project.sqlite.pre_migrate.bak")
+        bak_bytes = (proj / "project.sqlite.pre_migrate.bak").read_bytes()
+        eng.dispose()
+        db_path.write_bytes(b"corrupted-by-failed-migration")
+        db_path.with_name("project.sqlite-wal").write_bytes(b"junk")
+        sdb._restore_sqlite_after_failed_migration(eng, db_path, None)
+        assert db_path.read_bytes() == bak_bytes
+        assert not db_path.with_name("project.sqlite-wal").exists()
+        assert list(proj.glob("*.restore")) == []
+
+        # Rollback with clean WAL uses raw_snap; rollback with non-empty WAL falls back to pre_migrate.bak
+        before_upgrade = db_path.read_bytes()
+        monkeypatch.setattr(
+            sdb, "upcast_database_json_blobs", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+        )
+        with pytest.raises(RuntimeError, match="boom"):
+            sdb.upgrade_legacy_sqlite_payloads(eng, db_path, proj)
+        assert db_path.read_bytes() == before_upgrade
+        assert list(proj.glob("*.rollback")) == []
+
+        db_path.with_name("project.sqlite-wal").write_bytes(b"x")
+        with pytest.raises(RuntimeError, match="boom"):
+            sdb.upgrade_legacy_sqlite_payloads(eng, db_path, proj)
+        assert db_path.read_bytes() == (proj / "project.sqlite.pre_migrate.bak").read_bytes()
+        assert list(proj.glob("*.rollback")) == []
+        monkeypatch.undo()
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "INSERT INTO meta (id, schema_version, fused_version, draft_config_json, stage_state_json, "
+                    "table_counts_json, created_at, updated_at) VALUES "
+                    "(1, '1.3.0', '0.5.0', '{\"name\": null}', '{\"ingest\": {\"status\": \"done\"}}', "
+                    "'{\"t\": \"4\"}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')"
+                )
+            )
+            upcast_database_json_blobs(conn, project_dir=proj)
+            m_row = conn.execute(
+                text("SELECT draft_config_json, stage_state_json, table_counts_json FROM meta WHERE id = 1")
+            ).fetchone()
+            assert m_row is not None
+            assert json.loads(m_row[0])["name"] == "Untitled Project"
+            assert json.loads(m_row[1])["ingest"]["status"] == "done"
+            assert json.loads(m_row[2]) == {"t": 4}
+    finally:
+        eng.dispose()
+
+
+def test_manifest_semver_and_blob_version_boundaries(tmp_path: Path) -> None:
+    """Verify manifest.json validation, no-op caching, and blob schema_version boundary checks."""
+    from fused_engine.storage.manifest import (
+        upcast_meta_payloads,
+        upcast_model_version_payloads,
+        validate_existing_manifest,
+    )
+
+    assert parse_semver(" 1 . 2 . 3 ") == (1, 2, 3)
+    for bad_sem in ("", "1..0", "1.a.0", "1.\uff12.0"):
+        with pytest.raises(FuseProblemError) as exc:
+            parse_semver(bad_sem)
+        assert exc.value.status_code == 409
+        assert exc.value.code == "PROJECT_MANIFEST_INVALID"
+
+    mdir = tmp_path / "man_proj"
+    mdir.mkdir()
+    mpath = mdir / MANIFEST_FILENAME
+    assert validate_existing_manifest(mdir) is None
+
+    for raw_text in ("{not-json", "[]", json.dumps({"format_version": 1})):
+        mpath.write_text(raw_text, encoding="utf-8")
+        with pytest.raises(FuseProblemError) as exc:
+            validate_existing_manifest(mdir)
+        assert exc.value.status_code == 409
+        assert exc.value.code == "PROJECT_MANIFEST_INVALID"
+
+    mpath.write_text(json.dumps({"format_version": "2.0.0"}), encoding="utf-8")
+    with pytest.raises(FuseProblemError) as hi:
+        validate_existing_manifest(mdir)
+    assert hi.value.status_code == 409
+    assert hi.value.code == "PROJECT_FORMAT_NEWER_THAN_APP"
+
+    # Matching format_version + schema_version returns existing without rewriting
+    mpath.write_text(
+        json.dumps({"format_version": CURRENT_FORMAT_VERSION, "schema_version": "1.3.0", "marker": "keep"}),
+        encoding="utf-8",
+    )
+    existing = validate_or_create_manifest(mdir, schema_version="1.3.0")
+    assert existing["marker"] == "keep"
+    # Changed schema_version (both higher and lower) rewrites atomically
+    updated = validate_or_create_manifest(mdir, schema_version="1.4.0")
+    assert "marker" not in updated
+    assert updated["schema_version"] == "1.4.0"
+    mpath.write_text(
+        json.dumps({"format_version": CURRENT_FORMAT_VERSION, "schema_version": "1.3.0", "marker": "keep"}),
+        encoding="utf-8",
+    )
+    downgraded = validate_or_create_manifest(mdir, schema_version="1.2.0")
+    assert "marker" not in downgraded
+    assert downgraded["schema_version"] == "1.2.0"
+
+    for ok_ver in (None, "", "1.0", "1.0.0", "0.3", "0.4.0", "0.5.0"):
+        cfg, _, _ = upcast_meta_payloads({"schema_version": ok_ver, "name": "ok"}, {}, {})
+        assert cfg["schema_version"] == "1.0.0"
+    for bad_ver in ("0", "0.3.1.2", "0.2.0", "0.6.0", "1.1.0", "1.3.0", "0.\uff14.0"):
+        with pytest.raises(FuseProblemError) as exc:
+            upcast_meta_payloads({"schema_version": bad_ver, "name": "bad"}, {}, {})
+        assert exc.value.status_code == 409
+    s_v4, _, _ = upcast_model_version_payloads({"__fuse_splink_version": "4.0.0"}, {}, {})
+    assert s_v4["__fuse_splink_version"] == "4.0.0"
+    with pytest.raises(FuseProblemError) as bad_sv:
+        upcast_model_version_payloads({"__fuse_splink_version": "6.0.0"}, {}, {})
+    assert bad_sv.value.status_code == 409
+    _, _, lin_11 = upcast_model_version_payloads({}, {}, {"schema_version": "1.1"})
+    assert lin_11["schema_version"] == "1.1"
+    _, _, lin_old = upcast_model_version_payloads({}, {}, {"schema_version": "0.4.0"})
+    assert lin_old["schema_version"] == "1.0.0"
+
+
+def test_sidecar_migration_and_json_upcaster_edges(tmp_path: Path) -> None:
+    """Verify legacy sidecar migration continue/skip paths and JSON blob upcaster edges."""
+    from fused_engine.predict.pool import read_pool_link_type
+    from fused_engine.storage import manifest as sman
+
+    pairs = tmp_path / "pairs"
+    pool_dir = pairs / "h1" / "pool"
+    pool_dir.mkdir(parents=True)
+    # Directory ending in .link_type and blank sidecar must continue without halting migration
+    (pool_dir / "00_dir.link_type").mkdir()
+    pq_blank = pool_dir / "01_blank.parquet"
+    pq.write_table(pa.table({"pair_id": [0]}), pq_blank)
+    (pool_dir / "01_blank.link_type").write_text("   |42", encoding="utf-8")
+    (pool_dir / "02_orphan.link_type").write_text("dedupe_only|11", encoding="utf-8")
+    pq_a = pool_dir / "03_default_seed.parquet"
+    pq_b = pool_dir / "04_custom_seed.parquet"
+    pq.write_table(pa.table({"pair_id": [1]}), pq_a)
+    pq.write_table(pa.table({"pair_id": [2]}), pq_b)
+    pq_a.with_suffix(".link_type").write_text("dedupe_only", encoding="utf-8")
+    pq_b.with_suffix(".link_type").write_text("link_only|77", encoding="utf-8")
+
+    assert sman.migrate_legacy_pool_sidecars(pairs) == 2
+    assert read_pool_link_type(pq_a) == ("dedupe_only", 42)
+    assert read_pool_link_type(pq_b) == ("link_only", 77)
+    # Re-migrating identical metadata takes the early-return path without rewriting the Parquet file
+    mtime_before = pq_a.stat().st_mtime_ns
+    pq_a.with_suffix(".link_type").write_text("dedupe_only|42", encoding="utf-8")
+    assert sman.migrate_legacy_pool_sidecars(pairs) == 1
+    assert pq_a.stat().st_mtime_ns == mtime_before
+
+    # _parse_json_dict, copied defaults, non-dict source continue, table_counts continue, model_version edges
+    empty_inputs: tuple[Any, ...] = ({}, "  ", "[1, 2]", "{bad")
+    for empty_raw in empty_inputs:
+        cfg_e, _, _ = sman.upcast_meta_payloads(empty_raw, empty_raw, empty_raw)
+        assert cfg_e == {}
+    cfg_def, _, counts = sman.upcast_meta_payloads(
+        {"sources": None, "semantic_types": None, "seed": None},
+        {},
+        {"flag": True, "skip": None, "bad": "x", "valid": "7"},
+    )
+    cfg_def["sources"].append("mut")
+    cfg_def["semantic_types"]["k"] = "v"
+    assert sman._CONFIG_NONE_DEFAULTS["sources"] == []
+    assert sman._CONFIG_NONE_DEFAULTS["semantic_types"] == {}
+    assert cfg_def["seed"] == 42
+    assert counts == {"valid": 7}
+
+    proj = tmp_path / "rel"
+    (proj / "sources").mkdir(parents=True)
+    f_pq = proj / "sources" / "x.parquet"
+    f_pq.write_bytes(b"PAR1")
+    norm_s = sman._normalize_source_entries(["raw_item", {"name": "x", "path": str(f_pq)}], proj)
+    assert norm_s[0] == "raw_item"
+    assert norm_s[1]["path"] == "sources/x.parquet"
+
+    s_empty, _, _ = sman.upcast_model_version_payloads({}, {}, {})
+    assert s_empty == {}
+    s_ok, _, _ = sman.upcast_model_version_payloads({"__fuse_splink_version": "5.9.0", "link_type": "  "}, {}, {})
+    assert s_ok == {"__fuse_splink_version": "5.9.0", "link_type": "  "}
+
+
+def test_store_upgrade_skip_checkpoint_and_hydration_warnings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify store upgrade gating, failed-init close guard, and checkpoint path upcasting."""
+    from fused_engine.storage import store as store_mod
+    from fused_engine.storage.manifest import upcast_database_json_blobs
+
+    # Empty SQLite without tables safely runs upcast_database_json_blobs; checkpoints update only when path changes
+    bare_db = tmp_path / "bare.sqlite"
+    bare_eng = sdb.create_sqlite_engine(bare_db)
+    try:
+        with bare_eng.begin() as conn:
+            upcast_database_json_blobs(conn, project_dir=tmp_path)
+            conn.execute(text("CREATE TABLE job_checkpoints (id TEXT PRIMARY KEY, output_path TEXT)"))
+            abs_out = tmp_path / "pairs" / "p.parquet"
+            abs_out.parent.mkdir(parents=True, exist_ok=True)
+            abs_out.write_bytes(b"PAR1")
+            conn.execute(
+                text("INSERT INTO job_checkpoints (id, output_path) VALUES ('c1', 'pairs/p.parquet'), ('c2', :abs)"),
+                {"abs": str(abs_out)},
+            )
+            upcast_database_json_blobs(conn, project_dir=tmp_path)
+            rows: dict[str, str] = {
+                str(k): str(v) for k, v in conn.execute(text("SELECT id, output_path FROM job_checkpoints")).fetchall()
+            }
+            assert rows == {"c1": "pairs/p.parquet", "c2": "pairs/p.parquet"}
+    finally:
+        bare_eng.dispose()
+
+    # Brand-new project and format_version 1.0.0 project must NOT invoke upgrade_legacy_sqlite_payloads
+    monkeypatch.setattr(
+        store_mod,
+        "upgrade_legacy_sqlite_payloads",
+        lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not upgrade fresh or format 1.0.0")),
+    )
+    pdir = tmp_path / "fmt_v1_proj"
+    with ProjectStore.open_project(pdir, project_name="FmtV1") as st:
+        raw_src = pdir / "sources" / "a.parquet"
+        pq.write_table(pa.table({"unique_id": [1]}), raw_src)
+        cfg = st.read_config()
+        cfg["sources"] = [{"name": "a", "path": str(raw_src)}]
+        st.write_config(cfg)
+        assert st.read_config()["sources"][0]["path"] == "sources/a.parquet"
+
+    with ProjectStore.open_project(pdir):
+        pass
+    monkeypatch.undo()
+
+    # Failed initialize_layout sets _skip_wal_checkpoint_on_close so close() skips WAL checkpoint
+    fail_dir = tmp_path / "fail_init_proj"
+    st_fail = ProjectStore(fail_dir)
+    monkeypatch.setattr(store_mod, "run_migrations", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("mig_fail")))
+    with pytest.raises(RuntimeError, match="mig_fail"):
+        st_fail.initialize_layout()
+    assert st_fail._skip_wal_checkpoint_on_close is True
+    assert st_fail._sqlite_engine is not None
+    chk_calls = 0
+    orig_conn = st_fail._sqlite_engine.connect
+
+    def _spy_conn(*args: Any, **kwargs: Any) -> Any:
+        nonlocal chk_calls
+        chk_calls += 1
+        return orig_conn(*args, **kwargs)
+
+    monkeypatch.setattr(st_fail._sqlite_engine, "connect", _spy_conn)
+    st_fail.close()
+    assert chk_calls == 0
+    monkeypatch.undo()
+
+
+def test_store_in_memory_write_config_and_hydration_warnings(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify in-memory write_config preserves paths and hydration logs missing-source artifact fallbacks."""
+    from fused_engine.storage import view_hydration as vh
+
+    with ProjectStore.open_project(":memory:") as mem:
+        mem_cfg = mem.read_config()
+        mem_cfg["sources"] = [{"name": "m", "path": r"C:\abs\src.parquet"}]
+        mem.write_config(mem_cfg)
+        assert mem.read_config()["sources"][0]["path"] == r"C:\abs\src.parquet"
+
+    caplog.set_level("WARNING", logger="fused_engine.storage.view_hydration")
+    vh._warn_missing_configured_sources(
+        [
+            {"name": "   "},
+            {"name": "s0", "parquet_path": "sources/s0_pq.parquet"},
+            {"name": "s1", "path": "sources/s1.parquet"},
+            {"name": "src_s2"},
+        ],
+        mounted=[],
+    )
+    msgs = [r.getMessage() for r in caplog.records]
+    assert any("src_s0" in m and "sources/s0_pq.parquet" in m for m in msgs)
+    assert any("src_s1" in m and "sources/s1.parquet" in m for m in msgs)
+    assert any("src_s2" in m and "sources/src_s2.parquet" in m for m in msgs)
+
+
+def test_store_bootstrap_load_existing_meta_dirty_flags(tmp_path: Path) -> None:
+    """Verify _load_existing_meta independently detects cfg, stage_state, and table_counts dirty transitions."""
+    from fused_engine.storage import store_bootstrap as sb
+    from fused_engine.storage.models import Meta
+
+    with (
+        ProjectStore.open_project(tmp_path / "dirty_proj", project_name="DirtyTest") as st,
+        st.get_sqlite_session() as s,
+    ):
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        _, dirty_clean = sb._load_existing_meta(st, meta)
+        assert dirty_clean is False
+
+        meta.draft_config_json = {**dict(meta.draft_config_json or {}), "name": None}
+        cfg_after, dirty_cfg = sb._load_existing_meta(st, meta)
+        assert dirty_cfg is True
+        assert cfg_after["name"] == "Untitled Project"
+
+        meta.stage_state_json = {}
+        _, dirty_stage = sb._load_existing_meta(st, meta)
+        assert dirty_stage is True
+        assert "ingest" in (meta.stage_state_json or {})
+
+        meta.table_counts_json = {"src_a": "9"}
+        _, dirty_counts = sb._load_existing_meta(st, meta)
+        assert dirty_counts is True
+        assert meta.table_counts_json == {"src_a": 9}
+
+        # File-backed _load_existing_meta relativizes absolute source paths inside project_dir
+        abs_src = st.sources_dir / "abs_rel.parquet"
+        abs_src.write_bytes(b"PAR1")
+        meta.draft_config_json = {
+            **dict(meta.draft_config_json or {}),
+            "sources": [{"name": "abs_rel", "path": str(abs_src)}],
+        }
+        cfg_rel, dirty_rel = sb._load_existing_meta(st, meta)
+        assert dirty_rel is True
+        assert cfg_rel["sources"][0]["path"] == "sources/abs_rel.parquet"
+
+    # Legacy project.yaml bootstrap relativizes absolute source paths on initial seed
+    yaml_proj = tmp_path / "yaml_seed_proj"
+    (yaml_proj / "sources").mkdir(parents=True)
+    y_pq = yaml_proj / "sources" / "y.parquet"
+    pq.write_table(pa.table({"unique_id": [1]}), y_pq)
+    (yaml_proj / "project.yaml").write_text(
+        f'name: YamlSeed\nsources:\n  - name: y\n    path: "{y_pq.as_posix()}"\n', encoding="utf-8"
+    )
+    with ProjectStore.open_project(yaml_proj) as yst:
+        assert yst.read_config()["sources"][0]["path"] == "sources/y.parquet"
+
+    # Migrating a v1.2 disk DB passes project_dir=sqlite_path.parent and skips duplicate legacy payload upgrade
+    v12_dir = tmp_path / "v12_rel_proj"
+    (v12_dir / "sources").mkdir(parents=True)
+    v12_pq = v12_dir / "sources" / "legacy.parquet"
+    pq.write_table(pa.table({"unique_id": [1]}), v12_pq)
+    _create_v12_db(v12_dir / "project.sqlite")
+    with sqlite3.connect(v12_dir / "project.sqlite") as c:
+        c.execute(
+            "UPDATE meta SET draft_config_json = ? WHERE id = 1",
+            (json.dumps({"sources": [{"name": "legacy", "path": str(v12_pq)}]}),),
+        )
+        c.commit()
+    with ProjectStore.open_project(v12_dir) as mst:
+        assert mst.read_config()["sources"][0]["path"] == "sources/legacy.parquet"

@@ -81,7 +81,7 @@ def _read_manifest(manifest_path: Path) -> dict[str, str]:
 
 def _write_manifest_atomic(manifest_path: Path, payload: dict[str, str]) -> None:
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = manifest_path.with_name(f"{manifest_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = manifest_path.with_name(f"{manifest_path.name}.{uuid.uuid4().hex}.tmp")
     try:
         tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         replace_atomic(tmp, manifest_path)
@@ -149,7 +149,7 @@ def _embed_pool_meta_in_parquet(pq_path: Path, payload: str) -> None:
     if meta.get(POOL_META_KEY) == payload.encode("utf-8"):
         return
     meta[POOL_META_KEY] = payload.encode("utf-8")
-    tmp = pq_path.with_name(f".{pq_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = pq_path.with_name(f".{pq_path.name}.{uuid.uuid4().hex}.tmp")
     try:
         pq.write_table(tbl.replace_schema_metadata(meta), tmp, compression="zstd", row_group_size=122_880)
         replace_atomic(tmp, pq_path)

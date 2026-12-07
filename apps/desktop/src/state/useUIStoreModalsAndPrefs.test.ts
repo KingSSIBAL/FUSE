@@ -4,6 +4,7 @@ import { useJobProgressStore } from './useJobProgressStore';
 import { useJobStore } from './useJobStore';
 import { useReviewStore } from './useReviewStore';
 import { useUIStore, detectCompactScaledScreen } from './useUIStore';
+import { applyDocumentZoom } from './uiDisplayPrefs';
 
 function resetStores(): void {
   useJobProgressStore.getState().resetProgress();
@@ -304,5 +305,24 @@ describe('useUIStore: subSteps, normVer anchoring, staleness & guidance flags', 
     ui.setStageStatus('matching', 'stale', 'Edited');
     ui.updateProjectMetadata({ hasSources: false });
     expect(useUIStore.getState().stageStatuses.matching.status).toBe('locked');
+  });
+});
+
+describe('applyDocumentZoom root font-size scaling', () => {
+  afterEach(() => {
+    const rootStyle = document.documentElement.style as CSSStyleDeclaration & { zoom: string };
+    rootStyle.zoom = '';
+    rootStyle.fontSize = '';
+  });
+
+  it('uses root font-size scaling (85%) and clears CSS zoom', () => {
+    const rootStyle = document.documentElement.style as CSSStyleDeclaration & { zoom: string };
+    rootStyle.zoom = '0.85';
+    applyDocumentZoom(true);
+    expect(rootStyle.zoom).toBe('');
+    expect(rootStyle.fontSize).toBe('85%');
+    applyDocumentZoom(false);
+    expect(rootStyle.zoom).toBe('');
+    expect(rootStyle.fontSize).toBe('');
   });
 });

@@ -266,8 +266,8 @@ def _storage_col_meta(con: _Con, tbl: str, col_low: str) -> tuple[list[tuple[int
             "SELECT row_group_id, count, compression, stats, has_updates FROM pragma_storage_info(?) WHERE lower(column_name) = ?",
             [tbl, col_low],
         ).fetchall()
-        rg = [(int(r[0]), int(r[1]), str(r[2]), str(r[3]), bool(r[4])) for r in rows]
-        return rg, any(item[4] for item in rg)
+        rg = [(int(rg_id), int(cnt), str(comp), str(stats), bool(upd)) for rg_id, cnt, comp, stats, upd in rows]
+        return rg, any(upd for _, _, _, _, upd in rg)
     return [], False
 
 
@@ -340,7 +340,11 @@ def _table_col_fingerprint(
     tbl_low = tbl_clean.lower()
     gen = _table_mutation_gen(con, tbl_low)
     if (pq_fp := _parquet_view_fingerprint(tbl_clean, col, view_sqls)) is not None:
-        return (pq_fp[0], pq_fp[1], f"{pq_fp[2]}:{gen[0]}:{gen[1]}") if any(gen) else pq_fp
+        if any(gen):
+            n_total, n_non_null, digest = pq_fp
+            g_glob, g_tbl = gen
+            return n_total, n_non_null, f"{digest}:{g_glob}:{g_tbl}"
+        return pq_fp
     tmeta = _load_table_meta(con) if table_meta is None else table_meta
     if (meta := tmeta.get(tbl_low)) is not None:
         return _base_table_col_fingerprint(con, tbl_clean, col, meta, gen)

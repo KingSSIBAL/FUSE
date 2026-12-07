@@ -940,5 +940,51 @@ def test_parquet_spilled_semi_join_handles_reversed_pairs_and_cleans_temp(tmp_pa
         )
         assert pq.read_table(pruned_ss[0]).to_pylist() == [{"unique_id_l": "2", "unique_id_r": "1"}]
         assert list(out_ss.glob("._fuse_mb_*.parquet")) == []
+
+        # Multi-source src_uid mode with reversed (src_b, 2, src_a, 1) pair + nested new/existing output_dir + in-place temp cleanup
+        con.execute("CREATE TABLE t_ms_a (unique_id VARCHAR, surname VARCHAR)")
+        con.execute("CREATE TABLE t_ms_b (unique_id VARCHAR, surname VARCHAR)")
+        con.executemany("INSERT INTO t_ms_a VALUES (?, ?)", [("1", "Ada"), ("3", "Bob")])
+        con.executemany("INSERT INTO t_ms_b VALUES (?, ?)", [("2", "Ada"), ("4", "Zed")])
+        bf_ms = tmp_path / "chunk_ms.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "source_dataset_l": ["src_b", "src_a"],
+                    "unique_id_l": ["2", "3"],
+                    "source_dataset_r": ["src_a", "src_b"],
+                    "unique_id_r": ["1", "4"],
+                }
+            ),
+            bf_ms,
+        )
+        nested_out = tmp_path / "nested_a" / "nested_b" / "out_ms"
+        for _ in range(2):  # 1st creates parents, 2nd requires exist_ok=True
+            pruned_ms = apply_metablocking_to_blocked_files(
+                con,
+                {"src_a": "t_ms_a", "src_b": "t_ms_b"},
+                ["l.surname = r.surname"],
+                [bf_ms],
+                uid_col="unique_id",
+                link_type="link_only",
+                output_dir=nested_out,
+            )
+            assert pq.read_table(pruned_ms[0]).to_pylist() == [
+                {"source_dataset_l": "src_b", "unique_id_l": "2", "source_dataset_r": "src_a", "unique_id_r": "1"}
+            ]
+        # In-place output_dir=None drops temporary _fuse_mb_* table cleanly
+        bf_inplace = tmp_path / "chunk_ms_inplace.parquet"
+        pq.write_table(pq.read_table(bf_ms), bf_inplace)
+        apply_metablocking_to_blocked_files(
+            con,
+            {"src_a": "t_ms_a", "src_b": "t_ms_b"},
+            ["l.surname = r.surname"],
+            [bf_inplace],
+            uid_col="unique_id",
+            link_type="link_only",
+            output_dir=None,
+        )
+        temp_tbls = [r[0] for r in con.execute("SELECT table_name FROM duckdb_tables() WHERE temporary").fetchall()]
+        assert not any(t.startswith("_fuse_mb_") for t in temp_tbls)
     finally:
         con.close()

@@ -69,13 +69,12 @@ export default defineConfig({
       ? [
           'src/api/client.test.ts',
           'src/api/sse.test.ts',
-          'src/hooks/useJobEventSync.test.ts',
-          'src/state/stores.test.ts',
+          'src/hooks/useJobEventSync*.test.ts',
+          'src/state/*.test.ts',
           'src/features/review/SltIframeBridge.test.tsx',
           'src/features/review/SltIframeBridge.guards.test.tsx',
           'src/features/review/labelValidator.test.ts',
           'src/hooks/useGlobalHotkeys.test.ts',
-          'src/state/useJobProgressStore.test.ts',
           'src/lib/columnUtils.test.ts',
         ]
       : ['src/**/*.{test,spec}.{ts,tsx}'],

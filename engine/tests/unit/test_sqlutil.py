@@ -1267,3 +1267,27 @@ def test_f026_f027_match_probability_source_view_and_path_confinement(tmp_path: 
         su.confine_path_to_root("C:rel.parquet", root, subject="Parquet output")
     with pytest.raises(ValueError, match="project dir"):
         su.confine_path_to_root("../escape.parquet", root, subject="Parquet output", root_label="project dir")
+
+
+def test_normalize_project_rel_posix_boundaries(tmp_path: Path) -> None:
+    """Cover virtual/empty/bare/relative/absolute/moved-project branches in normalize_project_rel_posix."""
+    proj = tmp_path / "moved_proj"
+    src_pq = proj / "sources" / "a.parquet"
+    src_pq.parent.mkdir(parents=True)
+    src_pq.write_bytes(b"PAR1")
+
+    assert su.normalize_project_rel_posix("", proj) == ""
+    assert su.normalize_project_rel_posix("   ", proj) == "   "
+    mem_dyn = "".join([":mem", "ory:"])
+    assert su.normalize_project_rel_posix(mem_dyn, proj) == mem_dyn
+    assert su.normalize_project_rel_posix("plain_table_name", proj) == "plain_table_name"
+    assert su.normalize_project_rel_posix("  bare.parquet  ", proj) == "bare.parquet"
+    assert su.normalize_project_rel_posix("  sources/noext  ", proj) == "sources/noext"
+    assert su.normalize_project_rel_posix(r"  sources\noext  ", proj) == "sources/noext"
+    assert su.normalize_project_rel_posix("./sources/a.parquet", proj) == "sources/a.parquet"
+    assert su.normalize_project_rel_posix(r"sources\a.parquet", proj) == "sources/a.parquet"
+    assert su.normalize_project_rel_posix(str(src_pq), proj) == "sources/a.parquet"
+    # Nested duplicate /sources/ segment exercises rsplit(marker, 1)[1]
+    assert su.normalize_project_rel_posix("Z:/old_host/sources/sub/sources/a.parquet", proj) == "sources/a.parquet"
+    assert su.normalize_project_rel_posix("C:/external/other.parquet", None) == "C:/external/other.parquet"
+    assert su.normalize_project_rel_posix("C:/external/other.parquet", proj) == "C:/external/other.parquet"

@@ -464,3 +464,113 @@ describe('useJobEventSync train metadata, fallback kind & active-job progress gu
     unmount();
   });
 });
+
+describe('useJobEventSync cross-tab toasts, dedup & eviction', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('verifies cross-tab completion toasts, deduplication, bounded eviction, and terminal variants', async () => {
+    const toasts: Array<[string, string, string]> = [];
+    vi.spyOn(showToast, 'job').mockImplementation((id, st, msg) => {
+      toasts.push([id, st, msg]);
+      return id;
+    });
+    useUIStore.getState().setSelectedProject('p_toast', {
+      id: 'p_toast', name: 'ToastProj', path: 'C:/toast', linkMode: 'dedupe_only', activeModelVersion: 1,
+      isModelApplied: true, hasSources: true, isProfiled: true, isNormalized: true,
+      hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 1,
+    });
+    useUIStore.getState().setActiveStage('ingest');
+
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    const push = (ev: string, data: Record<string, unknown>): void => {
+      ctrl.enqueue(enc.encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`));
+    };
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      getListJobsApiV1JobsGetMockHandler(() => buildPagedJobsResponse()),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({
+            start(c) { ctrl = c; c.enqueue(enc.encode(': ok\n\n')); },
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
+    await waitFor(() => expect(ctrl).toBeDefined());
+
+    const send = async (ev: string, data: Record<string, unknown>): Promise<void> => {
+      await act(async () => { push(ev, data); await Promise.resolve(); });
+    };
+
+    await send('job.done', { job_id: 't_prof', kind: 'profile' });
+    await send('job.done', { job_id: 't_norm', kind: 'normalize' });
+    await send('job.done', { job_id: 't_ing', kind: 'ingest' });
+    await send('job.done', { job_id: 't_pool', kind: 'score_pool' });
+    await send('job.done', { job_id: 't_sfull', kind: 'score_full' });
+    await send('job.done', { job_id: 't_misc', kind: 'custom_misc' });
+    await waitFor(() => expect(useJobStore.getState().jobs['t_misc']?.status).toBe('completed'));
+    expect(toasts).toEqual([
+      ['t_prof', 'done', 'Column profiling completed.'],
+      ['t_norm', 'done', 'Normalization completed.'],
+      ['t_ing', 'done', 'Source ingestion completed.'],
+      ['t_sfull', 'done', 'Score full completed.'],
+    ]);
+
+    toasts.length = 0;
+    useUIStore.getState().setActiveStage('matching');
+    await send('job.done', { job_id: 't_sfull_same', kind: 'score_full' });
+    await send('job.done', { job_id: 't_exp_xtab', kind: 'export' });
+    await waitFor(() => expect(useJobStore.getState().jobs['t_exp_xtab']?.status).toBe('completed'));
+    expect(toasts).toEqual([['t_exp_xtab', 'done', 'Export completed.']]);
+
+    toasts.length = 0;
+    await send('job.failed', { job_id: 't_f_err', kind: 'train', error: 'BoomErr' });
+    await send('job.failed', { job_id: 't_f_err', kind: 'train', error: 'BoomErr' });
+    await send('job.failed', { job_id: 't_f_msg', kind: 'train', message: 'FallbackMsg' });
+    await send('job.interrupted', { job_id: 't_int', kind: 'train', message: 'Halted' });
+    await send('job.interrupted', { job_id: 't_int', kind: 'train', message: 'Halted' });
+    await send('job.cancelled', { job_id: 't_can', kind: 'train', message: 'Stopped' });
+    await send('job.cancelled', { job_id: 't_can', kind: 'train', message: 'Stopped' });
+    await waitFor(() => expect(useJobStore.getState().jobs['t_can']?.status).toBe('cancelled'));
+    expect(toasts).toEqual([
+      ['t_f_err', 'failed', 'BoomErr'],
+      ['t_f_msg', 'failed', 'FallbackMsg'],
+      ['t_int', 'interrupted', 'Halted'],
+      ['t_can', 'cancelled', 'Stopped'],
+    ]);
+
+    toasts.length = 0;
+    const bulkSse = Array.from(
+      { length: 247 },
+      (_, i) => `event: job.cancelled\ndata: ${JSON.stringify({ job_id: `cap_${i}`, kind: 'train', message: 'c' })}\n\n`,
+    ).join('');
+    await act(async () => {
+      ctrl.enqueue(enc.encode(bulkSse));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(toasts).toHaveLength(247));
+    toasts.length = 0;
+    await send('job.done', { job_id: 't_prof', kind: 'profile' });
+    await waitFor(() => expect(useJobStore.getState().jobs['t_prof']?.status).toBe('completed'));
+    expect(toasts).toHaveLength(0);
+    await send('job.cancelled', { job_id: 'cap_evict_trigger', kind: 'train', message: 'evict' });
+    await waitFor(() => expect(toasts).toHaveLength(1));
+    await send('job.done', { job_id: 't_prof', kind: 'profile' });
+    await waitFor(() => expect(toasts).toHaveLength(2));
+    expect(toasts[1]).toEqual(['t_prof', 'done', 'Column profiling completed.']);
+
+    ctrl.close();
+    unmount();
+  });
+});

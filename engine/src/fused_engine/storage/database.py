@@ -11,7 +11,7 @@ import time
 import uuid
 from contextlib import closing, suppress
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, ParamSpec, TypeVar
+from typing import TYPE_CHECKING, Any, ParamSpec, TypeGuard, TypeVar
 
 from sqlalchemy import URL, Connection, Engine, create_engine, event, text
 from sqlalchemy.orm import Session, sessionmaker
@@ -237,19 +237,30 @@ def _vtuple(v: str) -> tuple[int, ...]:
     return tuple(int("".join(c for c in t if c.isascii() and c.isdigit()) or "0") for t in v.strip().split("."))
 
 
-def validate_existing_schema_version(sqlite_path: Path | None) -> str | None:
-    """Read-only probe of project.sqlite schema_version, failing closed if > CURRENT_SCHEMA_VERSION before any mutation."""
-    if sqlite_path is None or str(sqlite_path) == ":memory:" or not sqlite_path.is_file():
-        return None
-    cur: str | None = None
+def _is_disk_sqlite(sqlite_path: Path | None) -> TypeGuard[Path]:
+    return sqlite_path is not None and str(sqlite_path) != ":memory:"
+
+
+def _probe_sqlite_schema_version_ro(sqlite_path: Path | None) -> tuple[bool, str | None]:
+    if not _is_disk_sqlite(sqlite_path) or not sqlite_path.is_file():
+        return False, None
     with (
         suppress(sqlite3.Error, OSError),
         closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con,
     ):
         has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
-        if has_meta is not None:
-            row = con.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()
-            cur = None if row is None else str(row[0] or "1.0.0")
+        if has_meta is None:
+            return True, None
+        row = con.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()
+        return True, (None if row is None else str(row[0] or "1.0.0"))
+    return False, None
+
+
+def validate_existing_schema_version(sqlite_path: Path | None) -> str | None:
+    """Read-only probe of project.sqlite schema_version, failing closed if > CURRENT_SCHEMA_VERSION before any mutation."""
+    probed, cur = _probe_sqlite_schema_version_ro(sqlite_path)
+    if not probed:
+        return None
     if cur is not None and _vtuple(cur) > _vtuple(CURRENT_SCHEMA_VERSION):
         raise FuseProblemError(
             409,
@@ -261,16 +272,9 @@ def validate_existing_schema_version(sqlite_path: Path | None) -> str | None:
 
 
 def _read_existing_schema_version(engine: Engine, sqlite_path: Path | None = None) -> str | None:
-    if sqlite_path is not None and str(sqlite_path) != ":memory:" and sqlite_path.is_file():
-        with (
-            suppress(sqlite3.Error, OSError),
-            closing(sqlite3.connect(f"{sqlite_path.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)) as con,
-        ):
-            has_meta = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta'").fetchone()
-            if has_meta is None:
-                return None
-            row = con.execute("SELECT schema_version FROM meta WHERE id = 1").fetchone()
-            return None if row is None else str(row[0] or "1.0.0")
+    probed, cur = _probe_sqlite_schema_version_ro(sqlite_path)
+    if probed:
+        return cur
     with engine.connect() as conn:
         if not _has_table(conn, "meta"):
             return None
@@ -279,7 +283,7 @@ def _read_existing_schema_version(engine: Engine, sqlite_path: Path | None = Non
 
 
 def _backup_before_migration(engine: Engine, sqlite_path: Path | None) -> None:
-    if sqlite_path is None or str(sqlite_path) == ":memory:" or not sqlite_path.exists():
+    if not _is_disk_sqlite(sqlite_path) or not sqlite_path.exists():
         return
     try:
         backup_sqlite(engine, sqlite_path.with_name("project.sqlite.pre_migrate.bak"))
@@ -294,18 +298,18 @@ def _backup_before_migration(engine: Engine, sqlite_path: Path | None) -> None:
 
 
 def _snapshot_pre_migrate_raw(sqlite_path: Path | None) -> Path | None:
-    if sqlite_path is None or str(sqlite_path) == ":memory:" or not sqlite_path.is_file():
+    if not _is_disk_sqlite(sqlite_path) or not sqlite_path.is_file():
         return None
     wal_path = sqlite_path.with_name(f"{sqlite_path.name}-wal")
     if wal_path.is_file() and wal_path.stat().st_size > 0:
         return None
-    snap = sqlite_path.with_name(f".{sqlite_path.name}.{uuid.uuid4().hex[:8]}.rollback")
+    snap = sqlite_path.with_name(f".{sqlite_path.name}.{uuid.uuid4().hex}.rollback")
     shutil.copyfile(sqlite_path, snap)
     return snap
 
 
 def _restore_sqlite_after_failed_migration(engine: Engine, sqlite_path: Path | None, raw_snap: Path | None) -> None:
-    if sqlite_path is None or str(sqlite_path) == ":memory:":
+    if not _is_disk_sqlite(sqlite_path):
         return
     engine.dispose()
     for suf in ("-wal", "-shm"):
@@ -316,7 +320,7 @@ def _restore_sqlite_after_failed_migration(engine: Engine, sqlite_path: Path | N
         return
     pre_bak = sqlite_path.with_name("project.sqlite.pre_migrate.bak")
     if pre_bak.is_file():
-        tmp = sqlite_path.with_name(f".{sqlite_path.name}.{uuid.uuid4().hex[:8]}.restore")
+        tmp = sqlite_path.with_name(f".{sqlite_path.name}.{uuid.uuid4().hex}.restore")
         try:
             shutil.copyfile(pre_bak, tmp)
             replace_atomic(tmp, sqlite_path)
@@ -360,7 +364,7 @@ def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:
     raw_snap = _snapshot_pre_migrate_raw(sqlite_path)
     try:
         _backup_before_migration(engine, sqlite_path)
-        proj_dir = sqlite_path.parent if sqlite_path is not None and str(sqlite_path) != ":memory:" else None
+        proj_dir = sqlite_path.parent if _is_disk_sqlite(sqlite_path) else None
         with engine.begin() as conn:
             Base.metadata.create_all(bind=conn)
             for tv in sorted(MIGRATIONS, key=_vtuple):

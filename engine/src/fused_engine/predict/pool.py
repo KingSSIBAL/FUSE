@@ -206,7 +206,7 @@ def write_pool_link_type(pool_path: Path, link_type: str, seed: int = 42) -> Non
     payload = f"{su.normalize_link_mode(link_type)}|{eff_seed}".encode()
     if not pool_path.is_file():
         return
-    tmp = pool_path.with_name(f".{pool_path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp = pool_path.with_name(f".{pool_path.name}.{uuid.uuid4().hex}.tmp")
     try:
         tbl = pq.read_table(pool_path)
         meta = dict(tbl.schema.metadata or {})

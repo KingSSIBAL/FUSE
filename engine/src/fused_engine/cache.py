@@ -225,7 +225,7 @@ def _cache_lookup(kb: Any, ns: str, fn: Any, a: tuple[Any, ...], kw: dict[str, A
 def _cache_store(ns: str, expire: Any, k: str, gen: int, ns_gen: int, val: Any) -> Any:
     with _LOCK:
         if gen == _GEN and ns_gen == _NS_GEN.get(ns, 0):
-            _CACHE[k] = (time.monotonic() + expire if expire is not None else 9e18, _freeze_for_cache(val))
+            _CACHE[k] = (time.monotonic() + expire if expire is not None else float("inf"), _freeze_for_cache(val))
             _CACHE.move_to_end(k)
             while len(_CACHE) > _MAX_CACHE_SIZE:
                 _CACHE.popitem(last=False)

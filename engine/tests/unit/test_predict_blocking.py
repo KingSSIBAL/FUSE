@@ -1728,3 +1728,61 @@ def test_f079_estimate_predict_resources_uses_calibration_and_honors_override(
     )
     assert est_duck.projected_disk_bytes == 200_000 * 32
     assert est_duck.estimated_duration_s == pytest.approx(8.0)
+
+    # Store with governor=None falls back cleanly to defaults without raising
+    no_gov_store = SimpleNamespace(governor=None, read_config=dict)
+    est_nogov = pred_mod.estimate_predict_resources(
+        con, "p_cal", ["l.sn = r.sn"], disk_free_bytes=10**12, store=no_gov_store
+    )
+    assert est_nogov.projected_disk_bytes > 0
+    assert est_nogov.estimated_duration_s > 0
+
+    # Duck-typed governor with persisted calibration must NOT call calibrate_hardware(); partial persisted MUST call it
+    cal_calls = 0
+
+    def _track_cal() -> Any:
+        nonlocal cal_calls
+        cal_calls += 1
+        return SimpleNamespace(bytes_per_pair=32.0, pairs_per_sec=25_000.0)
+
+    no_cal_store = SimpleNamespace(
+        governor=SimpleNamespace(calibrate_hardware=_track_cal),
+        read_config=lambda: {"calibration": {"bytes_per_pair": 40.0, "pairs_per_sec": 100_000.0}},
+    )
+    est_nocal = pred_mod.estimate_predict_resources(
+        con, "p_cal", ["l.sn = r.sn"], disk_free_bytes=10**12, store=no_cal_store
+    )
+    assert est_nocal.projected_disk_bytes == 200_000 * 40
+    assert est_nocal.estimated_duration_s == pytest.approx(2.0)
+    assert cal_calls == 0
+
+    partial_store = SimpleNamespace(
+        governor=SimpleNamespace(calibrate_hardware=_track_cal),
+        read_config=lambda: {"calibration": {"bytes_per_pair": 40.0}},
+    )
+    est_partial = pred_mod.estimate_predict_resources(
+        con, "p_cal", ["l.sn = r.sn"], disk_free_bytes=10**12, store=partial_store
+    )
+    assert est_partial.projected_disk_bytes == 200_000 * 40
+    assert est_partial.estimated_duration_s == pytest.approx(8.0)
+    assert cal_calls == 1
+
+    # Custom resolve_calibration_rates-only governor takes the direct delegate branch
+    custom_gov_store = SimpleNamespace(
+        governor=SimpleNamespace(resolve_calibration_rates=lambda _p: (77.0, 200_000.0)), read_config=dict
+    )
+    est_custom = pred_mod.estimate_predict_resources(
+        con, "p_cal", ["l.sn = r.sn"], disk_free_bytes=10**12, store=custom_gov_store
+    )
+    assert est_custom.projected_disk_bytes == 200_000 * 77
+    assert est_custom.estimated_duration_s == pytest.approx(1.0)
+
+
+def test_pool_link_type_matches_lexicographic_mismatch(tmp_path: Path) -> None:
+    """Verify pool link_type comparison catches stored > expected mismatch."""
+    assert read_pool_link_type(tmp_path / "missing_lt.parquet") is None
+    pq_lt = tmp_path / "lt_cmp.parquet"
+    pq.write_table(pa.Table.from_pylist([{"pair_id": 1}]), pq_lt)
+    pred_mod.write_pool_link_type(pq_lt, "link_only", seed=42)
+    assert pred_mod._pool_link_type_matches(pq_lt, "dedupe_only", seed=42) is False
+    assert pred_mod._pool_link_type_matches(pq_lt, "link_only", seed=42) is True

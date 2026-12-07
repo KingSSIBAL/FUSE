@@ -264,7 +264,7 @@ def apply_metablocking_to_blocked_files(
         mb_lt = _mb_link_type_for_predict(src_col, link_type)
         if out_dir is not None:
             out_dir.mkdir(parents=True, exist_ok=True)
-            mb_tmp_pq = out_dir / f"._fuse_mb_{uuid.uuid4().hex[:8]}.parquet"
+            mb_tmp_pq = out_dir / f"._fuse_mb_{uuid.uuid4().hex}.parquet"
         mb_res = bc.prune_candidate_pairs_metablocking(
             con,
             in_tbl,

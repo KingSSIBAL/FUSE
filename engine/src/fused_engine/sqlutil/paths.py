@@ -132,6 +132,7 @@ def is_valid_parquet(f: Path | str) -> bool:
 
 
 _PROJECT_SUBDIRS = ("sources", "cache", "pairs", "models", "review", "exports", "libraries")
+_WIN_ABS_RE = re.compile(r"^[A-Za-z]:/")
 
 
 def _extract_rel_from_moved_abs(raw_posix: str, project_dir: Path) -> str | None:
@@ -153,8 +154,7 @@ def normalize_project_rel_posix(raw: str, project_dir: Path | None) -> str:
         return raw
     posix = cleaned.replace("\\", "/")
     cand = Path(cleaned)
-    is_win_abs = len(posix) >= 3 and posix[0].isalpha() and posix[1] == ":" and posix[2] == "/"
-    if not cand.is_absolute() and not is_win_abs:
+    if not cand.is_absolute() and not _WIN_ABS_RE.match(posix):
         return posix[2:] if posix.startswith("./") else posix
     if project_dir is not None:
         if cand.is_absolute():

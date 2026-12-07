@@ -714,3 +714,67 @@ def test_cache_nested_model_isolation_and_stdlib_immutables_thaw() -> None:
     assert resp.status_code == 200
     assert resp.json()["uid"] == str(uid)
     assert not any("PydanticSerializationUnexpectedValue" in str(w.message) for w in caught)
+
+
+def test_cache_pure_frozen_zero_copy_fast_path_and_nested_thaw_isolation() -> None:
+    """Verify pure frozen dict/list cache hits return identical read-only objects while nested mutable items thaw fresh copies."""
+    import dataclasses
+
+    from pydantic import BaseModel
+
+    from fused_engine import cache as cache_mod
+
+    class _Item(BaseModel):
+        label: str
+
+    cache_mod.invalidate_cache_sync("obs_fast")
+
+    @cache_mod.cache(expire=None, namespace="obs_fast")
+    def _pure_dict() -> dict[str, Any]:
+        return {"rows": [1, 2, {"k": "v"}], "ok": True}
+
+    @cache_mod.cache(expire=None, namespace="obs_fast")
+    def _pure_list() -> list[Any]:
+        return [{"a": 1}, [2, 3]]
+
+    @cache_mod.cache(expire=None, namespace="obs_fast")
+    def _nested_list_model() -> list[dict[str, Any]]:
+        return [{"item": _Item(label="orig"), "bag": {1}}]
+
+    _ = _pure_dict()
+    d_hit1 = _pure_dict()
+    d_hit2 = _pure_dict()
+    assert d_hit1 is d_hit2
+    assert d_hit1["rows"] is d_hit2["rows"]
+    with pytest.raises(TypeError):
+        d_hit1["new"] = 1
+
+    _ = _pure_list()
+    l_hit1 = _pure_list()
+    l_hit2 = _pure_list()
+    assert l_hit1 is l_hit2
+    with pytest.raises(TypeError):
+        l_hit1.append(99)
+
+    _ = _nested_list_model()
+    m_hit1 = _nested_list_model()
+    m_hit2 = _nested_list_model()
+    assert m_hit1 is not m_hit2
+    assert m_hit1[0] is not m_hit2[0]
+    m_hit1[0]["item"].label = "mutated"
+    m_hit1[0]["bag"].add(2)
+    assert m_hit2[0]["item"].label == "orig"
+    assert m_hit2[0]["bag"] == {1}
+
+    box = cache_mod._MutableBox({1})
+    assert not hasattr(box, "__dict__")
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        box.value = {2}  # type: ignore[misc]
+    assert cache_mod._FrozenDict._needs_thaw is False
+    assert cache_mod._FrozenList._needs_thaw is False
+    assert cache_mod._FrozenDict({"a": 1})._needs_thaw is False
+    assert cache_mod._FrozenList([1])._needs_thaw is False
+    assert isinstance(m_hit1, cache_mod._FrozenList)
+    assert m_hit1._needs_thaw is True
+    assert isinstance(m_hit1[0], cache_mod._FrozenDict)
+    assert m_hit1[0]._needs_thaw is True
