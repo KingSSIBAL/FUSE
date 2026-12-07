@@ -27,8 +27,8 @@ pub use ipc::export_ts_bindings;
 pub use ipc::{export_diagnostics_bundle, get_engine_endpoint, restart_engine, specta_builder};
 pub use paths::{
     configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, resolve_data_dir,
-    resolve_env_or_config_dir, resolve_logs_dir, resolve_portable_data_dir, resolve_python_path,
-    resolve_resources_dir, PORTABLE_FLAG_FILE,
+    resolve_env_or_config_dir, resolve_logs_dir, resolve_portable_data_dir,
+    resolve_portable_temp_dir, resolve_python_path, resolve_resources_dir, PORTABLE_FLAG_FILE,
 };
 pub use sidecar_http::{
     cancel_and_drain_jobs, fetch_active_jobs, try_fetch_active_jobs, ActiveJobSummary,

@@ -109,7 +109,6 @@ export const IntroDialog: React.FC<IntroDialogProps> = ({ isOpen: propOpen, onCl
     const finalName = reviewerName.trim() || 'Analyst';
     try {
       localStorage.setItem('fuse_reviewer_name', finalName);
-      localStorage.setItem('fuse_intro_completed', 'true');
     } catch {
       /* ignore */
     }

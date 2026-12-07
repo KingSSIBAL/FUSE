@@ -83,6 +83,18 @@ pub fn resolve_data_dir() -> PathBuf {
     dir
 }
 
+/// Resolve the portable sidecar temporary directory (`<resolve_data_dir()>/temp`) when portable
+/// mode is active, honoring explicit `FUSED_DATA_DIR` overrides so smoke tests or custom data
+/// locations never write into `<exe_dir>/data/temp`.
+#[must_use]
+pub fn resolve_portable_temp_dir() -> Option<PathBuf> {
+    resolve_portable_data_dir().map(|_| {
+        let tmp = resolve_data_dir().join("temp");
+        let _ = fs::create_dir_all(&tmp);
+        tmp
+    })
+}
+
 fn resolve_release_python_path(exe: Option<&Path>) -> PathBuf {
     exe.and_then(Path::parent)
         .map_or_else(PathBuf::new, |p| p.join("python").join("python.exe"))

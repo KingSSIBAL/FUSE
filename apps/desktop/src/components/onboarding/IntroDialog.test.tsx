@@ -97,5 +97,6 @@ describe('IntroDialog plain-English walkthrough & 1-click fake_1000 launch', () 
     }
     await user.click(await screen.findByTestId('intro-try-sample-btn'));
     await waitFor(() => expect(problemSpy).toHaveBeenCalledWith('Failed to launch sample project', expect.anything()));
+    expect(localStorage.getItem('fuse_intro_completed')).toBeNull();
   });
 });

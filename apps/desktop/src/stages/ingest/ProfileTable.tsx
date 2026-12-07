@@ -47,7 +47,7 @@ export function ProfileTable({
 
   useEffect(() => {
     if (isVirt) virtualizer.measure();
-  }, [expanded, isVirt, virtualizer]);
+  }, [expanded, isVirt, sorted, virtualizer]);
 
   const renderProfileRow = (p: ColumnProfileData) => {
     const key = `${p.sourceDataset}_${p.columnName}`;

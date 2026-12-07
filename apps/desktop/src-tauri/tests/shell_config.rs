@@ -13,7 +13,7 @@ use fuse_desktop_lib::export_ts_bindings;
 use fuse_desktop_lib::{
     configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, format_epoch_utc,
     install_panic_hook, resolve_data_dir, resolve_logs_dir, resolve_portable_data_dir,
-    PORTABLE_FLAG_FILE,
+    resolve_portable_temp_dir, PORTABLE_FLAG_FILE,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -339,9 +339,29 @@ fn test_portable_mode_redirects_data_logs_and_webview2_inside_data_dir() -> Test
         assert_eq!(wv2_resolved, expected_wv2);
         assert!(expected_wv2.is_dir());
 
-        // Explicit env var overrides still win over portable mode defaults.
-        let _d_override = EnvVarGuard::set("FUSED_DATA_DIR", &override_data);
-        assert_eq!(resolve_data_dir(), override_data);
+        assert_eq!(
+            resolve_portable_temp_dir(),
+            Some(expected_data.join("temp"))
+        );
+        assert!(expected_data.join("temp").is_dir());
+
+        // Explicit FUSED_DATA_DIR override wins for both data dir and portable temp dir.
+        let fresh_portable = unique_temp_dir("portable_override_isolation")?;
+        {
+            let _p_fresh = EnvVarGuard::set("FUSE_PORTABLE_DIR", &fresh_portable);
+            let _d_override = EnvVarGuard::set("FUSED_DATA_DIR", &override_data);
+            assert_eq!(resolve_data_dir(), override_data);
+            assert_eq!(
+                resolve_portable_temp_dir(),
+                Some(override_data.join("temp"))
+            );
+            assert!(override_data.join("temp").is_dir());
+            assert!(
+                !fresh_portable.join("data").join("temp").exists(),
+                "FUSED_DATA_DIR override must never create <exe_dir>/data/temp"
+            );
+        }
+        let _ = fs::remove_dir_all(&fresh_portable);
         Ok(())
     })();
     let _ = fs::remove_dir_all(&dir);
