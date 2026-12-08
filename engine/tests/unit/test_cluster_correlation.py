@@ -44,6 +44,82 @@ def _cluster_map(con: duckdb.DuckDBPyConnection, table: str = "t_out") -> dict[s
     return {str(u): str(c) for u, c in rows}
 
 
+def test_constraints_consistent_ml_gather_and_atomic_block_splits() -> None:
+    """Cover _consistent_ml_components, _gather_consistent_ml_components, and atomic block splits in _split_conflicting_cluster."""
+    from fused_engine.cluster.correlation import constraints as cc_constraints
+
+    # 1) _consistent_ml_components: skip internally-CL-violating ML comp, keep later valid ML comp (even if 1 endpoint has external CL)
+    ok_comp, ok_groups = cc_constraints._consistent_ml_components(
+        {("a1", "a2"), ("m1", "m2")}, {("a1", "a2"), ("m1", "z_out")}
+    )
+    assert set(ok_comp) == {"m1", "m2"}
+    assert len(ok_groups) == 1
+    assert next(iter(ok_groups.values())) == {"m1", "m2"}
+
+    # 2) _gather_consistent_ml_components: empty ok_groups, single-present skip BEFORE split, len(present)==0, majority overlap, tie-break, empty drop
+    orig = [["a", "b"], ["c"]]
+    assert cc_constraints._gather_consistent_ml_components(orig, {}) is orig
+    assert cc_constraints._gather_consistent_ml_components([["a", "b"], ["c"]], {0: {"a", "b"}}) == [["a", "b"], ["c"]]
+    assert cc_constraints._gather_consistent_ml_components([["a", "b"]], {0: {"missing"}}) == [["a", "b"]]
+    gathered_maj = cc_constraints._gather_consistent_ml_components(
+        [["a_small", "m1"], ["z_big", "m2", "m3"], ["solo"]], {0: {"solo"}, 1: {"m1", "m2", "m3"}}
+    )
+    assert gathered_maj == [["a_small"], ["m1", "m2", "m3", "z_big"], ["solo"]]
+    gathered_tie = cc_constraints._gather_consistent_ml_components(
+        [["b_tie", "m1"], ["a_tie", "m2"], ["m3"]], {0: {"m1", "m2", "m3"}}
+    )
+    assert gathered_tie == [["b_tie"], ["a_tie", "m1", "m2", "m3"]]
+
+    # 3) _split_conflicting_cluster: non-interned cu/cv (kills == -> is/<=), missing w_adj defaults (kills 0.0 -> 1.0), block[0] vs block[-1]
+    cu_val = int("1000")
+    cv_val = int("2000")
+    w_adj: dict[str, dict[str, float]] = {
+        "free_to_v": {"a": 1.0, "b": 5.0},
+        "free_to_u": {"a": 5.0, "b": 1.0},
+        "u_sib": {"b": 99.0},
+        "v_sib": {"a": 99.0},
+        "m1": {"b": 0.5},
+        "m2": {"a": 0.5},
+        "a0": {"a": 1.0, "b": 1.0},
+        "z9": {"a": 0.0, "b": 0.0},
+        "z0": {"a": 1.0, "b": 1.0},
+        "z1": {"a": 0.0, "b": 0.0},
+    }
+    side_u, side_v = cc_constraints._split_conflicting_cluster(
+        ["a", "b", "free_to_v", "free_to_u", "u_sib", "v_sib", "m1", "m2", "a0", "z9", "z0", "z1"],
+        "a",
+        "b",
+        w_adj,
+        {
+            "a": cu_val,
+            "b": cv_val,
+            "u_sib": int("1000"),
+            "v_sib": int("2000"),
+            "m1": 0,
+            "m2": 1,
+            "a0": 2,
+            "z9": 2,
+            "z0": 3,
+            "z1": 3,
+        },
+    )
+    assert side_u == ["a", "a0", "free_to_u", "m2", "u_sib", "z9"]
+    assert side_v == ["b", "free_to_v", "m1", "v_sib", "z0", "z1"]
+    assert cc_constraints._split_conflicting_cluster(["a", "b", "free_to_v", "free_to_u"], "a", "b", w_adj, {}) == (
+        ["a", "free_to_u"],
+        ["b", "free_to_v"],
+    )
+    assert cc_constraints._split_conflicting_cluster(
+        ["a", "b", "x1", "x2"], "a", "b", {"x1": {"a": 2.0, "b": 0.0}, "x2": {"a": 0.0, "b": 3.0}}, {"x1": 0, "x2": 0}
+    ) == (["a"], ["b", "x1", "x2"])
+
+    # 4) End-to-end _apply_constraints gathers split consistent ML before CL repair, and handles cu==None/cv==None free nodes
+    repaired = cc_constraints._apply_constraints(
+        [["a", "m1", "b"], ["m2"]], {("m1", "m2")}, {("a", "b")}, [("m1", "a", 1.0), ("m2", "b", 4.0), ("a", "b", 9.0)]
+    )
+    assert sorted(repaired) == [["a"], ["b", "m1", "m2"]]
+
+
 def test_validation_boundaries_and_schema_edge_cases() -> None:
     con = duckdb.connect(":memory:")
     try:

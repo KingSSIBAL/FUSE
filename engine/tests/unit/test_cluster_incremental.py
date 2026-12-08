@@ -35,6 +35,91 @@ def _lnk(uid: str, *ws: tuple[str, float]) -> dict[str, Any]:
     return {"unique_id": uid, "candidate_links": [{"target_uid": t, "match_weight": w} for t, w in ws]}
 
 
+def test_cid_mapping_hungarian_reserved_and_strict_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _apply_hungarian_pass skips None/claimed CIDs and enforces strict zip length."""
+    from fused_engine.cluster.incremental_subgraph import cid_mapping
+
+    comp_items = [("comp_a", ["u1", "u2"]), ("comp_b", ["u3"]), ("comp_new", ["u_new"])]
+    old_clusters = {"c_old": {"u1", "u2"}, "c_other": {"z1"}}
+    comp_to_cid: dict[str, str] = {}
+    claimed = {"c_old"}
+    cid_mapping._apply_hungarian_pass(comp_items, old_clusters, comp_to_cid, claimed)
+    assert comp_to_cid == {}
+    assert claimed == {"c_old"}
+
+    mapped = incremental._map_components_to_cids(
+        {"comp_a": ["u1", "u2"], "comp_b": ["u3"], "comp_new": ["u_new"]},
+        {"u1": "c_old", "u2": "c_old", "u3": "c_other"},
+        reserved_cids={"c_old"},
+    )
+    assert mapped["comp_a"] != "c_old"
+    assert mapped["comp_b"] == "c_other"
+    assert mapped["comp_new"] == "u_new"
+
+    monkeypatch.setattr(cid_mapping, "match_cluster_ids_hungarian", lambda _old, _new: [])
+    with pytest.raises(ValueError, match="zip"):
+        cid_mapping._apply_hungarian_pass(comp_items, old_clusters, {}, set())
+
+
+def test_recluster_correlation_cfg_fallback_and_none_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _recluster_induced_subgraph handles cfg=None and forwards fallback resolution/n_iterations."""
+    from fused_engine.cluster import correlation as corr_mod
+    from fused_engine.cluster.incremental_subgraph import recluster
+
+    orig_leiden = corr_mod.cluster_correlation_leiden
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _spy_leiden(*args: Any, **kwargs: Any) -> int:
+        seen_kwargs.append(dict(kwargs))
+        return orig_leiden(*args, **kwargs)
+
+    monkeypatch.setattr(corr_mod, "cluster_correlation_leiden", _spy_leiden)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_rc (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_rc VALUES ('c0', 'b0'), ('c0', 'b1'); "
+            "CREATE TABLE sc_rc (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_rc VALUES ('b0', 'b1', 5.0);"
+        )
+        recluster._recluster_induced_subgraph(
+            con,
+            [("x0", _lnk("x0", ("b0", 4.0))["candidate_links"])],
+            {"b0": "c0", "b1": "c0"},
+            "cl_rc",
+            existing_edges_table="sc_rc",
+            cfg=None,
+            method="correlation_clustering",
+        )
+        recluster._recluster_induced_subgraph(
+            con,
+            [("x1", _lnk("x1", ("b0", 4.0))["candidate_links"])],
+            {"b0": "c0", "b1": "c0"},
+            "cl_rc",
+            existing_edges_table="sc_rc",
+            cfg={"resolution": 0.75, "n_iterations": 3},
+            method="correlation_clustering",
+        )
+        recluster._recluster_induced_subgraph(
+            con,
+            [("x2", _lnk("x2", ("b0", 4.0))["candidate_links"])],
+            {"b0": "c0", "b1": "c0"},
+            "cl_rc",
+            existing_edges_table="sc_rc",
+            cfg={"correlation_resolution": 0.5, "correlation_n_iterations": 2},
+            method="correlation_clustering",
+        )
+        assert len(seen_kwargs) == 3
+        assert "resolution" not in seen_kwargs[0]
+        assert "n_iterations" not in seen_kwargs[0]
+        assert seen_kwargs[1]["resolution"] == pytest.approx(0.75)
+        assert seen_kwargs[1]["n_iterations"] == 3
+        assert seen_kwargs[2]["resolution"] == pytest.approx(0.5)
+        assert seen_kwargs[2]["n_iterations"] == 2
+    finally:
+        con.close()
+
+
 def test_rescore_match_prob_target_src_bridge_refresh_and_non_active_view_fast(tmp_path: Path) -> None:
     """Cover rescored match_probability, target_source_dataset fallback, bridge refresh weights, and non-active clusters_v1 persist=False."""
     import math
