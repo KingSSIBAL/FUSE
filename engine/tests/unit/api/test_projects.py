@@ -1078,3 +1078,105 @@ async def test_f061_project_switch_clears_event_bus_buffer_and_updates_scope(
     assert replayed_after_switch[0].project_id == str(proj_b.resolve())
     event_bus.publish_job_event("job.done", "j_late_a", "train", 1.0, "Late A", project_id=str(proj_a.resolve()))
     assert event_bus.get_replay_events(0) == replayed_after_switch
+
+
+def _make_open_with_state(state: dict[str, Any], update_calls: list[int]) -> Any:
+    real_open = ProjectStore.open_project
+
+    def _wrapped_open(path: Path, project_name: str = "FUSE Project", *, hydrate: bool = False) -> ProjectStore:
+        st = real_open(path, project_name=project_name, hydrate=hydrate)
+
+        def _upd(fn: Any) -> dict[str, Any]:
+            update_calls.append(1)
+            fn(state)
+            return dict(state)
+
+        mp_ctx = patch.object(st, "read_config", side_effect=lambda: dict(state))
+        mp_ctx2 = patch.object(st, "update_config", side_effect=_upd)
+        mp_ctx.__enter__()
+        mp_ctx2.__enter__()
+        return st
+
+    return _wrapped_open
+
+
+@pytest.mark.asyncio
+async def test_create_project_initial_config_seed_and_description_branches(client: AsyncClient, tmp_path: Path) -> None:
+    """Verify create_project sets description and seed across present/absent seed and description combinations."""
+    try:
+        r_both = await client.post(
+            "/api/v1/projects/create",
+            json={"name": "PBoth", "path": str(tmp_path / "p_both"), "description": "Alpha", "seed": 0},
+        )
+        assert r_both.status_code == 200
+        cfg_both = (await client.get("/api/v1/projects/config")).json()
+        assert cfg_both["description"] == "Alpha"
+        assert cfg_both["seed"] == 0
+
+        r_seed_only = await client.post(
+            "/api/v1/projects/create", json={"name": "PSeed", "path": str(tmp_path / "p_seed"), "seed": 77}
+        )
+        assert r_seed_only.status_code == 200
+        cfg_seed = (await client.get("/api/v1/projects/config")).json()
+        assert cfg_seed["description"] == ""
+        assert cfg_seed["seed"] == 77
+
+        r_desc_only = await client.post(
+            "/api/v1/projects/create",
+            json={"name": "PDesc", "path": str(tmp_path / "p_desc"), "description": "OnlyDesc"},
+        )
+        assert r_desc_only.status_code == 200
+        cfg_desc = (await client.get("/api/v1/projects/config")).json()
+        assert cfg_desc["description"] == "OnlyDesc"
+        assert cfg_desc["seed"] == 42
+    finally:
+        await client.post("/api/v1/projects/close")
+        set_active_store(None)
+
+
+@pytest.mark.asyncio
+async def test_create_project_existing_config_seed_preservation_and_noop(client: AsyncClient, tmp_path: Path) -> None:
+    """Verify create_project backfills missing seed=42, preserves non-default seed, and skips noop config writes."""
+    try:
+        no_seed_state: dict[str, Any] = {"name": "PNoSeed", "description": "keep", "link_mode": "dedupe_only"}
+        no_seed_updates: list[int] = []
+        with patch(
+            "fused_engine.api.routers.projects_crud.ProjectStore.open_project",
+            side_effect=_make_open_with_state(no_seed_state, no_seed_updates),
+        ):
+            r_ns = await client.post(
+                "/api/v1/projects/create", json={"name": "PNoSeed", "path": str(tmp_path / "p_ns")}
+            )
+            assert r_ns.status_code == 200
+        assert no_seed_updates == [1]
+        assert no_seed_state["seed"] == 42
+        assert no_seed_state["description"] == "keep"
+
+        keep_seed_state: dict[str, Any] = {
+            "name": "PKeepSeed",
+            "description": "old",
+            "seed": 99,
+            "link_mode": "dedupe_only",
+        }
+        keep_updates: list[int] = []
+        with patch(
+            "fused_engine.api.routers.projects_crud.ProjectStore.open_project",
+            side_effect=_make_open_with_state(keep_seed_state, keep_updates),
+        ):
+            r_ks = await client.post(
+                "/api/v1/projects/create",
+                json={"name": "PKeepSeed", "path": str(tmp_path / "p_ks"), "description": "NewDesc"},
+            )
+            assert r_ks.status_code == 200
+            assert keep_updates == [1]
+            assert keep_seed_state["seed"] == 99
+            assert keep_seed_state["description"] == "NewDesc"
+
+            r_noop = await client.post(
+                "/api/v1/projects/create", json={"name": "PKeepSeed", "path": str(tmp_path / "p_noop")}
+            )
+            assert r_noop.status_code == 200
+            assert keep_updates == [1]
+    finally:
+        await client.post("/api/v1/projects/close")
+        set_active_store(None)

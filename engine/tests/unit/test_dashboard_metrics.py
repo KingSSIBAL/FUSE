@@ -28,6 +28,9 @@ from fused_engine.api.routers.dashboard_stats import (
     extract_holdout_bounds_and_cis,
     fbeta,
     finite_metric,
+    ht_linearized_f1_variance,
+    ht_linearized_precision_variance,
+    ht_linearized_recall_variance,
     resolve_opt_threshold,
     safe_float,
 )
@@ -37,6 +40,108 @@ from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRou
 
 if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
+
+
+def test_survey_ci_peizer_pratt_hypergeom_and_bounds_exhaustive(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _pp_g, _beta_peizer_pratt, _log1p_neg_plus_x, _stirling_rem, _hypergeom_log_p0, _betainc, and _korn_graubard_ci95 branches."""
+    import fused_engine.api.routers.dashboard_stats.survey_ci as sci
+
+    pp_g_cases = [
+        (-0.5, 1.0),
+        (0.0, 1.0),
+        (0.25, 0.43440501233787504),
+        (0.9991, 0.000300135072943744),
+        (1.0, 0.0),
+        (1.0009, -0.000299865072856227),
+        (1.001, -0.0003331667665999633),
+        (2.0, -0.22741127776021886),
+        (1e6, -0.9999743689256219),
+        (1e7, -0.999996976380245),
+    ]
+    for y, exp in pp_g_cases:
+        assert sci._pp_g(y) == pytest.approx(exp, rel=1e-13, abs=1e-15)
+
+    for x, exp in [
+        (-5e-5, -1.249958334895771e-09),
+        (5e-5, -1.2500416682292292e-09),
+        (9.9e-5, -4.900823457016803e-09),
+        (1e-4, -5.0003333583383425e-09),
+        (0.25, -0.0376820724517809),
+    ]:
+        assert sci._log1p_neg_plus_x(x) == pytest.approx(exp, rel=1e-13, abs=1e-15)
+
+    assert sci._stirling_rem(20) == pytest.approx(0.004166319444444444, rel=1e-14)
+    assert sci._stirling_rem(1000) == pytest.approx(8.333333055555555e-05, rel=1e-14)
+
+    for (x, a, b), exp in [
+        ((0.3, 4.0, 8.0), 0.43047186765753775),
+        ((0.8, 3.0, 12.0), 0.9999997513101955),
+        ((0.501, 60_000.0, 60_000.0), 0.7557886061525589),
+        ((0.0005, 51.0, 99_949.0), 0.46245499942720614),
+        ((0.99999999985, 5e11, 51.0), 0.00140264287313741),
+        ((1.5e-10, 51.0, 5e11), 0.9985973540318178),
+        ((0.0, 4.0, 8.0), 0.0),
+        ((1.0, 4.0, 8.0), 1.0),
+        ((-0.1, 4.0, 8.0), 0.0),
+        ((1.1, 4.0, 8.0), 1.0),
+        ((0.4, 1e308, 1e308), 0.0),
+        ((0.6, 1e308, 1e308), 1.0),
+        ((0.4, 0.1, 0.1), 0.0),
+    ]:
+        assert sci._beta_peizer_pratt(x, a, b) == pytest.approx(exp, rel=1e-12, abs=1e-15)
+
+    # Boundary ab == 1e5 and min(a, b) > 50 vs <= 50 in _betainc
+    assert sci._betainc(0.0005, 50.0, 99_950.0) == pytest.approx(0.5187942311719446, rel=1e-12)
+    assert sci._betainc(0.0005, 51.0, 99_949.0) == pytest.approx(0.46245499942720614, rel=1e-12)
+    assert sci._betainc(0.0005, 50.0, 99_949.0) == pytest.approx(0.5187660613660237, rel=1e-12)
+    assert sci._betainc(0.0005, 51.0, 99_948.0) == pytest.approx(0.4624269688249769, rel=1e-12)
+
+    # _hypergeom_log_p0 exact (d<=n_h, d>n_h, boundary 2000), c < 20 sentinel, and Stirling regime
+    assert sci._hypergeom_log_p0(100, 0, 10) == 0.0
+    assert sci._hypergeom_log_p0(100, 10, 0) == 0.0
+    assert sci._hypergeom_log_p0(100, 60, 41) == -math.inf
+    assert math.isfinite(sci._hypergeom_log_p0(100, 60, 40))
+    assert sci._hypergeom_log_p0(10_000, 500, 1000) == pytest.approx(-54.11710441741963, rel=1e-12)
+    assert sci._hypergeom_log_p0(10_000, 1000, 500) == pytest.approx(-54.11710441741963, rel=1e-12)
+    assert sci._hypergeom_log_p0(10_000, 2000, 2500) == pytest.approx(-654.6169460146984, rel=1e-12)
+    assert sci._hypergeom_log_p0(5000, 2001, 2980) == -1000.0
+    assert sci._hypergeom_log_p0(5000, 2001, 2979) == pytest.approx(-3251.2022493610384, rel=1e-12)
+    assert sci._hypergeom_log_p0(10_000, 2001, 2001) == pytest.approx(-505.8863413851934, rel=1e-12)
+    assert sci._hypergeom_log_p0(100_000_000, 2001, 2001) == pytest.approx(-0.04004081101909657, rel=1e-12)
+    assert sci._ws_hypergeom_upper_95(50_000, 2500) == 58.0
+
+    # _wendell_schmee_zero_hit_upper_95 exact vs continuous threshold at 1e-6 and bool guard
+    assert sci._wendell_schmee_zero_hit_upper_95(True, 5) == 0.0
+    assert sci._wendell_schmee_zero_hit_upper_95(100.0 + 5e-7, 10) == sci._ws_hypergeom_upper_95(100, 10)
+    assert sci._wendell_schmee_zero_hit_upper_95(100.0 + 2e-6, 10) == pytest.approx(
+        math.log(0.05) / math.log1p(-10 / (100.0 + 2e-6))
+    )
+
+    # _korn_graubard_ci95 explicit df and n_eff/x_eff clamps
+    assert sci._korn_graubard_ci95(0.5, 1e-13, 100, 2, df=3) == pytest.approx(
+        (0.49999840877552904, 0.5000015912244709), rel=1e-12
+    )
+    assert sci._korn_graubard_ci95(1e-13, 1e-15, 100, 2) == pytest.approx(
+        (4.1359030627651384e-25, 0.037110796890730255), rel=1e-9
+    )
+
+    # _beta_ppf boundary q <= 0 / q >= 1, _ht_two_group_variance exact math, and _betainc_tail non-convergence fallback
+    assert sci._beta_ppf(0.0, 2.0, 3.0) == 0.0
+    assert sci._beta_ppf(-0.1, 2.0, 3.0) == 0.0
+    assert sci._beta_ppf(1.0, 2.0, 3.0) == 1.0
+    assert sci._beta_ppf(1.1, 2.0, 3.0) == 1.0
+    assert ht_linearized_precision_variance({0: 30.0}, {0: [3, 1, 1, 1]}, 10.0, 10.0) == pytest.approx(
+        0.16875, rel=1e-12
+    )
+    assert ht_linearized_recall_variance({0: 30.0}, {0: [3, 1, 1, 1]}, 10.0, 10.0) == pytest.approx(0.16875, rel=1e-12)
+    assert ht_linearized_f1_variance({0: 30.0}, {0: [3, 1, 2]}, 10.0, 20.0, 40.0) == pytest.approx(0.1265625, rel=1e-12)
+    assert ht_linearized_precision_variance({0: 30.0}, {0: [3, 1, 1, 1]}, 0.0, 0.0) == 0.0
+    assert ht_linearized_recall_variance({0: 30.0}, {0: [3, 1, 1, 1]}, 0.0, 0.0) == 0.0
+
+    monkeypatch.setattr(sci, "_betacf", lambda *_a: (1.0, False))
+    assert sci._betainc(0.4, 2.0, 3.0) == pytest.approx(sci._beta_peizer_pratt(0.4, 2.0, 3.0), rel=1e-12)
+    assert sci._betainc(0.4, 1.0, 2.0) == 1.0
+    assert sci._betainc(0.2, 1.0, 2.0) == 0.0
 
 
 def test_round_history_and_compare_models_paired_baseline_f1_and_uncalibrated_em(
@@ -932,3 +1037,115 @@ def test_straddling_stratum_zero_fn_guards_recall_and_f1_ci95() -> None:
     ws_f1_lo = round(16.0 / (16.0 + 2.0 + ws_fn), 4)
     assert f1_ci[0] <= ws_f1_lo + 1e-4
     assert 0.0 < f1_ci[0] < f1_ci[1] <= 1.0
+
+
+def _ht_band_rows(band: int, tp: int, fp: int, fn: int, tn: int) -> list[dict[str, Any]]:
+    return (
+        [{"band_id": band, "clerical_match_score": 1.0, "match_weight": 2.0, "found_by_blocking_rules": True}] * tp
+        + [{"band_id": band, "clerical_match_score": 0.0, "match_weight": 2.0, "found_by_blocking_rules": True}] * fp
+        + [{"band_id": band, "clerical_match_score": 1.0, "match_weight": -2.0, "found_by_blocking_rules": True}] * fn
+        + [{"band_id": band, "clerical_match_score": 0.0, "match_weight": -2.0, "found_by_blocking_rules": True}] * tn
+    )
+
+
+def test_ht_ci95_fp_split_and_census_df() -> None:
+    """Verify FP split (tp_hat < d_h), fractional N_pop WS thresholds, and census-excluded df."""
+    # 1. Zero-TN incomplete stratum (tp=10, fp=2, fn=0, tn=0): tn_h == 0 so Recall CI stays None
+    no_tn = _ht_band_rows(0, 10, 2, 0, 0)
+    p_ntn, r_ntn = compute_ht_precision_recall_ci95(no_tn, [50.0], 0.0)
+    assert p_ntn is not None
+    assert p_ntn[1] < 1.0
+    assert r_ntn is None
+
+    # 2. Zero-FP with tp_hat_h < d_h (N=200, n=10, tp=2, tn=8 -> tp_hat=40 < d_h~52 -> d_tp=40, d_tn=d_h-40 > 0)
+    small_tp = _ht_band_rows(0, 2, 0, 0, 8)
+    p_st, r_st = compute_ht_precision_recall_ci95(small_tp, [200.0], 0.0)
+    hw_st, f1_st = compute_ht_f1_ci95_bounds(small_tp, [200.0], 0.0)
+    assert p_st == (0.0, 1.0, 0.5)
+    assert r_st is not None
+    assert 0.3 < r_st[0] < 0.7
+    assert r_st[1] == 1.0
+    assert hw_st is None
+    assert f1_st == (0.0, 1.0, 0.5)
+
+    # 3. Fractional N_pop giving 0 < tp_hat - d_tp < 1 and 0 < e_zero < 1 (N=20.5, n=20, tp=1, tn=19)
+    frac_rows = _ht_band_rows(0, 1, 0, 0, 19)
+    p_fr, r_fr = compute_ht_precision_recall_ci95(frac_rows, [20.5], 0.0)
+    hw_fr, f1_fr = compute_ht_f1_ci95_bounds(frac_rows, [20.5], 0.0)
+    assert p_fr is not None
+    assert p_fr[0] == pytest.approx(0.5122, abs=1e-4)
+    assert p_fr[1] == 1.0
+    assert r_fr is not None
+    assert r_fr[0] == pytest.approx(0.6721, abs=1e-4)
+    assert r_fr[1] == 1.0
+    assert hw_fr is None
+    assert f1_fr == (0.5122, 1.0, 0.2439)
+
+    # 4. Census stratum (N=500, n=500) + tiny incomplete stratum (N=20, n=2): df must equal 1 (wide CI, not N=500)
+    census_plus_tiny = _ht_band_rows(0, 250, 250, 0, 0) + _ht_band_rows(1, 1, 1, 0, 0)
+    p_df1, _ = compute_ht_precision_recall_ci95(census_plus_tiny, [500.0, 20.0], 0.0)
+    assert p_df1 == (0.2594, 0.7406, 0.2406)
+
+
+def test_ht_ci95_mixed_errors_and_all_tn_strata() -> None:
+    """Verify mixed FP+FN strata, complete vs all-TN strata, and ws_lo >= kg_lo boundary."""
+    # 5. Two incomplete strata with both FP > 0 and FN > 0 in same stratum (tests c[2] + c[3] and multi-stratum df=5)
+    mixed = _ht_band_rows(0, 2, 1, 1, 0) + _ht_band_rows(1, 1, 1, 1, 0)
+    p_mix, r_mix = compute_ht_precision_recall_ci95(mixed, [20.0, 20.0], 0.0)
+    hw_mix, f1_mix = compute_ht_f1_ci95_bounds(mixed, [20.0, 20.0], 0.0)
+    assert p_mix == (0.0414, 0.9896, 0.4741)
+    assert r_mix == (0.0414, 0.9896, 0.4741)
+    assert hw_mix == 0.4424
+    assert f1_mix == (0.0862, 0.9709, 0.4424)
+
+    # 6. Complete multi-stratum (N_h == n_h) vs all-TN denom == 0
+    all_tn = _ht_band_rows(0, 0, 0, 0, 4)
+    assert compute_ht_precision_recall_ci95(all_tn, [20.0], 0.0) == (None, None)
+    assert compute_ht_precision_recall_ci95(all_tn, [4.0], 0.0) == ((0.0, 0.0, 0.0), (0.0, 0.0, 0.0))
+    assert compute_ht_f1_ci95_bounds(all_tn, [20.0], 0.0) == (None, None)
+    assert compute_ht_f1_ci95_bounds(all_tn, [4.0], 0.0) == (0.0, (0.0, 0.0, 0.0))
+
+    # 7. Straddling band (small e_zero) + high-variance FN band (ws_lo >= kg_lo -> returns kg_bounds with non-None hw)
+    ws_ge_kg = _ht_band_rows(0, 5, 0, 0, 15) + _ht_band_rows(1, 2, 0, 2, 0)
+    _, r_wge = compute_ht_precision_recall_ci95(ws_ge_kg, [20.5, 400.0], 0.0)
+    assert r_wge == (0.0338, 0.9691, 0.4677)
+
+    # 8. All-TN incomplete stratum + complete TP/FN stratum: zero-FP skipped, zero-FN applies
+    tn_plus_comp = _ht_band_rows(0, 0, 0, 0, 5) + _ht_band_rows(1, 2, 1, 1, 1)
+    p_tc, r_tc = compute_ht_precision_recall_ci95(tn_plus_comp, [50.0, 5.0], 0.0)
+    hw_tc, f1_tc = compute_ht_f1_ci95_bounds(tn_plus_comp, [50.0, 5.0], 0.0)
+    assert p_tc is None
+    assert r_tc == (0.0833, 0.6667, 0.2917)
+    assert hw_tc is None
+    assert f1_tc == (0.1481, 0.6667, 0.2593)
+
+
+def test_ht_ci95_non_divisible_and_incomplete_df_boundaries() -> None:
+    """Verify non-divisible N=43, fractional has_ws, c[2]+c[3], and tn_h==1/0 boundaries."""
+    a43 = _ht_band_rows(0, 1, 0, 1, 8) + _ht_band_rows(1, 5, 0, 0, 0)
+    assert compute_ht_precision_recall_ci95(a43, [43.0, 5.0], 0.0) == ((0.3571, 1.0, 0.3215), (0.1255, 0.9896, 0.4321))
+    assert compute_ht_f1_ci95_bounds(a43, [43.0, 5.0], 0.0) == (0.3548, (0.2869, 0.9965, 0.3548))
+
+    a200 = _ht_band_rows(0, 2, 0, 0, 8) + _ht_band_rows(1, 5, 0, 0, 0)
+    assert compute_ht_precision_recall_ci95(a200, [200.0, 5.0], 0.0)[0] == (0.0909, 1.0, 0.4546)
+    assert compute_ht_f1_ci95_bounds(a200, [200.0, 5.0], 0.0) == (None, (0.0909, 1.0, 0.4546))
+
+    b_rows = _ht_band_rows(0, 1, 0, 0, 19)
+    assert compute_ht_precision_recall_ci95(b_rows, [20.2], 0.0) == ((0.802, 1.0, 0.099), (0.8347, 1.0, 0.0827))
+    assert compute_ht_f1_ci95_bounds(b_rows, [20.2], 0.0) == (None, (0.802, 1.0, 0.099))
+
+    cdf = _ht_band_rows(0, 2, 2, 1, 0) + _ht_band_rows(1, 1, 1, 0, 0)
+    assert compute_ht_precision_recall_ci95(cdf, [20.0, 20.0], 0.0) == (
+        (0.0085, 0.9915, 0.4915),
+        (0.178, 0.9996, 0.4108),
+    )
+    assert compute_ht_f1_ci95_bounds(cdf, [20.0, 20.0], 0.0) == (0.4768, (0.0411, 0.9947, 0.4768))
+
+    assert compute_ht_precision_recall_ci95(_ht_band_rows(0, 4, 0, 0, 1), [20.0], 0.0) == (
+        (0.5, 1.0, 0.25),
+        (0.6667, 1.0, 0.1667),
+    )
+    assert compute_ht_precision_recall_ci95(_ht_band_rows(0, 3, 1, 0, 0), [20.0], 0.0) == ((0.0235, 1.0, 0.4883), None)
+    assert compute_ht_precision_recall_ci95(
+        _ht_band_rows(0, 5, 5, 0, 0) + _ht_band_rows(1, 3, 2, 0, 0), [5.0, 200.0], 0.0
+    )[0] == (0.0362, 0.9925, 0.4782)

@@ -2081,3 +2081,330 @@ def test_oasis_monte_carlo_unbiasedness_and_variance_reduction() -> None:
         assert abs(m_fn - 40.0) <= 3.0 * se_ho_fn
     finally:
         con.close()
+
+
+def test_oasis_holdout_metrics_strata_and_zero_denoms(t_store: ProjectStore) -> None:
+    """Verify compute_oasis_holdout_metrics empty/unstratified boundary and zero-denominator branches."""
+    from fused_engine.api.routers.dashboard_holdout_eval import compute_oasis_holdout_metrics
+
+    con = t_store.get_duckdb_connection()
+    assert compute_oasis_holdout_metrics(con, [], [], 0.0) == {}
+
+    rows_mix = [
+        {"band_id": 0, "clerical_match_score": 0.5, "match_weight": 0.0, "found_by_blocking_rules": True},
+        {"band_id": 0, "clerical_match_score": 0.49, "match_weight": 0.0, "found_by_blocking_rules": True},
+        {"band_id": 1, "clerical_match_score": 1.0, "match_weight": 5.0, "found_by_blocking_rules": False},
+        {"band_id": 2, "clerical_match_score": 0.0, "match_weight": -2.0, "found_by_blocking_rules": True},
+        {"band_id": 5, "clerical_match_score": 1.0, "match_weight": 2.0, "found_by_blocking_rules": True},
+    ]
+    res_unstrat = compute_oasis_holdout_metrics(con, rows_mix, [], -5.0, scored_src=None)
+    assert res_unstrat == {
+        "oasis_precision": pytest.approx(0.5),
+        "oasis_recall": pytest.approx(2.0 / 3.0),
+        "oasis_f1": pytest.approx(4.0 / 7.0),
+        "oasis_tp": pytest.approx(2.0),
+        "oasis_fp": pytest.approx(2.0),
+        "oasis_fn": pytest.approx(1.0),
+        "oasis_total_matches": pytest.approx(3.0),
+        "oasis_sample_size": 5.0,
+        "oasis_population_size": 5.0,
+    }
+
+    fn_only = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0, "found_by_blocking_rules": True}]
+    fp_only = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0, "found_by_blocking_rules": True}]
+    tn_only = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -3.0, "found_by_blocking_rules": True}]
+    assert compute_oasis_holdout_metrics(con, fn_only, [10.0], 0.0)["oasis_precision"] == 0.0
+    m_fp_only = compute_oasis_holdout_metrics(con, fp_only, [10.0], 0.0)
+    assert m_fp_only["oasis_recall"] == 0.0
+    assert m_fp_only["oasis_fp"] == pytest.approx(10.0)
+    assert compute_oasis_holdout_metrics(con, tn_only, [10.0], 0.0)["oasis_f1"] == 0.0
+    assert compute_oasis_holdout_metrics(con, fp_only, [0.0, 0.0], 0.0)["oasis_population_size"] == 1.0
+    assert compute_oasis_holdout_metrics(con, fp_only, [-5.0, 0.0], 0.0)["oasis_population_size"] == 1.0
+    assert compute_oasis_holdout_metrics(con, fp_only, [0.5, 0.0], 0.0)["oasis_population_size"] == 0.5
+    assert compute_oasis_holdout_metrics(con, fp_only, [-5.0, 0.5, 10.0], 0.0)["oasis_population_size"] == 10.5
+    tp_lt_fn = [
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True},
+        *[{"band_id": 0, "clerical_match_score": 1.0, "match_weight": -3.0, "found_by_blocking_rules": True}] * 3,
+    ]
+    assert compute_oasis_holdout_metrics(con, tp_lt_fn, [4.0], 0.0)["oasis_recall"] == pytest.approx(0.25)
+
+
+def test_oasis_holdout_metrics_covered_bands_suffix_and_mismatch(t_store: ProjectStore) -> None:
+    """Verify _resolve_oasis_covered_bands handling of missing tables, NaN, suffix zero-pop middle, and mismatch."""
+    from fused_engine.api.routers.dashboard_holdout_eval import compute_oasis_holdout_metrics
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE sc_noprob (id INT); INSERT INTO sc_noprob VALUES (1); "
+        "CREATE TABLE sc_nan (match_probability DOUBLE); INSERT INTO sc_nan VALUES (NULL), (CAST('nan' AS DOUBLE)); "
+        "CREATE TABLE sc_mp_sfx (match_probability DOUBLE); "
+        "INSERT INTO sc_mp_sfx SELECT CASE WHEN i < 30 THEN 0.8 ELSE (32.0 / 33.0) END FROM range(60) t(i); "
+        "CREATE TABLE sc_mp_full (match_probability DOUBLE); "
+        "INSERT INTO sc_mp_full SELECT CASE WHEN i < 40 THEN (1.0 / 17.0) WHEN i < 70 THEN 0.8 ELSE (32.0 / 33.0) END FROM range(100) t(i);"
+    )
+    dec_sfx = (
+        [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -4.0, "found_by_blocking_rules": True}] * 4
+        + [{"band_id": 2, "clerical_match_score": 1.0, "match_weight": 2.0, "found_by_blocking_rules": True}] * 3
+        + [{"band_id": 3, "clerical_match_score": 1.0, "match_weight": 5.0, "found_by_blocking_rules": True}] * 3
+    )
+    pops_mid0 = [40.0, 0.0, 30.0, 30.0]
+    m_missing = compute_oasis_holdout_metrics(con, dec_sfx, pops_mid0, 0.0, scored_src='"does_not_exist"')
+    m_noprob = compute_oasis_holdout_metrics(con, dec_sfx, pops_mid0, 0.0, scored_src='"sc_noprob"')
+    m_nan = compute_oasis_holdout_metrics(con, dec_sfx, pops_mid0, 0.0, scored_src='"sc_nan"')
+    m_mismatch = compute_oasis_holdout_metrics(con, dec_sfx, [40.0, 0.0, 20.0, 20.0], 0.0, scored_src='"sc_mp_sfx"')
+    assert m_missing == m_noprob == m_nan
+    assert m_missing["oasis_tp"] == pytest.approx(60.0)
+    assert m_mismatch["oasis_tp"] == pytest.approx(40.0)
+
+    m_sfx = compute_oasis_holdout_metrics(con, dec_sfx, pops_mid0, 0.0, scored_src='"sc_mp_sfx"')
+    m_full = compute_oasis_holdout_metrics(con, dec_sfx, pops_mid0, 0.0, scored_src='"sc_mp_full"')
+    assert m_sfx["oasis_tp"] == pytest.approx(60.0)
+    assert m_sfx["oasis_precision"] == pytest.approx(1.0)
+    assert m_sfx["oasis_total_matches"] == pytest.approx(60.0)
+    assert m_full["oasis_tp"] == pytest.approx(60.0)
+
+
+def test_oasis_holdout_metrics_residuals_and_divergence(t_store: ProjectStore) -> None:
+    """Verify negative OASIS residual clamps, >256 interning, fractional band_pop, and OASIS vs pure-HT divergence."""
+    from fused_engine.api.routers.dashboard_holdout_eval import compute_oasis_holdout_metrics
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE sc_55 (match_probability DOUBLE); INSERT INTO sc_55 SELECT 0.9 FROM range(55) t(i); "
+        "CREATE TABLE sc_61 (match_probability DOUBLE); INSERT INTO sc_61 SELECT 0.9 FROM range(61) t(i); "
+        "CREATE TABLE sc_mp_sfx (match_probability DOUBLE); INSERT INTO sc_mp_sfx SELECT CASE WHEN i < 30 THEN 0.8 ELSE (32.0 / 33.0) END FROM range(60) t(i); "
+        "CREATE TABLE sc_300 (match_probability DOUBLE); INSERT INTO sc_300 SELECT 0.9 FROM range(300) t(i); "
+        "CREATE TABLE sc_neg1 (match_probability DOUBLE); INSERT INTO sc_neg1 VALUES (0.1), (0.1); "
+        "CREATE TABLE sc_neg2 (match_probability DOUBLE); INSERT INTO sc_neg2 VALUES (0.9), (0.9); "
+        "CREATE TABLE sc_neg3 (match_probability DOUBLE); INSERT INTO sc_neg3 VALUES (0.6), (0.6); "
+        "CREATE TABLE sc_zero (match_probability DOUBLE); INSERT INTO sc_zero VALUES (0.0); "
+        "CREATE TABLE sc_div (match_probability DOUBLE); "
+        "INSERT INTO sc_div SELECT CASE WHEN i < 9 THEN 0.95 ELSE 0.55 END FROM range(10) t(i); "
+        "CREATE TABLE sc_one (match_probability DOUBLE); INSERT INTO sc_one VALUES (0.9);"
+    )
+    dec_b1 = [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True}]
+    assert compute_oasis_holdout_metrics(con, dec_b1, [40.0, -5.0, 60.0], 0.0, scored_src='"sc_55"')["oasis_tp"] == 1.0
+    assert compute_oasis_holdout_metrics(con, dec_b1, [40.0, 0.0, 60.0], 0.0, scored_src='"sc_mp_sfx"')[
+        "oasis_tp"
+    ] == pytest.approx(54.09090909090908)
+    m_frac_b = compute_oasis_holdout_metrics(con, dec_b1, [40.0, 0.8, 60.0], 0.0, scored_src='"sc_61"')
+    assert m_frac_b["oasis_tp"] == pytest.approx(55.011111111111056)
+    dec_300 = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 0.0, "found_by_blocking_rules": True}]
+    assert compute_oasis_holdout_metrics(con, dec_300, [300.0], 0.0, scored_src='"sc_300"')[
+        "oasis_tp"
+    ] == pytest.approx(120.0)
+    m_neg1 = compute_oasis_holdout_metrics(
+        con,
+        [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -0.405465, "found_by_blocking_rules": True}],
+        [2.0],
+        0.0,
+        scored_src='"sc_neg1"',
+    )
+    assert m_neg1["oasis_fn"] == 0.0
+    assert m_neg1["oasis_total_matches"] == 0.0
+    m_neg2 = compute_oasis_holdout_metrics(
+        con,
+        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 0.2, "found_by_blocking_rules": True}],
+        [2.0],
+        0.0,
+        scored_src='"sc_neg2"',
+    )
+    assert m_neg2["oasis_fp"] == 0.0
+    m_neg3 = compute_oasis_holdout_metrics(
+        con,
+        [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0, "found_by_blocking_rules": True}],
+        [2.0],
+        0.0,
+        scored_src='"sc_neg3"',
+    )
+    assert m_neg3["oasis_tp"] == 0.0
+    assert m_neg3["oasis_total_matches"] == 0.0
+    m_f1_le1 = compute_oasis_holdout_metrics(
+        con,
+        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 1.0, "found_by_blocking_rules": True}],
+        [1.0],
+        0.0,
+        scored_src='"sc_zero"',
+    )
+    assert m_f1_le1["oasis_f1"] == pytest.approx(1.0)
+
+    dec_div = [
+        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 0.0, "found_by_blocking_rules": True},
+        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 0.0, "found_by_blocking_rules": True},
+    ]
+    m_div_o = compute_oasis_holdout_metrics(con, dec_div, [10.0], 0.0, scored_src='"sc_div"')
+    m_div_ht = compute_oasis_holdout_metrics(con, dec_div, [10.0], 0.0, scored_src=None)
+    assert m_div_o["oasis_tp"] == pytest.approx(9.1)
+    assert m_div_o["oasis_fp"] == pytest.approx(0.9)
+    assert m_div_o["oasis_precision"] == pytest.approx(0.91)
+    assert m_div_ht["oasis_tp"] == pytest.approx(5.0)
+    assert m_div_ht["oasis_fp"] == pytest.approx(5.0)
+    dec_one = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0, "found_by_blocking_rules": True}]
+    m_one = compute_oasis_holdout_metrics(con, dec_one, [1.0], 0.0, scored_src='"sc_one"')
+    assert m_one["oasis_tp"] == pytest.approx(0.1)
+    assert m_one["oasis_precision"] == pytest.approx(0.1)
+    assert m_one["oasis_recall"] == pytest.approx(1.0)
+    assert m_one["oasis_f1"] == pytest.approx(2.0 / 11.0)
+    assert compute_oasis_holdout_metrics(con, dec_one, [1.0], 0.0, scored_src='"no_such"')["oasis_tp"] == 0.0
+
+
+def test_holdout_eval_pool_exclusion_fallback_and_error_tiebreaks(t_store: ProjectStore) -> None:
+    """Verify _find_oasis_scored_src pool exclusion/fallback and compute_holdout_evaluation error tie-breaks + 100 cap."""
+    from fused_engine.api.routers.dashboard_holdout_context import HoldoutEvalContext
+    from fused_engine.api.routers.dashboard_holdout_eval import compute_holdout_evaluation
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s1 (unique_id VARCHAR, fn VARCHAR); CREATE TABLE src_s2 (unique_id VARCHAR, fn VARCHAR);"
+    )
+    con.execute(
+        "INSERT INTO src_s1 VALUES ('0', 'Ada'), ('1', 'Ada'), ('9', 'Bob'); INSERT INTO src_s2 VALUES ('0', 'Ada'), ('1', 'Ada'), ('9', 'Bob');"
+    )
+    err_pool_dir = t_store.pairs_dir / ("a" * 16) / "pool"
+    err_pool_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["s1", "s1"],
+                "unique_id_l": ["0", "1"],
+                "source_dataset_r": ["s2", "s2"],
+                "unique_id_r": ["0", "1"],
+                "match_weight": [0.0, 0.0],
+                "match_probability": [0.95, 0.95],
+            }
+        ),
+        err_pool_dir / "review_pool_v1.parquet",
+    )
+    t_store.write_config(
+        {**t_store.read_config(), "link_mode": "link_and_dedupe", "sources": [{"name": "s1"}, {"name": "s2"}]}
+    )
+    pool_ctx = HoldoutEvalContext(
+        label_set_id="ls_pool",
+        round_id="rr_pool",
+        rows=[("0", "0", 0.0, "s1", "s2")],
+        unsure_rows=[],
+        n_unsure=0,
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[2.0, 0.0, 0.0, 0.0],
+        pair_band_ci={"s1:::0:::s2:::0": 0},
+    )
+    mv_v1_stub = ModelVersion(version="v1", kind="em", blocking_hash="a" * 16, settings_json={})
+    # Pool-only must NOT be picked by _find_oasis_scored_src (include_pool=False) -> pure HT oasis_tp == 0.0
+    assert compute_holdout_evaluation(con, t_store, mv_v1_stub, t_store.read_config(), pool_ctx)[1]["oasis_tp"] == 0.0
+
+    # Parquet for v2 only: mv="v1" (fallback_any=False) must NOT use v2 -> 0.0; mv=None (fallback_any=True) DOES -> 0.9
+    v2_sdir = t_store.pairs_dir / ("a" * 16) / "scored" / "v2"
+    v2_sdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["s1", "s1"],
+                "unique_id_l": ["0", "1"],
+                "source_dataset_r": ["s2", "s2"],
+                "unique_id_r": ["0", "1"],
+                "match_weight": [0.0, 0.0],
+                "match_probability": [0.95, 0.95],
+            }
+        ),
+        v2_sdir / "scored_part_1.parquet",
+    )
+    _, m_mv1, _, _ = compute_holdout_evaluation(con, t_store, mv_v1_stub, t_store.read_config(), pool_ctx)
+    assert m_mv1["oasis_tp"] == 0.0
+    _, m_mv_none, _, _ = compute_holdout_evaluation(con, t_store, None, t_store.read_config(), pool_ctx)
+    assert m_mv_none["oasis_tp"] == pytest.approx(0.9)
+    (v2_sdir / "scored_part_1.parquet").unlink()
+
+    # Scored table with 105 FP errors including exact tie-breaks on uid_l, uid_r, src_l, src_r, and uid="0"
+    sp_rows: list[tuple[str, str, str, str, float]] = [
+        ("s2", "0", "s2", "0", 1.0),
+        ("s1", "0", "s2", "0", 1.0),
+        ("s1", "0", "s1", "0", 1.0),
+        ("s1", "0", "s2", "1", 1.0),
+        ("s1", "1", "s2", "0", 1.0),
+        ("s1", "9", "s2", "9", -0.5),
+    ] + [("s1", f"k{i:03d}", "s2", f"m{i:03d}", 5.0 + i * 0.01) for i in range(100)]
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)"
+    )
+    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?, ?)", sp_rows)
+
+    ho_rows = [(ul, ur, 1.0 if mw < 0 else 0.0, sl, sr) for sl, ul, sr, ur, mw in sp_rows]
+    pb_map = {f"{sl}:::{ul}:::{sr}:::{ur}": 0 for sl, ul, sr, ur, _ in sp_rows}
+    ho_ctx = HoldoutEvalContext(
+        label_set_id="ls_ho_tie",
+        round_id="rr_ho_tie",
+        rows=ho_rows,
+        unsure_rows=[],
+        n_unsure=0,
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[float(len(sp_rows)), 0.0, 0.0, 0.0],
+        pair_band_ci=pb_map,
+    )
+    _, ho_metrics, ho_errs, ho_total = compute_holdout_evaluation(
+        con, t_store, None, t_store.read_config(), ho_ctx, threshold_w=0.0, include_errors=True
+    )
+    assert ho_total == 106
+    assert len(ho_errs) == 100
+    assert [(e.src_l, e.left_id, e.src_r, e.right_id) for e in ho_errs[:6]] == [
+        ("s1", "9", "s2", "9"),
+        ("s1", "0", "s1", "0"),
+        ("s1", "0", "s2", "0"),
+        ("s2", "0", "s2", "0"),
+        ("s1", "0", "s2", "1"),
+        ("s1", "1", "s2", "0"),
+    ]
+    assert ho_metrics["oasis_population_size"] == float(len(sp_rows))
+
+    # Non-zero threshold_w=2.0 and source_dataset_l/r Linker path (src_l/r absent) tie-break verification
+    tw_rows = [("s1", "0", "s2", "0", 1.5), ("s1", "9", "s2", "9", -1.0)]
+    tw_ctx = HoldoutEvalContext(
+        label_set_id="ls_tw",
+        round_id="rr_tw",
+        rows=[(ul, ur, 1.0, sl, sr) for sl, ul, sr, ur, _ in tw_rows],
+        unsure_rows=[],
+        n_unsure=0,
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[2.0, 0.0, 0.0, 0.0],
+        pair_band_ci={f"{sl}:::{ul}:::{sr}:::{ur}": 0 for sl, ul, sr, ur, _ in tw_rows},
+    )
+    _, _, tw_errs, _ = compute_holdout_evaluation(
+        con, t_store, None, t_store.read_config(), tw_ctx, threshold_w=2.0, include_errors=True
+    )
+    assert [(e.left_id, e.right_id) for e in tw_errs] == [("0", "0"), ("9", "9")]
+
+    # Linker scoring path populates source_dataset_l/r (without src_l/r) to kill _err_row_sort_key or->and mutants
+    fn_trained = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    mv_linker = ModelVersion(
+        version="v_lnk",
+        kind="em",
+        blocking_hash="a" * 16,
+        settings_json={
+            "link_type": "link_and_dedupe",
+            "unique_id_column_name": "unique_id",
+            "probability_two_random_records_match": 0.5,
+            "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'],
+            "comparisons": [fn_trained],
+        },
+    )
+    lnk_rows = [("0", "1", 0.0, "s2", "s2"), ("0", "1", 0.0, "s1", "s2"), ("0", "1", 0.0, "s1", "s1")]
+    lnk_ctx = HoldoutEvalContext(
+        label_set_id="ls_lnk",
+        round_id="rr_lnk",
+        rows=lnk_rows,
+        unsure_rows=[],
+        n_unsure=0,
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[3.0, 0.0, 0.0, 0.0],
+        pair_band_ci={f"{sl}:::{ul}:::{sr}:::{ur}": 0 for ul, ur, _, sl, sr in lnk_rows},
+    )
+    _, _, lnk_errs, _ = compute_holdout_evaluation(
+        con, t_store, mv_linker, t_store.read_config(), lnk_ctx, threshold_w=-10.0, include_errors=True
+    )
+    assert [(e.src_l, e.src_r) for e in lnk_errs] == [("s1", "s1"), ("s1", "s2"), ("s2", "s2")]
