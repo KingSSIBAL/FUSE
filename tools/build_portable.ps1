@@ -7,7 +7,12 @@ param(
     [switch]$SkipWheelhouse = $false,
     [switch]$AllowVenvFallback = $false,
     [switch]$RunTauriDriver = $false,
-    [switch]$EnablePortableMode = $false
+    [switch]$EnablePortableMode = $false,
+    [switch]$BuildInstallers = $false,
+    [switch]$SignArtifacts = $false,
+    [switch]$RequireSignature = $false,
+    [switch]$RunReadOnlySmoke = $false,
+    [switch]$RunE2ETauri = $false
 )
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
@@ -17,6 +22,11 @@ $PSNativeCommandUseErrorActionPreference = $false
 if ($AllowVenvFallback -and $env:CI -eq 'true') { throw "-AllowVenvFallback is forbidden in CI" }
 
 $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+$PackageJsonPath = Join-Path $ProjectRoot "package.json"
+if (-not (Test-Path -LiteralPath $PackageJsonPath -PathType Leaf)) { throw "Missing package.json: $PackageJsonPath" }
+$Version = [string](Get-Content -LiteralPath $PackageJsonPath -Raw | ConvertFrom-Json).version
+if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid semver in package.json: '$Version'" }
+
 $PinsPath = Join-Path $PSScriptRoot "pins.toml"
 foreach ($dir in @("engine", "apps\desktop", "resources", "tools")) {
     if (-not (Test-Path (Join-Path $ProjectRoot $dir))) { throw "Missing directory: $dir" }
@@ -220,12 +230,48 @@ $PeStream = [System.IO.File]::OpenRead($StagedExe)
 try { [void]$PeStream.Read($PeHeader, 0, 2) } finally { $PeStream.Dispose() }
 if ($PeHeader[0] -ne 0x4D -or $PeHeader[1] -ne 0x5A) { throw "Staged FUSE.exe does not start with valid MZ PE header bytes" }
 
+if ($SignArtifacts) {
+    $SignScript = Join-Path $PSScriptRoot "sign_artifacts.ps1"
+    $global:LASTEXITCODE = 0
+    $SignExeParams = @{ Paths = @($StagedExe) }
+    if ($RequireSignature) { $SignExeParams["RequireSignature"] = $true }
+    & $SignScript @SignExeParams
+    if ($LASTEXITCODE -ne 0) { throw "sign_artifacts.ps1 failed on $StagedExe (exit=$LASTEXITCODE)" }
+}
+
 Invoke-SidecarSmokeTest -EmbedPy $EmbedPy -StageDir $StageDir
 Invoke-DesktopJobObjectSmokeTest -StagedExe $StagedExe -StageDir $StageDir
 if ($RunTauriDriver) {
     Invoke-WebDriverSmokeTest -StagedExe $StagedExe -StageDir $StageDir -EmbedPy $EmbedPy
 }
+if ($RunReadOnlySmoke) {
+    & (Join-Path $PSScriptRoot "smoke_readonly_ntfs.ps1") -StageDir $StageDir
+}
+if ($RunE2ETauri) {
+    & (Join-Path $PSScriptRoot "run_e2e_tauri.ps1") -ExePath $StagedExe -StageDir $StageDir -RequireDriver
+}
 
-$ZipPath = Join-Path $ResolvedDist "FUSE-win-x64.zip"
+$VersionedSbomPath = Join-Path $ResolvedDist "FUSE-$Version-sbom.cdx.json"
+Copy-Item -LiteralPath (Join-Path $StageDir "sbom.cdx.json") -Destination $VersionedSbomPath -Force
+
+$ZipPath = Join-Path $ResolvedDist "FUSE-$Version-win-x64.zip"
 $ZipBuilderPy = if (Test-Path $EmbedPy) { $EmbedPy } else { $VenvPy }
 New-DeterministicPortableZip -StageDir $StageDir -ZipPath $ZipPath -ProjectRoot $ProjectRoot -ZipBuilderPy $ZipBuilderPy
+
+if ($BuildInstallers) {
+    & (Join-Path $PSScriptRoot "build_installers.ps1") -StageDir $StageDir -DistDir $ResolvedDist -Version $Version
+    $NsisOut = Join-Path $ResolvedDist "FUSE-$Version-win-x64-setup.exe"
+    $MsiOut = Join-Path $ResolvedDist "FUSE-$Version-win-x64.msi"
+    if ($SignArtifacts) {
+        $SignScript = Join-Path $PSScriptRoot "sign_artifacts.ps1"
+        $global:LASTEXITCODE = 0
+        $SignInstParams = @{ Paths = @($NsisOut, $MsiOut) }
+        if ($RequireSignature) { $SignInstParams["RequireSignature"] = $true }
+        & $SignScript @SignInstParams
+        if ($LASTEXITCODE -ne 0) { throw "sign_artifacts.ps1 failed on installers (exit=$LASTEXITCODE)" }
+    }
+}
+
+$ReleaseNotesPy = Join-Path $ProjectRoot "tools\release_notes.py"
+Invoke-NativeAllowStderr { & $ZipBuilderPy $ReleaseNotesPy write-checksums --dist-dir $ResolvedDist --version $Version }
+if ($LASTEXITCODE -ne 0) { throw "release_notes.py write-checksums failed (exit=$LASTEXITCODE)" }

@@ -35,6 +35,91 @@ def _lnk(uid: str, *ws: tuple[str, float]) -> dict[str, Any]:
     return {"unique_id": uid, "candidate_links": [{"target_uid": t, "match_weight": w} for t, w in ws]}
 
 
+def test_cid_mapping_hungarian_reserved_and_strict_length(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _apply_hungarian_pass skips None/claimed CIDs and enforces strict zip length."""
+    from fused_engine.cluster.incremental_subgraph import cid_mapping
+
+    comp_items = [("comp_a", ["u1", "u2"]), ("comp_b", ["u3"]), ("comp_new", ["u_new"])]
+    old_clusters = {"c_old": {"u1", "u2"}, "c_other": {"z1"}}
+    comp_to_cid: dict[str, str] = {}
+    claimed = {"c_old"}
+    cid_mapping._apply_hungarian_pass(comp_items, old_clusters, comp_to_cid, claimed)
+    assert comp_to_cid == {}
+    assert claimed == {"c_old"}
+
+    mapped = incremental._map_components_to_cids(
+        {"comp_a": ["u1", "u2"], "comp_b": ["u3"], "comp_new": ["u_new"]},
+        {"u1": "c_old", "u2": "c_old", "u3": "c_other"},
+        reserved_cids={"c_old"},
+    )
+    assert mapped["comp_a"] != "c_old"
+    assert mapped["comp_b"] == "c_other"
+    assert mapped["comp_new"] == "u_new"
+
+    monkeypatch.setattr(cid_mapping, "match_cluster_ids_hungarian", lambda _old, _new: [])
+    with pytest.raises(ValueError, match="zip"):
+        cid_mapping._apply_hungarian_pass(comp_items, old_clusters, {}, set())
+
+
+def test_recluster_correlation_cfg_fallback_and_none_handling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _recluster_induced_subgraph handles cfg=None and forwards fallback resolution/n_iterations."""
+    from fused_engine.cluster import correlation as corr_mod
+    from fused_engine.cluster.incremental_subgraph import recluster
+
+    orig_leiden = corr_mod.cluster_correlation_leiden
+    seen_kwargs: list[dict[str, Any]] = []
+
+    def _spy_leiden(*args: Any, **kwargs: Any) -> int:
+        seen_kwargs.append(dict(kwargs))
+        return orig_leiden(*args, **kwargs)
+
+    monkeypatch.setattr(corr_mod, "cluster_correlation_leiden", _spy_leiden)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_rc (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_rc VALUES ('c0', 'b0'), ('c0', 'b1'); "
+            "CREATE TABLE sc_rc (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_rc VALUES ('b0', 'b1', 5.0);"
+        )
+        recluster._recluster_induced_subgraph(
+            con,
+            [("x0", _lnk("x0", ("b0", 4.0))["candidate_links"])],
+            {"b0": "c0", "b1": "c0"},
+            "cl_rc",
+            existing_edges_table="sc_rc",
+            cfg=None,
+            method="correlation_clustering",
+        )
+        recluster._recluster_induced_subgraph(
+            con,
+            [("x1", _lnk("x1", ("b0", 4.0))["candidate_links"])],
+            {"b0": "c0", "b1": "c0"},
+            "cl_rc",
+            existing_edges_table="sc_rc",
+            cfg={"resolution": 0.75, "n_iterations": 3},
+            method="correlation_clustering",
+        )
+        recluster._recluster_induced_subgraph(
+            con,
+            [("x2", _lnk("x2", ("b0", 4.0))["candidate_links"])],
+            {"b0": "c0", "b1": "c0"},
+            "cl_rc",
+            existing_edges_table="sc_rc",
+            cfg={"correlation_resolution": 0.5, "correlation_n_iterations": 2},
+            method="correlation_clustering",
+        )
+        assert len(seen_kwargs) == 3
+        assert "resolution" not in seen_kwargs[0]
+        assert "n_iterations" not in seen_kwargs[0]
+        assert seen_kwargs[1]["resolution"] == pytest.approx(0.75)
+        assert seen_kwargs[1]["n_iterations"] == 3
+        assert seen_kwargs[2]["resolution"] == pytest.approx(0.5)
+        assert seen_kwargs[2]["n_iterations"] == 2
+    finally:
+        con.close()
+
+
 def test_rescore_match_prob_target_src_bridge_refresh_and_non_active_view_fast(tmp_path: Path) -> None:
     """Cover rescored match_probability, target_source_dataset fallback, bridge refresh weights, and non-active clusters_v1 persist=False."""
     import math
@@ -3061,3 +3146,134 @@ def test_link_only_bridge_refresh_does_not_leak_same_source_clusters(tmp_path: P
             assert br["cluster_id_a"] != br["cluster_id_b"]
         finally:
             con.close()
+
+
+def test_prop_cid_mapping_zero_churn_on_root_node_split_out() -> None:
+    """Property (Hypothesis): splitting out the eponymous root node retains old_cid on the large surviving cluster (zero churn)."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    @given(n_total=st.integers(min_value=3, max_value=50))
+    @settings(max_examples=30, deadline=None)
+    def _check(n_total: int) -> None:
+        members = [f"r{i:03d}" for i in range(n_total)]
+        root = members[0]
+        rest = members[1:]
+        node_to_orig = dict.fromkeys(members, root)
+        mapped = incremental._map_components_to_cids({"comp_big": rest, "comp_solo": [root]}, node_to_orig)
+        assert mapped["comp_big"] == root
+        assert mapped["comp_solo"] != root
+        assert len(set(mapped.values())) == 2
+
+    _check()
+
+
+def test_prop_incremental_correlation_clustering_differential_oracle_and_cfg_forwarding() -> None:
+    """Property (Hypothesis): incremental correlation_clustering matches batch Leiden on touched subgraphs and forwards resolution/n_iterations."""
+    from hypothesis import given, settings
+    from hypothesis import strategies as st
+
+    from fused_engine.cluster.correlation import cluster_correlation_leiden
+
+    @st.composite
+    def _inc_corr_case(draw: st.DrawFn) -> tuple[list[tuple[str, str, float]], list[tuple[str, float]], float]:
+        # 4 base nodes b0..b3 + 1 incoming node x0; avoid bridge_pending by keeping base in 1 connected cluster
+        base_edges = [
+            ("b0", "b1", draw(st.floats(2.0, 8.0, allow_nan=False, allow_infinity=False))),
+            ("b1", "b2", draw(st.floats(2.0, 8.0, allow_nan=False, allow_infinity=False))),
+            ("b0", "b2", draw(st.floats(2.0, 8.0, allow_nan=False, allow_infinity=False))),
+            ("b2", "b3", draw(st.floats(-4.0, 6.0, allow_nan=False, allow_infinity=False))),
+        ]
+        # Incoming node x0 connects to b0 (above threshold) plus optional edges to b1..b3 (including negative repulsion)
+        inc_links = [
+            ("b0", draw(st.floats(1.0, 8.0, allow_nan=False, allow_infinity=False))),
+            ("b1", draw(st.floats(-6.0, 6.0, allow_nan=False, allow_infinity=False))),
+            ("b2", draw(st.floats(-6.0, 6.0, allow_nan=False, allow_infinity=False))),
+        ]
+        res = draw(st.sampled_from([0.0, 0.25, 1.0]))
+        return base_edges, inc_links, res
+
+    @given(case=_inc_corr_case())
+    @settings(max_examples=20, deadline=None)
+    def _check(case: tuple[list[tuple[str, str, float]], list[tuple[str, float]], float]) -> None:
+        base_edges, inc_links, resolution = case
+        with ProjectStore(":memory:") as st_obj:
+            st_obj.initialize_layout("IncCorrOracle")
+            st_obj.write_config(
+                {
+                    **st_obj.read_config(),
+                    "clustering_method": "correlation_clustering",
+                    "correlation_resolution": resolution,
+                    "correlation_n_iterations": 2,
+                    "seed": 42,
+                }
+            )
+            con = st_obj.get_duckdb_cursor()
+            try:
+                con.execute(
+                    "CREATE TABLE base_n (unique_id VARCHAR); INSERT INTO base_n VALUES ('b0'),('b1'),('b2'),('b3')"
+                )
+                con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+                con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", base_edges)
+                cluster_correlation_leiden(
+                    con,
+                    "base_n",
+                    "scored_pairs",
+                    output_table="clusters",
+                    threshold_match_weight=0.0,
+                    resolution=resolution,
+                    n_iterations=2,
+                    seed=42,
+                )
+                # Build batch oracle over base + x0 with identical edges & config
+                con.execute("CREATE TABLE full_n AS SELECT unique_id FROM base_n UNION ALL SELECT 'x0'")
+                con.execute("CREATE TABLE full_e AS SELECT * FROM scored_pairs")
+                con.executemany("INSERT INTO full_e VALUES ('x0', ?, ?)", inc_links)
+                cluster_correlation_leiden(
+                    con,
+                    "full_n",
+                    "full_e",
+                    output_table="batch_clusters",
+                    threshold_match_weight=0.0,
+                    resolution=resolution,
+                    n_iterations=2,
+                    seed=42,
+                )
+                batch_part = _partition_sets(
+                    {
+                        str(u): str(c)
+                        for c, u in con.execute("SELECT cluster_id, unique_id FROM batch_clusters").fetchall()
+                    }
+                )
+
+                # Run incremental on x0 (if x0 bridges >=2 existing clusters, it's queued as bridge_pending, which is valid)
+                res_inc = incremental.match_incremental_subgraph(
+                    con,
+                    st_obj,
+                    [
+                        {
+                            "unique_id": "x0",
+                            "candidate_links": [{"target_uid": t, "match_weight": w} for t, w in inc_links],
+                        }
+                    ],
+                    clusters_table="clusters",
+                    existing_edges_table="scored_pairs",
+                    threshold_weight=0.0,
+                    method="correlation_clustering",
+                )
+                if not res_inc["bridges_queued"]:
+                    inc_part = _partition_sets(
+                        {
+                            str(u): str(c)
+                            for c, u in con.execute("SELECT cluster_id, unique_id FROM clusters").fetchall()
+                        }
+                    )
+                    # Untouched b3 may stay separate if not connected above threshold; compare partition on touched nodes
+                    touched_set = {"b0", "b1", "b2", "x0"}
+                    inc_proj = {frozenset(g & touched_set) for g in inc_part if g & touched_set}
+                    batch_proj = {frozenset(g & touched_set) for g in batch_part if g & touched_set}
+                    assert inc_proj == batch_proj
+            finally:
+                con.close()
+
+    _check()

@@ -27,6 +27,11 @@ import { useUIStore, type ProjectMetadata } from '@/state/useUIStore';
 import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { showToast } from '@/lib/toast';
+import {
+  DERIVED_STEP_SUFFIX,
+  hasInvalidPostDmeta,
+  MACRO_STEP_CATALOG,
+} from './macroCatalog';
 import { MacroStepChain, BeforeAfterDiffPreview, parseRawMacroStep, serializeStepForBackend } from './MacroStepChain';
 
 function seedProj(id: string, overrides: Partial<ProjectMetadata> = {}): void {
@@ -493,6 +498,228 @@ describe('MacroStepChain clear, quick-add, custom step, delete, and run failure 
     await user.click(runBtn);
     await waitFor(() => {
       expect(useJobProgressStore.getState().activeJobId).toBe('job_norm_ok');
+    });
+  });
+});
+
+describe('Wave 1 macro catalog parsing & terminal guards', () => {
+  it('parses/serializes Wave 1 aliases, exposes derived suffixes, and guards terminal steps', () => {
+    const byType = Object.fromEntries(MACRO_STEP_CATALOG.map((p) => [p.stepType, p]));
+    expect(byType.strip_dba_boilerplate?.label).toBe('Strip DBA Boilerplate');
+    expect(byType.rare_token_idf?.description).toContain('2 <= df <= 200');
+    expect(byType.rare_token_idf?.description).toContain('arrays_to_explode');
+    expect(byType.org_simhash_128?.description).toContain('Multi-token org/company names only');
+    expect(DERIVED_STEP_SUFFIX.rare_token_idf).toBe('_rare_tokens');
+    expect(DERIVED_STEP_SUFFIX.org_simhash_128).toBe('_s2br');
+    expect(DERIVED_STEP_SUFFIX.strip_dba_boilerplate).toBeUndefined();
+
+    for (const [alias, expected] of [
+      ['strip_dba', 'strip_dba_boilerplate'],
+      ['dba_strip', 'strip_dba_boilerplate'],
+      ['idf_rare_tokens', 'rare_token_idf'],
+      ['b1_idf', 'rare_token_idf'],
+      ['simhash_128', 'org_simhash_128'],
+      ['s2_br', 'org_simhash_128'],
+      ['  rare_token_idf  ', 'rare_token_idf'],
+    ] as const) {
+      const parsed = parseRawMacroStep({ type: alias, enabled: true, params: {} }, 0);
+      expect(parsed.stepType).toBe(expected);
+      expect(serializeStepForBackend(parsed).type).toBe(expected);
+    }
+
+    const trim = parseRawMacroStep({ id: 't', type: 'trim', enabled: true }, 0);
+    const rt = parseRawMacroStep({ id: 'rt', type: 'rare_token_idf', enabled: true }, 1);
+    const s2 = parseRawMacroStep({ id: 's2', type: 'org_simhash_128', enabled: true }, 2);
+    const trimOff = parseRawMacroStep({ id: 'toff', type: 'trim', enabled: false }, 3);
+
+    expect(hasInvalidPostDmeta([trim, rt])).toBe(false);
+    expect(hasInvalidPostDmeta([trim, s2, trimOff])).toBe(false);
+    expect(hasInvalidPostDmeta([rt, trim])).toBe(true);
+    expect(hasInvalidPostDmeta([s2, trim])).toBe(true);
+    expect(hasInvalidPostDmeta([rt, s2])).toBe(true);
+  });
+});
+
+describe('Wave 1 macro UI wiring (strip_dba_boilerplate, rare_token_idf, org_simhash_128)', () => {
+  beforeEach(resetMacroEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('adds strip_dba in-place, emits _rare_tokens/_s2br derived cols, and warns on post-terminal toggle', async () => {
+    const user = userEvent.setup();
+    const warnSpy = vi.spyOn(showToast, 'warning');
+    const savedPayloads: Array<
+      Array<{ input_column: string; output_column: string; steps: Array<{ type: string; enabled: boolean }> }>
+    > = [];
+    seedProj('proj_w1_macros');
+    server.use(
+      getListMacrosApiV1NormalizeMacrosGetMockHandler(() => [
+        buildMacroDefinition({
+          id: 'm_org',
+          name: 'org_name',
+          input_column: 'org_name',
+          output_column: 'org_name',
+          steps: [{ type: 'trim', enabled: true }],
+        }),
+        buildMacroDefinition({
+          id: 'm_s2',
+          name: 'org_name_s2br',
+          input_column: 'org_name',
+          output_column: 'org_name_s2br',
+          steps: [
+            { type: 'org_simhash_128', enabled: true },
+            { type: 'lower', enabled: false },
+          ],
+        }),
+      ]),
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() =>
+        buildProjectConfig({ sources: [{ name: 's1', columns: ['org_name'] }] }),
+      ),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(() =>
+        buildTableSchemaResponse({
+          columns: [{ name: 'org_name', type: 'VARCHAR', nullable: true, primary_key: false }],
+        }),
+      ),
+      getGetProfileApiV1ProfileGetMockHandler(() => buildProfileResponse()),
+      getPreviewSourceApiV1SourcesSourceNamePreviewGetMockHandler(() => buildSourcePreviewResponse()),
+      getPreviewMacroApiV1NormalizeMacrosPreviewPostMockHandler(() => buildMacroPreviewResponse()),
+      getPutMacrosApiV1NormalizeMacrosPutMockHandler(async ({ request }) => {
+        const body = (await request.json()) as typeof savedPayloads[number];
+        savedPayloads.push(body);
+        return body.map((m) =>
+          buildMacroDefinition({
+            name: m.output_column,
+            input_column: m.input_column,
+            output_column: m.output_column,
+          }),
+        );
+      }),
+    );
+
+    renderWithProviders(<MacroStepChain />);
+    expect(await screen.findByText('trim_whitespace')).toBeInstanceOf(HTMLElement);
+
+    // Strip DBA is in-place on org_name
+    fireEvent.change(screen.getByLabelText('Add built-in macro preset'), {
+      target: { value: 'strip_dba_boilerplate' },
+    });
+    await waitFor(() => {
+      const latest = savedPayloads.at(-1) ?? [];
+      expect(latest.find((m) => m.output_column === 'org_name')?.steps.map((s) => s.type)).toEqual([
+        'trim',
+        'strip_dba_boilerplate',
+      ]);
+    });
+
+    // Rare-Token IDF creates derived org_name_rare_tokens
+    fireEvent.change(screen.getByLabelText('Add built-in macro preset'), { target: { value: 'rare_token_idf' } });
+    await waitFor(() => {
+      const latest = savedPayloads.at(-1) ?? [];
+      expect(latest.find((m) => m.output_column === 'org_name_rare_tokens')).toMatchObject({
+        input_column: 'org_name',
+        output_column: 'org_name_rare_tokens',
+        steps: [{ type: 'rare_token_idf', enabled: true }],
+      });
+    });
+
+    // Duplicate org_simhash_128 warns instead of duplicating
+    fireEvent.change(screen.getByLabelText('Add built-in macro preset'), { target: { value: 'org_simhash_128' } });
+    expect(warnSpy).toHaveBeenCalledWith('Org SimHash (S2_br) is already configured on derived column "org_name_s2br".');
+
+    // Switch to derived org_name_s2br column, attempt enabling step after org_simhash_128 -> warning
+    await user.click(screen.getByRole('button', { name: 'org_name_s2br' }));
+    await user.click(await screen.findByRole('switch', { name: 'Toggle Case Transform (Lower)' }));
+    expect(warnSpy).toHaveBeenCalledWith('Array and signature steps must remain the last enabled step.');
+
+    // Adding a pre-step inserts BEFORE terminal org_simhash_128
+    fireEvent.change(screen.getByLabelText('Add built-in macro preset'), {
+      target: { value: 'strip_dba_boilerplate' },
+    });
+    await waitFor(() => {
+      const latest = savedPayloads.at(-1) ?? [];
+      expect(latest.find((m) => m.output_column === 'org_name_s2br')?.steps.map((s) => s.type)).toEqual([
+        'strip_dba_boilerplate',
+        'org_simhash_128',
+        'lower',
+      ]);
+    });
+
+    // Reordering org_simhash_128 above enabled strip_dba_boilerplate warns and blocks reorder
+    warnSpy.mockClear();
+    await user.click(screen.getByRole('button', { name: 'Move Org SimHash (S2_br) up' }));
+    expect(warnSpy).toHaveBeenCalledWith('Array and signature steps must remain the last enabled step.');
+  });
+});
+
+describe('Wave 1 macro derived-column insertion order', () => {
+  beforeEach(resetMacroEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('inserts derived step before an existing enabled terminal step while skipping disabled terminal steps', async () => {
+    const savedPayloads: Array<
+      Array<{ input_column: string; output_column: string; steps: Array<{ type: string; enabled: boolean }> }>
+    > = [];
+    seedProj('proj_w1_derived_insert');
+    server.use(
+      getListMacrosApiV1NormalizeMacrosGetMockHandler(() => [
+        buildMacroDefinition({
+          id: 'm_org',
+          name: 'org_name',
+          input_column: 'org_name',
+          output_column: 'org_name',
+          steps: [{ type: 'trim', enabled: true }],
+        }),
+        buildMacroDefinition({
+          id: 'm_sorted',
+          name: 'org_name_sorted',
+          input_column: 'org_name',
+          output_column: 'org_name_sorted',
+          steps: [
+            { type: 'trim', enabled: true },
+            { type: 'double_metaphone', enabled: false },
+            { type: 'rare_token_idf', enabled: true },
+          ],
+        }),
+      ]),
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() =>
+        buildProjectConfig({ sources: [{ name: 's1', columns: ['org_name'] }] }),
+      ),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(() =>
+        buildTableSchemaResponse({
+          columns: [{ name: 'org_name', type: 'VARCHAR', nullable: true, primary_key: false }],
+        }),
+      ),
+      getGetProfileApiV1ProfileGetMockHandler(() => buildProfileResponse()),
+      getPreviewSourceApiV1SourcesSourceNamePreviewGetMockHandler(() => buildSourcePreviewResponse()),
+      getPreviewMacroApiV1NormalizeMacrosPreviewPostMockHandler(() => buildMacroPreviewResponse()),
+      getPutMacrosApiV1NormalizeMacrosPutMockHandler(async ({ request }) => {
+        const body = (await request.json()) as typeof savedPayloads[number];
+        savedPayloads.push(body);
+        return body.map((m) =>
+          buildMacroDefinition({
+            name: m.output_column,
+            input_column: m.input_column,
+            output_column: m.output_column,
+          }),
+        );
+      }),
+    );
+
+    renderWithProviders(<MacroStepChain />);
+    expect(await screen.findByText('trim_whitespace')).toBeInstanceOf(HTMLElement);
+
+    fireEvent.change(screen.getByLabelText('Add built-in macro preset'), { target: { value: 'token_sort' } });
+    await waitFor(() => {
+      const latest = savedPayloads.at(-1) ?? [];
+      expect(latest.find((m) => m.output_column === 'org_name_sorted')?.steps.map((s) => s.type)).toEqual([
+        'trim',
+        'double_metaphone',
+        'token_sort',
+        'rare_token_idf',
+      ]);
     });
   });
 });

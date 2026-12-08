@@ -348,7 +348,7 @@ def prune_candidate_pairs_metablocking(
 
 def _plain_eq_column(ast: Any, avail: Mapping[str, str]) -> str | None:
     node = ast.unnest() if hasattr(ast, "unnest") else ast
-    if not isinstance(node, (e.EQ, e.NullSafeEQ)):
+    if not isinstance(node, e.EQ):
         return None
     left, right = node.left, node.right
     if not (isinstance(left, e.Column) and isinstance(right, e.Column)):

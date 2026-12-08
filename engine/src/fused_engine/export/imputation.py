@@ -26,35 +26,162 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
-def _validate_rubin_inputs(estimates: Sequence[float], within_variances: Sequence[float]) -> int:
+_Z_975: float = 1.959963984540054
+
+
+def _betacf(a: float, b: float, x: float) -> float:
+    eps = 3e-15
+    fpmin = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    d = fpmin if abs(d) < fpmin else d
+    d = 1.0 / d
+    h = d
+    for m in range(1, 201):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        c = 1.0 + aa / c
+        d = 1.0 / (fpmin if abs(d) < fpmin else d)
+        c = fpmin if abs(c) < fpmin else c
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        c = 1.0 + aa / c
+        d = 1.0 / (fpmin if abs(d) < fpmin else d)
+        c = fpmin if abs(c) < fpmin else c
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log(1.0 - x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+_T_CRIT_MAX: float = 1e150
+
+
+def _student_t_two_sided_tail(df: float, t: float) -> float:
+    """Two-sided Student-t tail probability P(|T_df| >= t) without x-underflow for small df."""
+    if t <= 0.0:
+        return 1.0
+    half_df = 0.5 * df
+    if t > 1e6 and (t * t) > 1e12 * df:
+        log_x = math.log(df) - 2.0 * math.log(t) - math.log1p(df / (t * t))
+        log_p = math.lgamma(half_df + 0.5) - math.lgamma(half_df + 1.0) - 0.5 * math.log(math.pi) + half_df * log_x
+        return min(1.0, math.exp(log_p)) if log_p < 0.0 else 1.0
+    return _reg_inc_beta(half_df, 0.5, df / (df + t * t))
+
+
+def _student_t_975(df: float | None) -> float:
+    """Two-sided 95% Student-t critical value t_{0.975, df} for arbitrary positive float df."""
+    if df is None or not math.isfinite(df) or df >= 1e7:
+        return _Z_975
+    if df <= 0.0:
+        raise ValueError("df must be strictly positive")
+    lo, hi = _Z_975, 2.0
+    while hi < _T_CRIT_MAX and _student_t_two_sided_tail(df, hi) > 0.05:
+        lo = hi
+        hi = min(_T_CRIT_MAX, hi * 2.0)
+    if _student_t_two_sided_tail(df, hi) > 0.05:
+        return _T_CRIT_MAX
+    log_lo, log_hi = math.log(lo), math.log(hi)
+    for _ in range(64):
+        log_mid = 0.5 * (log_lo + log_hi)
+        if _student_t_two_sided_tail(df, math.exp(log_mid)) > 0.05:
+            log_lo = log_mid
+        else:
+            log_hi = log_mid
+    return math.exp(0.5 * (log_lo + log_hi))
+
+
+def _validate_rubin_inputs(
+    estimates: Sequence[float], within_variances: Sequence[float], df_com: float | None = None
+) -> int:
     m = len(estimates)
     if m < 2:
         raise ValueError("At least 2 imputations are required for Rubin's Rules pooling.")
     if len(within_variances) != m:
         raise ValueError(f"estimates ({m}) and within_variances ({len(within_variances)}) must have equal length.")
-    if any(not math.isfinite(q) for q in estimates):
+    if any(isinstance(q, bool) or not math.isfinite(q) for q in estimates):
         raise ValueError("estimates must contain only finite numbers.")
-    if any(not math.isfinite(u) or u < 0.0 for u in within_variances):
+    if any(isinstance(u, bool) or not math.isfinite(u) or u < 0.0 for u in within_variances):
         raise ValueError("within_variances must contain only finite non-negative numbers.")
+    if df_com is not None and (isinstance(df_com, bool) or not math.isfinite(df_com) or df_com <= 0.0):
+        raise ValueError("df_com must be a finite positive number.")
     return m
 
 
-def pool_rubin_rules(estimates: Sequence[float], within_variances: Sequence[float]) -> dict[str, float | None]:
-    """Pool M multiply-imputed estimates and within-imputation variances via Rubin's Rules."""
-    m = _validate_rubin_inputs(estimates, within_variances)
+def _compute_rubin_df(
+    m: int, b_var: float, between_component: float, t_var: float, df_com: float | None
+) -> float | None:
+    df_old: float | None = None
+    if b_var > 0.0:
+        with suppress(OverflowError):
+            cand = (m - 1) * (t_var / between_component) ** 2
+            if math.isfinite(cand):
+                df_old = cand
+    if df_com is None:
+        return df_old
+    gamma_m = min(1.0, max(0.0, between_component / t_var)) if t_var > 0.0 else 0.0
+    nu_obs = ((df_com + 1.0) / (df_com + 3.0)) * df_com * (1.0 - gamma_m)
+    if nu_obs <= 0.0:
+        return min(df_old, df_com) if df_old is not None else df_com
+    if df_old is None:
+        return nu_obs
+    return 1.0 / (1.0 / df_old + 1.0 / nu_obs)
+
+
+def pool_rubin_rules(
+    estimates: Sequence[float], within_variances: Sequence[float], df_com: float | None = None
+) -> dict[str, float | None]:
+    """Pool M multiply-imputed estimates and within-imputation variances via Rubin (1987) / Barnard-Rubin (1999)."""
+    m = _validate_rubin_inputs(estimates, within_variances, df_com)
     q_bar = sum(estimates) / m
     u_bar = sum(within_variances) / m
     b_var = sum((q - q_bar) ** 2 for q in estimates) / (m - 1)
     between_component = (1.0 + 1.0 / m) * b_var
     t_var = u_bar + between_component
     se = math.sqrt(t_var)
-    df: float | None = None
-    if b_var > 0.0:
-        with suppress(OverflowError):
-            cand = (m - 1) * (t_var / between_component) ** 2
-            if math.isfinite(cand):
-                df = cand
-    return {"q_bar": q_bar, "u_bar": u_bar, "b_var": b_var, "t_var": t_var, "se": se, "df": df}
+    df = _compute_rubin_df(m, b_var, between_component, t_var, df_com)
+    r_m: float | None
+    if b_var == 0.0:
+        r_m = 0.0
+    elif u_bar > 0.0:
+        cand_r = between_component / u_bar
+        r_m = cand_r if math.isfinite(cand_r) else None
+    else:
+        r_m = None
+    if t_var <= 0.0:
+        fmi = 0.0
+    else:
+        lam = min(1.0, max(0.0, between_component / t_var))
+        fmi = lam if df is None else min(1.0, max(0.0, lam + (2.0 * (1.0 - lam)) / (df + 3.0)))
+    t_crit = _student_t_975(df)
+    half_w = t_crit * se
+    return {
+        "q_bar": q_bar,
+        "u_bar": u_bar,
+        "b_var": b_var,
+        "t_var": t_var,
+        "se": se,
+        "df": df,
+        "r_m": r_m,
+        "fmi": fmi,
+        "ci_95_low": q_bar - half_w,
+        "ci_95_high": q_bar + half_w,
+    }
 
 
 def _materialize_mi_edges_temp(
@@ -86,12 +213,13 @@ def _materialize_mi_edges_temp(
     q_edges, q_nodes = su.escape_identifier(edges_tbl), su.escape_identifier(nodes_tbl)
     cur.execute(
         f"CREATE OR REPLACE TEMP TABLE {q_edges} AS "  # noqa: S608
-        f"SELECT {sp_l} AS u, {sp_r} AS v, {prob_expr} AS prob, ROW_NUMBER() OVER (PARTITION BY {sp_l}, {sp_r} ORDER BY {prob_expr})::BIGINT AS eid "
+        f"SELECT LEAST({sp_l}, {sp_r}) AS u, GREATEST({sp_l}, {sp_r}) AS v, MAX({prob_expr})::DOUBLE AS prob "
         f"FROM {sp_ref} s "
         f"SEMI JOIN {q_nodes} n1 ON {sp_l} = n1.node "
         f"SEMI JOIN {q_nodes} n2 ON {sp_r} = n2.node "
         f"WHERE {sp_l} IS NOT NULL AND {sp_r} IS NOT NULL AND {sp_l} != {sp_r} "
-        f"AND {raw_expr} IS NOT NULL AND isfinite({raw_expr}) AND {prob_expr} > 0.0"
+        f"AND {raw_expr} IS NOT NULL AND isfinite({raw_expr}) AND {prob_expr} > 0.0 "
+        f"GROUP BY 1, 2"
     )
     return edges_tbl
 
@@ -110,7 +238,7 @@ def _run_mi_components_sql(
     q_edges = su.escape_identifier(edges_tbl)
     cur.execute(
         f"CREATE OR REPLACE TEMP TABLE {q_esym} AS "  # noqa: S608
-        f"WITH sampled AS (SELECT u, v FROM {q_edges} WHERE ((hash({int(seed_val)}::BIGINT, u, v, eid) >> 11)::DOUBLE / 9007199254740992.0) < prob) "
+        f"WITH sampled AS (SELECT u, v FROM {q_edges} WHERE ((hash({int(seed_val)}::BIGINT, u, v) >> 11)::DOUBLE / 9007199254740992.0) < prob) "
         f"SELECT DISTINCT u, v FROM (SELECT u, v FROM sampled UNION ALL SELECT v, u FROM sampled)"
     )
     cur.execute(f"CREATE OR REPLACE TEMP TABLE {q_comp} AS SELECT DISTINCT u AS node, u AS root FROM {q_esym}")  # noqa: S608
@@ -135,9 +263,9 @@ def _run_mi_components_sql(
         )
 
 
-def _mi_imputation_estimands_sql(cur: Any, comp_tbl: str, total_nodes: int) -> tuple[float, float, float, float]:
+def _mi_imputation_estimands_sql(cur: Any, comp_tbl: str, total_nodes: int) -> tuple[float, float, float, float, int]:
     if total_nodes == 0:
-        return 0.0, 0.0, 0.0, 0.0
+        return 0.0, 0.0, 0.0, 0.0, 0
     q_comp = su.escape_identifier(comp_tbl)
     row = cur.execute(
         f"WITH comp_sz AS (SELECT root, COUNT(*)::BIGINT AS sz FROM {q_comp} GROUP BY root), "  # noqa: S608
@@ -153,7 +281,7 @@ def _mi_imputation_estimands_sql(cur: Any, comp_tbl: str, total_nodes: int) -> t
     mean_sz = total_nodes / k
     ss_total = ss_act + n_single * (1.0 - mean_sz) ** 2
     size_var = ss_total / (k * (k - 1)) if k > 1 else 0.0
-    return dup_rate, dup_var, mean_sz, size_var
+    return dup_rate, dup_var, mean_sz, size_var, k
 
 
 def _write_rubin_pooled_sidecar(dest: Path, pooled_summary: Mapping[str, Any]) -> Path:
@@ -207,15 +335,22 @@ def _run_posterior_mi_loop(
     cur.execute(
         f"CREATE OR REPLACE TEMP TABLE {q_tmp} AS SELECT 0::INT AS imputation_id, NULL::VARCHAR AS cluster_id, {b_proj} FROM {q_base} b WHERE FALSE"  # noqa: S608
     )
-    dup_est, dup_var, sz_est, sz_var = list[float](), list[float](), list[float](), list[float]()
+    dup_est, dup_var, sz_est, sz_var, k_counts = (
+        list[float](),
+        list[float](),
+        list[float](),
+        list[float](),
+        list[int](),
+    )
     try:
         for m in range(1, m_imputations + 1):
             _run_mi_components_sql(cur, edges_tbl, seed + m, comp_tbl, esym_tbl, hook_tbl)
-            d_est, d_v, s_est, s_v = _mi_imputation_estimands_sql(cur, comp_tbl, total_nodes)
+            d_est, d_v, s_est, s_v, k_cnt = _mi_imputation_estimands_sql(cur, comp_tbl, total_nodes)
             dup_est.append(d_est)
             dup_var.append(d_v)
             sz_est.append(s_est)
             sz_var.append(s_v)
+            k_counts.append(k_cnt)
             pfx = su.sql_str(f"mi_{m:02d}_")
             cur.execute(
                 f"INSERT INTO {q_tmp} SELECT {m}::INT AS imputation_id, {pfx} || COALESCE(comp.root, b.__mi_uid) AS cluster_id, {b_proj} FROM {q_base} b LEFT JOIN {q_comp} comp ON b.__mi_uid = comp.node"  # noqa: S608
@@ -224,11 +359,19 @@ def _run_posterior_mi_loop(
         for t in (comp_tbl, esym_tbl, hook_tbl):
             with suppress(Exception):
                 su.drop_rel(cur, t)
+    dup_df_com = float(total_nodes - 1) if total_nodes > 1 else None
+    mean_k = sum(k_counts) / len(k_counts) if k_counts else 0.0
+    sz_df_com = float(mean_k - 1.0) if mean_k > 1.0 else None
+    dup_pooled = pool_rubin_rules(dup_est, dup_var, df_com=dup_df_com)
+    if dup_pooled["ci_95_low"] is not None:
+        dup_pooled["ci_95_low"] = max(0.0, dup_pooled["ci_95_low"])
+    if dup_pooled["ci_95_high"] is not None:
+        dup_pooled["ci_95_high"] = min(1.0, dup_pooled["ci_95_high"])
     pooled = {
         "m_imputations": m_imputations,
         "seed": seed,
-        "duplicate_rate": pool_rubin_rules(dup_est, dup_var),
-        "mean_cluster_size": pool_rubin_rules(sz_est, sz_var),
+        "duplicate_rate": dup_pooled,
+        "mean_cluster_size": pool_rubin_rules(sz_est, sz_var, df_com=sz_df_com),
     }
     return tmp_tbl, pooled
 
@@ -243,7 +386,7 @@ def _materialize_posterior_mi_temp(
         raise ValueError("No clusters table available for posterior MI export.")
     cfg = store.read_config() if store is not None else {}
     mv_seed, _ = _resolve_lineage_model(store, raw_mv)
-    seed = mv_seed if mv_seed is not None else int(cfg.get("seed") or 42)
+    seed = su.resolve_project_seed(cfg, mv_seed)
     raw_cols = su.describe_cols(cur, tbl)
     scored_src = find_scored_source_for_con(cur, store, str(raw_mv) if raw_mv else None, fallback_any=not raw_mv)
     tok = uuid.uuid4().hex[:8]

@@ -37,6 +37,6 @@ row_group_size = 122880
 
 [libraries]
 # Digests are over the canonical LF bytes stored by git (.gitattributes `eol=lf`).
-"resources/libraries/seed/company_legal_forms.csv" = "1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3"
+"resources/libraries/seed/company_legal_forms.csv" = "07980fcf73e96ce95145bd0ffaf8ccef3c63096efb79b233c6c1fe6fdfc346bc"
 "resources/libraries/seed/person_given_names.csv" = "415d1d7fc4830b37fe8b1992f7c3021b167700b131ac638a0239d63b6bbc9fe5"
 "resources/libraries/seed/address_terms.csv" = "9781c827ddb8e265d479ed5f1fa375700cab12f80b29c1fcb81cef8806f055ed"

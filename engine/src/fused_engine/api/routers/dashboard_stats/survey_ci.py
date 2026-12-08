@@ -110,7 +110,7 @@ def _ht_two_group_variance(
     var = 0.0
     for b, (n_h, c1, c2) in counts_2g.items():
         n_pop = max(pops[b], float(n_h))
-        if n_pop > n_h:
+        if n_pop > n_h and n_h > 1:
             mean_z = (c1 * g1 + c2 * g2) / n_h
             c0 = n_h - c1 - c2
             s2_z = (c1 * (g1 - mean_z) ** 2 + c2 * (g2 - mean_z) ** 2 + c0 * (mean_z * mean_z)) / (n_h - 1)
@@ -157,8 +157,8 @@ def _cf_clamp(val: float) -> float:
     return 1e-30 if abs(val) < 1e-30 else val
 
 
-def _betacf(x: float, a: float, b: float) -> float:
-    """Lentz continued fraction for regularized incomplete beta I_x(a, b)."""
+def _betacf(x: float, a: float, b: float) -> tuple[float, bool]:
+    """Lentz continued fraction for regularized incomplete beta I_x(a, b) with convergence flag."""
     qab, qap, qam = a + b, a + 1.0, a - 1.0
     c, d = 1.0, 1.0 / _cf_clamp(1.0 - (qab * x / qap))
     h = d
@@ -174,8 +174,41 @@ def _betacf(x: float, a: float, b: float) -> float:
         delta = d * c
         h *= delta
         if abs(delta - 1.0) < 3e-12:
-            break
-    return h
+            return h, True
+    return h, False
+
+
+def _pp_g(y: float) -> float:
+    if y <= 0.0:
+        return 1.0
+    if abs(y - 1.0) < 1e-3:
+        d = y - 1.0
+        return -(d / 3.0) + (d * d) / 6.0 - (d**3) / 10.0 + (d**4) / 15.0
+    if y > 1e6:
+        inv = 1.0 / y
+        return (-1.0 + 2.0 * inv * math.log(y) + inv * inv) / ((1.0 - inv) ** 2)
+    return (1.0 - y * y + 2.0 * y * math.log(y)) / ((1.0 - y) ** 2)
+
+
+def _beta_peizer_pratt(x: float, a: float, b: float) -> float:
+    """Strictly monotone Peizer-Pratt (1968) normal approximation for I_x(a, b) at large a + b."""
+    ab = a + b
+    if not math.isfinite(ab):
+        return _beta_step(x, a, b)
+    q = 1.0 - x
+    d1 = (b - 1.0 / 3.0) * x - (a - 1.0 / 3.0) * q
+    d2 = d1 + 0.02 * (x / b - q / a + (x - 0.5) / ab)
+    n = ab - 1.0
+    nx, nq = n * x, n * q
+    if nx <= 0.0:
+        return 0.0
+    if nq <= 0.0:
+        return 1.0
+    rad = (1.0 + q * _pp_g((a - 0.5) / nx) + x * _pp_g((b - 0.5) / nq)) / ((n + 1.0 / 6.0) * x * q)
+    if rad <= 0.0 or not math.isfinite(rad) or not math.isfinite(d2):
+        return 1.0 if d2 >= 0.0 else 0.0
+    z = d2 * math.sqrt(rad)
+    return min(1.0, max(0.0, 0.5 * math.erfc(-z / math.sqrt(2.0))))
 
 
 def _beta_front_factor(x: float, a: float, b: float) -> float | None:
@@ -192,9 +225,9 @@ def _beta_step(x: float, a: float, b: float) -> float:
 
 def _betainc_tail(x: float, a: float, b: float, bt: float) -> float:
     use_lower = x < 1.0 / (1.0 + (b + 1.0) / (a + 1.0))
-    cf = _betacf(x, a, b) if use_lower else _betacf(1.0 - x, b, a)
-    if not math.isfinite(cf):
-        return _beta_step(x, a, b)
+    cf, converged = _betacf(x, a, b) if use_lower else _betacf(1.0 - x, b, a)
+    if not converged or not math.isfinite(cf):
+        return _beta_peizer_pratt(x, a, b) if min(a, b) > 1.0 else _beta_step(x, a, b)
     val = (bt * cf / a) if use_lower else (1.0 - (bt * cf / b))
     if not math.isfinite(val):
         return _beta_step(x, a, b)
@@ -210,6 +243,11 @@ def _betainc(x: float, a: float, b: float) -> float:
         return 1.0
     if b <= 0.0:
         return 0.0
+    ab = a + b
+    if not math.isfinite(ab):
+        return _beta_step(x, a, b)
+    if ab >= 1e5 and min(a, b) > 50.0:
+        return _beta_peizer_pratt(x, a, b)
     bt = _beta_front_factor(x, a, b)
     if not bt:
         return _beta_step(x, a, b)
@@ -222,8 +260,10 @@ def _beta_ppf(q: float, a: float, b: float) -> float:
     if q >= 1.0:
         return 1.0
     lo, hi = 0.0, 1.0
-    for _ in range(52):
+    for _ in range(80):
         mid = 0.5 * (lo + hi)
+        if mid in (lo, hi):
+            break
         if _betainc(mid, a, b) < q:
             lo = mid
         else:
@@ -238,7 +278,9 @@ def _student_t_975(df: int) -> float:
     return _Z_975 if x <= 0.0 else math.sqrt(df * ((1.0 / x) - 1.0))
 
 
-def _korn_graubard_ci95(est: float, var_val: float, n_tot: int, n_strata: int) -> tuple[float, float] | None:
+def _korn_graubard_ci95(
+    est: float, var_val: float, n_tot: int, n_strata: int, *, df: int | None = None
+) -> tuple[float, float] | None:
     """Kish-FPC Korn-Graubard (1998) exact Beta CI for stratified survey proportions/ratios."""
     if not all(map(_is_finite_real, (est, var_val))) or var_val <= 0.0 or n_tot <= 0:
         return None
@@ -246,22 +288,56 @@ def _korn_graubard_ci95(est: float, var_val: float, n_tot: int, n_strata: int) -
     if p <= 0.0 or p >= 1.0:
         return None
     n_eff = min(1e12, (p * (1.0 - p)) / float(var_val))
-    t_crit = _student_t_975(max(1, n_tot - n_strata))
-    n_adj = max(1.0, min(1e12, n_eff * ((_Z_975 / t_crit) ** 2)))
+    eff_df = max(1, df if df is not None else (n_tot - n_strata))
+    t_crit = _student_t_975(eff_df)
+    n_adj = max(1e-6, min(1e12, n_eff * ((_Z_975 / t_crit) ** 2)))
     x_eff = min(n_adj - 1e-12, max(1e-12, p * n_adj))
     lo = _beta_ppf(0.025, x_eff, n_adj - x_eff + 1.0)
     hi = _beta_ppf(0.975, x_eff + 1.0, n_adj - x_eff)
     return max(0.0, min(1.0, lo)), max(0.0, min(1.0, hi))
 
 
+def _log1p_neg_plus_x(x: float) -> float:
+    if abs(x) < 1e-4:
+        return -(x * x) * (0.5 + x * (1.0 / 3.0 + x * (0.25 + x * (0.2 + x / 6.0))))
+    return math.log1p(-x) + x
+
+
+def _stirling_rem(m: int) -> float:
+    inv = 1.0 / m
+    return inv * (1.0 / 12.0 - (inv * inv) / 360.0)
+
+
+def _hypergeom_log_p0(n_int: int, d_int: int, n_h: int) -> float:
+    if d_int <= 0 or n_h <= 0:
+        return 0.0
+    if d_int + n_h > n_int:
+        return -math.inf
+    if min(d_int, n_h) <= 2000:
+        if d_int <= n_h:
+            return math.fsum(math.log1p(-n_h / (n_int - j)) for j in range(d_int))
+        return math.fsum(math.log1p(-d_int / (n_int - j)) for j in range(n_h))
+    c = n_int - d_int - n_h
+    if c < 20:
+        return -1000.0
+    return (
+        -2.0 * d_int * n_h / n_int
+        + (n_int - d_int + 0.5) * _log1p_neg_plus_x(d_int / n_int)
+        + (n_int - n_h + 0.5) * _log1p_neg_plus_x(n_h / n_int)
+        - (c + 0.5) * _log1p_neg_plus_x((d_int + n_h) / n_int)
+        + _stirling_rem(n_int - d_int)
+        + _stirling_rem(n_int - n_h)
+        - _stirling_rem(n_int)
+        - _stirling_rem(c)
+    )
+
+
 def _ws_hypergeom_upper_95(n_int: int, n_h: int) -> float:
     log_alpha = math.log(0.05)
-    log_denom = math.lgamma(n_int + 1) - math.lgamma(n_int - n_h + 1)
     lo, hi = 0, n_int - n_h
     while lo < hi:
         mid = (lo + hi + 1) // 2
-        log_p0 = (math.lgamma(n_int - mid + 1) - math.lgamma(n_int - mid - n_h + 1)) - log_denom
-        if log_p0 >= log_alpha:
+        if _hypergeom_log_p0(n_int, mid, n_h) >= log_alpha:
             lo = mid
         else:
             hi = mid - 1
@@ -273,6 +349,6 @@ def _wendell_schmee_zero_hit_upper_95(n_pop: float, n_h: int) -> float:
     if not all(map(_is_finite_real, (n_pop, n_h))) or n_h <= 0 or n_pop <= n_h:
         return 0.0
     n_int = round(n_pop)
-    if abs(n_pop - n_int) > 1e-6 or n_int <= n_h or n_int > 10_000_000:
-        return (n_pop - n_h) * (-math.expm1(math.log(0.05) / n_h))
+    if abs(n_pop - n_int) > 1e-6 or n_int <= n_h:
+        return min(n_pop - n_h, math.log(0.05) / math.log1p(-n_h / n_pop))
     return _ws_hypergeom_upper_95(n_int, n_h)

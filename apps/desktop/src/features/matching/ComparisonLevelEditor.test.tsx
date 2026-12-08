@@ -478,3 +478,93 @@ describe('ComparisonLevelEditor SQL parity & probability clamping', () => {
     });
   });
 });
+
+describe('ComparisonLevelEditor org_simhash_branch opt-in scope note', () => {
+  beforeEach(resetComparisonMocks);
+
+  it('renders org-only scope note when org_simhash_branch preset is selected and applies 7 levels', async () => {
+    const user = userEvent.setup();
+    const actual = await vi.importActual<typeof import('./ComparisonLevelEditor')>('./ComparisonLevelEditor');
+    const RealEditor = actual.ComparisonLevelEditor;
+    const onLevelsChange = vi.fn();
+    const { container } = render(
+      <RealEditor
+        selectedCol="company_name"
+        partnerCol="postcode"
+        preset="org_simhash_branch"
+        onPresetChange={vi.fn()}
+        levels={[]}
+        onLevelsChange={onLevelsChange}
+      />,
+    );
+    const note = screen.getByTestId('org-simhash-preset-note');
+    expect(note.textContent).toContain('Multi-token org/company names only');
+    expect(note.textContent).toContain('company_name_s2br');
+    expect(await axe(container)).toHaveNoViolations();
+
+    await user.click(screen.getByRole('button', { name: 'Apply Preset' }));
+    expect(onLevelsChange).toHaveBeenCalledTimes(1);
+    const applied = onLevelsChange.mock.calls[0]?.[0] as ComparisonLevelItem[];
+    expect(applied).toHaveLength(7);
+    expect(applied[1]?.label).toBe('Branch number conflict');
+  });
+
+  it('ignores auto-populated unrelated _s2br partnerCol and binds selectedCol_s2br on Apply Preset', async () => {
+    const user = userEvent.setup();
+    const actual = await vi.importActual<typeof import('./ComparisonLevelEditor')>('./ComparisonLevelEditor');
+    const RealEditor = actual.ComparisonLevelEditor;
+    const onLevelsChange = vi.fn();
+    render(
+      <RealEditor
+        selectedCol="seller_name"
+        partnerCol="buyer_s2br"
+        preset="org_simhash_branch"
+        onPresetChange={vi.fn()}
+        levels={[]}
+        onLevelsChange={onLevelsChange}
+      />,
+    );
+    expect(screen.getByTestId('org-simhash-preset-note').textContent).toContain('seller_name_s2br');
+
+    await user.click(screen.getByRole('button', { name: 'Apply Preset' }));
+    const applied = onLevelsChange.mock.calls[0]?.[0] as ComparisonLevelItem[];
+    const combinedSql = applied.map((l) => l.sqlCondition).join('\n');
+    expect(combinedSql).toContain('"seller_name_s2br_l"');
+    expect(combinedSql).not.toContain('buyer_s2br');
+  });
+
+  it('hides org-only scope note for other presets, passes partnerCol, and preserves uppercase _S2BR suffix', async () => {
+    const user = userEvent.setup();
+    const actual = await vi.importActual<typeof import('./ComparisonLevelEditor')>('./ComparisonLevelEditor');
+    const RealEditor = actual.ComparisonLevelEditor;
+    const onLevelsChange = vi.fn();
+    const { rerender } = render(
+      <RealEditor
+        selectedCol="first_name"
+        partnerCol="surname"
+        preset="forename_surname"
+        onPresetChange={vi.fn()}
+        levels={[]}
+        onLevelsChange={onLevelsChange}
+      />,
+    );
+    expect(screen.queryByTestId('org-simhash-preset-note')).toBeNull();
+    await user.click(screen.getByRole('button', { name: 'Apply Preset' }));
+    const inversionApplied = onLevelsChange.mock.calls[0]?.[0] as ComparisonLevelItem[];
+    expect(inversionApplied.map((l) => l.sqlCondition).join('\n')).toContain('surname');
+
+    rerender(
+      <RealEditor
+        selectedCol="ORG_NAME_S2BR"
+        partnerCol=""
+        preset="org_simhash_branch"
+        onPresetChange={vi.fn()}
+        levels={[]}
+        onLevelsChange={onLevelsChange}
+      />,
+    );
+    const noteText = screen.getByTestId('org-simhash-preset-note').textContent ?? '';
+    expect(noteText).toContain('ORG_NAME_S2BR');
+    expect(noteText).not.toContain('ORG_NAME_S2BR_s2br');
+  });
+});

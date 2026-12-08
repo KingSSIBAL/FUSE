@@ -87,7 +87,9 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
         encoding="utf-8",
     )
     (root / "site/cite.html").write_text(
-        f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n', encoding="utf-8"
+        f'<span class="version-pill">v{version}</span>\n'
+        f'<pre id="cff-download-source">\nversion: "{version}"\ndate-released: "{rel_date}"\n</pre>\n',
+        encoding="utf-8",
     )
     (root / "site/assets/citation-studio.js").write_text(
         f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8"
@@ -96,7 +98,15 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     (root / "site/index.html").write_text(
         f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8"
     )
+    (root / "site/methodology.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
+    (root / "site/systems.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
     (root / "site/benchmarks.html").write_text(f'<span class="version-pill">v{version}</span>\n', encoding="utf-8")
+    (root / "Cargo.lock").write_text(
+        f'version = 4\n\n[[package]]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8"
+    )
+    (root / "engine/uv.lock").write_text(
+        f'version = 1\n\n[[package]]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8"
+    )
     (root / "SECURITY.md").write_text(
         f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8"
     )
@@ -429,10 +439,8 @@ def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: 
     )
 
     bad_sha_pins = tmp_path / "bad_sha_pins.toml"
-    bad_sha_pins.write_text(
-        real_pins.replace("1b40a2ba52ebe5ac3a01ea3b932bbbd4789ec81225304868eb9f3edad343fdd3", "not_a_sha256"),
-        encoding="utf-8",
-    )
+    company_seed_sha = tomllib.loads(real_pins)["libraries"]["resources/libraries/seed/company_legal_forms.csv"]
+    bad_sha_pins.write_text(real_pins.replace(company_seed_sha, "not_a_sha256"), encoding="utf-8")
     with pytest.raises(ValueError, match="Invalid SHA-256 digest"):
         sbom._collect_pinned(bad_sha_pins)
 

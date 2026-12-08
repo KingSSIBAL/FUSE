@@ -1,4 +1,5 @@
 import type { Operator, RuleGroupType, RuleType } from 'react-querybuilder';
+import type { ComparisonConfig, MacroDefinition } from '@/api/generated/model';
 
 export type BlockingPattern =
   | 'exact'
@@ -162,4 +163,124 @@ export function mapRawBlockingRules(
       ...(explode?.length ? { arraysToExplode: explode } : {}),
     };
   });
+}
+
+export interface RareTokenJwWarning {
+  columns: string[];
+  message: string;
+}
+
+const RARE_TOKEN_STEP_NAMES = new Set(['rare_token_idf', 'idf_rare_tokens', 'b1_idf']);
+const ORDER_INVARIANT_MACRO_STEPS = new Set([
+  'token_sort',
+  'string_sort',
+  'sorted_tokens',
+  'org_simhash_128',
+  'simhash_128',
+  's2_br',
+]);
+const DMETA_MACRO_STEPS = new Set(['double_metaphone', 'dmeta']);
+const JW_SQL_RE = /\bjaro_winkler(?:_similarity)?\s*\(/i;
+const STRICT_ORDER_INVARIANT_SQL_RE =
+  /\b(?:org_simhash_128|simhash_128|s2_br|token_sort|list_sort|array_sort|jaccard|columns_reversed|bit_count)\b|_s2br\b/i;
+const ARRAY_OVERLAP_SQL_RE = /\b(?:array_intersect|list_intersect|array_has_any|list_has_any)\b/i;
+const DMETA_SQL_RE = /\bdouble_metaphone\s*\(|_dmeta(?:_[lr])?\b/i;
+const ORDER_INVARIANT_LABEL_RE =
+  /\b(?:org_simhash|simhash|s2_?br|token[\s_-]*sort|jaccard|array[\s_-]*intersect|columns?[\s_-]*reversed|reversed)\b/i;
+const ARRAY_INTERSECT_REF_RE =
+  /\b(?:array_intersect|list_intersect|array_has_any|list_has_any)\s*\([^)]*\b[lr]\.(?:"([^"]+)"|([a-zA-Z0-9_]+))/gi;
+
+function collectMacroOutputCols(macros: readonly MacroDefinition[], stepNames: ReadonlySet<string>): Set<string> {
+  const cols = new Set<string>();
+  for (const m of macros) {
+    const hasStep = (m.steps ?? []).some(
+      (st) => st.enabled !== false && stepNames.has((st.type ?? '').trim().toLowerCase()),
+    );
+    const out = (m.output_column ?? '').trim().toLowerCase();
+    if (hasStep && out) cols.add(out);
+  }
+  return cols;
+}
+
+function isRareTokenColumn(col: string, rareMacroCols: ReadonlySet<string>): boolean {
+  const low = col.trim().toLowerCase();
+  return Boolean(low) && (low.endsWith('_rare_tokens') || rareMacroCols.has(low));
+}
+
+function sqlReferencesAnyColumn(sql: string, cols: ReadonlySet<string>): boolean {
+  if (cols.size === 0) return false;
+  for (const col of cols) {
+    const esc = col.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:"${esc}_[lr]"|\\b${esc}_[lr]\\b|[lr]\\."${esc}"|[lr]\\.${esc}\\b)`, 'i').test(sql)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isOrderInvariantSql(sql: string, dmetaMacroCols: ReadonlySet<string>): boolean {
+  if (STRICT_ORDER_INVARIANT_SQL_RE.test(sql)) return true;
+  if (!ARRAY_OVERLAP_SQL_RE.test(sql)) return false;
+  return !DMETA_SQL_RE.test(sql) && !sqlReferencesAnyColumn(sql, dmetaMacroCols);
+}
+
+export function detectRareTokenJwWarning(
+  rules: readonly BlockingRuleItem[],
+  comparisons: readonly ComparisonConfig[],
+  macros: readonly MacroDefinition[],
+): RareTokenJwWarning | null {
+  const rareMacroCols = collectMacroOutputCols(macros, RARE_TOKEN_STEP_NAMES);
+  const rareBlockingCols: string[] = [];
+  const seenCols = new Set<string>();
+  const addRareCol = (raw: string) => {
+    const col = raw.trim();
+    const low = col.toLowerCase();
+    if (col && !seenCols.has(low) && isRareTokenColumn(col, rareMacroCols)) {
+      seenCols.add(low);
+      rareBlockingCols.push(col);
+    }
+  };
+
+  for (const r of rules) {
+    if (!r.enabled) continue;
+    for (const col of r.arraysToExplode ?? []) addRareCol(col);
+    for (const m of r.sql.matchAll(ARRAY_INTERSECT_REF_RE)) addRareCol(m[1] ?? m[2] ?? '');
+  }
+  if (rareBlockingCols.length === 0) return null;
+
+  const orderInvariantMacroCols = collectMacroOutputCols(macros, ORDER_INVARIANT_MACRO_STEPS);
+  const dmetaMacroCols = collectMacroOutputCols(macros, DMETA_MACRO_STEPS);
+  let hasPlainJw = false;
+  let hasOrderInvariant = false;
+
+  for (const comp of comparisons) {
+    const outCol = (comp.output_column_name ?? '').trim();
+    if (
+      orderInvariantMacroCols.has(outCol.toLowerCase()) ||
+      STRICT_ORDER_INVARIANT_SQL_RE.test(outCol) ||
+      ORDER_INVARIANT_LABEL_RE.test(comp.comparison_description ?? '')
+    ) {
+      hasOrderInvariant = true;
+    }
+    for (const lvl of comp.comparison_levels ?? []) {
+      if (lvl.is_null_level) continue;
+      const sql = lvl.sql_condition ?? '';
+      const lbl = `${lvl.label ?? ''} ${lvl.label_for_charts ?? ''}`;
+      if (
+        isOrderInvariantSql(sql, dmetaMacroCols) ||
+        ORDER_INVARIANT_LABEL_RE.test(lbl) ||
+        sqlReferencesAnyColumn(sql, orderInvariantMacroCols)
+      ) {
+        hasOrderInvariant = true;
+      }
+      if (JW_SQL_RE.test(sql)) hasPlainJw = true;
+    }
+  }
+
+  if (!hasPlainJw || hasOrderInvariant) return null;
+  return {
+    columns: rareBlockingCols,
+    message:
+      'B1 rare-token IDF blocking recalls reordered multi-token names, but plain Jaro-Winkler alone cannot rank reordered tokens and degrades PR-AUC. Add a token-order-invariant comparator (e.g., org_simhash_128 / S2_br, token_sort, jaccard, array_intersect, or columns_reversed) in Comparison Levels.',
+  };
 }

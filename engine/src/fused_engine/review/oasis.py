@@ -7,6 +7,9 @@ import math
 import uuid
 from typing import TYPE_CHECKING, Any
 
+import sqlglot
+from sqlglot import errors as sg_errors
+
 from fused_engine import sqlutil as su
 from fused_engine.sqlutil import finite_float as _finite_float
 from fused_engine.sqlutil import non_bool_int as _non_bool_int
@@ -65,6 +68,21 @@ def compute_oasis_f1_propensities(
     return u_buf.tolist()
 
 
+def _validate_oasis_order_by(order_by: str | None) -> str:
+    if order_by is None:
+        return ""
+    cleaned = order_by.strip()
+    if not cleaned or ";" in cleaned:
+        raise ValueError("order_by must be a valid non-empty SQL ORDER BY expression")
+    try:
+        stmts = sqlglot.parse(f"SELECT 1 ORDER BY {cleaned}", read="duckdb")
+    except sg_errors.ParseError as exc:
+        raise ValueError(f"Invalid order_by expression: {exc}") from exc
+    if len(stmts) != 1 or stmts[0] is None or stmts[0].args.get("order") is None:
+        raise ValueError("order_by must be a valid SQL ORDER BY expression")
+    return f"ORDER BY {cleaned}"
+
+
 def compute_oasis_f1_propensities_duckdb(
     con: Any,
     source_sql: str,
@@ -73,12 +91,14 @@ def compute_oasis_f1_propensities_duckdb(
     threshold_p: float = 0.5,
     exploration_floor: float = 0.15,
     output_table: str | None = None,
+    order_by: str | None = None,
 ) -> tuple[str, int]:
     """Compute OASIS F1 propensities inside DuckDB with O(1) Python memory."""
     thr = _finite_float(threshold_p, "threshold_p")
     flr = _finite_float(exploration_floor, "exploration_floor")
     if not (0.0 <= thr <= 1.0) or not (0.0 <= flr <= 1.0):
         raise ValueError("threshold_p and exploration_floor must lie in [0, 1]")
+    over_clause = _validate_oasis_order_by(order_by)
     q_col = su.escape_identifier(prob_col)
     target = output_table or f"_fuse_oasis_prop_{uuid.uuid4().hex[:8]}"
     q_out = su.escape_identifier(target)
@@ -100,11 +120,11 @@ def compute_oasis_f1_propensities_duckdb(
     u_expr = "(CASE WHEN p >= ? THEN ? ELSE ? END) * SQRT(GREATEST(1e-4, p * (1.0 - p)))"
     mat_sql = (
         f"CREATE OR REPLACE TEMP TABLE {q_out} AS "  # noqa: S608
-        f"WITH _p AS (SELECT ROW_NUMBER() OVER () - 1 AS row_idx, LEAST(1.0, GREATEST(0.0, CAST({q_col} AS DOUBLE))) AS p FROM ({source_sql}) AS _src WHERE {q_col} IS NOT NULL AND isfinite(CAST({q_col} AS DOUBLE))), "
+        f"WITH _p AS (SELECT ROW_NUMBER() OVER ({over_clause}) - 1 AS row_idx, LEAST(1.0, GREATEST(0.0, CAST({q_col} AS DOUBLE))) AS p FROM ({source_sql}) AS _src WHERE {q_col} IS NOT NULL AND isfinite(CAST({q_col} AS DOUBLE))), "
         f"_u AS (SELECT row_idx, {u_expr} AS u FROM _p), "
         f"_tot AS (SELECT SUM(u) AS u_sum, COUNT(*)::DOUBLE AS n_tot FROM _u) "
         f"SELECT _u.row_idx, CASE WHEN _tot.u_sum > 0.0 THEN ((1.0 - ?) / _tot.u_sum) * _u.u + (? / _tot.n_tot) ELSE 1.0 / _tot.n_tot END AS propensity "
-        f"FROM _u CROSS JOIN _tot"
+        f"FROM _u CROSS JOIN _tot ORDER BY _u.row_idx"
     )
     con.execute(mat_sql, [thr, w_pos, w_neg, flr, flr])
     return target, n

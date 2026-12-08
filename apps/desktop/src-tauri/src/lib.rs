@@ -12,6 +12,7 @@ pub mod sidecar_http;
 pub mod state;
 pub mod supervisor;
 pub mod watchdog;
+pub mod webview2_check;
 
 pub use boot_log::{format_epoch_utc, format_utc_now, install_panic_hook, record_startup_error};
 pub use close_guard::{
@@ -40,6 +41,13 @@ pub use supervisor::{
 pub use watchdog::{
     run_health_watchdog_with_liveness, spawn_health_watchdog, WatchdogExitReason,
     WatchdogStopGuard, WATCHDOG_LIVE_HANG_POLLS, WATCHDOG_LIVE_HANG_TIMEOUT,
+};
+pub use webview2_check::{
+    build_missing_webview2_dialog_command, default_evergreen_install_dirs,
+    detect_webview2_runtime_with, ensure_webview2_available, ensure_webview2_available_with,
+    find_webview2_exe_in_dir, format_missing_webview2_message, is_valid_webview2_version,
+    parse_reg_query_pv, query_registry_pv, WebView2Runtime, EVERGREEN_REGISTRY_KEYS,
+    SIMULATE_MISSING_WEBVIEW2_ENV, WEBVIEW2_MISSING_TITLE,
 };
 
 use std::sync::atomic::Ordering;
@@ -91,6 +99,11 @@ pub fn shutdown_shell_runtime(watchdog_tx: &SyncSender<()>, state: &AppState) {
 
 pub fn run() {
     install_panic_hook();
+
+    #[cfg(windows)]
+    if ensure_webview2_available().is_err() {
+        std::process::exit(1);
+    }
 
     #[cfg(windows)]
     configure_webview2_env();

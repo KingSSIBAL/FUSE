@@ -24,6 +24,123 @@ def _complete_bipartite(left: int, right: int) -> ig.Graph:
     return ig.Graph(n=left + right, edges=edges, directed=False)
 
 
+def test_lanczos_sturm_orthogonalize_and_initial_vec_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _sturm_count_gt (exact zero pivot), _tridiagonal_max_eig bounds, _orthogonalize_twice, and _initial_lanczos_vec fallbacks."""
+    import math
+    import random
+
+    from fused_engine.cluster.correlation import topology as topo_mod
+
+    # 1) _sturm_count_gt: exact zero pivot d=0 -> -1e-300, non-uniform betas[i-1], and shift comparisons
+    assert topo_mod._sturm_count_gt([1.0, 1.0], [1.0], 1.0) == 1
+    assert topo_mod._sturm_count_gt([1.0, -1.0], [1.0], 1.0) == 1
+    assert topo_mod._sturm_count_gt([0.5, 0.5], [0.5], -1.0) == 2
+    assert topo_mod._sturm_count_gt([0.5, 0.5], [0.5], 0.0) == 1
+    assert topo_mod._sturm_count_gt([0.5, 0.5], [0.5], 1.0) == 0
+    assert topo_mod._sturm_count_gt([0.5, 1.0, 1.5], [0.2, 0.8], 1.2) == 1
+
+    # 2) _tridiagonal_max_eig: exact bounds at -5e-10, 0.0, 2.0, and 60-iter bisection precision
+    assert topo_mod._tridiagonal_max_eig([-5e-10], []) == pytest.approx(-5e-10, abs=1e-12)
+    assert topo_mod._tridiagonal_max_eig([0.0], []) == pytest.approx(0.0, abs=1e-12)
+    assert topo_mod._tridiagonal_max_eig([2.0], []) == pytest.approx(2.0, abs=1e-12)
+    assert topo_mod._tridiagonal_max_eig([0.4, 0.6, 0.8], [0.2, 0.3]) == pytest.approx(1.0390624159197626, abs=1e-12)
+
+    # 2b) 60-step Lanczos cap precision on P_65 (distinguishes 59 vs 60 vs 61 steps and step+1 >= max_steps)
+    g_p65 = ig.Graph(n=65, edges=[(i, i + 1) for i in range(64)], directed=False)
+    assert topo_mod._normalized_laplacian_fiedler(g_p65, seed=42) == pytest.approx(0.001204593378864, abs=1e-9)
+
+    # 3) _orthogonalize_twice: projects against v1 and multi-vector q_basis (2 passes beat 1 on near-collinear inputs)
+    v1 = [1.0, 0.0, 0.0]
+    q0 = [0.0, 1.0, 0.0]
+    q1 = [0.0, 1e-9, 1.0]
+    w_orth = topo_mod._orthogonalize_twice([1e8, 1e8, 1.0], v1, [q0, q1])
+    assert abs(sum(a * b for a, b in zip(w_orth, v1, strict=True))) < 1e-12
+    assert abs(sum(a * b for a, b in zip(w_orth, q0, strict=True))) < 1e-12
+    assert abs(sum(a * b for a, b in zip(w_orth, q1, strict=True))) < 1e-12
+
+    # 4) _initial_lanczos_vec: zero random draw triggers deterministic basis fallback; aligned v1=[1,0] triggers None
+    monkeypatch.setattr(random.Random, "gauss", lambda _self, _mu, _sigma: 0.0)
+    v1_uni = [1.0 / math.sqrt(2.0), 1.0 / math.sqrt(2.0)]
+    q_fb = topo_mod._initial_lanczos_vec(2, v1_uni, seed=42)
+    assert q_fb is not None
+    assert sum(x * x for x in q_fb) == pytest.approx(1.0)
+    assert abs(sum(a * b for a, b in zip(q_fb, v1_uni, strict=True))) < 1e-12
+    assert topo_mod._initial_lanczos_vec(2, [1.0, 0.0], seed=42) is None
+
+    # 5) _normalized_laplacian_fiedler when q0 is None returns 2.0; disconnected bridge-free K3+K3 returns True
+    monkeypatch.setattr(topo_mod, "_initial_lanczos_vec", lambda _n, _v1, _seed: None)
+    g_k2 = ig.Graph(n=2, edges=[(0, 1)], directed=False)
+    assert topo_mod._normalized_laplacian_fiedler(g_k2, seed=7) == 2.0
+    g_two_k3 = ig.Graph(n=6, edges=[(0, 1), (1, 2), (0, 2), (3, 4), (4, 5), (3, 5)], directed=False)
+    assert len(g_two_k3.bridges()) == 0
+    assert detect_hairball_ktruss_cascade(g_two_k3, seed=7) is True
+
+
+def test_topology_seed_defaults_and_fiedler_clamp_threshold_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover seed=42 defaults across topology API, [0.0, 2.0] Fiedler clamps, and exact < 0.25 hairball boundary."""
+    from fused_engine.cluster.correlation import topology as topo_mod
+
+    g_k4 = ig.Graph.Full(4)
+    seen_init_seeds: list[int] = []
+    orig_init = topo_mod._initial_lanczos_vec
+
+    def _spy_init(n: int, v1: list[float], seed: int) -> list[float] | None:
+        seen_init_seeds.append(seed)
+        return orig_init(n, v1, seed)
+
+    monkeypatch.setattr(topo_mod, "_initial_lanczos_vec", _spy_init)
+    topo_mod._normalized_laplacian_fiedler(g_k4)
+    detect_hairball_ktruss_cascade(g_k4)
+    corr_mod.compute_cluster_topology_diagnostics(
+        4, [("a", "b", 0.9), ("b", "c", 0.9), ("c", "d", 0.9), ("d", "a", 0.9), ("a", "c", 0.9), ("b", "d", 0.9)]
+    )
+    assert seen_init_seeds == [42, 42, 42]
+
+    monkeypatch.setattr(topo_mod, "_tridiagonal_max_eig", lambda _a, _b: 2.5)
+    assert topo_mod._normalized_laplacian_fiedler(g_k4, seed=7) == 0.0
+    monkeypatch.setattr(topo_mod, "_tridiagonal_max_eig", lambda _a, _b: -0.5)
+    assert topo_mod._normalized_laplacian_fiedler(g_k4, seed=7) == 2.0
+
+    monkeypatch.setattr(topo_mod, "_normalized_laplacian_fiedler", lambda _g, *, seed=42: 0.25)
+    assert detect_hairball_ktruss_cascade(g_k4) is False
+
+
+def test_lanczos_orth_reorthogonalization_and_tridiag_shapes_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify Lanczos step-wise w orthogonality, early K4 breakdown, P5 step-cap shapes, self-loop guard, and strict qj length."""
+    from fused_engine.cluster.correlation import topology as topo_mod
+
+    with pytest.raises(ValueError, match="zip"):
+        topo_mod._orthogonalize_twice([1.0, 2.0], [1.0, 0.0], [[1.0]])
+
+    g_loop = ig.Graph(n=1, edges=[(0, 0)], directed=False)
+    assert topo_mod._normalized_laplacian_fiedler(g_loop, seed=42) == 0.0
+
+    orth_dots: list[float] = []
+    orig_orth = topo_mod._orthogonalize_twice
+
+    def _spy_orth(w: list[float], v1: list[float], q_basis: list[list[float]]) -> list[float]:
+        if q_basis:
+            orth_dots.append(max(abs(sum(a * b for a, b in zip(w, qj, strict=True))) for qj in q_basis))
+        return orig_orth(w, v1, q_basis)
+
+    tridiag_shapes: list[tuple[int, int]] = []
+    orig_tri = topo_mod._tridiagonal_max_eig
+
+    def _spy_tri(alphas: list[float], betas: list[float]) -> float:
+        tridiag_shapes.append((len(alphas), len(betas)))
+        return orig_tri(alphas, betas)
+
+    monkeypatch.setattr(topo_mod, "_orthogonalize_twice", _spy_orth)
+    monkeypatch.setattr(topo_mod, "_tridiagonal_max_eig", _spy_tri)
+
+    g_p5 = ig.Graph(n=5, edges=[(0, 1), (1, 2), (2, 3), (3, 4)], directed=False)
+    assert topo_mod._normalized_laplacian_fiedler(g_p5, seed=42) == pytest.approx(0.29289321881345254, abs=1e-9)
+    assert topo_mod._normalized_laplacian_fiedler(ig.Graph.Full(4), seed=42) == pytest.approx(4.0 / 3.0, abs=1e-9)
+    assert len(orth_dots) >= 4
+    assert max(orth_dots) < 1e-10
+    assert tridiag_shapes == [(4, 3), (1, 0)]
+
+
 def test_edge_trussness_handles_empty_invalid_and_duplicate_edges() -> None:
     assert compute_edge_trussness([], 0) == {}
     assert compute_edge_trussness([], 5) == {}
@@ -349,3 +466,93 @@ def test_default_ktruss_caps_and_cluster_topology_diagnostics() -> None:
     assert corr_mod.compute_cluster_topology_diagnostics(
         4, [("a", "b", 0.9), ("b", "c", 0.9), ("c", "d", 0.9)], max_edges=2
     ) == (True, 0.0)
+
+
+def _jacobi_rotate(a: list[list[float]], p: int, q: int) -> None:
+    import math
+
+    apq = a[p][q]
+    app, aqq = a[p][p], a[q][q]
+    tau = (aqq - app) / (2.0 * apq)
+    t = (1.0 / (tau + math.hypot(1.0, tau))) if tau >= 0.0 else (-1.0 / (-tau + math.hypot(1.0, tau)))
+    c = 1.0 / math.hypot(1.0, t)
+    s = t * c
+    a[p][p], a[q][q] = app - t * apq, aqq + t * apq
+    a[p][q] = a[q][p] = 0.0
+    for k in range(len(a)):
+        if k not in (p, q):
+            akp, akq = a[k][p], a[k][q]
+            a[k][p] = a[p][k] = c * akp - s * akq
+            a[k][q] = a[q][k] = s * akp + c * akq
+
+
+def _exact_jacobi_symmetric_eigenvalues(mat: list[list[float]], max_sweeps: int = 100) -> list[float]:
+    """Pure-Python cyclic Jacobi eigensolver for small real symmetric matrices (oracle for Lanczos)."""
+    n = len(mat)
+    a = [list(row) for row in mat]
+    for _ in range(max_sweeps):
+        max_off = 0.0
+        for p in range(n):
+            for q in range(p + 1, n):
+                apq = abs(a[p][q])
+                max_off = max(max_off, apq)
+                if apq >= 1e-15:
+                    _jacobi_rotate(a, p, q)
+        if max_off < 1e-13:
+            break
+    return sorted(a[i][i] for i in range(n))
+
+
+@st.composite
+def _random_small_graph(draw: st.DrawFn) -> tuple[int, list[tuple[int, int]]]:
+    n = draw(st.integers(min_value=3, max_value=14))
+    all_pairs = [(i, j) for i in range(n) for j in range(i + 1, n)]
+    chosen = draw(st.lists(st.sampled_from(all_pairs), min_size=0, max_size=min(len(all_pairs), 40), unique=True))
+    return n, chosen
+
+
+@given(data=_random_small_graph())
+@settings(max_examples=40, deadline=None)
+def test_prop_lanczos_fiedler_matches_exact_jacobi_eigensolver(data: tuple[int, list[tuple[int, int]]]) -> None:
+    """Property: Lanczos _normalized_laplacian_fiedler matches exact Jacobi within 1e-5, in [0, n/(n-1)], and ==0 iff disconnected."""
+    import math
+
+    n, edges = data
+    g = ig.Graph(n=n, edges=edges, directed=False)
+    est = corr_mod._normalized_laplacian_fiedler(g, seed=42)
+    if not bool(g.is_connected()):
+        assert est == 0.0
+        return
+    deg = list(g.degree())
+    inv_sd = [1.0 / math.sqrt(d) for d in deg]
+    lsym = [[1.0 if i == j else 0.0 for j in range(n)] for i in range(n)]
+    for u, v in edges:
+        w = -inv_sd[u] * inv_sd[v]
+        lsym[u][v] = w
+        lsym[v][u] = w
+    eigs = _exact_jacobi_symmetric_eigenvalues(lsym)
+    exact_lambda2 = eigs[1]
+    assert abs(est - exact_lambda2) < 1e-5
+    assert 0.0 < est <= (n / (n - 1)) + 1e-9
+
+
+def test_fiedler_lanczos_detects_alon_boppana_tight_gap_hairball_and_respects_seed() -> None:
+    """Verify 60-step Lanczos catches tight-gap triangle-supported hairballs that 120-iter power iteration missed."""
+    # Two dense rings of triangles (min truss = 3, bridge-free) joined by a thin triangle-supported waist
+    n_side = 150
+    edges: set[tuple[int, int]] = set()
+    for base in (0, n_side):
+        for i in range(n_side):
+            for step in (1, 2, 3):
+                u, v = base + i, base + (i + step) % n_side
+                edges.add((min(u, v), max(u, v)))
+    # Triangle-supported bridge waist between side A and side B (min truss >= 3, zero graph bridges)
+    for u, v in ((0, n_side), (0, n_side + 1), (1, n_side), (1, n_side + 1)):
+        edges.add((u, v))
+    g = ig.Graph(n=2 * n_side, edges=sorted(edges), directed=False)
+    assert len(g.bridges()) == 0
+    lam2_a = corr_mod._normalized_laplacian_fiedler(g, seed=7)
+    lam2_b = corr_mod._normalized_laplacian_fiedler(g, seed=99)
+    assert 0.0 < lam2_a < 0.05
+    assert abs(lam2_a - lam2_b) < 1e-5
+    assert detect_hairball_ktruss_cascade(g, seed=7) is True

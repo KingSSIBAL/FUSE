@@ -377,7 +377,7 @@ def preview_scored_pairs(
                 else ("read_parquet(?, union_by_name=true)", [paths, int(limit), int(offset)])
             )
             rel = con.execute(
-                f"SELECT {id_l} AS join_key_l, {id_r} AS join_key_r, COALESCE(CAST({w_expr} AS DOUBLE), 0.0) AS match_weight, COALESCE(CAST({p_expr} AS DOUBLE), 0.5) AS match_probability, {sl_expr} AS source_dataset_l, {sr_expr} AS source_dataset_r FROM {source_from} ORDER BY match_weight DESC LIMIT ? OFFSET ?",  # noqa: S608
+                f"SELECT {id_l} AS join_key_l, {id_r} AS join_key_r, COALESCE(CAST({w_expr} AS DOUBLE), 0.0) AS match_weight, COALESCE(CAST({p_expr} AS DOUBLE), 0.5) AS match_probability, {sl_expr} AS source_dataset_l, {sr_expr} AS source_dataset_r FROM {source_from} ORDER BY match_weight DESC, join_key_l ASC, join_key_r ASC, source_dataset_l ASC NULLS FIRST, source_dataset_r ASC NULLS FIRST LIMIT ? OFFSET ?",  # noqa: S608
                 params,
             )
             arrow_rows = (

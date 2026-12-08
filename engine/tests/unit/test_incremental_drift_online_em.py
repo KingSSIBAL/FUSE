@@ -5,7 +5,7 @@ from __future__ import annotations
 import itertools
 import math
 import random
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 from hypothesis import given, settings
@@ -33,6 +33,542 @@ def _sample_gamma_batch(rng: random.Random, n: int, *, drift: bool = False) -> l
         g4 = float(rng.choice((0, 1, 2)))
         rows.append([g0, g1, g2, g3, g4])
     return rows
+
+
+def test_ec2st_consume_slice_and_restore_state_boundaries() -> None:
+    """Cover _consume_eval_slice exhaustion/bounds and restore_state validation/defaults."""
+    mon = SequentialEC2STMonitor([[float(i), 0.0] for i in range(12)], seed=1)
+    assert mon.pool_exhausted is False
+    assert mon._consume_eval_slice(0) == []
+    assert mon._consume_eval_slice(-1) == []
+    assert mon._eval_cursor == 0
+    assert mon._consume_eval_slice(2) == mon._ref_eval[0:2]
+    assert mon._consume_eval_slice(2) == mon._ref_eval[2:4]
+    assert mon._eval_cursor == 4
+    assert mon._consume_eval_slice(5) == mon._ref_eval[4:6]
+    assert mon.pool_exhausted is True
+    assert mon._consume_eval_slice(1) == []
+    mon._eval_cursor = 7
+    assert mon.pool_exhausted is True
+    assert mon._consume_eval_slice(1) == []
+
+    base_state = mon.export_state()
+    for bad_scales in ([0.0, 1.0], [-0.5, 1.0]):
+        with pytest.raises(ValueError, match="scales"):
+            mon.restore_state({**base_state, "scales": bad_scales})
+    with pytest.raises(ValueError, match="eval_cursor"):
+        mon.restore_state({**base_state, "eval_cursor": -1})
+    minimal_state = {"theta": [1.0, 0.0], "bias": 0.0, "means": [0.0, 0.0], "scales": [1.0, 1.0]}
+    mon.restore_state(minimal_state)
+    assert mon._eval_cursor == 0
+    assert mon._fitted is True
+    mon.restore_state({**minimal_state, "eval_cursor": 2, "log_wealth": 750.0})
+    assert mon._eval_cursor == 2
+    assert mon.wealth == pytest.approx(math.exp(700.0))
+
+
+def test_ec2st_step_disjoint_clamps_ordering_and_alarm_boundary() -> None:
+    """Cover step_disjoint empty/unfitted paths, unshuffled k==len(batch), exp(700) clamps, and exact alarm boundary."""
+    minimal_state = {"theta": [1.0, 0.0], "bias": 0.0, "means": [0.0, 0.0], "scales": [1.0, 1.0]}
+    mon = SequentialEC2STMonitor([[0.0, 0.0]] * 4, split_reference=False, seed=1)
+    with pytest.raises(ValueError, match="vector"):
+        mon.step_disjoint([], [[1.0]])
+    s_empty = mon.step_disjoint([], [[1.0, 1.0]])
+    assert (s_empty.step, s_empty.e_value, s_empty.accuracy, s_empty.alarmed) == (mon.steps, 1.0, 0.5, mon.alarmed)
+    assert s_empty.wealth == pytest.approx(mon.wealth)
+    assert mon._evaluate_and_update_wealth([], []) == (1.0, 0.5)
+
+    s_init = mon.step_disjoint([[0.0, 0.0]], [])
+    assert (s_init.step, s_init.e_value, s_init.accuracy) == (1, 1.0, 0.5)
+    mon.restore_state({**minimal_state, "fitted": True, "steps": 0, "log_wealth": 0.0, "alarmed": False})
+    n_ord = 2800
+    batch_ord = [[0.0, 0.0] if i % 2 == 0 else [25.0, 0.0] for i in range(n_ord)]
+    ref_ord = [[-5.0, 0.0] if i % 2 == 0 else [20.0, 0.0] for i in range(n_ord)]
+    s_ord = mon.step_disjoint(batch_ord, ref_ord)
+    assert s_ord.step == 1
+    assert s_ord.accuracy == pytest.approx(1.0)
+    assert s_ord.e_value == pytest.approx(math.exp(700.0))
+    assert mon.wealth == pytest.approx(math.exp(700.0))
+
+    mon_sub = SequentialEC2STMonitor([[0.0, 0.0]] * 4, alpha=0.5, alternatives=(0.75,), split_reference=False, seed=1)
+    mon_sub.restore_state({**minimal_state, "fitted": True, "steps": 0, "log_wealth": 0.0, "alarmed": False})
+    assert mon_sub.step_disjoint([[1.0, 0.0]], [[0.0, 0.0]]).alarmed is False
+    mon_eq = SequentialEC2STMonitor(
+        [[0.0, 0.0]] * 4, alpha=2.0 / 3.0, alternatives=(0.75,), split_reference=False, seed=1
+    )
+    mon_eq.restore_state({**minimal_state, "fitted": True, "steps": 0, "log_wealth": 0.0, "alarmed": False})
+    assert mon_eq.step_disjoint([[1.0, 0.0]], [[0.0, 0.0]]).alarmed is True
+
+
+def test_telemetry_vec2_and_persisted_state_validation() -> None:
+    """Cover _parse_finite_vec2 and _extract_persisted_ec2st_state validation branches."""
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+
+    assert telem_mod._parse_finite_vec2((1.0, 2.0)) is None
+    assert telem_mod._parse_finite_vec2([1.0]) is None
+    assert telem_mod._parse_finite_vec2([True, 1.0]) is None
+    assert telem_mod._parse_finite_vec2([float("nan"), 1.0]) is None
+    assert telem_mod._parse_finite_vec2([0.0, 1.0], positive=False) == [0.0, 1.0]
+    assert telem_mod._parse_finite_vec2([0.0, 1.0], positive=True) is None
+    assert telem_mod._parse_finite_vec2([-1.0, 1.0], positive=True) is None
+
+    assert telem_mod._extract_persisted_ec2st_state({"fitted": False}) is None
+    valid_p = {
+        "fitted": True,
+        "theta": [0.1, 0.2],
+        "means": [0.0, 0.5],
+        "scales": [1.0, 2.0],
+        "bias": 0.0,
+        "ref_offset": 0,
+        "ref_train_count": 1,
+    }
+    ext_ok = telem_mod._extract_persisted_ec2st_state(valid_p)
+    assert ext_ok is not None
+    assert ext_ok["fitted"] is True
+    for key, bad_val in (
+        ("theta", [1.0]),
+        ("means", [1.0]),
+        ("scales", [0.0, 1.0]),
+        ("bias", True),
+        ("bias", float("inf")),
+        ("ref_offset", True),
+        ("ref_offset", -1),
+        ("ref_train_count", True),
+        ("ref_train_count", 0),
+    ):
+        assert telem_mod._extract_persisted_ec2st_state({**valid_p, key: bad_val}) is None
+
+
+def test_telemetry_edge_fetch_and_run_ec2st_unit() -> None:
+    """Cover telemetry edge drift SQL/fetch/count bounds and _run_drift_ec2st fallback branches."""
+    import duckdb
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+
+    valid_p = {
+        "fitted": True,
+        "theta": [0.1, 0.2],
+        "means": [0.0, 0.5],
+        "scales": [1.0, 2.0],
+        "bias": 0.0,
+        "ref_offset": 0,
+        "ref_train_count": 1,
+    }
+    con = duckdb.connect(":memory:")
+    try:
+        assert telem_mod._count_valid_edge_drift_rows(con, "missing_tbl") == 0
+        assert telem_mod._fetch_edge_drift_vectors(con, "missing_tbl") == []
+        con.execute("CREATE TABLE no_mw (id VARCHAR); INSERT INTO no_mw VALUES ('a')")
+        assert telem_mod._count_valid_edge_drift_rows(con, "no_mw") == 0
+        assert telem_mod._fetch_edge_drift_vectors(con, "no_mw") == []
+        con.execute(
+            "CREATE TABLE edge_only_mw (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO edge_only_mw VALUES ('u1','u2',1.0),('u3','u4',2.0),('u5','u6',3.0),('u7','u8',NULL),('u9','u10','nan'::DOUBLE);"
+        )
+        assert telem_mod._count_valid_edge_drift_rows(con, "edge_only_mw") == 3
+        assert telem_mod._fetch_edge_drift_vectors(con, "edge_only_mw", limit=0) == []
+        assert telem_mod._fetch_edge_drift_vectors(con, "edge_only_mw", limit=-1) == []
+        assert telem_mod._fetch_edge_drift_vectors(con, "edge_only_mw", limit=1, offset=-1) == []
+        all_v = telem_mod._fetch_edge_drift_vectors(con, "edge_only_mw", limit=3, offset=0, seed=7)
+        assert telem_mod._fetch_edge_drift_vectors(con, "edge_only_mw", limit=1, offset=1, seed=7) == [all_v[1]]
+        assert "LEAST(" in telem_mod._edge_drift_order_sql(["unique_id_l", "unique_id_r", "match_weight"], "0.5", 7)
+        assert "source_dataset_l" in telem_mod._edge_drift_order_sql(
+            ["source_dataset_l", "source_dataset_r", "unique_id_l", "unique_id_r", "match_weight"], "0.5", 7
+        )
+        assert "CAST(match_weight" in telem_mod._edge_drift_order_sql(["match_weight"], "0.5", 7)
+
+        mon_pf, st_pf = telem_mod._run_drift_ec2st(
+            [], [[10.0, 0.99], [11.0, 0.99]], prev_state=valid_p, eval_ref_vecs=[[-10.0, 0.01], [-11.0, 0.01]]
+        )
+        assert (mon_pf.steps, mon_pf.wealth, round(st_pf.accuracy, 4)) == (1, mon_pf.wealth, 1.0)
+        assert st_pf.e_value > 1.0
+        assert telem_mod._run_drift_ec2st([], [[1.0, 0.9]], prev_state=valid_p, eval_ref_vecs=())[0].wealth == 1.0
+        mon_nr, st_nr = telem_mod._run_drift_ec2st([], [[1.0, 0.9], [2.0, 0.95]])
+        assert (st_nr.step, st_nr.e_value, mon_nr.alarmed, len(mon_nr._ref_eval)) == (0, 1.0, False, 0)
+        mon_ev4, st_ev4 = telem_mod._run_drift_ec2st(
+            [[0.0, 0.5], [1.0, 0.6], [0.2, 0.55], [0.8, 0.65]],
+            [[2.0, 0.9], [2.1, 0.91], [2.2, 0.92], [2.3, 0.93]],
+            eval_ref_vecs=[[0.0, 0.5], [0.1, 0.5]],
+        )
+        assert (st_ev4.step, len(mon_ev4._ref_eval)) == (2, 0)
+        mon_n4, st_n4 = telem_mod._run_drift_ec2st(
+            [[0.0, 0.5], [1.0, 0.6], [0.2, 0.55], [0.8, 0.65]], [[2.0, 0.9], [2.1, 0.91], [2.2, 0.92], [2.3, 0.93]]
+        )
+        assert (st_n4.step, len(mon_n4._ref_eval)) == (2, 2)
+    finally:
+        con.close()
+
+
+def test_telemetry_snapshot_slice_and_empty_assignments_rb(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _fetch_disjoint_drift_refs (0/1/odd/12), _read_drift_ref_slice bounds/clamps, and empty-assignment rollback."""
+    import duckdb
+
+    from fused_engine import sqlutil as su
+    from fused_engine.cluster.incremental_persist import backup as backup_mod
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    con = duckdb.connect(":memory:")
+    try:
+        with ProjectStore(":memory:") as store_mem:
+            store_mem.initialize_layout("TelemMem")
+            with store_mem.uow() as sess:
+                sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+            assert telem_mod._read_drift_ref_slice(con, store_mem, "v0001", start=0, count=0) == []
+            assert telem_mod._read_drift_ref_slice(con, store_mem, "v0001", start=-1, count=1) == []
+            assert telem_mod._read_drift_ref_slice(con, store_mem, "v0001", start=0, count=2) == []
+            assert telem_mod._snapshot_baseline_drift_refs(con, store_mem, "missing_tbl", "v0001", seed=42) == 0
+            con.execute(
+                "CREATE TABLE bad_ref (match_weight DOUBLE); INSERT INTO bad_ref VALUES (NULL), ('nan'::DOUBLE)"
+            )
+            assert telem_mod._fetch_disjoint_drift_refs(
+                con, store_mem, "bad_ref", "v0001", 3, seed=42, prev_state=None
+            ) == ([], [], 0, 0)
+            con.execute("CREATE TABLE one_ref (match_weight DOUBLE); INSERT INTO one_ref VALUES (1.5)")
+            rt1, ev1, ntr1, off1 = telem_mod._fetch_disjoint_drift_refs(
+                con, store_mem, "one_ref", "v0001", 3, seed=42, prev_state=None
+            )
+            assert (len(rt1), ev1, ntr1, off1) == (1, [], 1, 1)
+            con.execute("CREATE TABLE twelve_ref AS SELECT i::DOUBLE AS match_weight FROM range(12) t(i)")
+            rt12, ev12, ntr12, off12 = telem_mod._fetch_disjoint_drift_refs(
+                con, store_mem, "twelve_ref", "v0002", 4, seed=42, prev_state=None
+            )
+            assert (len(rt12), len(ev12), ntr12, off12) == (6, 2, 6, 8)
+            assert telem_mod._read_drift_ref_slice(con, store_mem, "v0002", start=-1, count=3) == []
+            rt_prev, ev_prev, _, _ = telem_mod._fetch_disjoint_drift_refs(
+                con, store_mem, "twelve_ref", "v0002", 2, seed=42, prev_state={"ref_train_count": 6, "ref_offset": 8}
+            )
+            assert rt_prev == rt12
+            assert len(ev_prev) == 2
+
+            con.execute(
+                "CREATE TABLE _fused_drift_ref_v0009 (idx BIGINT, mw DOUBLE, mp DOUBLE); "
+                "INSERT INTO _fused_drift_ref_v0009 VALUES (0, 5.0, -0.5), (1, 5.0, 1.5), (2, 3.0, 0.25), (3, NULL, 0.5);"
+            )
+            no_attr_store = type("_NoInMem", (), {})()
+            assert telem_mod._read_drift_ref_slice(con, no_attr_store, "v0009", start=0, count=4) == [
+                [5.0, 0.0],
+                [5.0, 1.0],
+                [3.0, 0.25],
+            ]
+
+            con.execute(
+                "CREATE TABLE scored_pairs AS SELECT 'd' AS source_dataset_l, ('b' || i)::VARCHAR AS unique_id_l, "
+                "'d' AS source_dataset_r, ('c' || i)::VARCHAR AS unique_id_r, 0.0::DOUBLE AS match_weight, 0.5::DOUBLE AS match_probability FROM range(6) t(i); "
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, 'x1' AS unique_id_l, 'x1' AS qual_uid_l, "
+                "'d' AS source_dataset_r, 'y1' AS unique_id_r, 'y1' AS qual_uid_r, 5.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability;"
+            )
+            monkeypatch.setattr(
+                backup_mod,
+                "_persist_incremental_scored_edges",
+                lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("empty_ass_rb")),
+            )
+            with pytest.raises(RuntimeError, match="empty_ass_rb"):
+                persist_incremental_results(con, store_mem, [], [], model_version="v0001", job_id="j_empty_rb", seed=19)
+            assert not su.table_exists(con, "_fused_drift_ref_v0001")
+    finally:
+        con.close()
+
+
+def test_telemetry_disk_snapshot_empty_table(tmp_path: Path) -> None:
+    """Cover on-disk _snapshot_baseline_drift_refs returning 0 without writing parquet."""
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(tmp_path / "telem_disk_empty") as store_d:
+        store_d.initialize_layout("TelemDisk")
+        con_d = store_d.get_duckdb_cursor()
+        try:
+            con_d.execute("CREATE TABLE bad_d (match_weight DOUBLE); INSERT INTO bad_d VALUES (NULL)")
+            assert telem_mod._snapshot_baseline_drift_refs(con_d, store_d, "bad_d", "v0001", seed=42) == 0
+            assert not telem_mod._drift_ref_parquet_path(store_d, "v0001").is_file()
+            assert telem_mod._read_drift_ref_slice(con_d, store_d, "v0001", start=0, count=2) == []
+        finally:
+            con_d.close()
+
+
+def test_telemetry_round2_seed_default_and_prior_round(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _compute_drift_telemetry default seed=42, prev_steps+seed arithmetic, negative raw_base fallback, and 4-digit prior rounding."""
+    import duckdb
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    con = duckdb.connect(":memory:")
+    try:
+        with ProjectStore(":memory:") as store:
+            store.initialize_layout("TelemR2")
+            with store.uow() as sess:
+                sess.add(
+                    ModelVersion(
+                        version="v0001",
+                        kind="em",
+                        applied=True,
+                        threshold_weight=0.0,
+                        metrics_json={"drift_telemetry": {"steps": 1, "n_base_records": -5, "log_wealth": 0.0}},
+                    )
+                )
+            con.execute(
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 1.0::DOUBLE AS match_weight, 0.8::DOUBLE AS match_probability"
+            )
+            seen_fetch_seeds: list[int] = []
+            seen_ec2st_seeds: list[int] = []
+            orig_fetch = telem_mod._fetch_edge_drift_vectors
+            orig_ec2st = telem_mod._run_drift_ec2st
+
+            def _spy_fetch(
+                c: Any, tbl: str, *, limit: int = 2000, offset: int = 0, seed: int = 42
+            ) -> list[list[float]]:
+                seen_fetch_seeds.append(seed)
+                return orig_fetch(c, tbl, limit=limit, offset=offset, seed=seed)
+
+            def _spy_ec2st(ref_v: Any, bat_v: Any, *, seed: int = 42, **kw: Any) -> Any:
+                seen_ec2st_seeds.append(seed)
+                return orig_ec2st(ref_v, bat_v, seed=seed, **kw)
+
+            monkeypatch.setattr(telem_mod, "_fetch_edge_drift_vectors", _spy_fetch)
+            monkeypatch.setattr(telem_mod, "_run_drift_ec2st", _spy_ec2st)
+            dt_def, _ = telem_mod._compute_drift_telemetry(
+                con, store, "missing_base", "v0001", n_base_records=10, n_curr_records=70
+            )
+            dt_43, _ = telem_mod._compute_drift_telemetry(
+                con, store, "missing_base", "v0001", n_base_records=10, n_curr_records=70, seed=43
+            )
+            assert seen_fetch_seeds == [42, 43]
+            assert seen_ec2st_seeds == [43, 44]
+            assert dt_def is not None
+            assert dt_43 is not None
+            assert dt_def["n_base_records"] == 10
+            assert dt_def["prior_shift_bits"] == pytest.approx(-2.8074, abs=1e-6)
+    finally:
+        con.close()
+
+
+def test_telemetry_boundary_4000_cap_default_args_and_em_fallback() -> None:
+    """Cover _MAX_DRIFT_REF_SNAPSHOT=4000, n_train=1000 cap, default limit/seed, and _resolve_online_em_update fallbacks."""
+    import duckdb
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    assert telem_mod._parse_finite_vec2([0.0, 1.0]) == [0.0, 1.0]
+    assert telem_mod._parse_finite_vec2([1.0, 2.0, 3.0]) is None
+    assert telem_mod._parse_finite_vec2(["x", 1.0]) is None
+    assert telem_mod._parse_finite_vec2([1.0, 0.001], positive=True) == [1.0, 0.001]
+    assert "CAST(match_weight" in telem_mod._edge_drift_order_sql(["unique_id_l", "match_weight"], "0.5", 7)
+    assert 'CAST("unique_id_l"' in telem_mod._edge_drift_order_sql(
+        ["source_dataset_l", "unique_id_l", "unique_id_r", "match_weight"], "0.5", 7
+    )
+
+    m_fb, ok_fb = telem_mod._resolve_online_em_update({"online_em_m_hat": True}, [[1.0, 0.7]], [[0.0, 0.5]], 0)
+    assert m_fb == pytest.approx(0.5 + (2.0**-0.6) * 0.2)
+    assert ok_fb is True
+    assert telem_mod._resolve_online_em_update({"online_em_m_hat": True}, [[1.0, 0.9]], [[0.0, 0.5]], 0) == (0.5, False)
+    m_obs, ok_obs = telem_mod._resolve_online_em_update({}, [[1.0, 0.8]], [], 0)
+    assert m_obs == pytest.approx(0.8)
+    assert ok_obs is True
+    assert telem_mod._resolve_online_em_update({}, [[0.0, 0.0]], [], 0) == (0.0, False)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE big_edges AS SELECT i::DOUBLE AS match_weight FROM range(4002) t(i)")
+        assert len(telem_mod._fetch_edge_drift_vectors(con, "big_edges")) == 2000
+        assert telem_mod._fetch_edge_drift_vectors(con, "big_edges", limit=3) == telem_mod._fetch_edge_drift_vectors(
+            con, "big_edges", limit=3, offset=0, seed=42
+        )
+        with ProjectStore(":memory:") as store:
+            store.initialize_layout("Cap4k")
+            with store.uow() as sess:
+                sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+                sess.add(ModelVersion(version="v0002", kind="em", applied=False, threshold_weight=0.0, metrics_json={}))
+            assert telem_mod._snapshot_baseline_drift_refs(con, store, "big_edges", "v0001", seed=42) == 4000
+            rt, ev, ntr, off = telem_mod._fetch_disjoint_drift_refs(
+                con, store, "big_edges", "v0001", 1, seed=42, prev_state=None
+            )
+            assert (len(rt), len(ev), ntr, off) == (1000, 0, 1000, 1000)
+            _, ev2, _, off2 = telem_mod._fetch_disjoint_drift_refs(
+                con, store, "big_edges", "v0002", 2, seed=42, prev_state=None
+            )
+            assert (len(ev2), off2) == (1, 1001)
+
+            con.execute(
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 1.0::DOUBLE AS match_weight, 0.8::DOUBLE AS match_probability"
+            )
+            dt_no_ref, _ = telem_mod._compute_drift_telemetry(
+                con, store, "missing_base", "v0002", n_base_records=10, n_curr_records=20
+            )
+            assert dt_no_ref is not None
+            assert dt_no_ref["fitted"] is False
+            assert dt_no_ref["prior_shift_bits"] == pytest.approx(-1.0, abs=1e-3)
+    finally:
+        con.close()
+
+
+def test_telemetry_ec2st_splits_and_limit_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _run_drift_ec2st split_reference=False, 1/2/5 batch chunking, and _fetch_edge_drift_vectors limit=0 guard."""
+    import duckdb
+
+    from fused_engine import sqlutil as su
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+
+    init_splits: list[bool] = []
+    orig_init = SequentialEC2STMonitor.__init__
+
+    def _spy_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        init_splits.append(bool(kwargs.get("split_reference", True)))
+        orig_init(self, *args, **kwargs)
+
+    monkeypatch.setattr(SequentialEC2STMonitor, "__init__", _spy_init)
+    prev_ok = {"fitted": True, "theta": [0.1, 0.2], "means": [0.0, 0.5], "scales": [1.0, 2.0], "bias": 0.0}
+    telem_mod._run_drift_ec2st([], [[1.0, 0.8], [2.0, 0.9]], prev_state=prev_ok, eval_ref_vecs=())
+    assert init_splits[-1] is False
+
+    step_calls: list[int] = []
+    orig_step = SequentialEC2STMonitor.step_disjoint
+
+    def _spy_step(self: Any, batch: Any, eval_ref: Any = ()) -> Any:
+        step_calls.append(len(batch))
+        return orig_step(self, batch, eval_ref)
+
+    monkeypatch.setattr(SequentialEC2STMonitor, "step_disjoint", _spy_step)
+    telem_mod._run_drift_ec2st([[0.0, 0.5], [1.0, 0.6]], [[2.0, 0.9]], eval_ref_vecs=[])
+    assert step_calls == [1]
+
+    upd_calls: list[int] = []
+    orig_upd = SequentialEC2STMonitor.update
+
+    def _spy_upd(self: Any, batch: Any) -> Any:
+        upd_calls.append(len(batch))
+        return orig_upd(self, batch)
+
+    monkeypatch.setattr(SequentialEC2STMonitor, "update", _spy_upd)
+    telem_mod._run_drift_ec2st([[0.0, 0.5], [1.0, 0.6]], [[2.0, 0.9], [2.1, 0.91]])
+    assert upd_calls == [1, 1]
+    upd_calls.clear()
+    telem_mod._run_drift_ec2st([[0.0, 0.5], [1.0, 0.6]], [[float(i), 0.9] for i in range(5)])
+    assert upd_calls == [2, 3]
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE two_rows AS SELECT i::DOUBLE AS match_weight FROM range(2) t(i)")
+        desc_calls = 0
+        orig_desc = su.describe_cols
+
+        def _spy_desc(c: Any, tbl: str) -> list[str]:
+            nonlocal desc_calls
+            desc_calls += 1
+            return orig_desc(c, tbl)
+
+        monkeypatch.setattr(su, "describe_cols", _spy_desc)
+        assert telem_mod._fetch_edge_drift_vectors(con, "two_rows", limit=0) == []
+        assert desc_calls == 0
+    finally:
+        con.close()
+
+
+def test_telemetry_fitted_and_raw_base_bounds() -> None:
+    """Cover _compute_drift_telemetry fitted & n_base_records boundaries and no-match_weight snapshot."""
+    import duckdb
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE no_mw_snap (id VARCHAR); INSERT INTO no_mw_snap VALUES ('x')")
+        con.execute("CREATE TABLE two_rows AS SELECT i::DOUBLE AS match_weight FROM range(2) t(i)")
+        con.execute(
+            "CREATE TABLE _fused_inc_edges_overlay AS "
+            "SELECT 1.0::DOUBLE AS match_weight, 0.8::DOUBLE AS match_probability "
+            "UNION ALL SELECT 2.0::DOUBLE AS match_weight, 0.9::DOUBLE AS match_probability"
+        )
+        with ProjectStore(":memory:") as store:
+            store.initialize_layout("TelemEdge")
+            with store.uow() as sess:
+                sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+                sess.add(ModelVersion(version="v0002", kind="em", applied=False, threshold_weight=0.0, metrics_json={}))
+            assert telem_mod._snapshot_baseline_drift_refs(con, store, "no_mw_snap", "v0001", seed=42) == 0
+
+            dt_zero_ref, _ = telem_mod._compute_drift_telemetry(
+                con, store, "missing_base", "v0001", n_base_records=10, n_curr_records=20
+            )
+            assert dt_zero_ref is not None
+            assert dt_zero_ref["fitted"] is False
+
+            with store.uow() as sess:
+                mv1 = sess.get(ModelVersion, "v0001")
+                assert mv1 is not None
+                mv1.metrics_json = {
+                    "drift_telemetry": {**dt_zero_ref, "fitted": True, "ref_train_count": 1, "n_base_records": 0}
+                }
+            dt_base0, _ = telem_mod._compute_drift_telemetry(
+                con, store, "two_rows", "v0001", n_base_records=10, n_curr_records=20
+            )
+            assert dt_base0 is not None
+            assert dt_base0["n_base_records"] == 10
+            assert dt_base0["fitted"] is True
+
+            with store.uow() as sess:
+                mv2 = sess.get(ModelVersion, "v0002")
+                assert mv2 is not None
+                mv2.metrics_json = {"drift_telemetry": {**dt_zero_ref, "n_base_records": 1}}
+            dt_base1, _ = telem_mod._compute_drift_telemetry(
+                con, store, "missing_base", "v0002", n_base_records=10, n_curr_records=20
+            )
+            assert dt_base1 is not None
+            assert dt_base1["n_base_records"] == 1
+    finally:
+        con.close()
+
+
+def test_telemetry_ref_slice_none_negative_and_odd_batch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _read_drift_ref_slice negative count / None mp skip and _fetch_disjoint_drift_refs odd/1-row limits."""
+    import duckdb
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.store import ProjectStore
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE _fused_drift_ref_v0008 (idx BIGINT, mw DOUBLE, mp DOUBLE); "
+            "INSERT INTO _fused_drift_ref_v0008 VALUES (0, 1.0, NULL), (1, 2.0, 0.5);"
+        )
+        no_attr = type("_NoAttr", (), {})()
+        assert telem_mod._read_drift_ref_slice(con, no_attr, "v0008", start=0, count=-1) == []
+        assert telem_mod._read_drift_ref_slice(con, no_attr, "v0008", start=0, count=2) == [[2.0, 0.5]]
+
+        with ProjectStore(":memory:") as store:
+            store.initialize_layout("TelemSlice")
+            con.execute("CREATE TABLE four_ref AS SELECT i::DOUBLE AS match_weight FROM range(4) t(i)")
+            _, ev3, ntr3, off3 = telem_mod._fetch_disjoint_drift_refs(
+                con, store, "four_ref", "v0001", 3, seed=42, prev_state=None
+            )
+            assert (len(ev3), ntr3, off3) == (2, 2, 4)
+
+            read_counts: list[int] = []
+            orig_read = telem_mod._read_drift_ref_slice
+
+            def _spy_read(c: Any, st: Any, mv: str, *, start: int, count: int) -> list[list[float]]:
+                read_counts.append(count)
+                return orig_read(c, st, mv, start=start, count=count)
+
+            monkeypatch.setattr(telem_mod, "_read_drift_ref_slice", _spy_read)
+            telem_mod._fetch_disjoint_drift_refs(con, store, "four_ref", "v0001", 1, seed=42, prev_state=None)
+            assert read_counts[-1] == 0
+
+            monkeypatch.setattr(telem_mod, "_snapshot_baseline_drift_refs", lambda *a, **kw: 1)
+            rt_one, _, _, _ = telem_mod._fetch_disjoint_drift_refs(
+                con, store, "four_ref", "v0001", 2, seed=42, prev_state=None
+            )
+            assert len(rt_one) == 1
+    finally:
+        con.close()
 
 
 def test_hungarian_99_plus_1_split_has_zero_id_churn_for_untouched_members() -> None:
@@ -176,23 +712,8 @@ def test_compute_prior_shift_bits() -> None:
     assert compute_prior_shift_bits(-5, 10) == 0.0
 
 
-def test_sequential_ec2st_ville_null_calibration_and_boundary_guards() -> None:
-    """Verify Ville's inequality holds across 60 stationary null streams (FA <= 10%), plus EM & prior-shift boundaries."""
-    false_alarms = 0
-    for trial in range(60):
-        rng = random.Random(1000 + trial)
-        ref = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(120)]
-        mon = SequentialEC2STMonitor(ref, alpha=0.05, seed=2000 + trial)
-        for _ in range(20):
-            batch = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)]
-            step_res = mon.update(batch)
-            assert 0.0 <= step_res.accuracy <= 1.0
-            assert step_res.e_value > 0.0
-            if step_res.alarmed:
-                false_alarms += 1
-                break
-    assert false_alarms / 60.0 <= 0.10
-
+def test_ec2st_online_em_and_prior_shift_boundary_guards() -> None:
+    """Verify EM and prior-shift boundary guards deterministically (always active under mutate profile)."""
     assert compute_prior_shift_bits(1, 4) == pytest.approx(-2.0)
     assert compute_prior_shift_bits(4, 1) == pytest.approx(2.0)
     assert compute_prior_shift_bits(0, 4) == 0.0
@@ -204,6 +725,72 @@ def test_sequential_ec2st_ville_null_calibration_and_boundary_guards() -> None:
     m_halt, upd_halt = update_online_em_m_gated(0.8, 0.55, step=0)
     assert upd_halt is False
     assert m_halt == pytest.approx(0.8)
+
+
+def _mc_telemetry_trial(trial: int, *, shifted: bool) -> bool:
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+
+    rng = random.Random((15000 if shifted else 9000) + trial)
+    n_ref = 120 if shifted else 60
+    ref_train = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(n_ref)]
+    ref_eval_pool = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(n_ref)]
+    if shifted:
+        batch_h1 = sorted(
+            ([rng.gauss(2.0, 1.0), rng.gauss(0.5, 0.2)] for _ in range(120)), key=lambda r: r[0], reverse=True
+        )
+        mon_h1, _ = telem_mod._run_drift_ec2st(ref_train, batch_h1, seed=trial, eval_ref_vecs=ref_eval_pool[:60])
+        return mon_h1.alarmed
+    prev_state: dict[str, object] | None = None
+    log_w, off, alarmed = 0.0, 0, False
+    for step_i in range(6):
+        batch = sorted(
+            ([rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(20)), key=lambda r: r[0], reverse=True
+        )
+        eval_need = 20 if prev_state is not None else 10
+        eval_slice = ref_eval_pool[off : off + eval_need]
+        off += len(eval_slice)
+        mon_t, _ = telem_mod._run_drift_ec2st(
+            ref_train, batch, seed=trial * 10 + step_i, prev_state=prev_state, eval_ref_vecs=eval_slice
+        )
+        log_w += mon_t.log_wealth
+        alarmed = alarmed or (log_w >= -math.log(0.05) - 1e-12)
+        prev_state = mon_t.export_state()
+    return alarmed
+
+
+def _mc_finite_pool_trial(trial: int) -> tuple[bool, float]:
+    rng = random.Random(1000 + trial)
+    ref = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)]
+    mon = SequentialEC2STMonitor(ref, alpha=0.05, seed=2000 + trial)
+    for _ in range(6):
+        step_res = mon.update([[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(30)])
+        assert 0.0 <= step_res.accuracy <= 1.0
+        assert step_res.e_value > 0.0
+    assert mon.pool_exhausted is True
+    return mon.alarmed, mon.wealth
+
+
+def test_sequential_ec2st_monte_carlo_ville_null_and_power() -> None:
+    """Verify Ville's inequality (R=300) under finite pool exhaustion, len(ref)==1, and telemetry multi-batch/sorted H0 & H1."""
+    trials = 300
+    # (a) Stationary H0 with finite pool exhaustion: FA <= 0.05 + 3*SE (~0.088) and E[W_T] <= 1.15
+    finite_res = [_mc_finite_pool_trial(t) for t in range(trials)]
+    assert sum(1 for a, _ in finite_res if a) / trials <= 0.088
+    assert sum(w for _, w in finite_res) / trials <= 1.15
+
+    # (b) len(raw_ref) == 1 never reuses train as eval -> FA == 0.0
+    for trial in range(trials):
+        rng = random.Random(5000 + trial)
+        mon1 = SequentialEC2STMonitor([[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)]], alpha=0.05, seed=trial)
+        for _ in range(5):
+            s = mon1.update([[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(20)])
+            assert s.e_value == pytest.approx(1.0)
+            assert s.accuracy == pytest.approx(0.5)
+        assert mon1.alarmed is False
+
+    # (c) telemetry._run_drift_ec2st multi-batch & sorted-batch under H0 (FA <= 0.088) and H1 (power >= 0.80)
+    assert sum(1 for t in range(trials) if _mc_telemetry_trial(t, shifted=False)) / trials <= 0.088
+    assert sum(1 for t in range(trials) if _mc_telemetry_trial(t, shifted=True)) / trials >= 0.80
 
 
 def test_ec2st_math_primitives_sigmoid_moments_logistic_and_evalue() -> None:
@@ -239,10 +826,16 @@ def test_ec2st_math_primitives_sigmoid_moments_logistic_and_evalue() -> None:
 
 def test_ec2st_split_disjointness_and_step1_defaults() -> None:
     mon1 = SequentialEC2STMonitor([[3.0, 4.0]], seed=1)
-    assert len(mon1._ref_eval) == 1
+    assert len(mon1._ref_eval) == 0
     assert len(mon1._ref_train) == 1
+    assert mon1.pool_exhausted is True
     assert mon1._means == pytest.approx([3.0, 4.0])
     assert mon1._scales == pytest.approx([1.0, 1.0])
+    mon1.update([[10.0, 10.0]])
+    s1_exhausted = mon1.update([[10.0, 10.0]])
+    assert s1_exhausted.e_value == pytest.approx(1.0)
+    assert s1_exhausted.accuracy == pytest.approx(0.5)
+    assert s1_exhausted.alarmed is False
 
     mon2 = SequentialEC2STMonitor([[0.0, 10.0], [100.0, 200.0]], seed=1)
     assert len(mon2._ref_eval) == 1
@@ -274,7 +867,13 @@ def test_ec2st_ties_resampling_boundaries_and_feature_ties() -> None:
     mon_const.update([[1.0, 1.0]] * 20)
     s2_const = mon_const.update([[1.0, 1.0]] * 40)
     assert 0.2 < s2_const.accuracy < 0.8
-    assert s2_const.accuracy == pytest.approx(22 / 40)
+    assert mon_const.pool_exhausted is True
+    # Subsequent update after pool exhaustion emits neutral e_value=1.0 and acc=0.5 without mutating wealth
+    prev_w = s2_const.wealth
+    s3_const = mon_const.update([[100.0, 100.0]] * 10)
+    assert s3_const.e_value == pytest.approx(1.0)
+    assert s3_const.accuracy == pytest.approx(0.5)
+    assert s3_const.wealth == pytest.approx(prev_w)
 
     mon_small = SequentialEC2STMonitor([[0.0, 0.0], [1.0, 1.0], [2.0, 2.0], [3.0, 3.0]], seed=3)
     assert len(mon_small._ref_eval) == 2
@@ -311,23 +910,23 @@ def test_log_wealth_survives_overflow_and_underflow_recovery() -> None:
     ref = [[0.0, 0.0]] * 100
     mon_over = SequentialEC2STMonitor(ref, alpha=0.05, alternatives=(0.75,), seed=7)
     for _ in range(30):
-        mon_over.update([[10.0, 10.0]] * 80)
+        mon_over.update([[10.0, 10.0]] * 80, fresh_reference_vectors=[[0.0, 0.0]] * 80)
     assert mon_over.log_wealth > 750.0
     # Opposing batch (classifier predicts + for +10, so -10 loses 100% of 1200 pairs -> linear e_val underflows to 0)
-    s_opp = mon_over.update([[-10.0, -10.0]] * 1200)
+    s_opp = mon_over.update([[-10.0, -10.0]] * 1200, fresh_reference_vectors=[[0.0, 0.0]] * 1200)
     assert math.isfinite(mon_over.log_wealth)
     assert math.isfinite(s_opp.wealth)
 
     # Underflow recovery: 1200-loss batch drives linear wealth to 0.0, then strong drift recovers and triggers alarm!
     mon_under = SequentialEC2STMonitor(ref, alpha=0.05, alternatives=(0.75,), seed=7)
-    mon_under.update([[10.0, 10.0]] * 20)
-    s_zero = mon_under.update([[-10.0, -10.0]] * 1200)
+    mon_under.update([[10.0, 10.0]] * 20, fresh_reference_vectors=[[0.0, 0.0]] * 20)
+    s_zero = mon_under.update([[-10.0, -10.0]] * 1200, fresh_reference_vectors=[[0.0, 0.0]] * 1200)
     assert s_zero.wealth == 0.0
     assert mon_under.log_wealth < -800.0
     assert mon_under.alarmed is False
-    mon_under.update([[10.0, 10.0]] * 80)
+    mon_under.update([[10.0, 10.0]] * 80, fresh_reference_vectors=[[0.0, 0.0]] * 80)
     for _ in range(30):
-        mon_under.update([[10.0, 10.0]] * 80)
+        mon_under.update([[10.0, 10.0]] * 80, fresh_reference_vectors=[[0.0, 0.0]] * 80)
     assert mon_under.log_wealth > math.log(20.0)
     assert mon_under.alarmed is True
 
@@ -716,13 +1315,14 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
             assert dt1["online_em_accepted"] is True
             assert float(dt1["online_em_m_hat"]) > 0.7
 
-            # 2) Small shifted batch (size 2 < 4) against high-weight reference detects shift instead of training ref-vs-ref
+            # 2) Small shifted batch (size 2 < 4) against fresh high-weight reference model version detects shift
+            with store.uow() as sess:
+                sess.add(ModelVersion(version="v0002", kind="em", applied=False, threshold_weight=0.0, metrics_json={}))
+                sess.add(ModelVersion(version="v0003", kind="em", applied=False, threshold_weight=0.0, metrics_json={}))
             con.execute(
                 "CREATE OR REPLACE TABLE scored_pairs AS "
                 "SELECT 'd' AS source_dataset_l, ('r' || i)::VARCHAR AS unique_id_l, 'd' AS source_dataset_r, ('s' || i)::VARCHAR AS unique_id_r, "
-                "5.0::DOUBLE AS match_weight, 0.97::DOUBLE AS match_probability FROM range(20) t(i)"
-            )
-            con.execute(
+                "5.0::DOUBLE AS match_weight, 0.97::DOUBLE AS match_probability FROM range(20) t(i); "
                 "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
                 "SELECT 'd' AS source_dataset_l, 'sb1' AS unique_id_l, 'sb1' AS qual_uid_l, 'd' AS source_dataset_r, 'sb2' AS unique_id_r, 'sb2' AS qual_uid_r, -6.0::DOUBLE AS match_weight, 0.01::DOUBLE AS match_probability "
                 "UNION ALL SELECT 'd', 'sb3', 'sb3', 'd', 'sb4', 'sb4', -6.5::DOUBLE, 0.01::DOUBLE"
@@ -733,7 +1333,7 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
                 store,
                 [{"unique_id": "sb1", "cluster_id": "csb1"}],
                 [],
-                model_version="v0001",
+                model_version="v0002",
                 job_id="j_f072_2",
                 telemetry_out=telem_small,
             )
@@ -741,9 +1341,9 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
             assert isinstance(dt2, dict)
             assert float(dt2["e_value"]) > 1.0
             assert float(dt2["accuracy"]) == pytest.approx(1.0)
+            assert dt2["ref_offset"] == 11
 
-            # 3) Singleton batch (size 1) keeps neutral e_value=1.0 without destroying martingale wealth
-            prev_log_w = float(dt2["log_wealth"])
+            # 3) Cold singleton batch (size 1) keeps neutral e_value=1.0 without destroying martingale wealth
             con.execute(
                 "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
                 "SELECT 'd' AS source_dataset_l, 'sb5' AS unique_id_l, 'sb5' AS qual_uid_l, 'd' AS source_dataset_r, 'sb6' AS unique_id_r, 'sb6' AS qual_uid_r, -6.0::DOUBLE AS match_weight, 0.01::DOUBLE AS match_probability"
@@ -754,13 +1354,241 @@ def test_drift_telemetry_prior_shift_small_batch_ec2st_and_online_em_estimator()
                 store,
                 [{"unique_id": "sb5", "cluster_id": "csb5"}],
                 [],
-                model_version="v0001",
+                model_version="v0003",
                 job_id="j_f072_3",
                 telemetry_out=telem_one,
             )
             dt3 = telem_one["drift_telemetry"]
             assert isinstance(dt3, dict)
             assert float(dt3["e_value"]) == pytest.approx(1.0)
-            assert float(dt3["log_wealth"]) == pytest.approx(prev_log_w)
+            assert float(dt3["log_wealth"]) == pytest.approx(0.0)
+        finally:
+            con.close()
+
+
+def test_drift_telemetry_cumulative_prior_shift_obs_m_none_and_seed_determinism() -> None:
+    """Verify cumulative prior shift (N_0 vs N_t), obs_m=None skipping online EM, and deterministic hash-ordered ref slices."""
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(":memory:") as store:
+        store.initialize_layout("CumPrior")
+        store.write_config({**store.read_config(), "seed": 77})
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters AS SELECT ('c' || i)::VARCHAR AS cluster_id, ('u' || i)::VARCHAR AS unique_id FROM range(100) t(i); "
+                "CREATE TABLE scored_pairs AS SELECT 'd' AS source_dataset_l, ('u' || i)::VARCHAR AS unique_id_l, "
+                "'d' AS source_dataset_r, ('u' || (i + 1))::VARCHAR AS unique_id_r, 4.0::DOUBLE AS match_weight, 0.92::DOUBLE AS match_probability FROM range(20) t(i); "
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('n' || i)::VARCHAR AS unique_id_l, ('n' || i)::VARCHAR AS qual_uid_l, "
+                "'d' AS source_dataset_r, ('m' || i)::VARCHAR AS unique_id_r, ('m' || i)::VARCHAR AS qual_uid_r, 4.0::DOUBLE AS match_weight, 0.92::DOUBLE AS match_probability FROM range(10) t(i)"
+            )
+            t1: dict[str, object] = {}
+            persist_incremental_results(
+                con,
+                store,
+                [{"unique_id": f"u{100 + i}", "cluster_id": f"c{100 + i}"} for i in range(100)],
+                [],
+                model_version="v0001",
+                job_id="j_cum1",
+                telemetry_out=t1,
+            )
+            dt1 = t1["drift_telemetry"]
+            assert isinstance(dt1, dict)
+            assert dt1["prior_shift_bits"] == pytest.approx(-1.0, abs=1e-3)
+            assert dt1["n_base_records"] == 100
+
+            con.execute(
+                "CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS "
+                "SELECT 'd' AS source_dataset_l, 'z1' AS unique_id_l, 'z1' AS qual_uid_l, 'd' AS source_dataset_r, 'z2' AS unique_id_r, 'z2' AS qual_uid_r, -50.0::DOUBLE AS match_weight, 0.0::DOUBLE AS match_probability"
+            )
+            t2: dict[str, object] = {}
+            persist_incremental_results(
+                con,
+                store,
+                [{"unique_id": f"u{200 + i}", "cluster_id": f"c{200 + i}"} for i in range(200)],
+                [],
+                model_version="v0001",
+                job_id="j_cum2",
+                telemetry_out=t2,
+            )
+            dt2 = t2["drift_telemetry"]
+            assert isinstance(dt2, dict)
+            assert dt2["prior_shift_bits"] == pytest.approx(-2.0, abs=1e-3)
+            assert dt2["n_base_records"] == 100
+            assert dt2["online_em_accepted"] is False
+            assert float(dt2["online_em_m_hat"]) == pytest.approx(float(dt1["online_em_m_hat"]))
+        finally:
+            con.close()
+
+
+def test_ec2st_restore_state_restandardizes_ref_train_and_eval() -> None:
+    """Verify #58 #2: restore_state recomputes _ref_train and _ref_eval under restored (means, scales)."""
+    mon_a = SequentialEC2STMonitor([[0.0, 0.0], [2.0, 2.0]], split_reference=False, seed=1)
+    mon_b = SequentialEC2STMonitor([[100.0, 100.0], [102.0, 102.0]], split_reference=False, seed=1)
+    mon_b.restore_state(mon_a.export_state())
+    assert mon_b._means == pytest.approx([1.0, 1.0])
+    assert mon_b._scales == pytest.approx([1.0, 1.0])
+    assert [pytest.approx(r) for r in [[99.0, 99.0], [101.0, 101.0]]] == mon_b._ref_train
+
+    mon_c = SequentialEC2STMonitor([[0.0, 0.0], [2.0, 2.0], [4.0, 4.0], [6.0, 6.0]], split_reference=True, seed=7)
+    raw_eval = list(mon_c._raw_ref_eval)
+    mon_c.restore_state(mon_a.export_state())
+    assert [pytest.approx([r[0] - 1.0, r[1] - 1.0]) for r in raw_eval] == mon_c._ref_eval
+
+
+def test_drift_telemetry_immutable_baseline_snapshot_disk(tmp_path: Path) -> None:
+    """Verify #58 #1 (disk Parquet): multi-batch persist snapshots baseline once, avoids contamination/reuse, exhausts finitely, and cleans up on rollback."""
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(tmp_path / "drift_snap_disk") as store:
+        store.initialize_layout("DriftSnapDisk")
+        store.write_config({**store.read_config(), "seed": 42})
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            store.write_parquet_atomic(
+                "SELECT 'c0'::VARCHAR AS cluster_id, 'b0'::VARCHAR AS unique_id",
+                store.cache_dir / "clusters_v0001.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
+            # Real disk-backed Parquet scored_pairs: 40 baseline edges with mw in [-0.4, 0.4]
+            scored_dir = store.pairs_dir / "0123456789abcdef" / "scored" / "v0001"
+            scored_dir.mkdir(parents=True, exist_ok=True)
+            base_pq = scored_dir / "scored_part_0.parquet"
+            con.execute(
+                f"COPY (SELECT 'd' AS source_dataset_l, ('b' || i)::VARCHAR AS unique_id_l, "
+                f"'d' AS source_dataset_r, ('c' || i)::VARCHAR AS unique_id_r, "
+                f"((i % 5) - 2) * 0.2::DOUBLE AS match_weight, 0.5::DOUBLE AS match_probability FROM range(40) t(i)) "
+                f"TO '{base_pq.as_posix()}' (FORMAT PARQUET)"
+            )
+            store.hydrate_views(con=con)
+            # Step 0 rollback deletes newly created drift_ref_v0001.parquet
+            con.execute(
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('rb' || i)::VARCHAR AS unique_id_l, ('rb' || i)::VARCHAR AS qual_uid_l, "
+                "'d' AS source_dataset_r, ('rc' || i)::VARCHAR AS unique_id_r, ('rc' || i)::VARCHAR AS qual_uid_r, 50.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(10) t(i)"
+            )
+
+            def _fail() -> None:
+                msg = "rollback_snap"
+                raise RuntimeError(msg)
+
+            with pytest.raises(RuntimeError, match="rollback_snap"):
+                persist_incremental_results(
+                    con,
+                    store,
+                    [{"unique_id": "rb0", "cluster_id": "cr0"}],
+                    [],
+                    model_version="v0001",
+                    job_id="j_rb",
+                    on_commit=_fail,
+                )
+            snap_pq = store.cache_dir / "drift_ref_v0001.parquet"
+            assert not snap_pq.exists()
+
+            # 5 sequential batches of 10 heavily shifted edges (+50.0) appended to scored_pairs
+            prev_wealth: float | None = None
+            for step_i in range(5):
+                con.execute(
+                    f"CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('n{step_i}_' || i)::VARCHAR AS unique_id_l, ('n{step_i}_' || i)::VARCHAR AS qual_uid_l, "
+                    f"'d' AS source_dataset_r, ('m{step_i}_' || i)::VARCHAR AS unique_id_r, ('m{step_i}_' || i)::VARCHAR AS qual_uid_r, 50.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(10) t(i)"
+                )
+                telem: dict[str, object] = {}
+                persist_incremental_results(
+                    con,
+                    store,
+                    [{"unique_id": f"n{step_i}_0", "cluster_id": f"cn{step_i}"}],
+                    [],
+                    model_version="v0001",
+                    job_id=f"j_disk_{step_i}",
+                    telemetry_out=telem,
+                )
+                assert snap_pq.is_file()
+                # Snapshot stays immutable at 40 baseline rows (zero +50.0 batch contamination)
+                snap_rows = con.execute(f"SELECT mw FROM read_parquet('{snap_pq.as_posix()}')").fetchall()
+                assert len(snap_rows) == 40
+                assert all(abs(float(r[0])) <= 1.0 for r in snap_rows)
+                dt = telem["drift_telemetry"]
+                assert isinstance(dt, dict)
+                if step_i >= 3:
+                    # 40 baseline -> n_train=20, eval pool=20; step 0 uses 5, step 1 uses 10, step 2 uses 5 -> exhausted at step 3+!
+                    assert float(dt["e_value"]) == pytest.approx(1.0)
+                    assert float(dt["accuracy"]) == pytest.approx(0.5)
+                    assert dt["ref_offset"] == 40
+                    assert prev_wealth is not None
+                    assert float(dt["wealth"]) == pytest.approx(prev_wealth)
+                prev_wealth = float(dt["wealth"])
+        finally:
+            con.close()
+
+
+def test_drift_telemetry_immutable_baseline_snapshot_inmem() -> None:
+    """Verify #58 #1 (in-memory): _fused_drift_ref_v0001 stays immutable across batches, exhausts finitely, and drops on rollback."""
+    from fused_engine import sqlutil as su
+    from fused_engine.cluster.incremental_persist import persist_incremental_results
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(":memory:") as store_mem:
+        store_mem.initialize_layout("DriftSnapMem")
+        with store_mem.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+        con = store_mem.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "CREATE TABLE scored_pairs AS SELECT 'd' AS source_dataset_l, ('b' || i)::VARCHAR AS unique_id_l, "
+                "'d' AS source_dataset_r, ('c' || i)::VARCHAR AS unique_id_r, 0.0::DOUBLE AS match_weight, 0.5::DOUBLE AS match_probability FROM range(12) t(i); "
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('x' || i)::VARCHAR AS unique_id_l, ('x' || i)::VARCHAR AS qual_uid_l, "
+                "'d' AS source_dataset_r, ('y' || i)::VARCHAR AS unique_id_r, ('y' || i)::VARCHAR AS qual_uid_r, 25.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(8) t(i)"
+            )
+            with pytest.raises(RuntimeError, match="mem_rb"):
+                persist_incremental_results(
+                    con,
+                    store_mem,
+                    [{"unique_id": "x0", "cluster_id": "cx0"}],
+                    [],
+                    model_version="v0001",
+                    job_id="j_mem_rb",
+                    on_commit=lambda: (_ for _ in ()).throw(RuntimeError("mem_rb")),
+                )
+            assert not su.table_exists(con, "_fused_drift_ref_v0001")
+
+            # Reset clean 12-row baseline scored_pairs and run 3 sequential batches
+            con.execute(
+                "CREATE OR REPLACE TABLE scored_pairs AS SELECT 'd' AS source_dataset_l, ('b' || i)::VARCHAR AS unique_id_l, "
+                "'d' AS source_dataset_r, ('c' || i)::VARCHAR AS unique_id_r, 0.0::DOUBLE AS match_weight, 0.5::DOUBLE AS match_probability FROM range(12) t(i)"
+            )
+            for step_i in range(3):
+                con.execute(
+                    f"CREATE OR REPLACE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('x{step_i}_' || i)::VARCHAR AS unique_id_l, ('x{step_i}_' || i)::VARCHAR AS qual_uid_l, "
+                    f"'d' AS source_dataset_r, ('y{step_i}_' || i)::VARCHAR AS unique_id_r, ('y{step_i}_' || i)::VARCHAR AS qual_uid_r, 25.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(8) t(i)"
+                )
+                telem_m: dict[str, object] = {}
+                persist_incremental_results(
+                    con,
+                    store_mem,
+                    [{"unique_id": f"x{step_i}_0", "cluster_id": f"cm{step_i}"}],
+                    [],
+                    model_version="v0001",
+                    job_id=f"j_mem_{step_i}",
+                    telemetry_out=telem_m,
+                )
+                dtm = telem_m["drift_telemetry"]
+                assert isinstance(dtm, dict)
+                if step_i == 2:
+                    assert float(dtm["e_value"]) == pytest.approx(1.0)
+                    assert float(dtm["accuracy"]) == pytest.approx(0.5)
+                    assert dtm["ref_offset"] == 12
+            snap_m = con.execute("SELECT mw FROM _fused_drift_ref_v0001").fetchall()
+            assert len(snap_m) == 12
+            assert all(float(r[0]) == 0.0 for r in snap_m)
         finally:
             con.close()

@@ -496,3 +496,19 @@ def test_compound_and_block_keys_prune_with_arcs_and_cbs(tmp_path: Path) -> None
         assert pq_out.is_file()
     finally:
         con.close()
+
+
+def test_null_safe_eq_routes_to_exact_passthrough() -> None:
+    """Verify IS NOT DISTINCT FROM (NullSafeEQ) is excluded from _plain_eq_column and routed to exact passthrough."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE ns_recs (unique_id BIGINT, zip VARCHAR, sdx VARCHAR)")
+        rules = [
+            {"id": "r_ns", "rule_sql": "l.zip IS NOT DISTINCT FROM r.zip", "enabled": True},
+            {"id": "r_eq", "rule_sql": "l.sdx = r.sdx", "enabled": True},
+        ]
+        specs, passthrough = split_metablocking_rule_keys(con, "ns_recs", rules)
+        assert specs == ["sdx"]
+        assert passthrough == ["l.zip IS NOT DISTINCT FROM r.zip"]
+    finally:
+        con.close()

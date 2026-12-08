@@ -33,4 +33,5 @@ export interface LttThresholdsRequest {
   lower_grid?: number[] | null;
   use_beta_calibration?: boolean;
   weights?: number[] | null;
+  max_weight?: number | null;
 }

@@ -1511,3 +1511,35 @@ def test_hypothesis_bcubed_amigo_2009_axioms(k_big: int, k_other: int) -> None:
         )
     finally:
         con.close()
+
+
+def test_metrics_graph_ktruss_seed_default_kwonly_and_cfg_forwarding(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _compute_ktruss_and_maxst_by_cluster enforces default seed=42, keyword-only seed, and cfg forwarding."""
+    from fused_engine.cluster.metrics import graph as metrics_graph
+
+    seen_seeds: list[int] = []
+
+    def _spy_topo(n_nodes: int, edges: Any, *, seed: int = 42) -> tuple[bool, float]:
+        seen_seeds.append(seed)
+        return (False, 1.0)
+
+    monkeypatch.setattr(metrics_graph, "compute_cluster_topology_diagnostics", _spy_topo)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_seed (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_seed VALUES ('c1', 'u1'), ('c1', 'u2'); "
+            "CREATE TABLE ed_seed (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO ed_seed VALUES ('u1', 'u2', 5.0, 0.95); "
+            "CREATE TEMP TABLE _fused_multi_stats (cluster_id VARCHAR, cluster_size BIGINT, n_edges BIGINT, density DOUBLE); "
+            "INSERT INTO _fused_multi_stats VALUES ('c1', 2, 1, 1.0); "
+            "CREATE TEMP TABLE _fused_active_edges AS SELECT 'c1' AS cluster_id, unique_id_l, unique_id_r, match_probability FROM ed_seed;"
+        )
+        metrics_graph._compute_ktruss_and_maxst_by_cluster(con)
+        metrics_graph._compute_ktruss_and_maxst_by_cluster(con, seed=17)
+        runner.compute_cluster_graph_metrics(
+            con, "cl_seed", scored_table="ed_seed", threshold_match_weight=0.0, cfg={"seed": 99}
+        )
+        assert seen_seeds == [42, 17, 99]
+    finally:
+        con.close()

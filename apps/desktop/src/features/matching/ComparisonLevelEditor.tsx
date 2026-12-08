@@ -16,6 +16,7 @@ import {
   type ComparisonPresetType,
   inferPresetForColumn,
   mkLevel,
+  ORG_SIMHASH_BRANCH_SCOPE_NOTE,
   QUICK_LEVEL_OPTIONS,
 } from './comparisonLevelBuilders';
 import {
@@ -156,13 +157,29 @@ export function ComparisonLevelEditor({
               variant="light"
               leftSection={<Sparkles size={14} />}
               onClick={() => {
-                onLevelsChange(buildPresetComparisonLevels(preset, selectedCol, partnerCol, columnType));
+                onLevelsChange(
+                  buildPresetComparisonLevels(
+                    preset,
+                    selectedCol,
+                    preset === 'org_simhash_branch' ? undefined : partnerCol,
+                    columnType,
+                  ),
+                );
               }}
             >
               Apply Preset
             </Button>
           </Group>
         </Group>
+        {preset === 'org_simhash_branch' ? (
+          <Text size="xs" c="dimmed" data-testid="org-simhash-preset-note">
+            {ORG_SIMHASH_BRANCH_SCOPE_NOTE} Requires derived{' '}
+            <code className="font-mono">
+              {selectedCol.toLowerCase().endsWith('_s2br') ? selectedCol : `${selectedCol}_s2br`}
+            </code>{' '}
+            column.
+          </Text>
+        ) : null}
         <Group gap="xs" wrap="wrap">
           {QUICK_LEVEL_OPTIONS.map((opt) => (
             <Button

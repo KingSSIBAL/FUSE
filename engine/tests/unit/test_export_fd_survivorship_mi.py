@@ -16,6 +16,109 @@ from hypothesis import strategies as st
 from fused_engine.export import pool_rubin_rules, resolve_golden_record_fd_mpd
 
 
+def test_imputation_beta_and_student_t_exact_branches() -> None:
+    """Verify exact numerical precision & boundary branches for _betacf, _reg_inc_beta, _student_t_two_sided_tail, _student_t_975."""
+    from fused_engine.export import imputation as imp_mod
+
+    assert imp_mod._reg_inc_beta(2.0, 3.0, 0.0) == 0.0
+    assert imp_mod._reg_inc_beta(2.0, 3.0, -0.2) == 0.0
+    assert imp_mod._reg_inc_beta(2.0, 3.0, 1.0) == 1.0
+    assert imp_mod._reg_inc_beta(2.0, 3.0, 1.2) == 1.0
+    assert imp_mod._reg_inc_beta(2.0, 4.0, 0.3) == pytest.approx(0.47178, abs=1e-13)
+    assert imp_mod._reg_inc_beta(2.0, 4.0, 0.6) == pytest.approx(0.91296, abs=1e-13)
+    assert imp_mod._reg_inc_beta(0.5, 0.5, 0.25) == pytest.approx(1.0 / 3.0, abs=1e-13)
+    assert imp_mod._reg_inc_beta(0.5, 0.5, 0.5) == pytest.approx(0.5, abs=1e-13)
+    assert imp_mod._reg_inc_beta(0.5, 0.5, 0.75) == pytest.approx(2.0 / 3.0, abs=1e-13)
+    assert imp_mod._reg_inc_beta(200.0, 2.0, 0.995) == pytest.approx((0.995**200) * (1.0 + 200.0 * 0.005), rel=1e-12)
+    assert math.isfinite(imp_mod._betacf(2.0, 3.0, 0.6))
+
+    assert imp_mod._student_t_two_sided_tail(2.0, 0.0) == 1.0
+    assert imp_mod._student_t_two_sided_tail(2.0, -1.5) == 1.0
+    assert imp_mod._student_t_two_sided_tail(2.0, 2.0) == pytest.approx(1.0 - 2.0 / math.sqrt(6.0), abs=1e-13)
+    assert imp_mod._student_t_two_sided_tail(10.0, 2e6) == pytest.approx(
+        imp_mod._reg_inc_beta(5.0, 0.5, 10.0 / (10.0 + 4e12)), abs=1e-14
+    )
+    assert imp_mod._student_t_two_sided_tail(1e-200, 1e100) > 0.0
+    asym = imp_mod._student_t_two_sided_tail(0.01, 1e7)
+    exp_asym = math.exp(
+        math.lgamma(0.505)
+        - math.lgamma(1.005)
+        - 0.5 * math.log(math.pi)
+        + 0.005 * (math.log(0.01) - 2.0 * math.log(1e7) - math.log1p(0.01 / 1e14))
+    )
+    assert asym == pytest.approx(exp_asym, rel=1e-13)
+    assert imp_mod._student_t_two_sided_tail(1e-4, 1e12) < 1.0
+
+    assert imp_mod._student_t_975(None) == imp_mod._Z_975
+    assert imp_mod._student_t_975(float("inf")) == imp_mod._Z_975
+    assert imp_mod._student_t_975(1e7) == imp_mod._Z_975
+    assert imp_mod._student_t_975(9.99e6) > imp_mod._Z_975
+    assert imp_mod._student_t_975(2.0) == pytest.approx(4.302652729911, rel=1e-9)
+    assert imp_mod._student_t_975(1e-100) == imp_mod._T_CRIT_MAX
+    for bad_df in (0.0, -0.5):
+        with pytest.raises(ValueError, match="df"):
+            imp_mod._student_t_975(bad_df)
+
+
+def test_imputation_barnard_rubin_all_branches_exact() -> None:
+    """Verify exact Barnard-Rubin df, r_m, fmi, and CI arithmetic across all boundary cases."""
+    from fused_engine.export import imputation as imp_mod
+
+    # 1. df_com=None, b_var > 0 (both >1 and <1), u_bar > 0
+    r1_small = pool_rubin_rules([0.0, 1.0], [0.5, 0.5])
+    assert r1_small["b_var"] == pytest.approx(0.5)
+    assert r1_small["df"] == pytest.approx(25.0 / 9.0, rel=1e-12)
+    r1 = pool_rubin_rules([1.0, 3.0], [0.5, 0.5])
+    df1 = 49.0 / 36.0
+    assert r1["df"] == pytest.approx(df1, rel=1e-12)
+    assert r1["r_m"] == pytest.approx(6.0, rel=1e-12)
+    lam1 = 3.0 / 3.5
+    assert r1["fmi"] == pytest.approx(lam1 + (2.0 * (1.0 - lam1)) / (df1 + 3.0), rel=1e-12)
+    hw1 = imp_mod._student_t_975(df1) * math.sqrt(3.5)
+    assert r1["ci_95_low"] == pytest.approx(2.0 - hw1, rel=1e-12)
+    assert r1["ci_95_high"] == pytest.approx(2.0 + hw1, rel=1e-12)
+
+    # 1b. df_com=None, overflow in df_old -> df is None, fmi == lam
+    r_ovf_none = pool_rubin_rules([0.0, 1e-160], [1e4, 1e4])
+    assert r_ovf_none["df"] is None
+    assert r_ovf_none["fmi"] == pytest.approx(0.0, abs=1e-12)
+
+    # 2. df_com=10.0, b_var > 0, u_bar > 0
+    r2 = pool_rubin_rules([1.0, 3.0], [0.5, 0.5], df_com=10.0)
+    nu_obs = (11.0 / 13.0) * 10.0 * (1.0 - 6.0 / 7.0)
+    df2 = 1.0 / (36.0 / 49.0 + 1.0 / nu_obs)
+    assert r2["df"] == pytest.approx(df2, rel=1e-12)
+    assert r2["fmi"] == pytest.approx(lam1 + (2.0 * (1.0 - lam1)) / (df2 + 3.0), rel=1e-12)
+
+    # 3. df_com=10.0, b_var == 0 with u_bar > 0 and with u_bar == 0
+    r_zb = pool_rubin_rules([2.0, 2.0], [0.25, 0.25], df_com=10.0)
+    df_zb = (11.0 / 13.0) * 10.0
+    assert r_zb["df"] == pytest.approx(df_zb, rel=1e-12)
+    assert r_zb["r_m"] == 0.0
+    assert r_zb["fmi"] == pytest.approx(2.0 / (df_zb + 3.0), rel=1e-12)
+
+    r_zt = pool_rubin_rules([2.0, 2.0], [0.0, 0.0], df_com=10.0)
+    assert r_zt["t_var"] == 0.0
+    assert r_zt["r_m"] == 0.0
+    assert r_zt["fmi"] == 0.0
+    assert r_zt["ci_95_low"] == 2.0
+    assert r_zt["ci_95_high"] == 2.0
+
+    # 4. u_bar == 0, b_var > 0 -> nu_obs == 0 -> min(df_old, df_com)
+    r_zw_lo = pool_rubin_rules([1.0, 3.0], [0.0, 0.0], df_com=10.0)
+    assert r_zw_lo["df"] == pytest.approx(1.0)
+    assert r_zw_lo["r_m"] is None
+    assert r_zw_lo["fmi"] == pytest.approx(1.0)
+
+    r_zw_hi = pool_rubin_rules([float(i) for i in range(20)], [0.0] * 20, df_com=5.0)
+    assert r_zw_hi["df"] == pytest.approx(5.0)
+
+    # 5. Overflow in df_old with finite df_com falls back to nu_obs
+    r_ovf = pool_rubin_rules([0.0, 1e-160], [1e4, 1e4], df_com=10.0)
+    assert r_ovf["df"] == pytest.approx(df_zb, rel=1e-12)
+    assert r_ovf["r_m"] == pytest.approx(0.0, abs=1e-12)
+
+
 def test_resolve_golden_record_preserves_clean_fd_valid_medoid() -> None:
     # Arrange
     columns = ("postcode", "city", "region")
@@ -281,6 +384,47 @@ def test_pool_rubin_rules_validation_guards(estimates: list[float], within_varia
     # Arrange / Act / Assert
     with pytest.raises(ValueError, match=match):
         pool_rubin_rules(estimates, within_variances)
+
+
+def test_imputation_mi_edge_zero_and_singleton_nodes(temp_project_store: Any) -> None:
+    """Verify _mi_imputation_estimands_sql(total_nodes=0) and 1-node / 2-node CI clamping in posterior MI."""
+    import threading
+
+    import duckdb
+
+    from fused_engine.export import imputation as imp_mod
+    from fused_engine.export import run_export_job
+    from fused_engine.jobs.context import JobContext
+
+    con_mem = duckdb.connect(":memory:")
+    try:
+        con_mem.execute("CREATE TEMP TABLE empty_comp (node VARCHAR, root VARCHAR)")
+        assert imp_mod._mi_imputation_estimands_sql(con_mem, "empty_comp", 0) == (0.0, 0.0, 0.0, 0.0, 0)
+    finally:
+        con_mem.close()
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
+    con.execute("INSERT INTO clusters VALUES ('c1', 'u1', 'Solo')")
+    out = run_export_job(
+        JobContext(
+            "j_mi_1node",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_1n.parquet",
+                "mi_imputations": 2,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    pooled = json.loads(out.with_name(f"{out.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled["duplicate_rate"]["q_bar"] == 0.0
+    assert pooled["duplicate_rate"]["df"] is None
+    assert pooled["mean_cluster_size"]["q_bar"] == 1.0
+    assert pooled["mean_cluster_size"]["df"] is None
 
 
 _CELL_STRAT: st.SearchStrategy[Any] = st.one_of(
@@ -686,6 +830,7 @@ def test_posterior_mi_duckdb_components_and_bounded_memory(temp_project_store: A
     pooled = json.loads(out.with_name(f"{out.name}.rubin_pooled.json").read_text(encoding="utf-8"))
     assert pooled["duplicate_rate"]["q_bar"] == pytest.approx(4.0 / 7.0)
     assert pooled["mean_cluster_size"]["q_bar"] == pytest.approx(7.0 / 3.0)
+    assert pooled["mean_cluster_size"]["df"] == pytest.approx((3.0 / 5.0) * 2.0, rel=1e-12)
 
     # Bounded Python memory check on N=4,000 rows, M=10 imputations (40,000 output rows, 2,000 edges)
     con.execute(
@@ -928,3 +1073,303 @@ def test_fd_mpd_five_column_group_matches_exact_optimum(temp_project_store: Any)
         ],
     )
     assert c0_golden == exact == {"a": "a3", "b": "B1", "c": "C1", "d": "D0", "e": "E0"}
+
+
+def test_survivorship_default_strategy_preserves_fd_repaired_columns_unless_overridden() -> None:
+    """Verify default_strategy (source_priority/most_frequent) does not overwrite FD-repaired columns unless overridden."""
+    from fused_engine.export import resolve_cluster_golden_record
+    from fused_engine.schemas import SurvivorshipConfig
+
+    recs = [
+        {"source_dataset": "a", "postcode": "10001", "city": "New York", "region": "CA", "email": "a@example.com"},
+        {"source_dataset": "b", "postcode": "10001", "city": "Brooklyn", "region": "NY", "email": "b@example.com"},
+        {"source_dataset": "b", "postcode": "90210", "city": "New York", "region": "CA", "email": "b@example.com"},
+    ]
+    valid_fds: dict[tuple[str, ...], list[tuple[Any, ...]]] = {
+        ("postcode", "city", "region"): [("10001", "New York", "NY"), ("90210", "Beverly Hills", "CA")]
+    }
+
+    cfg = SurvivorshipConfig(
+        enabled=True,
+        default_strategy="source_priority",
+        source_priority=["a", "b"],
+        fd_groups=[["postcode", "city", "region"]],
+    )
+    golden, conflicts = resolve_cluster_golden_record(
+        recs, ("postcode", "city", "region", "email"), cfg, valid_fd_by_group=valid_fds
+    )
+    assert (golden["postcode"], golden["city"], golden["region"]) == ("10001", "New York", "NY")
+    assert golden["email"] == "a@example.com"
+    by_col = {c["column"]: c for c in conflicts}
+    assert by_col["region"]["strategy"] == "fd_mpd"
+    assert by_col["email"]["strategy"] == "source_priority"
+
+    # Explicit column_strategies override still takes precedence over fd_groups
+    cfg_ov = cfg.model_copy(update={"column_strategies": {"region": "source_priority"}})
+    golden_ov, _ = resolve_cluster_golden_record(
+        recs, ("postcode", "city", "region", "email"), cfg_ov, valid_fd_by_group=valid_fds
+    )
+    assert golden_ov["region"] == "CA"
+
+    # Missing-column FD group is skipped via continue so subsequent valid FD groups still repair
+    multi_fds: dict[tuple[str, ...], list[tuple[Any, ...]]] = {
+        ("missing_col", "postcode"): [("x", "90210")],
+        **valid_fds,
+    }
+    golden_multi, _ = resolve_cluster_golden_record(
+        recs, ("postcode", "city", "region", "email"), cfg, valid_fd_by_group=multi_fds
+    )
+    assert (golden_multi["postcode"], golden_multi["city"], golden_multi["region"]) == ("10001", "New York", "NY")
+
+
+@given(
+    pairs=st.lists(
+        st.tuples(
+            st.floats(min_value=-1e3, max_value=1e3, allow_nan=False, allow_infinity=False),
+            st.floats(min_value=0.0, max_value=1e3, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=2,
+        max_size=10,
+    ),
+    df_com=st.floats(min_value=1.0, max_value=1e5, allow_nan=False, allow_infinity=False),
+)
+@settings(max_examples=50, deadline=None)
+def test_prop_pool_rubin_barnard_df_and_ci_invariants(pairs: list[tuple[float, float]], df_com: float) -> None:
+    """Property: Barnard-Rubin df_br satisfies 0 < df_br <= min(df_old, df_com), finite at b_var==0, valid CI/fmi/r_m/JSON."""
+    estimates = [p[0] for p in pairs]
+    within = [p[1] for p in pairs]
+    old = pool_rubin_rules(estimates, within)
+    res = pool_rubin_rules(estimates, within, df_com=df_com)
+    assert json.dumps(res, allow_nan=False)
+    df_br = res["df"]
+    df_old = old["df"]
+    q_bar = res["q_bar"]
+    ci_lo = res["ci_95_low"]
+    ci_hi = res["ci_95_high"]
+    fmi = res["fmi"]
+    r_m = res["r_m"]
+    assert df_br is not None
+    assert math.isfinite(df_br)
+    assert df_br > 0.0
+    assert df_br <= df_com + 1e-9
+    if df_old is not None:
+        assert df_br <= df_old + 1e-9
+    assert q_bar is not None
+    assert ci_lo is not None
+    assert ci_hi is not None
+    assert ci_lo <= q_bar + 1e-12
+    assert q_bar <= ci_hi + 1e-12
+    assert fmi is not None
+    assert 0.0 <= fmi <= 1.0 + 1e-12
+    if r_m is not None:
+        assert r_m >= 0.0
+        assert math.isfinite(r_m)
+
+
+def test_pool_rubin_bool_guards_and_posterior_mi_preserves_seed_zero(temp_project_store: Any) -> None:
+    """Verify pool_rubin_rules rejects bools/invalid df_com and posterior MI preserves explicit seed=0."""
+    import threading
+
+    from fused_engine.export import run_export_job
+    from fused_engine.jobs.context import JobContext
+
+    with pytest.raises(ValueError, match="finite"):
+        pool_rubin_rules([True, 1.0], [0.1, 0.1])
+    with pytest.raises(ValueError, match="non-negative"):
+        pool_rubin_rules([1.0, 2.0], [False, 0.1])
+    with pytest.raises(ValueError, match="df_com"):
+        pool_rubin_rules([1.0, 2.0], [0.1, 0.1], df_com=True)
+    with pytest.raises(ValueError, match="df_com"):
+        pool_rubin_rules([1.0, 2.0], [0.1, 0.1], df_com=0.0)
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
+    con.executemany("INSERT INTO clusters VALUES (?, ?, ?)", [(f"c{i}", f"u{i}", f"N{i}") for i in range(1, 5)])
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.execute("INSERT INTO scored_pairs VALUES ('u1', 'u2', 0.6), ('u3', 'u4', 0.4)")
+    cfg = temp_project_store.read_config()
+    cfg["seed"] = 0
+    temp_project_store.write_config(cfg)
+
+    out = run_export_job(
+        JobContext(
+            "j_mi_seed0",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_s0.parquet",
+                "mi_imputations": 3,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    pooled = json.loads(out.with_name(f"{out.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled["seed"] == 0
+    for key in ("duplicate_rate", "mean_cluster_size"):
+        assert pooled[key]["df"] is not None
+        assert 0.0 <= pooled[key]["fmi"] <= 1.0
+        assert pooled[key]["ci_95_low"] <= pooled[key]["q_bar"] <= pooled[key]["ci_95_high"]
+    assert 0.0 <= pooled["duplicate_rate"]["ci_95_low"] <= pooled["duplicate_rate"]["ci_95_high"] <= 1.0
+
+
+@given(
+    raw_edges=st.lists(
+        st.tuples(
+            st.sampled_from(["u1", "u2", "u3", "u4", "u5"]),
+            st.sampled_from(["u1", "u2", "u3", "u4", "u5"]),
+            st.floats(min_value=0.05, max_value=0.95, allow_nan=False, allow_infinity=False),
+        ),
+        min_size=1,
+        max_size=10,
+    ),
+    seed=st.integers(min_value=0, max_value=1000),
+)
+@settings(max_examples=25, deadline=None)
+def test_prop_mi_bidirectional_duplicate_edges_canonical_equivalence(
+    raw_edges: list[tuple[str, str, float]], seed: int
+) -> None:
+    """Property: bidirectional/duplicate scored_pairs produce identical MI edges & clusters as canonical deduplicated pairs."""
+    import duckdb
+
+    from fused_engine.export import imputation as imp_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        nodes = ["u1", "u2", "u3", "u4", "u5"]
+        con.execute("CREATE TABLE mi_nodes (node VARCHAR)")
+        con.executemany("INSERT INTO mi_nodes VALUES (?)", [(n,) for n in nodes])
+        # Build canonical max-prob edge map
+        canon: dict[tuple[str, str], float] = {}
+        for u, v, p in raw_edges:
+            if u == v:
+                continue
+            k = (u, v) if u < v else (v, u)
+            canon[k] = max(canon.get(k, 0.0), p)
+
+        # (1) Bidirectional + duplicate scored_pairs
+        con.execute(
+            "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+        )
+        dup_rows = [(u, v, p) for u, v, p in raw_edges] + [(v, u, p) for u, v, p in raw_edges]
+        con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", dup_rows)
+        e_dup = imp_mod._materialize_mi_edges_temp(con, None, None, False, "unique_id", None, "mi_nodes")
+        imp_mod._run_mi_components_sql(con, e_dup, seed, "c_dup", "es_dup", "hk_dup")
+        res_dup = sorted(con.execute("SELECT node, root FROM c_dup").fetchall())
+
+        # (2) Canonical deduplicated scored_pairs
+        con.execute(
+            "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+        )
+        if canon:
+            con.executemany(
+                "INSERT INTO scored_pairs VALUES (?, ?, ?)", [(u, v, p) for (u, v), p in sorted(canon.items())]
+            )
+        e_can = imp_mod._materialize_mi_edges_temp(con, None, None, False, "unique_id", None, "mi_nodes")
+        imp_mod._run_mi_components_sql(con, e_can, seed, "c_can", "es_can", "hk_can")
+        res_can = sorted(con.execute("SELECT node, root FROM c_can").fetchall())
+
+        assert res_dup == res_can
+    finally:
+        con.close()
+
+
+def test_rubin_barnard_mc_coverage_small_m() -> None:
+    """Monte Carlo (R=300): Barnard-Rubin (1999) Student-t 95% CI achieves nominal coverage vs normal 1.96 undercoverage."""
+    import random
+
+    trials = 300
+    n, n_obs = 15, 7
+    n_mis = n - n_obs
+    for m_imp in (3, 5):
+        rng = random.Random(4200 + m_imp)
+        cov_br = 0
+        cov_norm = 0
+        for _ in range(trials):
+            y_obs = [rng.gauss(0.0, 1.0) for _ in range(n_obs)]
+            y_bar = sum(y_obs) / n_obs
+            ss_obs = sum((y - y_bar) ** 2 for y in y_obs)
+            qs: list[float] = []
+            us: list[float] = []
+            for _ in range(m_imp):
+                chi2 = rng.gammavariate(0.5 * (n_obs - 1), 2.0)
+                sigma2_star = ss_obs / max(chi2, 1e-12)
+                mu_star = rng.gauss(y_bar, math.sqrt(sigma2_star / n_obs))
+                y_imp = [rng.gauss(mu_star, math.sqrt(sigma2_star)) for _ in range(n_mis)]
+                y_full = y_obs + y_imp
+                q_m = sum(y_full) / n
+                u_m = sum((y - q_m) ** 2 for y in y_full) / (n * (n - 1))
+                qs.append(q_m)
+                us.append(u_m)
+            pooled = pool_rubin_rules(qs, us, df_com=float(n - 1))
+            ci_lo = pooled["ci_95_low"]
+            ci_hi = pooled["ci_95_high"]
+            q_bar = pooled["q_bar"]
+            se = pooled["se"]
+            assert ci_lo is not None
+            assert ci_hi is not None
+            assert q_bar is not None
+            assert se is not None
+            if ci_lo <= 0.0 <= ci_hi:
+                cov_br += 1
+            if q_bar - 1.959963984540054 * se <= 0.0 <= q_bar + 1.959963984540054 * se:
+                cov_norm += 1
+        rate_br = cov_br / trials
+        rate_norm = cov_norm / trials
+        assert 0.91 <= rate_br <= 0.99
+        assert rate_br > rate_norm
+
+
+def test_posterior_mi_monte_carlo_edge_inclusion_unbiased() -> None:
+    """Monte Carlo (R=300): bidirectional/duplicate MI edges include each unordered pair at exact Bernoulli rate p."""
+    import duckdb
+
+    from fused_engine.export import imputation as imp_mod
+
+    trials = 300
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE mi_nodes (node VARCHAR); INSERT INTO mi_nodes VALUES ('u1'), ('u2')")
+        for idx, p_true in enumerate((0.2, 0.5, 0.8)):
+            con.execute(
+                "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+            )
+            # Bidirectional + extra duplicate rows at identical p_true
+            con.executemany(
+                "INSERT INTO scored_pairs VALUES (?, ?, ?)",
+                [("u1", "u2", p_true), ("u2", "u1", p_true), ("u1", "u2", p_true)],
+            )
+            e_tbl = imp_mod._materialize_mi_edges_temp(con, None, None, False, "unique_id", None, "mi_nodes")
+            hits = 0
+            for t in range(trials):
+                imp_mod._run_mi_components_sql(con, e_tbl, 7000 + idx * 1000 + t, "c_mc", "es_mc", "hk_mc")
+                row = con.execute("SELECT COUNT(*) FROM c_mc").fetchone()
+                if row is not None and int(row[0]) == 2:
+                    hits += 1
+            emp_p = hits / trials
+            assert abs(emp_p - p_true) < 0.06
+    finally:
+        con.close()
+
+
+def test_student_t_975_strict_monotonicity_small_df() -> None:
+    """Verify #58 #4: _student_t_975 is strictly decreasing across small and moderate df down to 1e-4."""
+    from fused_engine.export import imputation as imp_mod
+
+    dfs = [1e-4, 0.01, 0.1, 0.5, 1.0, 10.0, 100.0]
+    ts = [imp_mod._student_t_975(d) for d in dfs]
+    assert all(math.isfinite(t) and t > 0.0 for t in ts)
+    for i in range(len(ts) - 1):
+        assert ts[i] > ts[i + 1], f"Expected t({dfs[i]})={ts[i]} > t({dfs[i + 1]})={ts[i + 1]}"
+    assert ts[4] == pytest.approx(12.7062047364, rel=1e-6)
+    assert ts[5] == pytest.approx(2.2281388519, rel=1e-6)
+
+    # Small Barnard-Rubin df (u_bar << b_var) stays finite & valid strict JSON
+    pooled = pool_rubin_rules([0.2, 0.4], [1e-6, 1e-6], df_com=10.0)
+    assert json.dumps(pooled, allow_nan=False)
+    assert pooled["df"] is not None
+    assert pooled["df"] < 1e-3
+    assert pooled["ci_95_low"] is not None
+    assert pooled["ci_95_high"] is not None
+    assert pooled["ci_95_low"] < 0.2 < 0.4 < pooled["ci_95_high"]

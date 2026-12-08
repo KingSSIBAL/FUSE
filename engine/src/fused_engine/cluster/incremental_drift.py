@@ -16,6 +16,7 @@ from fused_engine.sqlutil import sigmoid as _sigmoid
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping, Sequence
     from collections.abc import Set as AbstractSet
+    from typing import Any
 
 _PROB_EPS: float = 1e-6
 
@@ -271,6 +272,7 @@ class SequentialEC2STMonitor:
         l2_reg: float = 0.1,
         seed: int = 42,
         max_reference_size: int = 10_000,
+        split_reference: bool = True,
     ) -> None:
         alpha_f, alts, l2_f, cap = _validate_ec2st_params(alpha, alternatives, l2_reg, max_reference_size)
         seed_i = _non_bool_int(seed, "seed")
@@ -281,13 +283,15 @@ class SequentialEC2STMonitor:
             raise ValueError("feature_names length must match vector dimension")
         self._dim = d
         self.feature_names = names
-        if len(raw_ref) >= 2:
+        if split_reference and len(raw_ref) >= 2:
             self._rng.shuffle(raw_ref)
             mid = len(raw_ref) // 2
             raw_eval, raw_train = raw_ref[:mid], raw_ref[mid:]
         else:
-            raw_eval, raw_train = raw_ref, raw_ref
+            raw_eval, raw_train = [], raw_ref
         self._means, self._scales = _ref_moments(raw_train)
+        self._raw_ref_train: list[list[float]] = raw_train
+        self._raw_ref_eval: list[list[float]] = raw_eval
         self._ref_eval = [self._standardize(row) for row in raw_eval]
         self._ref_train = [self._standardize(row) for row in raw_train]
         self._eval_cursor: int = 0
@@ -312,19 +316,57 @@ class SequentialEC2STMonitor:
             return self._rng.sample(pool, n)
         return self._rng.choices(pool, k=n)
 
+    @property
+    def pool_exhausted(self) -> bool:
+        """Return True once the finite internal eval reference pool has been exhausted."""
+        return self._eval_cursor >= len(self._ref_eval)
+
+    def export_state(self) -> dict[str, Any]:
+        """Serialize classifier, scaler, and cursor state for cross-batch persistence."""
+        return {
+            "theta": [float(w) for w in self.theta],
+            "bias": float(self.bias),
+            "means": [float(m) for m in self._means],
+            "scales": [float(s) for s in self._scales],
+            "eval_cursor": int(self._eval_cursor),
+            "fitted": bool(self._fitted),
+            "steps": int(self.steps),
+            "log_wealth": float(self.log_wealth),
+            "alarmed": bool(self.alarmed),
+        }
+
+    def restore_state(self, state: Mapping[str, Any]) -> None:
+        """Restore serialized classifier, scaler, and cursor state."""
+        theta = _clean_vector(state["theta"], self._dim, "theta")
+        means = _clean_vector(state["means"], self._dim, "means")
+        scales = _clean_vector(state["scales"], self._dim, "scales")
+        if any(s <= 0.0 for s in scales):
+            raise ValueError("scales must be strictly positive")
+        bias = _finite_float(state["bias"], "bias")
+        cursor = _non_bool_int(state.get("eval_cursor", 0), "eval_cursor")
+        if cursor < 0:
+            raise ValueError("eval_cursor must be >= 0")
+        self.theta, self.bias = theta, bias
+        self._means, self._scales = means, scales
+        self._ref_train = [self._standardize(row) for row in self._raw_ref_train]
+        self._ref_eval = [self._standardize(row) for row in self._raw_ref_eval]
+        self._eval_cursor = min(cursor, len(self._ref_eval))
+        self._fitted = bool(state.get("fitted", True))
+        if "steps" in state:
+            self.steps = _non_bool_int(state["steps"], "steps")
+        if "log_wealth" in state:
+            self.log_wealth = _finite_float(state["log_wealth"], "log_wealth")
+            self.wealth = math.exp(min(self.log_wealth, 700.0))
+        if "alarmed" in state:
+            self.alarmed = bool(state["alarmed"])
+
     def _consume_eval_slice(self, n: int) -> list[list[float]]:
-        out: list[list[float]] = []
-        rem = n
-        pool_len = len(self._ref_eval)
-        while rem > 0:
-            if self._eval_cursor >= pool_len:
-                # shortcut: cyclic reshuffle once finite _ref_eval pool is exhausted, pass fresh_reference_vectors for exact unbounded-horizon independence
-                self._rng.shuffle(self._ref_eval)
-                self._eval_cursor = 0
-            take = min(rem, pool_len - self._eval_cursor)
-            out.extend(self._ref_eval[self._eval_cursor : self._eval_cursor + take])
-            self._eval_cursor += take
-            rem -= take
+        avail = len(self._ref_eval) - self._eval_cursor
+        if avail <= 0 or n <= 0:
+            return []
+        take = min(n, avail)
+        out = self._ref_eval[self._eval_cursor : self._eval_cursor + take]
+        self._eval_cursor += take
         return out
 
     def _resolve_eval_ref(self, m: int, fresh_reference_vectors: Sequence[Sequence[float]] | None) -> list[list[float]]:
@@ -345,6 +387,41 @@ class SequentialEC2STMonitor:
                 wins += 1
         return wins
 
+    def _evaluate_and_update_wealth(
+        self, batch_std: Sequence[list[float]], eval_ref: Sequence[list[float]]
+    ) -> tuple[float, float]:
+        k = min(len(batch_std), len(eval_ref))
+        if k <= 0:
+            return 1.0, 0.5
+        eval_batch = batch_std if k == len(batch_std) else self._rng.sample(batch_std, k)
+        wins = self._eval_pairwise(eval_batch, eval_ref[:k])
+        log_e = _binomial_log_e_value(wins, k, self._alternatives)
+        self.log_wealth += log_e
+        self.wealth = math.exp(min(self.log_wealth, 700.0))
+        if self.log_wealth >= self._log_alarm_threshold - 1e-12:
+            self.alarmed = True
+        return math.exp(min(log_e, 700.0)), wins / k
+
+    def step_disjoint(
+        self, batch_vectors: Sequence[Sequence[float]], eval_ref_vectors: Sequence[Sequence[float]]
+    ) -> DriftMonitorStep:
+        """Evaluate predictable classifier against an externally sliced disjoint reference pool, then refit."""
+        if not batch_vectors:
+            for row in eval_ref_vectors:
+                self._standardize(row)
+            return DriftMonitorStep(
+                step=self.steps, e_value=1.0, wealth=self.wealth, accuracy=0.5, alarmed=self.alarmed
+            )
+        batch_std = [self._standardize(row) for row in batch_vectors]
+        ref_std = [self._standardize(row) for row in eval_ref_vectors]
+        e_val, acc = self._evaluate_and_update_wealth(batch_std, ref_std) if self._fitted else (1.0, 0.5)
+        self.theta, self.bias = _fit_logistic_l2(
+            batch_std, self._sample_ref_slice(self._ref_train, len(batch_std)), l2_reg=self._l2_reg
+        )
+        self._fitted = True
+        self.steps += 1
+        return DriftMonitorStep(step=self.steps, e_value=e_val, wealth=self.wealth, accuracy=acc, alarmed=self.alarmed)
+
     def update(
         self,
         batch_vectors: Sequence[Sequence[float]],
@@ -363,19 +440,11 @@ class SequentialEC2STMonitor:
         m = len(batch_std)
         if self._fitted:
             eval_ref = self._resolve_eval_ref(m, fresh_reference_vectors)
-            wins = self._eval_pairwise(batch_std, eval_ref)
-            log_e = _binomial_log_e_value(wins, m, self._alternatives)
-            e_val = math.exp(min(log_e, 700.0))
-            acc = wins / m
-            self.log_wealth += log_e
-            self.wealth = math.exp(min(self.log_wealth, 700.0))
-            if self.log_wealth >= self._log_alarm_threshold - 1e-12:
-                self.alarmed = True
+            e_val, acc = self._evaluate_and_update_wealth(batch_std, eval_ref)
         else:
             if fresh_reference_vectors is not None:
                 self._resolve_eval_ref(m, fresh_reference_vectors)
-            e_val = 1.0
-            acc = 0.5
+            e_val, acc = 1.0, 0.5
         self.theta, self.bias = _fit_logistic_l2(
             batch_std, self._sample_ref_slice(self._ref_train, m), l2_reg=self._l2_reg
         )

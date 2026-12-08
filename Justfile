@@ -16,11 +16,17 @@ e2e:
     uv run --frozen --directory engine pytest tests/integration -m "lowmem or accuracy" --tb=short -q
     $env:VITE_PREVIEW = "1"; pnpm --dir apps/desktop test:e2e
 
+e2e-tauri:
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tools/run_e2e_tauri.ps1 -RequireDriver
+
+verify-formal:
+    uv run --directory engine --with z3-solver --with scipy --with mpmath --with sympy --with networkx python ../tools/verify_math_formal.py
+
 py-lint:
-    uv run --frozen --directory engine ruff check . ../tools
-    uv run --frozen --directory engine ruff format --check . ../tools
+    uv run --frozen --directory engine ruff check . ../tools ../packaging
+    uv run --frozen --directory engine ruff format --check . ../tools ../packaging
     uv run --frozen --directory engine ruff check tests --config ruff-private-imports.toml
-    uv run --frozen --directory engine mypy src tests ../tools
+    uv run --frozen --directory engine mypy src tests ../tools ../packaging
     uv run --frozen --directory engine lint-imports
     uv run --frozen --directory engine deptry src
     uv run --frozen --directory engine vulture src ../tools
@@ -47,6 +53,7 @@ ui-fast:
 
 ui: ui-fast
     pnpm --dir apps/desktop run test:coverage
+    pnpm --dir apps/desktop exec vitest run --config e2e-tauri/vitest.config.ts
     pnpm --dir apps/desktop build
     $py = if (Test-Path "engine/.venv/Scripts/python.exe") { "engine/.venv/Scripts/python.exe" } else { "python" }; & $py tools/check_drift.py --bundle-only
 

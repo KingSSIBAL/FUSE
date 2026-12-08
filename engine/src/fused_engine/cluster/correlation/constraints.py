@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import random
+import threading
 from collections import defaultdict, deque
 from typing import TYPE_CHECKING
 
@@ -15,6 +16,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _MIN_CONSTRAINT_WEIGHT = 10_000.0
+_IG_RNG_LOCK = threading.Lock()
 
 
 def _canon_pair(u: str, v: str) -> tuple[str, str]:
@@ -55,9 +57,15 @@ def _leiden_partition(
 
     sorted_keys = sorted(edge_map)
     weights = [edge_map[k] + resolution for k in sorted_keys]
-    ig.set_random_number_generator(random.Random(seed))
-    g = ig.Graph(n=len(nodes), edges=sorted_keys, directed=False)
-    cl = g.community_leiden(objective_function="CPM", weights=weights, resolution=resolution, n_iterations=n_iterations)
+    with _IG_RNG_LOCK:
+        ig.set_random_number_generator(random.Random(seed))
+        try:
+            g = ig.Graph(n=len(nodes), edges=sorted_keys, directed=False)
+            cl = g.community_leiden(
+                objective_function="CPM", weights=weights, resolution=resolution, n_iterations=n_iterations
+            )
+        finally:
+            ig.set_random_number_generator(random)
     return [sorted(nodes[i] for i in grp) for grp in cl]
 
 
@@ -79,43 +87,79 @@ def _enforce_must_links(
     return [sorted(g) for g in groups]
 
 
-def _ml_components(ml_in: set[tuple[str, str]]) -> dict[str, int]:
+def _consistent_ml_components(
+    ml_in: set[tuple[str, str]], cl_in: set[tuple[str, str]]
+) -> tuple[dict[str, int], dict[int, set[str]]]:
     if not ml_in:
-        return {}
+        return {}, {}
     nodes = sorted({x for e in ml_in for x in e})
     idx = {u: i for i, u in enumerate(nodes)}
     g = ig.Graph(n=len(nodes), edges=[(idx[u], idx[v]) for u, v in sorted(ml_in)], directed=False)
-    return {nodes[i]: cid for cid, comp in enumerate(g.connected_components()) for i in comp}
+    ok_comp: dict[str, int] = {}
+    ok_groups: dict[int, set[str]] = {}
+    for cid, comp in enumerate(g.connected_components()):
+        members = {nodes[i] for i in comp}
+        if any(u in members and v in members for u, v in cl_in):
+            continue
+        ok_groups[cid] = members
+        for m in members:
+            ok_comp[m] = cid
+    return ok_comp, ok_groups
 
 
-def _prefer_side_u(node: str, u: str, v: str, w_adj: dict[str, dict[str, float]], ml_comp: dict[str, int]) -> bool:
-    cu, cv, cn = ml_comp.get(u), ml_comp.get(v), ml_comp.get(node)
-    if cn is not None and cu != cv:
-        if cn == cu:
-            return True
-        if cn == cv:
-            return False
-    su_w, sv_w = w_adj.get(node, {}).get(u, 0.0), w_adj.get(node, {}).get(v, 0.0)
-    return su_w > sv_w or (su_w == sv_w and node < v)
+def _gather_consistent_ml_components(clusters: list[list[str]], ok_groups: dict[int, set[str]]) -> list[list[str]]:
+    if not ok_groups:
+        return clusters
+    groups = [set(c) for c in clusters]
+    for cid in sorted(ok_groups):
+        comp = ok_groups[cid]
+        present = [i for i, g in enumerate(groups) if g & comp]
+        if len(present) <= 1:
+            continue
+        target = min(present, key=lambda i: (-len(groups[i] & comp), min(groups[i])))
+        for i in present:
+            if i != target:
+                groups[i] -= comp
+        groups[target].update(comp)
+    return [sorted(g) for g in groups if g]
 
 
 def _split_conflicting_cluster(
-    members: list[str], u: str, v: str, w_adj: dict[str, dict[str, float]], ml_comp: dict[str, int]
+    members: list[str], u: str, v: str, w_adj: dict[str, dict[str, float]], ok_ml_comp: dict[str, int]
 ) -> tuple[list[str], list[str]]:
+    cu, cv = ok_ml_comp.get(u), ok_ml_comp.get(v)
     side_u = [u]
     side_v = [v]
+    blocks_by_cid: dict[int, list[str]] = {}
+    free_blocks: list[list[str]] = []
     for node in members:
         if node in (u, v):
             continue
-        if _prefer_side_u(node, u, v, w_adj, ml_comp):
+        cn = ok_ml_comp.get(node)
+        if cn is not None and cu is not None and cn == cu:
             side_u.append(node)
-        else:
+        elif cn is not None and cv is not None and cn == cv:
             side_v.append(node)
+        elif cn is not None:
+            blocks_by_cid.setdefault(cn, []).append(node)
+        else:
+            free_blocks.append([node])
+    atomic_blocks = [sorted(b) for _, b in sorted(blocks_by_cid.items())] + free_blocks
+    for block in atomic_blocks:
+        su_w = sum(w_adj.get(x, {}).get(u, 0.0) for x in block)
+        sv_w = sum(w_adj.get(x, {}).get(v, 0.0) for x in block)
+        if su_w > sv_w or (su_w == sv_w and block[0] < v):
+            side_u.extend(block)
+        else:
+            side_v.extend(block)
     return sorted(side_u), sorted(side_v)
 
 
 def _enforce_cannot_links(
-    clusters: list[list[str]], cl_in: set[tuple[str, str]], edges: list[tuple[str, str, float]], ml_comp: dict[str, int]
+    clusters: list[list[str]],
+    cl_in: set[tuple[str, str]],
+    edges: list[tuple[str, str, float]],
+    ok_ml_comp: dict[str, int],
 ) -> list[list[str]]:
     if not cl_in:
         return clusters
@@ -134,7 +178,7 @@ def _enforce_cannot_links(
         if violation is None:
             result.append(grp)
         else:
-            part_a, part_b = _split_conflicting_cluster(grp, violation[0], violation[1], w_adj, ml_comp)
+            part_a, part_b = _split_conflicting_cluster(grp, violation[0], violation[1], w_adj, ok_ml_comp)
             queue.append(part_a)
             queue.append(part_b)
     return result
@@ -150,8 +194,9 @@ def _apply_constraints(
     for u, v in cl_in:
         cl_adj[u].add(v)
         cl_adj[v].add(u)
-    ml_comp = _ml_components(ml_in)
-    separated = _enforce_cannot_links(clusters, cl_in, edges, ml_comp)
+    ok_ml_comp, ok_ml_groups = _consistent_ml_components(ml_in, cl_in)
+    gathered = _gather_consistent_ml_components(clusters, ok_ml_groups)
+    separated = _enforce_cannot_links(gathered, cl_in, edges, ok_ml_comp)
     return _enforce_must_links(separated, ml_in, cl_adj)
 
 

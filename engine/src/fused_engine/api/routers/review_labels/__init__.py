@@ -53,7 +53,7 @@ from fused_engine.schemas import (
     LttThresholdsResponse,
 )
 from fused_engine.schemas.review_outputs import ReviewLabelSubmitRequest
-from fused_engine.sqlutil import canonical_source_name
+from fused_engine.sqlutil import canonical_source_name, resolve_project_seed
 from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, _uuid7_str, resolve_model_version
 from fused_engine.storage.store import ProjectStore
@@ -185,8 +185,9 @@ def get_label_noise(
         mv_ver = mv.version if mv is not None else model_version
         if not rows:
             return LabelNoiseResponse(model_version=mv_ver, total_labeled=0, suspected_count=0, items=[])
+        seed = resolve_project_seed(store.read_config())
         keep_mask, self_conf = detect_noisy_labels_confident_learning(
-            [r.features for r in rows], [r.binary_label for r in rows], folds=folds, l2=l2
+            [r.features for r in rows], [r.binary_label for r in rows], folds=folds, l2=l2, seed=seed
         )
         items = [
             LabelNoiseItem(
@@ -223,8 +224,9 @@ def calibrate_beta(
                 store, session, label_set_id=req.label_set_id, model_version=req.model_version
             )
             if req.exclude_suspected_mislabels and rows:
+                seed = resolve_project_seed(store.read_config())
                 keep_mask, _ = detect_noisy_labels_confident_learning(
-                    [r.features for r in rows], [r.binary_label for r in rows]
+                    [r.features for r in rows], [r.binary_label for r in rows], seed=seed
                 )
                 rows = [r for r, keep in zip(rows, keep_mask, strict=True) if keep]
             if not rows:
@@ -310,6 +312,7 @@ def certify_ltt_thresholds_endpoint(
                     upper_grid=req.upper_grid,
                     lower_grid=req.lower_grid,
                     weights=req.weights,
+                    max_weight=req.max_weight,
                 )
             except ValueError as exc:
                 raise prob(

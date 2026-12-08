@@ -23,7 +23,11 @@ $domainTestMap = @{
     "blocking"                = "tests/unit/test_blocking_rules.py tests/unit/test_blocking_skew_and_cache.py tests/unit/test_blocking_metablocking.py"
     "cluster"                 = "tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_correlation.py tests/unit/test_cluster_ktruss_confidence.py tests/unit/test_cluster_metrics.py tests/unit/test_cluster_incremental.py tests/unit/test_incremental_drift_online_em.py tests/unit/test_cluster_runner.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_sbl.py"
     "cluster/correlation"     = "tests/unit/test_cluster_correlation.py tests/unit/test_cluster_ktruss_confidence.py"
+    "cluster/correlation/constraints" = "tests/unit/test_cluster_correlation.py"
+    "cluster/correlation/topology" = "tests/unit/test_cluster_ktruss_confidence.py"
     "cluster/incremental"     = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py tests/unit/test_incremental_drift_online_em.py"
+    "cluster/incremental_drift" = "tests/unit/test_incremental_drift_online_em.py"
+    "cluster/incremental_persist/telemetry" = "tests/unit/test_incremental_drift_online_em.py tests/unit/test_cluster_incremental.py"
     "cluster/metrics"         = "tests/unit/test_cluster_metrics.py tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_runner.py tests/unit/test_dashboard_metrics.py"
     "cluster/persist"         = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_incremental.py tests/unit/api/test_outputs.py"
     "review"                  = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py tests/unit/test_review_active_cleanlab.py"
@@ -41,8 +45,13 @@ $domainTestMap = @{
     "training"                = "tests/unit/test_training.py tests/unit/test_training_retrain.py"
     "predict"                 = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py"
     "export"                  = "tests/unit/test_ingest_and_export.py tests/unit/test_export_fd_survivorship_mi.py tests/unit/test_export_security.py"
+    "export/imputation"       = "tests/unit/test_export_fd_survivorship_mi.py"
+    "export/survivorship_rules" = "tests/unit/test_export_fd_survivorship_mi.py"
     "ingest"                  = "tests/unit/test_ingest_and_export.py tests/unit/api/test_ingest.py"
-    "normalize"               = "tests/unit/test_normalize.py"
+    "normalize"               = "tests/unit/test_normalize.py tests/unit/test_normalize_rare_token_idf.py tests/unit/test_org_simhash_s2br.py"
+    "normalize/org_signature" = "tests/unit/test_org_simhash_s2br.py"
+    "normalize/rare_tokens"   = "tests/unit/test_normalize_rare_token_idf.py"
+    "normalize/dba"           = "tests/unit/test_normalize.py"
     "profile"                 = "tests/unit/test_profile.py"
     "sqlutil"                 = "tests/unit/test_sqlutil.py"
     "governor"                = "tests/unit/test_core_runtime.py"
@@ -55,13 +64,14 @@ $domainTestMap = @{
     "cache"                   = "tests/unit/test_observability.py"
     "errors"                  = "tests/unit/test_guards_and_schemas.py tests/unit/test_splink_and_hygiene.py"
     "logging"                 = "tests/unit/test_core_runtime.py tests/unit/test_observability.py"
-    "presets"                 = "tests/unit/test_ingest_and_export.py tests/unit/test_matching_rules.py tests/unit/api/test_projects.py"
+    "presets"                 = "tests/unit/test_ph_seed_and_presets.py tests/unit/test_ingest_and_export.py tests/unit/test_matching_rules.py tests/unit/api/test_projects.py"
     "api/deps"                = "tests/unit/test_api_deps_and_unicode.py tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py tests/unit/api/test_projects.py"
     "api/export_openapi"      = "tests/unit/test_core_runtime.py tests/unit/test_guards_and_schemas.py"
     "api/responses"           = "tests/unit/test_guards_and_schemas.py tests/unit/test_splink_and_hygiene.py"
     "api/routers/blocking"    = "tests/unit/api/test_blocking_and_comparisons.py"
     "api/routers/comparisons" = "tests/unit/api/test_blocking_and_comparisons.py tests/unit/test_comparisons.py"
-    "api/routers/dashboard"   = "tests/unit/api/test_dashboard.py tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
+    "api/routers/dashboard"   = "tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py tests/unit/api/test_dashboard.py"
+    "api/routers/dashboard_stats/survey_ci" = "tests/unit/test_dashboard_metrics.py tests/unit/test_review_holdout.py"
     "api/routers/libraries"   = "tests/unit/api/test_normalize_and_libraries.py"
     "api/routers/normalize"   = "tests/unit/api/test_normalize_and_libraries.py"
     "api/routers/outputs"     = "tests/unit/api/test_outputs.py tests/unit/test_export_security.py"
@@ -132,6 +142,7 @@ function Resolve-DynamicModuleMap([string]$RepoRoot) {
 function Start-HttpWorkerWithRetry(
     [string]$CrExe,
     [string]$WorkDir,
+    [string]$ResourcesDir,
     [System.Collections.Generic.HashSet[int]]$UsedPorts,
     [int]$MaxAttempts = 3
 ) {
@@ -154,6 +165,7 @@ function Start-HttpWorkerWithRetry(
         $psi.Environment["PYTHONPATH"] = (Join-Path $WorkDir "src")
         $psi.Environment["PYTHONDONTWRITEBYTECODE"] = "1"
         $psi.Environment["HYPOTHESIS_PROFILE"] = "mutate"
+        $psi.Environment["FUSE_RESOURCES_DIR"] = $ResourcesDir
         $proc = [System.Diagnostics.Process]::Start($psi)
 
         $ready = $false
@@ -331,7 +343,7 @@ try {
                         Copy-Item -LiteralPath "engine/src" -Destination (Join-Path $wDir "src") -Recurse -Force
                         Get-ChildItem -Path (Join-Path $wDir "src") -Directory -Filter "__pycache__" -Recurse | Remove-Item -Recurse -Force
                         Copy-Item -LiteralPath "engine/pyproject.toml" -Destination (Join-Path $wDir "pyproject.toml") -Force
-                        $worker = Start-HttpWorkerWithRetry -CrExe $crExe -WorkDir $wDir -UsedPorts $usedPorts
+                        $worker = Start-HttpWorkerWithRetry -CrExe $crExe -WorkDir $wDir -ResourcesDir (Join-Path $repoRoot "resources") -UsedPorts $usedPorts
                         $procs.Add($worker.Process)
                         $urls.Add("`"http://127.0.0.1:$($worker.Port)`"")
                     }

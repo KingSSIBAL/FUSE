@@ -64,6 +64,7 @@ class _PersistBackupState:
     drift_model_version: str | None = None
     prev_drift_telemetry: dict[str, Any] | None = None
     drift_telemetry_persisted: bool = False
+    created_drift_ref_table: str | None = None
 
     @property
     def tok(self) -> str:
@@ -200,6 +201,9 @@ def _rollback_persist_backup_state(
 ) -> None:
     raw_con = getattr(con, "_raw", getattr(con, "_cursor", con))
     _rollback_sqlite_bridges(store, backup)
+    if backup.created_drift_ref_table:
+        with contextlib.suppress(Exception):
+            su.drop_rel(raw_con, backup.created_drift_ref_table)
     had_disk_clusters = _restore_parquet_backups(backup)
     if backup.scored_dir is not None:
         with contextlib.suppress(Exception):
@@ -233,6 +237,7 @@ def _needs_persist_rollback(backup: _PersistBackupState) -> bool:
         or backup.created_bridge_ids
         or backup.created_tombstone_ids
         or backup.drift_telemetry_persisted
+        or backup.created_drift_ref_table
         or backup.inmem_cl_snap
     )
 
@@ -275,6 +280,7 @@ def persist_incremental_results(
     on_commit: Callable[[], None] | None = None,
     force_clusters_persist: bool = False,
     telemetry_out: dict[str, Any] | None = None,
+    seed: int | None = None,
 ) -> None:
     from fused_engine.cluster import incremental as _inc_mod
 
@@ -313,6 +319,7 @@ def persist_incremental_results(
             n_curr_records = (
                 _count_relation_rows(con, clusters_table) if _table_exists(con, clusters_table) else n_base_records
             )
+            eff_seed = su.resolve_project_seed(cfg, seed)
             drift_telemetry, prev_drift = (
                 _compute_drift_telemetry(
                     con,
@@ -321,6 +328,8 @@ def persist_incremental_results(
                     model_version,
                     n_base_records=n_base_records,
                     n_curr_records=n_curr_records,
+                    seed=eff_seed,
+                    backup=backup,
                 )
                 if has_edge_changes
                 else (None, None)

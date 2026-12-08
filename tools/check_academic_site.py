@@ -17,12 +17,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 CORE_HTML = ("site/index.html", "site/methodology.html")
 DEEP_HTML = ("site/systems.html", "site/benchmarks.html", "site/cite.html")
-CORE_ASSETS = ("site/assets/styles.css", "site/assets/site.js")
+_OPTIONAL_CSS_ASSETS = ("site/assets/article.css", "site/assets/labs.css", "site/assets/responsive.css")
+CORE_ASSETS = ("site/assets/styles.css", *_OPTIONAL_CSS_ASSETS, "site/assets/site.js")
 DEEP_ASSETS = ("site/assets/b3-lab.js", "site/assets/benchmark-explorer.js", "site/assets/citation-studio.js")
 YAML_FILES = ("CITATION.cff", ".github/workflows/pages.yml")
 
 ALL_EXPECTED = (*CORE_HTML, *DEEP_HTML, *CORE_ASSETS, *DEEP_ASSETS, *YAML_FILES)
 ALL_HTML = (*CORE_HTML, *DEEP_HTML)
+_BACKTICK_EXEMPT_TAGS = frozenset({"code", "pre", "script", "style", "textarea"})
 
 REQUIRED_LAB_IDS: dict[str, str] = {
     "site/methodology.html": "fs-lab",
@@ -54,6 +56,8 @@ class PageAudit:
     asset_urls: list[tuple[str, str]] = field(default_factory=list)
     anchor_hrefs: list[str] = field(default_factory=list)
     inline_styles: list[str] = field(default_factory=list)
+    backtick_exempt_depth: int = 0
+    backtick_findings: list[tuple[int, str]] = field(default_factory=list)
 
 
 class PortalHTMLParser(HTMLParser):
@@ -61,10 +65,15 @@ class PortalHTMLParser(HTMLParser):
         super().__init__()
         self.audit = PageAudit()
 
+    def _adjust_exempt_depth(self, tag: str, delta: int) -> None:
+        if tag.lower() in _BACKTICK_EXEMPT_TAGS:
+            self.audit.backtick_exempt_depth = max(0, self.audit.backtick_exempt_depth + delta)
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = {k.lower(): (v or "") for k, v in attrs}
         if elem_id := attr_map.get("id"):
             self.audit.ids.add(elem_id)
+        self._adjust_exempt_depth(tag, 1)
         self._update_landmarks(tag, attr_map)
         self._collect_tag_urls(tag, attr_map)
 
@@ -93,6 +102,7 @@ class PortalHTMLParser(HTMLParser):
                 self.audit.nav_aria_current.append(attr_map["href"].strip())
 
     def handle_endtag(self, tag: str) -> None:
+        self._adjust_exempt_depth(tag, -1)
         if tag == "style":
             self.audit.in_style = False
         elif tag == "title":
@@ -109,6 +119,9 @@ class PortalHTMLParser(HTMLParser):
             self.audit.title_chunks.append(data)
         if self.audit.in_h1:
             self.audit.h1_chunks.append(data)
+        if self.audit.backtick_exempt_depth == 0 and "`" in data:
+            line_no, _ = self.getpos()
+            self.audit.backtick_findings.append((line_no, " ".join(data.split())[:80]))
 
 
 def _is_external_http(url: str) -> bool:
@@ -217,6 +230,8 @@ def _audit_single_html_page(rel: str, path: Path, site_root: Path, errors: list[
     if audit.h1_count < 1:
         errors.append(f"{rel}: missing <h1> heading")
     _verify_page_identity(rel, path, audit, errors)
+    for line_no, snippet in audit.backtick_findings:
+        errors.append(f"{rel}:{line_no}: unrendered literal Markdown backtick outside <code>/<pre>: '{snippet}'")
     for css_block in audit.inline_styles:
         _check_css_urls(rel, css_block, path.parent, site_root, errors)
     return audit
@@ -287,10 +302,18 @@ def _check_yaml_files(repo_root: Path, errors: list[str]) -> None:
         errors.append(".github/workflows/pages.yml: invalid GitHub Actions workflow structure")
 
 
+def _should_skip_optional_css(rel: str, repo_root: Path) -> bool:
+    if rel not in _OPTIONAL_CSS_ASSETS or repo_root.resolve() == REPO_ROOT:
+        return False
+    return not (repo_root / rel).exists()
+
+
 def check_academic_site(repo_root: Path = REPO_ROOT) -> list[str]:
     errors: list[str] = []
 
     for rel in ALL_EXPECTED:
+        if _should_skip_optional_css(rel, repo_root):
+            continue
         full_path = repo_root / rel
         if not full_path.is_file() or full_path.stat().st_size == 0:
             errors.append(f"{rel}: expected non-empty file does not exist")

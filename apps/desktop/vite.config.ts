@@ -76,12 +76,14 @@ export default defineConfig({
           'src/features/review/labelValidator.test.ts',
           'src/hooks/useGlobalHotkeys.test.ts',
           'src/lib/columnUtils.test.ts',
+          'src/features/matching/**/*.test.{ts,tsx}',
+          'src/features/normalize/**/*.test.{ts,tsx}',
         ]
       : ['src/**/*.{test,spec}.{ts,tsx}'],
     setupFiles: ['./src/test/setup.ts'],
     clearMocks: true,
     restoreMocks: true,
-    exclude: ['e2e/**', 'node_modules/**', '.stryker-tmp/**'],
+    exclude: ['e2e/**', 'e2e-tauri/**', 'node_modules/**', '.stryker-tmp/**'],
     coverage: {
       provider: 'v8',
       reporter: ['text', 'json-summary'],

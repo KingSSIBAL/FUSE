@@ -285,7 +285,9 @@ def test_run_profile_job_batches_metrics_and_samples_placeholder_breakdown() -> 
             run_profile_job(JobContext("jb1", "profile", {"source_name": "batch"}, pst, threading.Event()))
 
         full_scans = [c.args[1] for c in spy_rows.call_args_list if '"src_batch"' in c.args[1]]
-        bd_queries = [c.args[1] for c in spy_rows.call_args_list if "GROUP BY 1 ORDER BY c DESC LIMIT 10" in c.args[1]]
+        bd_queries = [
+            c.args[1] for c in spy_rows.call_args_list if "GROUP BY 1 ORDER BY c DESC, 1 ASC LIMIT 10" in c.args[1]
+        ]
         assert len(full_scans) == 1
         assert spy_single.call_count == 0
         assert len(bd_queries) == 2
@@ -688,3 +690,15 @@ def test_complex_and_interval_types_not_misclassified_and_batch_profile_succeeds
         ).suggested_type
         != "numeric"
     )
+
+
+def test_suggest_semantic_type_name_only_and_confidence_ordering() -> None:
+    """Verify name-only suggestions work with empty samples and higher sample confidence beats lower-named ties."""
+    name_only = suggest_semantic_type("email", "VARCHAR", sample_values=[])
+    assert name_only.suggested_type == "email"
+    assert name_only.confidence >= 0.7
+
+    # 'address' sorts before 'email' alphabetically, so sample-backed 'email' (0.85) must beat name-only 'address' (0.75).
+    sample_wins = suggest_semantic_type("address", "VARCHAR", sample_values=["a@b.com", "c@d.com"])
+    assert sample_wins.suggested_type == "email"
+    assert sample_wins.confidence > 0.75

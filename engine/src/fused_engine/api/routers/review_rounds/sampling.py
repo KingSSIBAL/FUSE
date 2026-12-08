@@ -322,7 +322,7 @@ def _fallback_raw_parquet_pairs(con: DuckCon, pool_src: list[str], pref_uid: str
         else "'default'"
     )
     rows = con.execute(
-        f"SELECT {sl_sql}, CAST({id_l} AS VARCHAR), {sr_sql}, CAST({id_r} AS VARCHAR) FROM read_parquet(?, union_by_name=true) LIMIT ?",  # noqa: S608
+        f"SELECT {sl_sql}, CAST({id_l} AS VARCHAR), {sr_sql}, CAST({id_r} AS VARCHAR) FROM read_parquet(?, union_by_name=true) ORDER BY 2 ASC, 4 ASC, 1 ASC, 3 ASC LIMIT ?",  # noqa: S608
         [pool_src, limit_n],
     ).fetchall()
     return [_format_round_pair_id(r[0], r[1], r[2], r[3]) for r in rows]

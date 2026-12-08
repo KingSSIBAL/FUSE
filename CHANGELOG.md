@@ -2,6 +2,21 @@
 
 All notable changes to **FUSE** are documented in this file.
 
+## [0.7.0] - 2026-12-08
+
+### Highlights
+- **Release Pipeline & Authenticode Signing (`0.7-01`):**
+  - Added single-command atomic version bumping (`tools/bump_version.py`), changelog extraction and SHA-256 checksum sidecar/summary generation (`tools/release_notes.py`), Authenticode signing helper (`tools/sign_artifacts.ps1`), and versioned release artifacts (`FUSE-<ver>-win-x64.zip`, `-setup.exe`, `-win-x64.msi`, `-sbom.cdx.json`) with SLSA build provenance and CycloneDX SBOM attestations in `.github/workflows/release.yml`.
+- **Windows Installers, LTSC Guard & Read-Only NTFS Smoke (`0.7-02`):**
+  - Added NSIS `.exe` and WiX `.msi` installer packaging (`tools/build_installers.ps1`), WinGet manifest generator (`packaging/winget/`), pre-launch missing-WebView2 native dialog for Windows 10 LTSC and air-gapped machines (`apps/desktop/src-tauri/src/webview2_check.rs`), and an automated read-only `icacls` NTFS smoke test (`tools/smoke_readonly_ntfs.ps1`).
+- **Real-Tauri WebView2 E2E Suite (`0.7-03`):**
+  - Added a compiled-binary `tauri-driver` + `msedgedriver` WebView2 E2E suite (`apps/desktop/e2e-tauri/` and `tools/run_e2e_tauri.ps1`) verifying real workspace persistence, native export confinement and formula sanitization, `slt.js` iframe `postMessage` + W3C CSP enforcement, `CloseRequested` cancel-and-drain, and single-instance focus handoff.
+- **Mathematical Rigor, Seed Reproducibility & Dual Verification (`R = 10,000` MC + 4-Pillar Formal Proof Suite):**
+  - Added spillable `B1` rare-token IDF (`rare_token_idf`) and `S2_br` opt-in 128-bit org SimHash (`org_simhash_128`) + branch-number conflict gating, weighted Waudby-Smith & Ramdas (2024) LTT 3-zone certification, immutable baseline drift snapshots for Sequential E-C2ST, `PYTHONHASHSEED`-independent tie-breakers (`NFR-R3`, including `seed=0`), and fixed straddling-stratum zero-FN Wendell–Schmee guards in `dashboard_stats` Recall/F1 95% CIs.
+  - Added `tools/verify_math_mc.py` (`docs/perf/math_mc_10k.json`, `7/7` suites passing at `R = 10,000`) and the 4-pillar formal verification suite `tools/verify_math_formal.py` / `just verify-formal` (`docs/perf/math_formal_cert.json`, `21/21` checks passing across non-vacuous Z3 SMT proofs, exact finite-universe enumeration & minimax FWER, SymPy algebraic/KKT certificates, and independent `mpmath`/`scipy`/`networkx` oracles).
+- **Public Documentation & `site/` Parity (`0.7-04`):**
+  - Published the stage-by-stage User Manual (`docs/manual/`), worked `fake_1000` and `febrl4` tutorials (`docs/tutorials/`), `docs/troubleshooting.md`, `ARCHITECTURE.md` (with `/api/v1` OpenAPI and `.fuse` `1.0.0` stability guarantees), community templates (`CONTRIBUTING.md`, `CODE_OF_CONDUCT.md`, `.github/ISSUE_TEMPLATE/`, `.github/PULL_REQUEST_TEMPLATE.md`), and refreshed `site/` benchmarks and APA 7 citations.
+
 ## [0.6.0] - 2026-12-07
 
 ### Highlights

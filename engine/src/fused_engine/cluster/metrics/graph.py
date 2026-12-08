@@ -109,7 +109,9 @@ def _format_suspicious_item(
     }
 
 
-def _compute_ktruss_and_maxst_by_cluster(con: duckdb.DuckDBPyConnection) -> dict[str, tuple[bool, float]]:
+def _compute_ktruss_and_maxst_by_cluster(
+    con: duckdb.DuckDBPyConnection, *, seed: int = 42
+) -> dict[str, tuple[bool, float]]:
     meta_rows = con.execute(
         "SELECT CAST(cluster_id AS VARCHAR), cluster_size, n_edges FROM _fused_multi_stats ORDER BY cluster_size DESC, density ASC, CAST(cluster_id AS VARCHAR) ASC LIMIT 200"
     ).fetchall()
@@ -132,7 +134,7 @@ def _compute_ktruss_and_maxst_by_cluster(con: duckdb.DuckDBPyConnection) -> dict
     for cid_r, ul, ur, mp in con.execute(q, [list(elig_sizes)]).fetchall():
         edges_by_cid[str(cid_r)].append((str(ul), str(ur), float(mp) if mp is not None else 0.0))
     for cid_s, sz in elig_sizes.items():
-        topo[cid_s] = compute_cluster_topology_diagnostics(sz, edges_by_cid.get(cid_s, []))
+        topo[cid_s] = compute_cluster_topology_diagnostics(sz, edges_by_cid.get(cid_s, []), seed=seed)
     return topo
 
 
@@ -429,7 +431,7 @@ def compute_cluster_graph_metrics(
                 nc = {**clique_nc, **nc}
         else:
             nc, bridges = clique_nc, []
-        topo_by_cid = _compute_ktruss_and_maxst_by_cluster(con)
+        topo_by_cid = _compute_ktruss_and_maxst_by_cluster(con, seed=su.resolve_project_seed(cfg))
         susp, dens_sum = _query_suspicious_and_density(
             con, bridges, sng, tot_cl, hairball_node_cutoff=hb_limit, topo_by_cid=topo_by_cid
         )

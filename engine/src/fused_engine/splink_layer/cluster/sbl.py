@@ -209,6 +209,9 @@ def _cluster_sbl_bipartite_exact(
         else ""
     )
     s0_lit = sql_str(s0)
+    thr_sql = (
+        f" AND CAST(e.w AS DOUBLE) >= {float(threshold_match_weight)}" if threshold_match_weight is not None else ""
+    )
     con.execute(
         "CREATE OR REPLACE TEMP TABLE _fused_sbl_xe AS "  # noqa: S608
         "WITH xe AS ("
@@ -216,7 +219,7 @@ def _cluster_sbl_bipartite_exact(
         f"CASE WHEN nl.source_dataset = {s0_lit} THEN CAST(e.v AS VARCHAR) ELSE CAST(e.u AS VARCHAR) END AS r_id, "
         "CAST(e.w AS DOUBLE) AS w, CAST(e.tb AS UBIGINT) AS tb "
         "FROM _fused_sbl_valid e JOIN _fused_sbl_nodes nl ON e.u = nl.unique_id JOIN _fused_sbl_nodes nr ON e.v = nr.unique_id "
-        "WHERE nl.source_dataset != nr.source_dataset"
+        f"WHERE nl.source_dataset != nr.source_dataset{thr_sql}"
         f") SELECT l_id, r_id, w, tb FROM xe{drop_qual}"
     )
     stats = con.execute("SELECT COUNT(*), MIN(w) FROM _fused_sbl_xe").fetchone()

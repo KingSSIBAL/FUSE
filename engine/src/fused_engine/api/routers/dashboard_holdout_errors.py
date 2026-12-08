@@ -150,7 +150,7 @@ def _build_benchmark_errors_sql(
         f"SELECT CAST({q_uid_l} AS VARCHAR), CAST({q_uid_r} AS VARCHAR), COALESCE(s.match_weight, 0.0)::DOUBLE, (tl.truth_cid = tr.truth_cid) AS is_tm, {src_cols}, COUNT(*) OVER () "
         f"FROM {escape_identifier(scored_table)} s INNER JOIN truth_nodes tl ON {join_l} INNER JOIN truth_nodes tr ON {join_r} "
         f"WHERE {not_self} AND ((s.match_weight >= ? AND tl.truth_cid != tr.truth_cid) OR (s.match_weight < ? AND tl.truth_cid = tr.truth_cid)) "
-        f"ORDER BY ABS(COALESCE(s.match_weight, 0.0) - ?) ASC LIMIT 100"
+        f"ORDER BY ABS(COALESCE(s.match_weight, 0.0) - ?) ASC, CAST({q_uid_l} AS VARCHAR) ASC, CAST({q_uid_r} AS VARCHAR) ASC LIMIT 100"
     )
 
 

@@ -1,0 +1,59 @@
+name: Bug Report
+description: Report a crash, incorrect linkage result, UI issue, or packaging bug in FUSE.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting a bug! **Never attach raw sensitive datasets or `project.sqlite` files.**
+        Use **About / Diagnostics -> Export Diagnostics Bundle** inside FUSE to attach a PII-scrubbed archive if applicable.
+  - type: input
+    id: version
+    attributes:
+      label: FUSE Version & Distribution
+      description: e.g., v0.6.0 portable .zip, NSIS setup .exe, or WiX .msi
+      placeholder: "v0.6.0 (portable .zip)"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version & Hardware
+      description: OS build, RAM, and WebView2 mode (Evergreen vs drop-in Fixed Version)
+      placeholder: "Windows 11 24H2 x64, 16 GB RAM, Evergreen WebView2"
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Pipeline Stage
+      options:
+        - "Startup / Installer / WebView2"
+        - "Stage 0: Projects & Workspaces"
+        - "Stage 1: Ingest, Profiling & Macros"
+        - "Stage 2: Blocking, Comparisons & EM Training"
+        - "Stage 3: Clerical Review, Calibration & Holdout"
+        - "Stage 4: Clustering, Incremental & Export"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce
+      description: Clear steps to reproduce (preferably using a bundled preset such as fake_1000 or febrl4)
+    validations:
+      required: true
+  - type: textarea
+    id: expected_actual
+    attributes:
+      label: Expected vs. Actual Behavior
+    validations:
+      required: true
+  - type: checkboxes
+    id: pii_confirm
+    attributes:
+      label: Privacy Check
+      options:
+        - label: I confirm no unredacted PII, raw records, or bearer tokens are attached.
+          required: true

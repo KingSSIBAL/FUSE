@@ -35,6 +35,7 @@ from fused_engine.schemas import (
     FuseBaseModel,
     HealthResponse,
     LabelSetCreateRequest,
+    LttThresholdsRequest,
     PredictRequest,
     ProblemDetails,
     ProjectCreateRequest,
@@ -83,6 +84,13 @@ def test_c03_fuse_base_model_extra_forbid_and_schema_bounds() -> None:
         ),
         (ColumnSchema, {"name": "fn", "type": "VARCHAR"}, {"name": "fn", "type": "INT", "x": 1}),
         (ProjectCreateRequest, {"name": "P", "path": "/p"}, {"name": "P", "path": "/p", "x": 1}),
+        (ProjectCreateRequest, {"name": "P", "path": "/p", "seed": 0}, {"name": "P", "path": "/p", "seed": -1}),
+        (
+            ProjectCreateRequest,
+            {"name": "P", "path": "/p", "seed": 2_147_483_647},
+            {"name": "P", "path": "/p", "seed": 2_147_483_648},
+        ),
+        (LttThresholdsRequest, {"max_weight": 0.5}, {"max_weight": 0.0}),
         (LabelSetCreateRequest, {"name": "GT", "kind": "human"}, {"name": "GT", "kind": "bad"}),
         (
             ExportRequest,

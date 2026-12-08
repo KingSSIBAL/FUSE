@@ -224,6 +224,7 @@ def _collect_column_conflicts(
     attr_cols: Sequence[str],
     golden: Mapping[str, Any],
     surv_cfg: SurvivorshipConfig,
+    fd_repaired_cols: frozenset[str] = frozenset(),
 ) -> list[dict[str, Any]]:
     conflicts: list[dict[str, Any]] = []
     for col in attr_cols:
@@ -232,10 +233,32 @@ def _collect_column_conflicts(
             if (val := rec.get(col)) is not None:
                 uniq.setdefault(_freeze_hashable(val), val)
         if len(uniq) > 1:
-            strat = surv_cfg.column_strategies.get(col, surv_cfg.default_strategy)
+            strat = (
+                "fd_mpd"
+                if (col in fd_repaired_cols and col not in surv_cfg.column_strategies)
+                else surv_cfg.column_strategies.get(col, surv_cfg.default_strategy)
+            )
             cands = sorted(uniq.values(), key=_canon_tie_key)
             conflicts.append({"column": col, "strategy": strat, "chosen": golden.get(col), "candidates": cands})
     return conflicts
+
+
+def _apply_fd_group_repairs(
+    records: Sequence[Mapping[str, Any]],
+    golden: dict[str, Any],
+    valid_fd_by_group: Mapping[tuple[str, ...], Sequence[tuple[Any, ...]] | _FDGroupIndex] | None,
+) -> frozenset[str]:
+    repaired: set[str] = set()
+    for g_cols, fds in (valid_fd_by_group or {}).items():
+        if not all(c in golden for c in g_cols):
+            continue
+        if isinstance(fds, _FDGroupIndex):
+            golden.update(_resolve_fd_group_indexed(records, g_cols, fds))
+            repaired.update(g_cols)
+        elif fds:
+            golden.update(resolve_golden_record_fd_mpd(records, g_cols, valid_fd_tuples=fds))
+            repaired.update(g_cols)
+    return frozenset(repaired)
 
 
 def resolve_cluster_golden_record(
@@ -247,18 +270,14 @@ def resolve_cluster_golden_record(
     if not attr_cols:
         return {}, []
     golden = resolve_golden_record_fd_mpd(records, attr_cols, valid_fd_tuples=None)
-    for g_cols, fds in (valid_fd_by_group or {}).items():
-        if not all(c in golden for c in g_cols):
-            continue
-        if isinstance(fds, _FDGroupIndex):
-            golden.update(_resolve_fd_group_indexed(records, g_cols, fds))
-        elif fds:
-            golden.update(resolve_golden_record_fd_mpd(records, g_cols, valid_fd_tuples=fds))
+    fd_repaired_cols = _apply_fd_group_repairs(records, golden, valid_fd_by_group)
     for col in attr_cols:
+        if col in fd_repaired_cols and col not in surv_cfg.column_strategies:
+            continue
         strat = surv_cfg.column_strategies.get(col, surv_cfg.default_strategy)
         if strat not in ("medoid", "fd_mpd"):
             golden[col] = _resolve_column_strategy_value(records, col, strat, surv_cfg.source_priority, golden[col])
-    return golden, _collect_column_conflicts(records, attr_cols, golden, surv_cfg)
+    return golden, _collect_column_conflicts(records, attr_cols, golden, surv_cfg, fd_repaired_cols)
 
 
 def _fd_canon_order_sql(g_cols: Sequence[str], alias: str = "") -> str:

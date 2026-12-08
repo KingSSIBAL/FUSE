@@ -37,6 +37,7 @@ from fused_engine.sqlutil import (
     preferred_uid_from_cfg,
     project_select_sql,
     resolve_pair_id_col,
+    resolve_project_seed,
 )
 from fused_engine.storage.models import ClusterTombstone
 from fused_engine.storage.store import ProjectStore
@@ -96,7 +97,9 @@ def list_clusters(
                 min_density=min_density,
             )
             rows_out = con.execute(sql, params).to_arrow_table().to_pylist()
-            _enrich_page_cluster_topology(con, rows_out, q_tbl, m_uid, sp_info, threshold)
+            _enrich_page_cluster_topology(
+                con, rows_out, q_tbl, m_uid, sp_info, threshold, seed=resolve_project_seed(cfg)
+            )
             return [ClusterSummaryItem.model_validate(r) for r in rows_out]
     except HTTPException:
         raise
@@ -153,6 +156,7 @@ def get_cluster_detail(
                 src_canon_map=src_canon_map,
                 sp_info=sp_info,
                 threshold=threshold,
+                preferred_uid=pref_uid,
             )
             uid_l_col = resolve_pair_id_col(sp_info[0], "l", preferred_uid=pref_uid) if sp_info is not None else None
             uid_r_col = resolve_pair_id_col(sp_info[0], "r", preferred_uid=pref_uid) if sp_info is not None else None
@@ -183,6 +187,7 @@ def get_cluster_detail(
                 uid_l_col=uid_l_col,
                 uid_r_col=uid_r_col,
                 src_canon_map=src_canon_map,
+                seed=resolve_project_seed(cfg),
             )
             return ClusterDetailResponse(
                 cluster_id=cluster_id,
@@ -216,7 +221,9 @@ def _load_active_drift_telemetry(store: ProjectStore) -> DriftTelemetrySummary |
     raw = mv.metrics_json.get("drift_telemetry")
     if not isinstance(raw, Mapping):
         return None
-    return DriftTelemetrySummary.model_validate(raw)
+    # Strip internal E-C2ST monitor continuation state (theta/bias/means/scales/ref_offset) before public schema validation.
+    summary = {k: v for k, v in raw.items() if k in DriftTelemetrySummary.model_fields}
+    return DriftTelemetrySummary.model_validate(summary)
 
 
 @router.get("/outputs/tombstones", response_model=TombstonesResponse)
