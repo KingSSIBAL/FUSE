@@ -35,6 +35,146 @@ def _pw_metrics(
     return training.extract_truth_space_metrics_at_threshold(recs, threshold_weight=tw)
 
 
+def test_em_probabilities_simplex_exact_branches() -> None:
+    """Verify exact boundaries in _project_bounded_simplex and _clamp_subfloor_levels."""
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    eps = em_prob.PROB_EPSILON
+    for bad in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="total_mass"):
+            em_prob._project_bounded_simplex([1.0], bad)
+        with pytest.raises(ValueError, match="floor"):
+            em_prob._project_bounded_simplex([1.0], 1.0, floor=bad)
+    with pytest.raises(ValueError, match="floor"):
+        em_prob._project_bounded_simplex([1.0], 1.0, floor=-1e-6)
+
+    assert em_prob._project_bounded_simplex([], 0.5) == []
+    assert em_prob._project_bounded_simplex([1.0], 0.05, floor=0.2) == pytest.approx([0.2])
+    assert em_prob._project_bounded_simplex([1.0], 0.4, floor=0.1) == pytest.approx([0.4])
+    assert em_prob._project_bounded_simplex([1.0], 1.5, floor=0.1) == pytest.approx([1.0 - eps])
+    assert em_prob._project_bounded_simplex([1.0, 100.0], 0.4, floor=0.2) == pytest.approx([0.2, 0.2])
+    assert em_prob._project_bounded_simplex([1.0, 100.0], 0.3, floor=0.2) == pytest.approx([0.2, 0.2])
+    assert em_prob._project_bounded_simplex([1.0, 3.0], 1.0, floor=0.0) == pytest.approx([0.25, 0.75], abs=1e-12)
+    assert em_prob._project_bounded_simplex([0.0, -1.0, float("nan")], 0.6, floor=0.1) == pytest.approx([0.2, 0.2, 0.2])
+    assert em_prob._project_bounded_simplex([1e-308, 3e-308], 1.0) == pytest.approx([0.25, 0.75], abs=1e-12)
+
+    comp_u_none = {
+        "output_column_name": "c_un",
+        "comparison_levels": [
+            {"sql_condition": "l0", "u_probability": None, "m_probability": 0.0},
+            {"sql_condition": "l1", "u_probability": None, "m_probability": 0.5},
+        ],
+    }
+    res_un = em_prob._clamp_subfloor_levels(comp_u_none)
+    assert [lv["m_probability"] for lv in res_un["comparison_levels"]] == pytest.approx([eps, 0.5 - eps], abs=1e-12)
+
+    comp_hi1 = {
+        "output_column_name": "c_hi1",
+        "comparison_levels": [{"sql_condition": "l0", "m_probability": 1.0 - 1e-8, "u_probability": 1.0 - eps}],
+    }
+    res_hi1 = em_prob._clamp_subfloor_levels(comp_hi1)
+    assert res_hi1["comparison_levels"][0]["m_probability"] == pytest.approx(1.0 - eps, abs=1e-12)
+    assert res_hi1["comparison_levels"][0]["u_probability"] == 1.0 - eps
+
+
+def test_em_probabilities_subfloor_and_median_exact_branches() -> None:
+    """Verify _clamp_subfloor_levels cap/exact-preservation and _apply_median_probs branches."""
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    eps = em_prob.PROB_EPSILON
+    comp_eps = {
+        "output_column_name": "c_eps",
+        "comparison_levels": [
+            {"sql_condition": "f", "m_probability": 0.6, "fix_m_probability": True, "u_probability": eps},
+            {"sql_condition": "u1", "m_probability": 0.2, "u_probability": 0.5},
+            {"sql_condition": "u2", "m_probability": 0.2 + 1e-10, "u_probability": 0.5 - eps},
+        ],
+    }
+    res_eps = em_prob._clamp_subfloor_levels(comp_eps)
+    assert res_eps["comparison_levels"][0]["u_probability"] == eps
+    assert sum(lv["m_probability"] for lv in res_eps["comparison_levels"][1:]) == pytest.approx(0.4, abs=1e-13)
+
+    comp_cap = {
+        "output_column_name": "c_cap",
+        "comparison_levels": [
+            {"is_null_level": True, "sql_condition": "NULL"},
+            {"sql_condition": "f", "m_probability": 0.6, "fix_m_probability": True, "u_probability": None},
+            {"sql_condition": "u1", "m_probability": 0.3, "u_probability": 0.0},
+            {"sql_condition": "u2", "m_probability": 0.3, "u_probability": 0.4},
+        ],
+    }
+    res_cap = em_prob._clamp_subfloor_levels(comp_cap)
+    nn_cap = res_cap["comparison_levels"][1:]
+    assert nn_cap[0]["m_probability"] == pytest.approx(0.6)
+    assert [nn_cap[1]["m_probability"], nn_cap[2]["m_probability"]] == pytest.approx([0.2, 0.2], abs=1e-12)
+    assert [nn_cap[1]["u_probability"], nn_cap[2]["u_probability"]] == pytest.approx([eps, 0.4 - eps], abs=1e-12)
+
+    comp_valid = {
+        "output_column_name": "c_ok",
+        "comparison_levels": [
+            {"sql_condition": "f", "m_probability": 0.6, "fix_m_probability": True, "u_probability": 0.11},
+            {"sql_condition": "u1", "m_probability": 0.2, "u_probability": 0.23},
+            {"sql_condition": "u2", "m_probability": 0.2 + 5e-13, "u_probability": 0.37},
+        ],
+    }
+    assert em_prob._clamp_subfloor_levels(comp_valid) == comp_valid
+
+    comp_all_u_fixed = {
+        "output_column_name": "c_uf",
+        "comparison_levels": [
+            {"sql_condition": "u1", "m_probability": 0.2, "u_probability": 0.5, "fix_u_probability": True},
+            {"sql_condition": "u2", "m_probability": 0.2, "u_probability": None},
+        ],
+    }
+    assert em_prob._clamp_subfloor_levels(comp_all_u_fixed) == comp_all_u_fixed
+
+    comp_med = {
+        "output_column_name": "c_med",
+        "comparison_levels": [
+            {"is_null_level": True, "sql_condition": "NULL"},
+            {"sql_condition": "f", "m_probability": 0.4, "fix_m_probability": True, "u_probability": 0.2},
+            {"sql_condition": "u1", "m_probability": 0.2, "u_probability": 0.2},
+            {"sql_condition": "u2", "m_probability": 0.2, "u_probability": 0.2},
+        ],
+    }
+    med_u_only = em_prob._apply_median_probs(comp_med, {("c_med", 1, "u"): [0.6], ("c_med", 2, "u"): [0.6]}, {"c_med"})
+    nn_mu = med_u_only["comparison_levels"][1:]
+    assert [nn_mu[1]["m_probability"], nn_mu[2]["m_probability"]] == pytest.approx([0.2, 0.2])
+    assert sum(lv["u_probability"] for lv in nn_mu) == pytest.approx(1.0, abs=1e-12)
+
+    med_m_fix = em_prob._apply_median_probs(comp_med, {("c_med", 1, "m"): [0.1], ("c_med", 2, "m"): [0.3]}, {"c_med"})
+    nn_mf = med_m_fix["comparison_levels"][1:]
+    assert nn_mf[0]["m_probability"] == pytest.approx(0.4)
+    assert [nn_mf[1]["m_probability"], nn_mf[2]["m_probability"]] == pytest.approx([0.15, 0.45], abs=1e-12)
+
+    comp_none = {
+        "output_column_name": "c_none",
+        "comparison_levels": [
+            {"sql_condition": "l0", "m_probability": 0.2},
+            {"sql_condition": "l1", "m_probability": 0.2},
+            {"sql_condition": "l2", "m_probability": None},
+        ],
+    }
+    med_none_small = em_prob._apply_median_probs(comp_none, {("c_none", 0, "m"): [0.2]}, {"c_none"})
+    assert [
+        med_none_small["comparison_levels"][0]["m_probability"],
+        med_none_small["comparison_levels"][1]["m_probability"],
+    ] == pytest.approx([0.2, 0.2], abs=1e-12)
+    med_none_big = em_prob._apply_median_probs(
+        comp_none, {("c_none", 0, "m"): [0.6], ("c_none", 1, "m"): [0.6]}, {"c_none"}
+    )
+    assert [
+        med_none_big["comparison_levels"][0]["m_probability"],
+        med_none_big["comparison_levels"][1]["m_probability"],
+    ] == pytest.approx([0.5, 0.5], abs=1e-12)
+
+    comp_all_fix = {
+        "output_column_name": "c_af",
+        "comparison_levels": [{"sql_condition": "l0", "m_probability": 1.0, "fix_m_probability": True}],
+    }
+    assert em_prob._apply_median_probs(comp_all_fix, {("c_af", 0, "m"): [0.5]}, {"c_af"}) == comp_all_fix
+
+
 def test_dirichlet_shrinkage_prior_preserves_default_m_probabilities(
     ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
 ) -> None:
@@ -61,6 +201,14 @@ def test_dirichlet_shrinkage_prior_preserves_default_m_probabilities(
     # Assert
     assert m_est is not None
     assert m_est > 0.9
+
+    # Default alpha_0=20.0 when omitted
+    linker_def = predict.create_splink_linker(
+        con, "df_dirichlet", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    linker_def = training.estimate_m_from_pairwise_labels(linker_def, "labels_dirichlet")
+    m_def = _compat.safe_level_probabilities(linker_def._settings_obj.comparisons[0].comparison_levels[1])[0]
+    assert m_def == pytest.approx((1.0 + 20.0 * 0.95) / 21.0, abs=1e-6)
 
 
 def test_unlinkables_chart_cleans_up_splink_tables(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
