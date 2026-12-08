@@ -443,6 +443,48 @@ def test_sign_artifacts_ps1_ast_parse_dry_run_and_require_signature_guard(tmp_pa
     assert "Incomplete Azure Trusted Signing configuration" in partial_azure.stderr
 
 
+def test_sign_artifacts_ps1_survives_poisoned_psmodulepath(tmp_path: Path) -> None:
+    """sign_artifacts.ps1 loads $PSHOME's Security module even when PSModulePath shadows it (pwsh -> powershell.exe)."""
+    script = _REPO_ROOT / "tools/sign_artifacts.ps1"
+    dummy_exe = tmp_path / "FUSE-0.7.0-win-x64-setup.exe"
+    dummy_exe.write_bytes(b"MZ" + b"\x00" * 128)
+
+    fake_mod_root = tmp_path / "pwsh7_modules"
+    fake_sec = fake_mod_root / "Microsoft.PowerShell.Security"
+    fake_sec.mkdir(parents=True)
+    (fake_sec / "Microsoft.PowerShell.Security.psd1").write_text(
+        "@{ RootModule = 'IncompatiblePwsh7.dll'; ModuleVersion = '7.0.0.0'; "
+        "CmdletsToExport = @('Get-AuthenticodeSignature') }\n",
+        encoding="utf-8",
+    )
+
+    base_env = _clean_signing_env()
+    existing_mp = base_env.get("PSModulePath", "")
+    poisoned_env = {k: v for k, v in base_env.items() if k.lower() != "psmodulepath"}
+    poisoned_env["PSModulePath"] = f"{fake_mod_root};{existing_mp}" if existing_mp else str(fake_mod_root)
+
+    proc = subprocess.run(
+        [
+            "powershell.exe",
+            "-NoLogo",
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(script),
+            "-Paths",
+            str(dummy_exe),
+            "-VerifyOnly",
+        ],
+        capture_output=True,
+        text=True,
+        env=poisoned_env,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "Authenticode verification failed" in proc.stderr
+
+
 def _assert_workflow_hardened(rel_wf: str) -> dict[Any, Any]:
     sha_pin_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
     wf: dict[Any, Any] = yaml.safe_load((_REPO_ROOT / rel_wf).read_text(encoding="utf-8"))

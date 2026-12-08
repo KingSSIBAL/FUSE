@@ -91,6 +91,13 @@ function Find-AzureSigningDlib {
 }
 
 function Assert-AuthenticodeValid([string[]]$TargetPaths) {
+    # Pin Security module to $PSHOME so pwsh->powershell.exe PSModulePath inheritance cannot load an incompatible DLL.
+    if (-not (Get-Module -Name "Microsoft.PowerShell.Security")) {
+        $secModule = Join-Path $PSHOME "Modules\Microsoft.PowerShell.Security\Microsoft.PowerShell.Security.psd1"
+        if (Test-Path -LiteralPath $secModule -PathType Leaf) {
+            Import-Module -Name $secModule -ErrorAction Stop
+        }
+    }
     $failures = New-Object System.Collections.Generic.List[string]
     foreach ($file in $TargetPaths) {
         $leaf = Split-Path -Leaf $file

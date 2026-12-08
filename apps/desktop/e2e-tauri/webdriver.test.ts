@@ -8,6 +8,7 @@ import { resolveRunnerConfig } from './runner.ts';
 import {
   assertOwaspSanitizedCsv,
   assertProblemDetails,
+  isTauriAppUrl,
   runAllTauriE2eScenarios,
   type ProcessOps,
   type StagedProcessInfo,
@@ -251,6 +252,17 @@ describe('Scenario assertions & runner config', () => {
         'status check',
       ),
     ).toThrow(/expected status/);
+  });
+
+  it('accepts only exact Tauri app origins and rejects spoofed hostnames', () => {
+    expect(isTauriAppUrl('http://tauri.localhost/')).toBe(true);
+    expect(isTauriAppUrl('https://tauri.localhost/workspace')).toBe(true);
+    expect(isTauriAppUrl('tauri://localhost/')).toBe(true);
+    expect(isTauriAppUrl('http://tauri.localhost.evil.example/')).toBe(false);
+    expect(isTauriAppUrl('https://tauri.localhost@evil.example/')).toBe(false);
+    expect(isTauriAppUrl('http://localhost/')).toBe(false);
+    expect(isTauriAppUrl('javascript:alert(1)')).toBe(false);
+    expect(isTauriAppUrl('')).toBe(false);
   });
 
   it('resolves runner config and rejects missing required env variables', () => {

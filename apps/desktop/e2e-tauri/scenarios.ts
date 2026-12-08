@@ -357,6 +357,18 @@ async function waitForStagedExit(
   return ops.listStagedProcesses(stageDir, names);
 }
 
+export function isTauriAppUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+      return parsed.hostname === 'tauri.localhost';
+    }
+    return parsed.protocol === 'tauri:' && parsed.hostname === 'localhost';
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Scenario 1: Workspace create, `fake_1000` preset ingest, and reopen across full app restart.
  */
@@ -374,10 +386,7 @@ export async function runScenarioWorkspaceCreateIngestRestart(
     const title = await ctx.client.getTitle(session1);
     assertCondition(/FUSE/i.test(title), `Unexpected WebView2 title: '${title}'`);
     const url = await ctx.client.getUrl(session1);
-    assertCondition(
-      url.startsWith('http://tauri.localhost') || url.startsWith('https://tauri.localhost') || url.startsWith('tauri://localhost'),
-      `Unexpected WebView2 URL: '${url}'`,
-    );
+    assertCondition(isTauriAppUrl(url), `Unexpected WebView2 URL: '${url}'`);
 
     const ep1 = await fetchEngineEndpoint(ctx.client, session1);
     firstPid = ep1.pid;
