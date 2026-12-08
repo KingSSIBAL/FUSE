@@ -24,6 +24,196 @@ from fused_engine.review import (
 )
 
 
+def test_calibration_standardize_and_logistic_backtrack_branches() -> None:
+    """Verify _standardize_fold, _apply_standardize_row, _logistic_nll, and _logistic_backtrack."""
+    import fused_engine.review.calibration as cal_mod
+
+    assert cal_mod._standardize_fold([]) == ([], [])
+    std_x, stats = cal_mod._standardize_fold([[0.0, 5.0, 1.0], [0.0, 5.0, 3.0]])
+    assert stats[0] == (0.0, 0.0, 0.0)
+    assert stats[2] == pytest.approx((3.0, 2.0 / 3.0, 1.0 / 3.0), rel=1e-12)
+    assert std_x[0] == pytest.approx([0.0, 0.0, -1.0], abs=1e-12)
+    assert std_x[1] == pytest.approx([0.0, 0.0, 1.0], abs=1e-12)
+    assert cal_mod._apply_standardize_row([1.0], [(1.0, 0.5, 1e-12)]) == [0.0]
+    assert cal_mod._apply_standardize_row([1e300], [(1e-308, 0.5, 0.5)]) == [1e6]
+    assert cal_mod._apply_standardize_row([-1e300], [(1e-308, 0.5, 0.5)]) == [-1e6]
+    assert cal_mod._apply_standardize_row([2e6], [(1.0, 0.0, 1.0)]) == [1e6]
+    assert cal_mod._apply_standardize_row([-2e6], [(1.0, 0.0, 1.0)]) == [-1e6]
+    assert cal_mod._apply_standardize_row([1e305], [(1.0, 0.0, 1e-10)]) == [1e6]
+    assert cal_mod._apply_standardize_row([-1e305], [(1.0, 0.0, 1e-10)]) == [-1e6]
+
+    xs = [[1.0], [-1.0]]
+    ys = [1, 0]
+    theta = [0.5, -1.0]
+    reg = [1e-6, 2.0]
+    exp_nll = (
+        0.5 * (1e-6 * 0.25 + 2.0 * 1.0)
+        + (math.log1p(math.exp(-0.5)) - 1.0 * (-0.5))
+        + (1.5 + math.log1p(math.exp(-1.5)))
+    )
+    assert cal_mod._logistic_nll(xs, ys, theta, reg) == pytest.approx(exp_nll, rel=1e-12)
+    assert cal_mod._logistic_nll([[1e10]], [1], [0.0, 1e300], reg) == math.inf
+    assert math.isfinite(cal_mod._logistic_nll([[1.0]], [1], [1000.0, 0.0], reg))
+    assert math.isfinite(cal_mod._logistic_nll([[1.0]], [0], [-1000.0, 0.0], reg))
+
+    grad, hess = cal_mod._logistic_grad_hess([[0.0], [0.0]], [0, 1], [0.0, 0.0], [1e-6, 0.0])
+    assert hess[1][1] == pytest.approx(1e-8, rel=1e-12)
+    assert grad == pytest.approx([0.0, 0.0], abs=1e-12)
+
+    cur_nll = cal_mod._logistic_nll(xs, ys, [0.0, 0.0], reg)
+    cand, cand_nll, acc, step_sz = cal_mod._logistic_backtrack(
+        xs, ys, [0.0, 0.0], [0.0, -10.0], reg, cur_nll, dir_deriv=0.1
+    )
+    assert acc is True
+    assert [cand[1], step_sz] == pytest.approx([0.625, 0.625], abs=1e-12)
+    assert cand_nll < cur_nll
+
+    tiny_reg = [1e-6, 1e-6]
+    tiny_nll = cal_mod._logistic_nll(xs, ys, [0.0, 0.0], tiny_reg)
+    c6, _, a6, s6 = cal_mod._logistic_backtrack(xs, ys, [0.0, 0.0], [0.0, -6.0], tiny_reg, tiny_nll, dir_deriv=0.1)
+    assert a6 is True
+    assert [c6[1], s6] == pytest.approx([5.0, 5.0], abs=1e-12)
+    c4, _, a4, s4 = cal_mod._logistic_backtrack(xs, ys, [0.0, 0.0], [0.0, -4.0], tiny_reg, tiny_nll, dir_deriv=0.1)
+    assert a4 is True
+    assert [c4[1], s4] == pytest.approx([4.0, 4.0], abs=1e-12)
+
+    rej_theta, rej_nll, rej_acc, rej_sz = cal_mod._logistic_backtrack(
+        xs, ys, [0.0, 0.0], [0.0, 1.0], reg, cur_nll, dir_deriv=10.0
+    )
+    assert (rej_theta, rej_nll, rej_acc, rej_sz) == ([0.0, 0.0], cur_nll, False, 0.0)
+    assert cal_mod._fit_l2_logistic([], [], 1.0) == [0.0]
+
+
+def test_calibration_beta_nll_and_nelder_mead_all_branches() -> None:
+    """Verify exact _beta_nll arithmetic, clamping, and all Nelder-Mead simplex step/contraction/shrink branches."""
+    import fused_engine.review.calibration as cal_mod
+
+    lp = [math.log(0.2), math.log(0.7), math.log(0.9)]
+    l1p = [math.log(0.8), math.log(0.3), math.log(0.1)]
+    ys = [0.0, 1.0, 1.0]
+    params = (2.0, 0.5, 0.3, 0.1)
+    nll_val = cal_mod._beta_nll(params, lp, l1p, ys, 0.25)
+    exp_terms = 0.0
+    for lpi, l1pi, y in zip(lp, l1p, ys, strict=True):
+        q = 1.0 / (1.0 + math.exp(-(2.0 * lpi - 0.5 * l1pi + 0.3)))
+        qo = 0.1 + 0.8 * q
+        exp_terms -= y * math.log(qo) + (1.0 - y) * math.log(1.0 - qo)
+    exp_reg = (0.05 / 3.0) * (1.0**2 + 0.5**2 + 0.3**2 + 0.1**2)
+    assert nll_val == pytest.approx(exp_terms / 3.0 + exp_reg, rel=1e-12)
+
+    # Overflow/underflow clamping in _beta_nll at z = +/-1000
+    nll_hi = cal_mod._beta_nll((1.0, 1.0, 1000.0, 0.0), [0.0], [0.0], [0.0], 0.3)
+    nll_lo = cal_mod._beta_nll((1.0, 1.0, -1000.0, 0.0), [0.0], [0.0], [1.0], 0.3)
+    assert nll_hi == pytest.approx(-math.log(1.0 - (1.0 - 1e-12)) + 0.05 * (1000.0**2), rel=1e-12)
+    assert nll_lo == pytest.approx(-math.log(1e-12) + 0.05 * (1000.0**2), rel=1e-12)
+
+    # Direct Nelder-Mead branches on 2D-like 4-param simplexes
+    s_lp, s_l1p, s_ys = [math.log(0.3), math.log(0.8)], [math.log(0.7), math.log(0.2)], [0.0, 1.0]
+    base = [1.0, 1.0, 0.0, 0.0]
+    f0 = cal_mod._beta_nll(base, s_lp, s_l1p, s_ys, 0.25)
+    pts_out = [base, [1.2, 1.0, 0.0, 0.05], [1.0, 1.2, 0.0, 0.05], [1.0, 1.0, 0.2, 0.05], [1.0, 1.0, 0.4, 0.05]]
+    simp_base = [(cal_mod._beta_nll(p, s_lp, s_l1p, s_ys, 0.25), p) for p in pts_out]
+    cent_out = [sum(simp_base[i][1][j] for i in range(4)) / 4.0 for j in range(4)]
+    refl_out = [cent_out[j] + (cent_out[j] - simp_base[-1][1][j]) for j in range(4)]
+    exp_out_c = [cent_out[j] + 0.5 * (refl_out[j] - cent_out[j]) for j in range(4)]
+    exp_in_c = [cent_out[j] + 0.5 * (simp_base[-1][1][j] - cent_out[j]) for j in range(4)]
+    f_out_c = cal_mod._beta_nll(exp_out_c, s_lp, s_l1p, s_ys, 0.25)
+    f_in_c = cal_mod._beta_nll(exp_in_c, s_lp, s_l1p, s_ys, 0.25)
+    worst_hi = max(f_out_c, f_in_c) + 1.0
+    simp_base[-1] = (worst_hi, simp_base[-1][1])
+    # 1. Outside contraction (f_out <= f_refl < worst, including exact equality)
+    res_out = cal_mod._nm_contract_or_shrink(
+        list(simp_base), cent_out, refl_out, f_out_c + 0.5, s_lp, s_l1p, s_ys, 0.25
+    )
+    assert res_out[-1][1] == pytest.approx(exp_out_c, abs=1e-12)
+    assert res_out[-1][0] == pytest.approx(f_out_c, rel=1e-12)
+    res_eq = cal_mod._nm_contract_or_shrink(list(simp_base), cent_out, refl_out, f_out_c, s_lp, s_l1p, s_ys, 0.25)
+    assert res_eq[-1][1] == pytest.approx(exp_out_c, abs=1e-12)
+    # 2. Inside contraction (f_refl >= worst, f_in < worst)
+    res_in = cal_mod._nm_contract_or_shrink(
+        list(simp_base), cent_out, refl_out, worst_hi + 0.5, s_lp, s_l1p, s_ys, 0.25
+    )
+    assert res_in[-1][1] == pytest.approx(exp_in_c, abs=1e-12)
+    assert res_in[-1][0] == pytest.approx(f_in_c, rel=1e-12)
+    # 3. Shrink branch when worst is better than both inside contraction and centroid
+    bad_pts = [base, [1.0, 1.0, 0.0, 0.05], [1.0, 1.0, 0.0, 0.06], [1.0, 1.0, 0.0, 0.07], [1.0, 1.0, 0.0, 0.01]]
+    simp_sh = [(cal_mod._beta_nll(p, s_lp, s_l1p, s_ys, 0.25), p) for p in bad_pts]
+    simp_sh[-1] = (f0 - 10.0, bad_pts[-1])
+    cent_sh = [sum(simp_sh[i][1][j] for i in range(4)) / 4.0 for j in range(4)]
+    res_sh = cal_mod._nm_contract_or_shrink(list(simp_sh), cent_sh, [5.0, 5.0, 5.0, 0.2], 1e6, s_lp, s_l1p, s_ys, 0.25)
+    for idx in range(1, 5):
+        assert res_sh[idx][1] == pytest.approx([0.5 * (base[j] + bad_pts[idx][j]) for j in range(4)], abs=1e-12)
+    # 4. _nm_simplex_step reflection/expansion
+    step_res = cal_mod._nm_simplex_step(sorted(simp_base, key=lambda x: x[0]), s_lp, s_l1p, s_ys, 0.25)
+    assert len(step_res) == 5
+
+
+def test_calibration_ltt_betting_and_grid_helpers_exact() -> None:
+    """Verify exact betting log-wealth, betting p-value, lower-grid resolution, and weight boundaries."""
+    import fused_engine.review.calibration as cal_mod
+
+    lw_none = cal_mod._betting_component_log_wealth([1.0, 2.0], None, 2.0, 0.05, 0.5)
+    assert lw_none == pytest.approx(math.log1p(0.5 * 0.5 * 0.05) + math.log1p(0.5 * 1.0 * 0.05), rel=1e-12)
+    lw_errs = cal_mod._betting_component_log_wealth([1.0, 2.0], [0, 1], 2.0, 0.05, 0.5)
+    assert lw_errs == pytest.approx(
+        math.log(1.0 + 0.5 * 0.5 * 0.05) + math.log(1.0 + 0.5 * 1.0 * (0.05 - 1.0)), rel=1e-12
+    )
+    assert cal_mod._betting_component_log_wealth([1.0], [1], 1.0, 0.5, 2.0) is None
+    assert cal_mod._betting_component_log_wealth([2.0], [1], 1.0, 0.05, 1.0 / 0.95) is None
+
+    assert cal_mod._weighted_betting_p_value([], None, 1.0, 0.05) == 1.0
+    assert cal_mod._weighted_betting_p_value([1.0], None, 0.0, 0.05) == 1.0
+    assert cal_mod._weighted_betting_p_value([100.0], [1], 1.0, 0.05) == 1.0
+    assert cal_mod._weighted_betting_p_value([1.0], [1], 1.0, 0.05) == 1.0
+
+    ws_clean = [1.0, 2.0] * 40
+    p_bet = cal_mod._weighted_betting_p_value(ws_clean, [0] * 80, 2.0, 0.05)
+    bet_fracs = (1.0, 0.90, 0.75, 0.55, 0.35, 0.20, 0.10, 0.04)
+    bet_priors = (0.40, 0.15, 0.12, 0.10, 0.08, 0.06, 0.05, 0.04)
+    terms = [
+        math.log(pr) + (cal_mod._betting_component_log_wealth(ws_clean, [0] * 80, 2.0, 0.05, fr / 0.95) or 0.0)
+        for fr, pr in zip(bet_fracs, bet_priors, strict=True)
+    ]
+    ml = max(terms)
+    assert p_bet == pytest.approx(math.exp(-(ml + math.log(sum(math.exp(t - ml) for t in terms)))), rel=1e-12)
+
+    assert cal_mod._resolve_ltt_lower_grid(None, (0.3, 0.1, 0.2), (0.9,), 10) == (0.1, 0.2, 0.3)
+    assert cal_mod._resolve_ltt_lower_grid((0.93, 0.8), None, (0.93, 0.8), 10) == (0.07, 0.2)
+    assert cal_mod._resolve_ltt_lower_grid(None, None, (0.5,), 4) == pytest.approx((0.25, 0.5, 0.75))
+
+    assert cal_mod._validate_ltt_max_weight(None, None, is_uniform=True) == 1.0
+    assert cal_mod._validate_ltt_max_weight(2.5, None, is_uniform=True) == 2.5
+    assert cal_mod._resolve_ltt_weights(None, None, 0) == (None, True, 1.0)
+    assert cal_mod._resolve_ltt_weights([], None, 0) == ([], True, 1.0)
+    with pytest.raises(ValueError, match="max_weight"):
+        certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], max_weight=0.0)
+    _, is_u_eq, mw_eq = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2, max_weight=3.0)
+    assert is_u_eq is True
+    assert mw_eq == 3.0
+    _, is_u_diff, mw_diff = cal_mod._resolve_ltt_weights([0.5, 0.5 + 1.5e-9], None, 2, max_weight=1.0)
+    assert is_u_diff is False
+    assert mw_diff == 1.0
+
+    # _fst_certify_tail skips m==0, duplicate m, and returns full certified prefix
+    tail_pairs = [(0.95, 1, 1.0)] * 100 + [(0.90, 1, 1.0)] * 100
+    assert cal_mod._fst_certify_tail(
+        tail_pairs, (0.99, 0.95, 0.92, 0.90), alpha=0.05, delta_half=0.025, uniform=True, max_weight=1.0, is_upper=True
+    ) == [0.95, 0.90]
+
+    cl_x = [[float(i)] for i in range(-10, 10)]
+    cl_y = [0] * 10 + [1] * 10
+    assert detect_noisy_labels_confident_learning(cl_x, cl_y) == detect_noisy_labels_confident_learning(
+        cl_x, cl_y, folds=5, l2=2.0, seed=42
+    )
+
+    f1 = cal_mod._stratified_fold_ids([0, 0, 0, 0, 0, 1, 1, 1, 1, 1], 3, seed=1)
+    f2 = cal_mod._stratified_fold_ids([0, 0, 0, 0, 0, 1, 1, 1, 1, 1], 3, seed=99)
+    assert f1 != f2
+    k_zero, c_zero = detect_noisy_labels_confident_learning([[0.0, 5.0]] * 6, [0, 0, 0, 1, 1, 1], folds=3, seed=7)
+    assert len(k_zero) == 6
+    assert all(0.0 <= c <= 1.0 for c in c_zero)
+
+
 def test_oasis_f1_propensities_exact_formula_and_floor() -> None:
     probs = [0.01, 0.45, 0.55, 0.99]
     floor = 0.15
@@ -797,3 +987,62 @@ def test_cleanlab_and_beta_calibration_monte_carlo_recovery() -> None:
     assert (sum(fprs) / len(fprs)) <= 0.12
     assert (brier_cal_sum / r_reps) < (brier_raw_sum / r_reps)
     assert (ece_cal_sum / r_reps) < (ece_raw_sum / r_reps)
+
+
+def test_oasis_duckdb_order_by_validation_and_determinism(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compute_oasis_f1_propensities_duckdb order_by validation, row_idx ordering, and parity."""
+    import duckdb
+    import sqlglot
+
+    from fused_engine.review import compute_oasis_f1_propensities_duckdb
+
+    probs = [0.1, 0.45, 0.85]
+    expected_asc = compute_oasis_f1_propensities(probs, threshold_p=0.5, exploration_floor=0.15)
+    expected_desc = compute_oasis_f1_propensities(list(reversed(probs)), threshold_p=0.5, exploration_floor=0.15)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE pop_fwd (id INT, match_probability DOUBLE)")
+        con.executemany("INSERT INTO pop_fwd VALUES (?, ?)", list(enumerate(probs)))
+        con.execute("CREATE TABLE pop_rev (id INT, match_probability DOUBLE)")
+        con.executemany("INSERT INTO pop_rev VALUES (?, ?)", list(reversed(list(enumerate(probs)))))
+
+        t_none, n_none = compute_oasis_f1_propensities_duckdb(
+            con, "SELECT id, match_probability FROM pop_fwd", threshold_p=0.5, exploration_floor=0.15, order_by=None
+        )
+        t_asc, n_asc = compute_oasis_f1_propensities_duckdb(
+            con, "SELECT id, match_probability FROM pop_rev", threshold_p=0.5, exploration_floor=0.15, order_by="id ASC"
+        )
+        t_desc, n_desc = compute_oasis_f1_propensities_duckdb(
+            con,
+            "SELECT id, match_probability FROM pop_fwd",
+            threshold_p=0.5,
+            exploration_floor=0.15,
+            order_by="id DESC",
+        )
+
+        assert n_none == n_asc == n_desc == 3
+        r_none = con.execute(f"SELECT row_idx, propensity FROM {t_none}").fetchall()
+        r_asc = con.execute(f"SELECT row_idx, propensity FROM {t_asc}").fetchall()
+        r_desc = con.execute(f"SELECT row_idx, propensity FROM {t_desc}").fetchall()
+        assert [r[0] for r in r_none] == [0, 1, 2]
+        assert [r[0] for r in r_asc] == [0, 1, 2]
+        assert [r[0] for r in r_desc] == [0, 1, 2]
+        assert [r[1] for r in r_none] == pytest.approx(expected_asc, rel=1e-9, abs=1e-9)
+        assert [r[1] for r in r_asc] == pytest.approx(expected_asc, rel=1e-9, abs=1e-9)
+        assert [r[1] for r in r_desc] == pytest.approx(expected_desc, rel=1e-9, abs=1e-9)
+
+        for bad_order in ("", "   ", "id;", "id; DROP TABLE pop_fwd", "id FROM", "1 UNION ALL SELECT 2"):
+            with pytest.raises(ValueError, match="order_by"):
+                compute_oasis_f1_propensities_duckdb(
+                    con, "SELECT id, match_probability FROM pop_fwd", order_by=bad_order
+                )
+
+        # Defensive statement-count guards on sqlglot.parse output (0 or 2 statements)
+        orig_parse = sqlglot.parse
+        for fake_len in (0, 2):
+            monkeypatch.setattr(sqlglot, "parse", lambda sql, read="duckdb", n=fake_len: orig_parse(sql, read=read) * n)
+            with pytest.raises(ValueError, match="order_by"):
+                compute_oasis_f1_propensities_duckdb(con, "SELECT id, match_probability FROM pop_fwd", order_by="id")
+    finally:
+        con.close()
