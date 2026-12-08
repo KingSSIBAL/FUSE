@@ -552,19 +552,19 @@ l."email" = r."email"</code></pre>
               </tr>
               <tr>
                 <td rowspan="3"><strong>2. OASIS Active Inference</strong><br><small>(Marchant &amp; Rubinstein, 2017)</small></td>
-                <td>1% label budget (<code>TP=8, FN=2</code>)</td>
+                <td>1% match prevalence (<code>m=80, TP=8, FN=2</code>)</td>
                 <td class="num">TP cov95 0.9305 · F₁ VRR 5.8051× vs. SRS</td>
                 <td class="num">TP bias −0.01325 (SE 0.02154)</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
-                <td>10% label budget (<code>TP=80, FN=20</code>)</td>
+                <td>10% match prevalence (<code>m=80, TP=80, FN=20</code>)</td>
                 <td class="num">TP cov95 0.9345 · F₁ VRR 2.7191× vs. SRS</td>
                 <td class="num">TP bias +0.04888 (SE 0.07025)</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
-                <td>50% label budget (<code>TP=420, FN=80</code>)</td>
+                <td>50% match prevalence (<code>m=80, TP=420, FN=80</code>)</td>
                 <td class="num">TP cov95 0.9379 · F₁ VRR 1.5145× vs. SRS</td>
                 <td class="num">TP bias +0.04223 (SE 0.16479)</td>
                 <td><span class="badge-match">PASS</span></td>
@@ -704,19 +704,19 @@ l."email" = r."email"</code></pre>
               <tr>
                 <td><strong>2. Exact finite-universe enumeration &amp; minimax</strong></td>
                 <td class="num">5 / 5</td>
-                <td>Exact HT draws (<code>52,920</code>, <code>30,697,920</code>, and <code>225</code> straddling-stratum draws; <code>cov95 = 1.0</code>, Woodruff var err <code>≤ 1.87×10⁻¹⁶</code>); OASIS <code>6⁴ = 1,296</code> exact draws (VRR <code>1.4336×</code>); LTT adversarial minimax FWER <code>0.02920 ≤ 0.05</code> (non-vacuous 3-zone <code>0.000705</code>); E-C2ST <code>C(12,6) = 924</code> splits / <code>665,280</code> pairings (<code>E_H0 = 1.0 − 8.6×10⁻¹³</code>); 2-source SBL brute-force (<code>203</code> matchings, err <code>0.0</code>).</td>
+                <td>Exact HT draws (<code>52,920</code>, <code>30,697,920</code>, and <code>225</code> straddling-stratum draws; <code>cov95 = 1.0</code>, Woodruff var err <code>≤ 1.88×10⁻¹⁶</code>); OASIS <code>6⁴ = 1,296</code> exact draws (VRR <code>1.4336×</code>); LTT adversarial minimax FWER <code>0.02920 ≤ 0.05</code> (non-vacuous 3-zone <code>0.000705</code>); E-C2ST <code>C(12,6) = 924</code> splits / <code>665,280</code> pairings (<code>E_H0 = 1.0 − 8.6×10⁻¹³</code>); 2-source SBL brute-force (<code>203</code> matchings, err <code>0.0</code>).</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>3. Algebraic &amp; KKT certificates</strong><br><small>(<code>sympy 1.14.0</code>)</small></td>
                 <td class="num">5 / 5</td>
-                <td><code>50/50</code> bounded-simplex KKT (<code>‖∇L‖∞ ≤ 2.22×10⁻¹⁶</code>, comp. slack <code>0.0</code>); Dirichlet MSE dominance (err <code>3.47×10⁻¹⁸</code>); 6 Woodruff Jacobians (<code>3.47×10⁻¹⁸</code>); Barnard–Rubin exact <code>df_br</code> substitution (max err <code>7.11×10⁻¹⁵</code>); Davis–Goadrich PR-AUC integral vs. <code>quad</code> (<code>5.55×10⁻¹⁷</code>).</td>
+                <td><code>50/50</code> bounded-simplex KKT (<code>‖∇L‖∞ ≤ 2.23×10⁻¹⁶</code>, comp. slack <code>0.0</code>); Dirichlet MSE dominance (err <code>3.47×10⁻¹⁸</code>); 6 Woodruff Jacobians (<code>3.47×10⁻¹⁸</code>); Barnard–Rubin exact <code>df_br</code> substitution (max err <code>7.11×10⁻¹⁵</code>); Davis–Goadrich PR-AUC integral vs. <code>quad</code> (<code>5.55×10⁻¹⁷</code>).</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>4. Independent reference oracles</strong><br><small>(<code>mpmath</code> 50-digit, <code>scipy</code>, <code>networkx</code>)</small></td>
                 <td class="num">7 / 7</td>
-                <td><code>betainc</code> up to <code>10¹²</code> (<code>mpmath50 ≤ 1.23×10⁻¹³</code>, <code>scipy ≤ 5.32×10⁻¹²</code>), <code>beta_ppf</code> (<code>4.66×10⁻¹⁵</code>), <code>student_t_975</code> (<code>≤ 1.18×10⁻¹⁰</code>), Wendell–Schmee (<code>6/6</code>), <code>binom_cdf</code> (<code>1.96×10⁻¹³</code>), L2 logistic vs. BFGS (<code>θ ≤ 1.05×10⁻⁷</code>, NLL <code>≤ 1.71×10⁻¹³</code>), 60-step Lanczos Fiedler (<code>n ≤ 120</code>, barbell/cycle <code>≤ 3.13×10⁻¹⁶</code>), k-truss &amp; MaxST (<code>0.0</code>), Hungarian vs. <code>linear_sum_assignment</code> (<code>0.0</code>), SBL vs. <code>networkx</code> (<code>7.11×10⁻¹⁵</code>), and DuckDB B³ vs. O(N²) (<code>4.63×10⁻⁷ ≤ 5×10⁻⁷</code>).</td>
+                <td><code>betainc</code> up to <code>10¹²</code> (<code>mpmath50 ≤ 1.23×10⁻¹³</code>, <code>scipy ≤ 5.32×10⁻¹²</code>), <code>beta_ppf</code> (<code>4.66×10⁻¹⁵</code>), <code>student_t_975</code> (<code>≤ 1.18×10⁻¹⁰</code>), Wendell–Schmee (<code>6/6</code>), <code>binom_cdf</code> (<code>1.96×10⁻¹³</code>), L2 logistic vs. BFGS (<code>θ ≤ 1.06×10⁻⁷</code>, NLL <code>≤ 1.71×10⁻¹³</code>), 60-step Lanczos Fiedler (<code>n ≤ 120</code>, barbell/cycle <code>≤ 3.13×10⁻¹⁶</code>), k-truss &amp; MaxST (<code>0.0</code>), Hungarian vs. <code>linear_sum_assignment</code> (<code>0.0</code>), SBL vs. <code>networkx</code> (<code>7.11×10⁻¹⁵</code>), and DuckDB B³ vs. O(N²) (<code>4.63×10⁻⁷ ≤ 5×10⁻⁷</code>).</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
             </tbody>

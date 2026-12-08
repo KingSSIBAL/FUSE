@@ -10,7 +10,7 @@ If Windows SmartScreen warns on an unsigned preview build or freshly downloaded 
 
 1. Verify the file's SHA-256 checksum against the release `CHECKSUMS.txt` / `.sha256` sidecar using PowerShell:
    ```powershell
-   Get-FileHash .\FUSE-0.6.0-win-x64.zip -Algorithm SHA256
+   Get-FileHash .\FUSE-<version>-win-x64.zip -Algorithm SHA256
    ```
    *(Versioned release artifacts from `v0.7.0+` also include RFC 3161 Authenticode signatures and SLSA build provenance attestations.)*
 2. Right-click the downloaded `.zip` **before extracting** → **Properties** → check **Unblock** → **Apply** → extract.

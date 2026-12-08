@@ -14,7 +14,7 @@ Under **Stage 2 → Predict & Cluster** or **Stage 4 → Clusters**, choose how 
 
 ### Atomic Human ML / CL Constraints
 
-Adjudicated **non-holdout** human labels (`1.0` Must-Link, `0.0` Cannot-Link) are enforced atomically during clustering (`cluster/correlation/constraints.py`): ML edges override threshold cuts and CL pairs are prohibited from co-clustering (`409` if ML and CL contradict transitively).
+Adjudicated **non-holdout** human labels (`1.0` Must-Link, `0.0` Cannot-Link) are enforced atomically during clustering (`cluster/correlation/constraints.py`): ML edges override threshold cuts and CL pairs are prohibited from co-clustering (when ML and CL conflict transitively, Cannot-Link takes strict priority while non-conflicting ML components remain preserved).
 
 ## 2. Topology Diagnostics: $k$-Truss, Fiedler Value & MaxST
 

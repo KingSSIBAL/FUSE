@@ -9,10 +9,10 @@ FUSE builds comparisons via Splink 5's `comparison_library` (Linacre et al., 202
 - **Sentinel-Hoisted Null Levels:** DuckDB's `splink_udfs` functions return `-100` on certain malformed/uncomparable inputs. On multi-threshold string distance comparisons (`jaro_winkler_similarity`, `jaro_similarity`, `damerau_levenshtein`, `levenshtein`), FUSE automatically hoists `<fn>("<col>_l", "<col>_r") = -100 OR "<col>_l" IS NULL OR "<col>_r" IS NULL` into the `is_null_level=True` level (always using `_l`/`_r` suffixes rather than `l.`/`r.` aliases inside `CustomLevel`).
 - **Term Frequency (`tf`) Adjustments:** Enable TF adjustments on exact-match levels of skewed columns (e.g., `surname`, `city`) to down-weight common tokens (`Smith`) relative to rare ones. TF tables are cached in `<project>/cache/tf_<col>.parquet` using `O(1)` generation/metadata fingerprints.
 - **Built-In `transactions` Multi-Tier JW Levels:** The `transactions_origin_destination` preset includes a multi-tier `memo` comparison combining payer regex extraction, 10-char prefix, **`0.92`**, **`0.85`**, 6-char prefix, and **`0.75`** Jaro–Winkler thresholds alongside date-offset (`1–2`, `3–5`, `6–14` days) and relative amount (`2%`, `5%`, `12%`) levels.
-- **Opt-In `org_simhash_branch_template`:** When using an `org_simhash_128` (`S2_br`) macro column, you can add the **Organization SimHash + Branch Gate** comparison template (`comparisons.py` / `normalize/org_signature.py`). It emits 6 levels:
+- **Opt-In `org_simhash_branch_template`:** When using an `org_simhash_128` (`S2_br`) macro column, you can add the **Organization SimHash + Branch Gate** comparison template (`comparisons.py` / `normalize/org_signature.py`). It emits 7 levels:
   1. `Null` (`<col>_s2br_l IS NULL OR <col>_s2br_r IS NULL`)
   2. **Branch number conflict** (when both records carry explicit numeric branch/store/unit IDs and those numbers differ — assigned a strong negative prior $m = 0.005, u = 0.05$)
-  3. **Exact signature match** (`lo` & `hi` equal)
+  3. **Exact name match** (`"<col>_l" = "<col>_r"`, with term-frequency adjustment)
   4. **Hamming distance `<= 16`**
   5. **Hamming distance `<= 28`**
   6. **Hamming distance `<= 38`**
