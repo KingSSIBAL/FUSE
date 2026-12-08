@@ -17,7 +17,9 @@ import splink.comparison_library as cl
 import fused_engine.predict as pred_mod
 import fused_engine.sqlutil as su
 import fused_engine.training as tr_mod
+from fused_engine.api.deps import set_active_store
 from fused_engine.api.routers import charts as charts_router
+from fused_engine.api.routers.review_tickets import get_tool_page, issue_tool_ticket
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
 from fused_engine.splink_layer.slt_scoring import drop_temp_views, render_labelling_tool_html
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
@@ -640,3 +642,67 @@ def test_retrain_round_cancel_cleanup_uses_raw_con_for_labels_and_temp_views(
     assert leftover == []
     with pytest.raises(duckdb.ConnectionException):
         cursors[0]._raw.execute("SELECT 1")
+
+
+def test_tool_page_candidate_ordering_and_missing_source_cols(t_store: ProjectStore) -> None:
+    """Verify candidate ordering uses match_weight DESC then id_l/id_r/sl/sr ASC and handles missing source_dataset cols."""
+    con = t_store.get_duckdb_connection()
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [{"name": "s0"}, {"name": "s1"}, {"name": "s2"}],
+            "comparisons": [_exact("fn")],
+        }
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)"
+    )
+    con.executemany(
+        "INSERT INTO scored_pairs VALUES (?, ?, ?, ?, ?)",
+        [
+            ("s1", "a1", "s2", "a", 1.0),
+            ("s1", "a1", "s2", "c", 5.0),
+            ("s1", "a1", "s0", "c", 5.0),
+            ("s2", "a", "s1", "a1", 5.0),
+            ("s0", "a", "s1", "a1", 5.0),
+            ("s1", "a1", "s2", "z", 9.0),
+        ],
+    )
+    set_active_store(t_store)
+    try:
+        tk1 = issue_tool_ticket(record_id="s1:a1", scores_visible=True, queue_source="bridge")
+        html1 = bytes(get_tool_page(tk1.ticket_id, scores_visible=True, store=t_store).body).decode("utf-8")
+        m1 = re.search(r"window\.pairwise_comparison_data_from_splink = (\[[\s\S]*?\]);", html1)
+        assert m1 is not None
+        pairs1 = [
+            (r["source_dataset_l"], r["unique_id_l"], r["source_dataset_r"], r["unique_id_r"])
+            for r in json.loads(m1.group(1))
+            if r["unique_id_l"] != r["unique_id_r"]
+        ]
+        assert pairs1 == [
+            ("s2", "z", "s1", "a1"),
+            ("s0", "a", "s1", "a1"),
+            ("s2", "a", "s1", "a1"),
+            ("s0", "c", "s1", "a1"),
+            ("s2", "c", "s1", "a1"),
+            ("s2", "a", "s1", "a1"),
+        ]
+
+        con.execute("DROP TABLE scored_pairs")
+        con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+        con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?)", [("a1", "a", 1.0), ("a1", "z", 9.0)])
+        t_store.write_config({**t_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "s1"}]})
+
+        tk2 = issue_tool_ticket(record_id="a1", scores_visible=True, queue_source="bridge")
+        html2 = bytes(get_tool_page(tk2.ticket_id, scores_visible=True, store=t_store).body).decode("utf-8")
+        m2 = re.search(r"window\.pairwise_comparison_data_from_splink = (\[[\s\S]*?\]);", html2)
+        assert m2 is not None
+        pairs2 = [
+            (r["unique_id_l"], r["unique_id_r"])
+            for r in json.loads(m2.group(1))
+            if r["unique_id_l"] != r["unique_id_r"]
+        ]
+        assert pairs2 == [("z", "a1"), ("a", "a1")]
+    finally:
+        set_active_store(None)

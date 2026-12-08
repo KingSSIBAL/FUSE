@@ -2154,6 +2154,8 @@ async def test_f111_cluster_detail_dense_clique_above_ui_cap_not_flagged_hairbal
     assert det["total_records"] == 50
     assert det["total_edges"] == 1225
     assert len(det["edges"]) == 1000
+    assert det["edges"][0]["unique_id_l"] == "1"
+    assert det["edges"][0]["unique_id_r"] == "10"
     assert det["edges_truncated"] is True
     assert det["is_ktruss_hairball"] is False
     assert det["maxst_bottleneck_confidence"] == pytest.approx(0.98, abs=1e-4)
@@ -2233,3 +2235,34 @@ async def test_f095_f090_f001_f005_outputs_bridge_conflict_config_update_and_non
     )
     assert r_surv.status_code == 200
     assert temp_project_store.read_config().get("custom_marker") == "keep_me"
+
+
+def test_cluster_detail_no_match_weight_tiebreak_and_empty_topo_edges(temp_project_store: ProjectStore) -> None:
+    """Verify get_cluster_detail tie-breaks edges when match_weight is absent and returns (False, None) when topo_edges is empty."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, source_dataset VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_v0001 VALUES "
+        "('c_tie', 's1', 'u1'), ('c_tie', 's2', 'u2'), ('c_tie', 's1', 'u3'), "
+        "('c_empty', 's1', 'x1'), ('c_empty', 's2', 'x2'); "
+        "CREATE TABLE scored_v0001 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR); "
+        "INSERT INTO scored_v0001 VALUES ('s1', 'u3', 's2', 'u2'), ('s1', 'u1', 's2', 'u2');"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [{"name": "s1"}, {"name": "s2"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True))
+        s.commit()
+
+    det_tie = get_cluster_detail("c_tie", model_version="v0001", store=temp_project_store)
+    assert [(e["unique_id_l"], e["unique_id_r"]) for e in det_tie["edges"]] == [("u1", "u2"), ("u3", "u2")]
+
+    det_empty = get_cluster_detail("c_empty", model_version="v0001", store=temp_project_store)
+    assert det_empty["edges"] == []
+    assert det_empty["is_ktruss_hairball"] is False
+    assert det_empty["maxst_bottleneck_confidence"] is None
