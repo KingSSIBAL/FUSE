@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import zlib
 from typing import Any
 
 import duckdb
@@ -119,6 +120,9 @@ def test_validate_rare_token_idf_macro_errors_and_disabled_post_step() -> None:
     )
     assert len(pre) == 1
     assert rt.type == RARE_TOKEN_IDF_STEP
+    # Output column sorting lexicographically before input_column must still pass (only exact match is in-place).
+    _, rt_lex = validate_rare_token_idf_macro(_rt_macro(inp="zeta_org", out="alpha_tokens"))
+    assert rt_lex.type == RARE_TOKEN_IDF_STEP
 
 
 def test_plan_and_materialization_sql_pass_spillable_sqlglot_ast() -> None:
@@ -129,9 +133,16 @@ def test_plan_and_materialization_sql_pass_spillable_sqlglot_ast() -> None:
         "__rt_0", '"src_t" AS "src"', '"src"."__row"', '"src"."org"', {"min_df": 2, "max_df": 200, "top_k": 2}
     )
     _assert_spillable_sql(ddl)
+    assert "rn = 2" in ddl
     assert 'LEFT JOIN "__rt_0"' in join_sql
     assert 'COALESCE("__rt_0"."__rare_tokens"' in val_expr
     assert drop_sql == 'DROP TABLE IF EXISTS "__rt_0";'
+
+    ddl_k1, _, _, _ = plan_rare_token_idf_sql(
+        "__rt_1", '"src_t" AS "src"', '"src"."__row"', '"src"."org"', params={"min_df": 2, "max_df": 200, "top_k": 1}
+    )
+    _assert_spillable_sql(ddl_k1)
+    assert "rn = 2" not in ddl_k1
 
     mat_sql = MacroCompiler.compile_table_materialization_sql(
         "orgs", [_rt_macro(pre_steps=[MacroStep(type="trim"), MacroStep(type="lower")])], ["__row", "org_name"]
@@ -239,6 +250,9 @@ def test_rare_token_idf_without_row_followed_by_distinct_pyarrow_and_s2br() -> N
     mat_sql = MacroCompiler.compile_table_materialization_sql(
         "norow_chain", [m_rt, m_dist], ["id", "col_a", "col_b"], distinct_ratios={"col_b": 0.1}
     )
+    final_proj = mat_sql.rsplit("CREATE OR REPLACE TABLE", 1)[1].split("FROM", 1)[0]
+    assert "row_number()" not in final_proj
+    assert f"__rt_0_{zlib.crc32(m_rt.id.encode()) % 100000}" in mat_sql
     con.execute(mat_sql)
     sql_rows = con.execute("SELECT id, col_a_rare_tokens, col_b_low FROM norm_norow_chain ORDER BY id").fetchall()
     assert sql_rows[0][1] == ["alpha", "pacific"]
@@ -440,6 +454,134 @@ def test_materialize_source_norm_uses_corpus_df_on_multisource_link_only(temp_pr
     rows_b = dict(con.execute('SELECT unique_id, company_rare_tokens FROM "norm_beta"').fetchall())
     assert rows_a["a1"][0] == rows_b["b1"][0] == "quartz"
     assert rows_a["a2"][0] == rows_b["b2"][0] == "beryllium"
+
+    # 3-source link_only with upstream SQL macro, skipped PA/RT/S2 macros, missing column in 3rd source, and SQL pre-step.
+    con.execute(
+        """
+        CREATE TABLE "src_gamma" (unique_id VARCHAR, other_col VARCHAR);
+        INSERT INTO "src_gamma" VALUES ('g1', 'irrelevant');
+        CREATE TABLE "src_delta" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_delta" VALUES ('d1', 'Zirconium Holdings Co');
+        INSERT INTO "src_alpha" VALUES ('a4', 'Zirconium Holdings LLC, DBA IgnoreMe');
+        """
+    )
+    m_clean = MacroDefinition(
+        id="m_cl",
+        name="Clean",
+        input_column="company_name",
+        output_column="company_clean",
+        steps=[MacroStep(type="strip_dba_boilerplate"), MacroStep(type="lower")],
+    )
+    m_skip_pa = MacroDefinition(
+        id="m_sk_pa",
+        name="SkipPA",
+        input_column="company_name",
+        output_column="company_ph",
+        steps=[MacroStep(type="phone_e164", params={"country": "US"})],
+    )
+    m_skip_s2 = MacroDefinition(
+        id="m_sk_s2",
+        name="SkipS2",
+        input_column="company_name",
+        output_column="company_s2br",
+        steps=[MacroStep(type="org_simhash_128")],
+    )
+    m_rt_clean = _rt_macro(
+        mid="m_rtc",
+        inp="company_clean",
+        out="company_clean_rt",
+        pre_steps=[MacroStep(type="trim")],
+        params={"min_df": 2, "max_df": 200, "top_k": 2},
+    )
+    cfg["sources"] = [{"name": "alpha"}, {"name": "beta"}, {"name": "gamma"}, {"name": "delta"}]
+    cfg["macros"] = [m_clean.model_dump(), m_skip_pa.model_dump(), m_skip_s2.model_dump(), m_rt_clean.model_dump()]
+    temp_project_store.write_config(cfg)
+    materialize_source_norm(
+        temp_project_store,
+        con,
+        "alpha",
+        [m_clean, m_skip_pa, m_skip_s2, m_rt_clean],
+        syn=None,
+        corpus_sources=["alpha", "gamma", "delta"],
+    )
+    a4_rt = con.execute("SELECT company_clean_rt FROM \"norm_alpha\" WHERE unique_id = 'a4'").fetchone()
+    assert a4_rt is not None
+    assert "zirconium" in a4_rt[0]
+    assert "ignoreme" not in a4_rt[0]
+
+    # dedupe_only with 2 sources must NOT share corpus DF across sources.
+    cfg["link_mode"] = "dedupe_only"
+    cfg["sources"] = [{"name": "alpha"}, {"name": "delta"}]
+    temp_project_store.write_config(cfg)
+    materialize_source_norm(temp_project_store, con, "delta", [m_clean, m_rt_clean])
+    assert con.execute("SELECT company_clean_rt FROM \"norm_delta\" WHERE unique_id = 'd1'").fetchone() == ([],)
+
+
+def test_rare_token_corpus_skip_and_missing_source_isolation() -> None:
+    """Verify _resolve_source_column_sql skips missing sources, rare_token_idf, org_simhash_128, and PyArrow macros."""
+    bare_con = duckdb.connect(":memory:")
+    try:
+        bare_con.execute(
+            """
+            CREATE TABLE "src_c1" (id BIGINT, company_name VARCHAR, alt VARCHAR);
+            INSERT INTO "src_c1" VALUES
+                (1, 'Tungsten Holdings LLC, DBA IgnoredA', 'x'),
+                (2, 'Tungsten Holdings LLC, DBA IgnoredA', 'x');
+            CREATE TABLE "src_c2" (id BIGINT, company_name VARCHAR, alt VARCHAR);
+            INSERT INTO "src_c2" VALUES (3, 'Tungsten Holdings Inc, DBA IgnoredB', 'y');
+            CREATE TABLE "src_c3" (id BIGINT, company_name VARCHAR, alt VARCHAR);
+            INSERT INTO "src_c3" VALUES (4, 'Tungsten Holdings Co, DBA IgnoredC', 'z');
+            """
+        )
+        m_c_clean = MacroDefinition(
+            id="m_cc",
+            name="CC",
+            input_column="company_name",
+            output_column="company_clean",
+            steps=[MacroStep(type="strip_dba_boilerplate"), MacroStep(type="lower")],
+        )
+        m_c_pa = MacroDefinition(
+            id="m_cpa",
+            name="CPA",
+            input_column="company_name",
+            output_column="company_ph",
+            steps=[MacroStep(type="phone_e164", params={"country": "US"})],
+        )
+        m_c_s2 = MacroDefinition(
+            id="m_cs2",
+            name="CS2",
+            input_column="company_name",
+            output_column="company_s2",
+            steps=[MacroStep(type="org_simhash_128")],
+        )
+        m_c_rt_skip = _rt_macro(mid="m_crts", inp="company_name", out="company_rt_other", params={"min_df": 1})
+        m_c_rt = _rt_macro(
+            mid="m_crt3", inp="company_clean", out="company_clean_rt", params={"min_df": 4, "max_df": 4, "top_k": 2}
+        )
+        # m_rt_on_s2 / m_rt_on_rt consume upstream org_simhash_128 / rare_token_idf outputs;
+        # _resolve_source_column_sql must skip those upstream macros so corpus DF does not use stub values.
+        m_rt_on_s2 = _rt_macro(
+            mid="m_rt_s2", inp="company_s2", out="company_s2_rt", params={"min_df": 3, "max_df": 10, "top_k": 2}
+        )
+        m_rt_on_rt = _rt_macro(
+            mid="m_rt_rt", inp="company_rt_other", out="company_rt_rt", params={"min_df": 2, "max_df": 10, "top_k": 2}
+        )
+        materialize_table_macros(
+            bare_con,
+            "c1",
+            [m_c_pa, m_c_s2, m_c_clean, m_c_rt_skip, m_c_rt, m_rt_on_s2, m_rt_on_rt],
+            ["id", "company_name", "alt"],
+            corpus_sources=["c1", "missing_src", "c2", "c3"],
+        )
+        row = bare_con.execute(
+            'SELECT company_clean_rt, company_s2_rt, company_rt_rt FROM "norm_c1" WHERE id = 1'
+        ).fetchone()
+        assert row is not None
+        assert row[0] == ["holdings", "tungsten"]
+        assert row[1] == []
+        assert row[2] == ["ignoreda", "llc"]
+    finally:
+        bare_con.close()
 
 
 def test_prop_rare_token_idf_corpus_df_ordering_and_permutation_invariants() -> None:

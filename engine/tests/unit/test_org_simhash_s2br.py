@@ -48,44 +48,151 @@ if TYPE_CHECKING:
     import duckdb
 
 
-def test_simhash_determinism_and_pythonhashseed_independence() -> None:
-    """Verify S2_br signatures are bit-for-bit deterministic across runs and PYTHONHASHSEED values."""
-    sample = "AYALA LAND COMMERCIAL HOLDINGS CORP"
-    reordered = "COMMERCIAL HOLDINGS CORP AYALA LAND"
-    s1 = simhash_128_from_text(sample, seed=42)
-    s2 = simhash_128_from_text(sample, seed=42)
-    s_reordered = simhash_128_from_text(reordered, seed=42)
-    s_other_seed = simhash_128_from_text(sample, seed=99)
-
-    assert s1 is not None
-    assert s2 is not None
-    assert s_reordered is not None
-    assert s_other_seed is not None
-    assert s1 == s2
-    assert s1 == s_reordered
-    assert simhash_128_hamming(s1, s_reordered) == 0
-    assert s1 != s_other_seed
-    assert simhash_128_from_text(None) is None
-    assert simhash_128_from_text("   ---   ") is None
-    assert simhash_128_from_text("株式会社ソニー") is None
-    assert simhash_128_from_text("\u041e\u041e\u041e \u0420\u043e\u043c\u0430\u0448\u043a\u0430") is None
-    assert simhash_128_from_features({}) == (0, 0)
-    assert simhash_128_from_features({"w:acme": 0.0}) == (0, 0)
-    for bad_w in (float("nan"), float("inf"), float("-inf"), True):
-        with pytest.raises(ValueError, match="finite"):
-            simhash_128_from_features({"w:acme": bad_w})
-
-    # Confirm PYTHONHASHSEED-independence in isolated child interpreters.
-    code = (
-        "from fused_engine.normalize.org_signature import simhash_128_from_text; "
-        f"print(simhash_128_from_text({sample!r}, seed=42))"
+def test_org_simhash_edge_cases_and_exact_contracts(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify parameter/macro boundaries, sequence/zero-weight features, SQL custom cols, and branch regex boundaries."""
+    # _norm_step whitespace/case + disabled step handling
+    assert is_org_simhash_macro(
+        MacroDefinition(id="m1", name="M1", input_column="a", output_column="b", steps=[MacroStep(type=" S2_BR ")])
     )
-    outputs: list[str] = []
-    for hash_seed in ("1", "987654321"):
-        env = {**os.environ, "PYTHONHASHSEED": hash_seed}
-        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
-        outputs.append(proc.stdout.strip())
-    assert outputs[0] == outputs[1] == repr(s1)
+    assert not is_org_simhash_macro(
+        MacroDefinition(
+            id="m2",
+            name="M2",
+            input_column="a",
+            output_column="b",
+            steps=[MacroStep(type="org_simhash_128", enabled=False)],
+        )
+    )
+    assert not is_org_simhash_macro(
+        MacroDefinition(id="m3", name="M3", input_column="a", output_column="b", steps=[MacroStep(type="lower")])
+    )
+
+    # Seed boundary validation (None, 0, 2^63-1 valid; 2^63, str, False invalid)
+    assert validate_org_simhash_params(None) == 42
+    assert validate_org_simhash_params({}) == 42
+    assert validate_org_simhash_params({"seed": None}) == 42
+    assert validate_org_simhash_params({"seed": 0}) == 0
+    max_seed = (1 << 63) - 1
+    assert validate_org_simhash_params({"seed": max_seed}) == max_seed
+    for bad_seed in (1 << 63, -1, False, "42"):
+        with pytest.raises(ValueError, match=r"(?:integer|out of range)"):
+            validate_org_simhash_params({"seed": bad_seed})
+
+    # Disabled step after org_simhash_128 is allowed; whitespace/case in-place raises Signature step error
+    assert (
+        validate_org_simhash_macro(
+            MacroDefinition(
+                id="m_dis",
+                name="Dis",
+                input_column="a",
+                output_column="b",
+                steps=[MacroStep(type="simhash_128", params={"seed": 7}), MacroStep(type="lower", enabled=False)],
+            )
+        )
+        == 7
+    )
+    with pytest.raises(ValueError, match=r"Signature step.*_s2br"):
+        validate_org_simhash_macro(
+            MacroDefinition(
+                id="m_ip",
+                name="IP",
+                input_column="Company_Name ",
+                output_column=" company_name",
+                steps=[MacroStep(type="trim"), MacroStep(type="org_simhash_128")],
+            )
+        )
+
+    # Feature extraction word-length boundaries (1, 2, 3) and Sequence vs Mapping with 0.0 weight
+    assert extract_org_features("a") == ("w:a",)
+    assert extract_org_features("ab") == ("w:ab",)
+    assert extract_org_features("abc") == ("g:abc", "w:abc")
+    assert extract_org_features("---") == ()
+    assert simhash_128_from_features(["w:a", "w:a", "w:b"], seed=7) == simhash_128_from_features(["w:a", "w:b"], seed=7)
+    assert simhash_128_from_features({"w:a": 1.0, "w:b": 0.0}, seed=7) == simhash_128_from_features(
+        {"w:a": 1.0}, seed=7
+    )
+    with pytest.raises(ValueError, match="bool"):
+        simhash_128_from_features({"w:a": False})
+
+    # Custom SQL columns, seed=99 parity, and exact 37-char preview hex format
+    ephemeral_duckdb_con.execute(
+        "CREATE TABLE custom_s2 (org_raw VARCHAR); INSERT INTO custom_s2 VALUES ('a'), ('ab'), ('abc'), ('---'), (NULL);"
+    )
+    csql = compile_org_simhash_sql(
+        'SELECT DISTINCT "org_raw" FROM "custom_s2"', seed=99, raw_col="org_raw", out_col="org_sig"
+    )
+    crows = dict(ephemeral_duckdb_con.execute(csql).fetchall())
+    for txt in ("a", "ab", "abc", "---", None):
+        py_s = simhash_128_from_text(txt, seed=99)
+        got_s = None if crows[txt] is None else (int(crows[txt]["lo"]), int(crows[txt]["hi"]))
+        assert got_s == py_s
+    prev = preview_org_simhash(ephemeral_duckdb_con, ["AYALA LAND", "AYALA LAND", None], params={"seed": 99})
+    exp_sig = simhash_128_from_text("AYALA LAND", seed=99)
+    assert exp_sig is not None
+    assert prev.output_values[0] == prev.output_values[1] == f"s2br:{exp_sig[1]:016x}{exp_sig[0]:016x}"
+    assert prev.output_values[2] is None
+    assert ephemeral_duckdb_con.execute("SELECT 1").fetchone() == (1,)
+    assert (
+        validate_org_simhash_macro(
+            MacroDefinition(
+                id="m_lex", name="Lex", input_column="z_org", output_column="a_s2br", steps=[MacroStep(type="s2_br")]
+            )
+        )
+        == 42
+    )
+
+
+def test_org_simhash_branch_regex_and_comparison_thresholds(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify identifier validation labels, null Hamming, branch regex boundaries, and threshold/prior contracts."""
+    with pytest.raises(ValueError, match="signature column"):
+        simhash_hamming_sql("bad;col")
+    with pytest.raises(ValueError, match="name column"):
+        branch_conflict_predicate_sql(" ")
+    with pytest.raises(ValueError, match="signature column"):
+        build_org_simhash_branch_comparison("company_name", sig_col="bad;col")
+    assert ephemeral_duckdb_con.execute(
+        f"SELECT ({simhash_hamming_sql(' sig ')}) FROM (SELECT NULL::STRUCT(lo UBIGINT, hi UBIGINT) AS sig_l, NULL::STRUCT(lo UBIGINT, hi UBIGINT) AS sig_r)"
+    ).fetchone() == (None,)
+    for raw_b, exp_b in (
+        ("ACME BR-NO. 007", "7"),
+        ("ACME BR.NO.05", "5"),
+        ("ACME CORP NO. 00", "0"),
+        ("ACME # 09", "9"),
+        ("ACME UNIT-04", "4"),
+        ("ACME SITE/02", "2"),
+        ("ACME PLANT.03", "3"),
+        ("ACME DEPOT#08", "8"),
+        ("ACME BRANCH 1A", ""),
+        ("MYBRANCH 1", ""),
+        ("ACME 01 BRANCH", ""),
+    ):
+        assert ephemeral_duckdb_con.execute(f"SELECT {branch_number_extract_sql('?')}", [raw_b]).fetchone() == (exp_b,)
+
+    # Comparison thresholds boundaries, deduplication, explicit sig_col, and 3-tier priors
+    t_bounds = build_org_simhash_branch_comparison(
+        " company_name ", sig_col=" custom_sig ", hamming_thresholds=(1, 127)
+    )
+    assert t_bounds.output_column_name == "company_name"
+    assert '"custom_sig_l"' in t_bounds.comparison_levels[0].sql_condition
+    assert any("<= 1" in lv.sql_condition for lv in t_bounds.comparison_levels)
+    assert any("<= 127" in lv.sql_condition for lv in t_bounds.comparison_levels)
+    t_dedup = build_org_simhash_branch_comparison("company_name", hamming_thresholds=(30, 10, 30))
+    assert [lv.label for lv in t_dedup.comparison_levels[3:5]] == ["S2_br Hamming <= 10", "S2_br Hamming <= 30"]
+    t_four = build_org_simhash_branch_comparison("company_name", hamming_thresholds=(10, 20, 30, 40))
+    assert len(t_four.comparison_levels) == 8
+    assert t_four.comparison_levels[1].m_probability is None
+    for bad_t in ((128,), (True,)):
+        with pytest.raises(ValueError, match="Hamming threshold"):
+            build_org_simhash_branch_comparison("company_name", hamming_thresholds=bad_t)
+    default_cmp = build_org_simhash_branch_comparison("company_name")
+    assert [(lv.m_probability, lv.u_probability) for lv in default_cmp.comparison_levels[1:]] == [
+        (0.005, 0.05),
+        (0.55, 0.001),
+        (0.25, 0.005),
+        (0.12, 0.02),
+        (0.05, 0.03),
+        (0.025, 0.894),
+    ]
 
 
 def test_simhash_sql_vs_python_bit_for_bit_parity_and_spillable_ast(
@@ -252,6 +359,9 @@ def test_real_splink5_linker_with_org_simhash_and_branch_gate(ephemeral_duckdb_c
         (8, "ACME CORP UNIT 5"),
         (9, "ACME CORP"),
         (10, "MANILA ELECTRIC COMPANY"),
+        (11, "MANILA ELECTRIC COMPANY"),
+        (12, "   "),
+        (13, None),
     ]
     raw_tbl = pa.table(
         {
@@ -287,8 +397,11 @@ def test_real_splink5_linker_with_org_simhash_and_branch_gate(ephemeral_duckdb_c
         for row in preds.fetchall()
     }
 
-    # Gamma indices for 6 non-null levels: 5=Branch conflict, 4=Exact, 3=Ham<=16, 2=Ham<=28, 1=Ham<=38, 0=ELSE.
+    # Gamma indices for 6 non-null levels: 5=Branch conflict, 4=Exact, 3=Ham<=16, 2=Ham<=28, 1=Ham<=38, 0=ELSE (-1=Null).
     assert by_pair[(1, 2)][0] == 3  # Reordered multi-token org -> S2_br Hamming == 0 <= 16
+    assert by_pair[(10, 11)][0] == 4  # Identical company_name -> Exact match level
+    assert by_pair[(1, 12)][0] == -1  # Whitespace-only company_name -> Null level
+    assert by_pair[(1, 13)][0] == -1  # NULL company_name -> Null level
     assert by_pair[(3, 4)][0] == 5  # ACME BRANCH 1 vs ACME BRANCH 2 -> Branch conflict!
     assert by_pair[(7, 8)][0] == 5  # ACME UNIT 3 vs ACME UNIT 5 -> Branch conflict!
     assert by_pair[(5, 6)][0] == 3  # STORE #01 vs STORE #1 -> same branch '1', NOT conflict!
@@ -560,3 +673,43 @@ def test_org_simhash_monte_carlo_charikar_angle_and_variance() -> None:
     exp_ones = trials / 2.0
     chi2 = sum(((c - exp_ones) ** 2) / (trials * 0.25) for c in bit_ones)
     assert chi2 < 185.0
+
+
+def test_simhash_determinism_and_pythonhashseed_independence() -> None:
+    """Verify S2_br signatures are bit-for-bit deterministic across runs and PYTHONHASHSEED values."""
+    sample = "AYALA LAND COMMERCIAL HOLDINGS CORP"
+    reordered = "COMMERCIAL HOLDINGS CORP AYALA LAND"
+    s1 = simhash_128_from_text(sample, seed=42)
+    s2 = simhash_128_from_text(sample, seed=42)
+    s_reordered = simhash_128_from_text(reordered, seed=42)
+    s_other_seed = simhash_128_from_text(sample, seed=99)
+
+    assert s1 is not None
+    assert s2 is not None
+    assert s_reordered is not None
+    assert s_other_seed is not None
+    assert s1 == s2
+    assert s1 == s_reordered
+    assert simhash_128_hamming(s1, s_reordered) == 0
+    assert s1 != s_other_seed
+    assert simhash_128_from_text(None) is None
+    assert simhash_128_from_text("   ---   ") is None
+    assert simhash_128_from_text("株式会社ソニー") is None
+    assert simhash_128_from_text("\u041e\u041e\u041e \u0420\u043e\u043c\u0430\u0448\u043a\u0430") is None
+    assert simhash_128_from_features({}) == (0, 0)
+    assert simhash_128_from_features({"w:acme": 0.0}) == (0, 0)
+    for bad_w in (float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="finite"):
+            simhash_128_from_features({"w:acme": bad_w})
+
+    # Confirm PYTHONHASHSEED-independence in isolated child interpreters.
+    code = (
+        "from fused_engine.normalize.org_signature import simhash_128_from_text; "
+        f"print(simhash_128_from_text({sample!r}, seed=42))"
+    )
+    outputs: list[str] = []
+    for hash_seed in ("1", "987654321"):
+        env = {**os.environ, "PYTHONHASHSEED": hash_seed}
+        proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
+        outputs.append(proc.stdout.strip())
+    assert outputs[0] == outputs[1] == repr(s1)

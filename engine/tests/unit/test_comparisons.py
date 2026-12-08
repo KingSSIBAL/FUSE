@@ -35,6 +35,11 @@ def test_comparison_level_accepts_interior_probabilities_and_builtin_templates()
     assert lvl.u_probability == 0.05
     templates = list_builtin_templates()
     assert [t.id for t in templates] == ["person_template", "company_template", "org_simhash_branch_template"]
+    s2br_tpl = templates[2]
+    assert [c.output_column_name for c in s2br_tpl.comparisons] == ["company_name", "postcode", "registration_number"]
+    reg_sqls = [lv.sql_condition for lv in s2br_tpl.comparisons[2].comparison_levels]
+    assert any("<= 1" in s for s in reg_sqls)
+    assert any("<= 2" in s for s in reg_sqls)
     hoisted = hoist_sentinel_null_level(
         {
             "output_column_name": "bio",
