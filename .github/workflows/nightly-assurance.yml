@@ -19,14 +19,11 @@ concurrency:
 
 jobs:
   nightly-hypothesis:
-    name: Deep Hypothesis Suites (Windows x64)
-    runs-on: windows-latest
+    name: Deep Hypothesis Suites
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
-    defaults:
-      run:
-        shell: pwsh
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,14 +48,13 @@ jobs:
         env:
           HYPOTHESIS_PROFILE: "nightly"
         run: |
+          set -euo pipefail
           uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=loadscope tests/unit tests/integration tests/contract -m "not cold_start and not lowmem" -q --tb=short
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           uv run --frozen --directory engine pytest tests/unit tests/integration -m "cold_start or lowmem" -q --tb=short
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   mutate-py:
     name: Python Mutation (${{ matrix.label }})
-    runs-on: windows-latest
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
@@ -71,17 +67,17 @@ jobs:
           - { label: "cluster-runner-corr", module: "cluster/runner,cluster/metrics,cluster/persist,cluster/correlation", shard: "" }
           - { label: "review (0/2)", module: "review", shard: "0/2" }
           - { label: "review (1/2)", module: "review", shard: "1/2" }
-          - { label: "review-routers-a", module: "api/routers/review,api/routers/review_common,api/routers/review_labels,api/routers/review_oracle", shard: "" }
-          - { label: "review-routers-b", module: "api/routers/review_rounds,api/routers/review_tickets", shard: "" }
-          - { label: "dashboard-routers", module: "api/routers/dashboard,api/routers/dashboard_curves,api/routers/dashboard_report,api/routers/dashboard_stats", shard: "" }
-          - { label: "dashboard-holdout", module: "api/routers/dashboard_holdout,api/routers/dashboard_holdout_context,api/routers/dashboard_holdout_eval,api/routers/dashboard_holdout_errors", shard: "" }
-          - { label: "outputs-routers", module: "api/routers/outputs,api/routers/outputs_export,api/routers/outputs_clusters,api/routers/outputs_bridges", shard: "" }
-          - { label: "projects-routers", module: "api/routers/projects,api/routers/projects_crud,api/routers/projects_query", shard: "" }
+          - { label: "dashboard-review-routers-a", module: "api/routers/dashboard,api/routers/dashboard_curves,api/routers/dashboard_report,api/routers/dashboard_stats,api/routers/review,api/routers/review_common,api/routers/review_labels,api/routers/review_oracle", shard: "" }
+          - { label: "review-outputs-routers", module: "api/routers/review_rounds,api/routers/review_tickets,api/routers/outputs,api/routers/outputs_export,api/routers/outputs_clusters,api/routers/outputs_bridges", shard: "" }
+          - { label: "projects-holdout-routers", module: "api/routers/projects,api/routers/projects_crud,api/routers/projects_query,api/routers/dashboard_holdout,api/routers/dashboard_holdout_context,api/routers/dashboard_holdout_eval,api/routers/dashboard_holdout_errors", shard: "" }
           - { label: "training-splink-a", module: "training,splink_layer/training,splink_layer/em,splink_layer/evaluation", shard: "" }
           - { label: "splink-b", module: "splink_layer/settings,splink_layer/slt_scoring,splink_layer/predict,splink_layer/cluster,splink_layer/charts,splink_layer/type_align", shard: "" }
-          - { label: "pipeline-a", module: "predict,ingest,export,blocking,comparisons", shard: "" }
-          - { label: "pipeline-b", module: "normalize,profile,libraries,sqlutil,storage", shard: "" }
-          - { label: "core-jobs-routers-misc", module: "jobs/manager,jobs/context,jobs/events,api/deps,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/system,logging,app,cache,errors,presets,api/responses,splink_layer/tf,splink_layer/_compat,governor,api/routers/ingest,api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
+          - { label: "pipeline-a-predict", module: "predict,blocking,comparisons", shard: "" }
+          - { label: "pipeline-a-io", module: "ingest,export", shard: "" }
+          - { label: "pipeline-b-norm", module: "normalize,profile,libraries", shard: "" }
+          - { label: "pipeline-b-storage", module: "sqlutil,storage", shard: "" }
+          - { label: "core-jobs-misc", module: "jobs/manager,jobs/context,jobs/events,api/deps,api/responses,logging,app,cache,errors,presets,governor,splink_layer/tf,splink_layer/_compat", shard: "" }
+          - { label: "routers-misc", module: "api/routers/system,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/ingest,api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
     defaults:
       run:
         shell: pwsh
@@ -103,15 +99,17 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
-      - name: Install just
-        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
-        with:
-          tool: just
-          checksum: true
-          fallback: none
-
       - name: Install Python dependencies
         run: uv sync --directory engine --frozen
+
+      - name: Cache per-module Python mutation results
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fuse-mutation
+          key: fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py') }}-${{ github.sha }}
+          restore-keys: |
+            fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py') }}-
+            fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Run Python mutation testing (cosmic-ray)
         env:
@@ -120,6 +118,7 @@ jobs:
           DIFF_REF: ${{ inputs.diff_ref }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
+          $env:FUSE_MUTATION_CACHE_DIR = Join-Path $HOME ".cache/fuse-mutation"
           $diffRef = $env:DIFF_REF
           if ([string]::IsNullOrWhiteSpace($diffRef) -and $env:EVENT_NAME -eq "schedule" -and (Get-Date).ToUniversalTime().Day -gt 7) {
             $lastTag = (& git describe --tags --abbrev=0 2>$null | Out-String).Trim()
@@ -129,11 +128,12 @@ jobs:
               $diffRef = "HEAD~20..HEAD"
             }
           }
-          just mutate "$env:MODULE" "" 4 "$diffRef" "$env:SHARD"
+          uv run --frozen --directory engine just --justfile ../Justfile mutate "$env:MODULE" "" 4 "$diffRef" "$env:SHARD"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   mutate-ui:
-    name: Frontend Mutation (${{ matrix.label }}, Windows x64)
-    runs-on: windows-latest
+    name: Frontend Mutation (${{ matrix.label }})
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
       contents: read
@@ -141,18 +141,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: "state-lib", target: "src/state/**/*.ts,src/lib/columnUtils.ts" }
+          - { label: "state-jobs", target: "src/state/jobStoreUtils.ts,src/state/useJobProgressStore.ts,src/state/useJobStore.ts" }
+          - { label: "state-ui-review", target: "src/state/reviewPairUtils.ts,src/state/useReviewStore.ts,src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts,src/state/useUIStore.ts" }
+          - { label: "state-persist-lib", target: "src/state/workspacePersistence.ts,src/lib/columnUtils.ts" }
           - { label: "hooks", target: "src/hooks/**/*.ts" }
           - { label: "api", target: "src/api/client.ts,src/api/sse.ts" }
           - { label: "review-bridge", target: "src/features/review/SltIframeBridge.tsx,src/features/review/labelValidator.ts" }
-    defaults:
-      run:
-        shell: pwsh
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ inputs.diff_ref != '' && '0' || '1' }}
           persist-credentials: false
 
       - name: Set up pnpm
@@ -168,21 +167,37 @@ jobs:
       - name: Install Node.js dependencies
         run: pnpm install --frozen-lockfile
 
+      - name: Cache Stryker incremental results
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/reports/stryker-incremental.json
+          key: stryker-${{ runner.os }}-${{ matrix.label }}-${{ github.sha }}
+          restore-keys: |
+            stryker-${{ runner.os }}-${{ matrix.label }}-
+
       - name: Run frontend mutation testing (Stryker)
         env:
           MUTATE_TARGET: ${{ matrix.target }}
-        run: pnpm --dir apps/desktop exec stryker run --mutate "$env:MUTATE_TARGET,!src/**/*.test.ts,!src/**/*.test.tsx"
+          DIFF_REF: ${{ inputs.diff_ref }}
+        run: |
+          set -euo pipefail
+          args=(--mutate "${MUTATE_TARGET},!src/**/*.test.ts,!src/**/*.test.tsx")
+          if [ -n "${DIFF_REF}" ]; then
+            args+=(--since "${DIFF_REF}")
+          fi
+          pnpm --dir apps/desktop exec stryker run "${args[@]}"
 
   mutate-rust:
     name: Rust Mutation (${{ matrix.shard }}, Windows x64)
     runs-on: windows-latest
     timeout-minutes: 60
     env:
+      CARGO_INCREMENTAL: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
-        shard: ["0/4", "1/4", "2/4", "3/4"]
+        shard: ["0/6", "1/6", "2/6", "3/6", "4/6", "5/6"]
     permissions:
       contents: read
     defaults:
@@ -212,17 +227,18 @@ jobs:
           cache-dependency-glob: "engine/uv.lock"
 
       - name: Install Python dependencies
-        run: uv sync --directory engine --frozen
+        run: uv sync --directory engine --frozen --no-dev
 
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          shared-key: "rust-win-x64-v1"
           workspaces: ". -> target"
 
       - name: Install Cargo mutation tools
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: just, cargo-mutants
+          tool: just, cargo-mutants, cargo-nextest
           checksum: true
           fallback: none
 
@@ -241,7 +257,7 @@ jobs:
               $diffRef = "HEAD~20..HEAD"
             }
           }
-          just mutate-rust "$diffRef" 2 "--shard $env:SHARD"
+          just mutate-rust "$diffRef" 1 "--in-place --shard $env:SHARD"
 
   notify-failure:
     name: Open Issue on Assurance Failure
