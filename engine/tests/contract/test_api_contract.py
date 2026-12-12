@@ -25,7 +25,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import httpx
-import orjson
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -377,7 +376,7 @@ def test_orjson_response_sanitizes_nan_inf_oversized_ints_and_custom_types() -> 
 
     # Act
     rendered_text = renderer.render(payload).decode("utf-8")
-    decoded = orjson.loads(rendered_text)
+    decoded = json.loads(rendered_text)
 
     # Assert
     assert "NaN" not in rendered_text

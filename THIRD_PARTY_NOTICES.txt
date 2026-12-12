@@ -64,7 +64,7 @@ archives corresponding to the exact version and wheel digest recorded in
 
 - Python Backend Runtime Libraries (pinned in `engine/uv.lock` and `sbom.cdx.json`)
   Includes `fastapi`, `uvicorn`, `starlette`, `pydantic`, `pydantic-core`,
-  `sqlalchemy`, `sqlglot`, `tenacity`, `orjson`, `sse-starlette`, `psutil`,
+  `sqlalchemy`, `sqlglot`, `tenacity`, `sse-starlette`, `psutil`,
   `portalocker`, `uuid-utils`, `charset-normalizer`, `phonenumberslite`,
   `pyyaml`, and `DoubleMetaphone`.
   Licenses: MIT, BSD-3-Clause, Apache-2.0, MPL-2.0, Artistic-2.0.

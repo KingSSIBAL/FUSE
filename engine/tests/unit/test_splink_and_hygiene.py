@@ -468,6 +468,29 @@ def test_custom_orjson_response_coercion_and_fallbacks(tmp_path: Path) -> None:
         CustomORJSONResponse(content={"bad": object()})
 
 
+def test_custom_orjson_response_pydantic_core_edge_cases() -> None:
+    """Verify CustomORJSONResponse handles mixed string+int lists, Decimal NaN, invalid UTF-8, huge ints, and TypeError without orjson."""
+    huge = (1 << 53) + 99
+    payload: dict[str, Any] = {
+        "mixed": ["alpha", 1, huge, ["beta", -huge, True, None]],
+        "dec_ok": decimal.Decimal("12.5"),
+        "dec_nan": decimal.Decimal("NaN"),
+        "dec_inf": decimal.Decimal("Infinity"),
+        "bad_utf8": b"ok_\xff_end",
+        "bad_utf8_key": {b"k_\xfe": ["x", 7]},
+    }
+    raw = CustomORJSONResponse(content=payload).body
+    decoded = json.loads(bytes(raw))
+    assert decoded["mixed"] == ["alpha", 1, str(huge), ["beta", str(-huge), True, None]]
+    assert decoded["dec_ok"] == pytest.approx(12.5)
+    assert decoded["dec_nan"] is None
+    assert decoded["dec_inf"] is None
+    assert decoded["bad_utf8"] == "ok_\ufffd_end"
+    assert decoded["bad_utf8_key"] == {"k_\ufffd": ["x", 7]}
+    with pytest.raises(TypeError, match="not JSON serializable"):
+        CustomORJSONResponse(content={"nested": [1, object()]})
+
+
 def test_json_scalar_coercion_and_request_nan_rejection() -> None:
     """Response/event DTOs coerce non-finite and non-JSON scalars while MacroStep rejects NaN."""
     uid = uuid.UUID("12345678-1234-5678-1234-567812345678")
