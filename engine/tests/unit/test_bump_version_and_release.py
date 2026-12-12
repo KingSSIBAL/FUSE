@@ -69,39 +69,39 @@ def _clean_signing_env(extra: dict[str, str] | None = None) -> dict[str, str]:
 
 
 def test_bump_version_updates_all_real_tracked_files_and_passes_check_drift(tmp_path: Path) -> None:
-    """Bumping a copy of all real tracked version files from 0.6.0 -> 0.7.0 passes check_version_parity."""
+    """Bumping a copy of all real tracked version files from 0.8.0 -> 0.9.0 passes check_version_parity."""
     bumper = _load_tool("fuse_test_bump_version_full", "bump_version.py")
     drift = _load_tool("fuse_test_check_drift_bump", "check_drift.py")
     _copy_real_version_tree(tmp_path, bumper.TRACKED_VERSION_FILES)
 
-    rc = bumper.main(["0.7.0", "--date", "2027-01-15", "--skip-client-gen", "--repo-root", str(tmp_path)])
+    rc = bumper.main(["0.9.0", "--date", "2027-01-15", "--skip-client-gen", "--repo-root", str(tmp_path)])
     assert rc == 0
-    assert drift.check_version_parity(tmp_path) == "0.7.0"
+    assert drift.check_version_parity(tmp_path) == "0.9.0"
 
     for rel in bumper.TRACKED_VERSION_FILES:
         if rel in ("Cargo.lock", "engine/uv.lock"):
             continue
         text = (tmp_path / rel).read_text(encoding="utf-8")
-        assert re.search(r"(?<![0-9.])0\.6\.0(?![0-9.])", text) is None, f"Stale 0.6.0 found in {rel}"
+        assert re.search(r"(?<![0-9.])0\.8\.0(?![0-9.])", text) is None, f"Stale 0.8.0 found in {rel}"
 
     cargo_lock = tomllib.loads((tmp_path / "Cargo.lock").read_text(encoding="utf-8"))
-    assert [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"] == ["0.7.0"]
+    assert [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"] == ["0.9.0"]
     uv_lock = tomllib.loads((tmp_path / "engine/uv.lock").read_text(encoding="utf-8"))
-    assert [p["version"] for p in uv_lock["package"] if p.get("name") == "fused-engine"] == ["0.7.0"]
+    assert [p["version"] for p in uv_lock["package"] if p.get("name") == "fused-engine"] == ["0.9.0"]
 
     manifest = (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").read_text(encoding="utf-8")
-    assert 'version="0.7.0.0"' in manifest
+    assert 'version="0.9.0.0"' in manifest
     assert 'version="6.0.0.0"' in manifest
 
     studio = (tmp_path / "site/assets/citation-studio.js").read_text(encoding="utf-8")
-    assert "version = {0.7.0}" in studio
+    assert "version = {0.9.0}" in studio
     assert "year    = {2027}" in studio
     assert "agub2027fuse" in studio
-    assert "(Version 0.7.0)" in studio
-    assert "Version 0.7.0, 2027." in studio
-    assert "(v0.7.0)." in studio
-    assert "Version 0.7.0, GitHub, 2027," in studio
-    assert 'version: "0.7.0"' in studio
+    assert "(Version 0.9.0)" in studio
+    assert "Version 0.9.0, 2027." in studio
+    assert "(v0.9.0)." in studio
+    assert "Version 0.9.0, GitHub, 2027," in studio
+    assert 'version: "0.9.0"' in studio
     assert 'date-released: "2027-01-15"' in studio
 
     cite_html = (tmp_path / "site/cite.html").read_text(encoding="utf-8")
@@ -110,13 +110,13 @@ def test_bump_version_updates_all_real_tracked_files_and_passes_check_drift(tmp_
     assert "(2022)" in cite_html
 
     sec = (tmp_path / "SECURITY.md").read_text(encoding="utf-8")
-    assert "`0.7.x`" in sec
-    assert "`< 0.7.0`" in sec
-    assert "affected version (`0.7.x`)" in sec
+    assert "`0.9.x`" in sec
+    assert "`< 0.9.0`" in sec
+    assert "affected version (`0.9.x`)" in sec
 
     notices = (tmp_path / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
-    assert "Version 0.7.0" in notices
-    assert "releases/tag/v0.7.0" in notices
+    assert "Version 0.9.0" in notices
+    assert "releases/tag/v0.9.0" in notices
 
 
 def test_bump_version_dry_run_prints_diffs_and_leaves_disk_unchanged(
@@ -193,18 +193,18 @@ def test_bump_version_rolls_back_atomically_on_write_failure(
 @pytest.mark.parametrize(
     ("rel_path", "old_token", "new_token", "expected_msg"),
     [
-        ("site/methodology.html", 'class="version-pill">v0.6.0<', 'class="version-pill">v0.5.0<', "methodology.html"),
-        ("site/systems.html", 'class="version-pill">v0.6.0<', 'class="version-pill">v0.5.0<', "systems.html"),
-        ("site/cite.html", 'class="version-pill">v0.6.0<', 'class="version-pill">v0.5.0<', "cite.html"),
+        ("site/methodology.html", 'class="version-pill">v0.8.0<', 'class="version-pill">v0.5.0<', "methodology.html"),
+        ("site/systems.html", 'class="version-pill">v0.8.0<', 'class="version-pill">v0.5.0<', "systems.html"),
+        ("site/cite.html", 'class="version-pill">v0.8.0<', 'class="version-pill">v0.5.0<', "cite.html"),
         (
             "Cargo.lock",
-            'name = "fuse-desktop"\nversion = "0.6.0"',
+            'name = "fuse-desktop"\nversion = "0.8.0"',
             'name = "fuse-desktop"\nversion = "0.5.0"',
             "Cargo.lock",
         ),
         (
             "engine/uv.lock",
-            'name = "fused-engine"\nversion = "0.6.0"',
+            'name = "fused-engine"\nversion = "0.8.0"',
             'name = "fused-engine"\nversion = "0.5.0"',
             "uv.lock",
         ),
