@@ -11,6 +11,7 @@ from fused_engine.cluster.incremental_common import (
     _ci_get,
     _clusters_uid_sql,
     _extract_uid,
+    _finite_match_weight,
     _is_cross_source_pair,
     _lower_pfx,
     _qualify_uid,
@@ -38,13 +39,18 @@ def _fetch_existing_clusters_for_targets(
     uid_cols: Sequence[str] = (),
     source_uid_map: Mapping[str, str] | None = None,
     pending_bridge_uids: AbstractSet[str] = frozenset(),
+    extra_targets: AbstractSet[str] = frozenset(),
 ) -> dict[str, str]:
-    raw_targets = {
-        str(lnk["target_uid"])
-        for r in new_records
-        for lnk in r.get("candidate_links", [])
-        if lnk.get("target_uid") is not None
-    } | {str(e["target_uid"]) for es in edges_by_uid.values() for e in es if e.get("target_uid") is not None}
+    raw_targets = (
+        {
+            str(lnk["target_uid"])
+            for r in new_records
+            for lnk in r.get("candidate_links", [])
+            if lnk.get("target_uid") is not None
+        }
+        | {str(e["target_uid"]) for es in edges_by_uid.values() for e in es if e.get("target_uid") is not None}
+        | {str(t) for t in extra_targets if t}
+    )
     use_cmp = is_ms or bool(source_canon_map)
     batch_cmp = {
         (_lower_pfx(q_u, is_ms=is_ms, source_canon_map=source_canon_map) if use_cmp else q_u)
@@ -154,7 +160,8 @@ def _matched_cluster_weights_for_links(
     weights: dict[str, float] = {}
     for lnk in qual:
         if (cid := _link_cluster_id(lnk, existing_cl, ex_ci, src_canon_map, is_ms=is_ms)) is not None:
-            w = round(float(lnk["match_weight"]) if lnk.get("match_weight") is not None else 0.0, 4)
+            mw = _finite_match_weight(lnk.get("match_weight"))
+            w = round(mw if mw is not None else 0.0, 4)
             weights[cid] = max(weights[cid], w) if cid in weights else w
     return dict(sorted(weights.items()))
 
@@ -184,6 +191,7 @@ def _build_bridge_item(
 ) -> dict[str, Any]:
     canon_src, bare_uid = _bridge_src_and_bare_uid(uid, rec, src_canon_map, is_ms=is_ms)
     weights = {cid: round(float(match_weights[cid]), 4) for cid in matched if match_weights and cid in match_weights}
+    qual_weights = [w for lnk in qual if (w := _finite_match_weight(lnk.get("match_weight"))) is not None]
     return {
         "uid": bare_uid,
         "src": canon_src,
@@ -191,12 +199,29 @@ def _build_bridge_item(
         "match_weights": weights,
         "cluster_id_a": matched[0],
         "cluster_id_b": matched[1],
-        "bridge_weight": max(
-            (float(lnk.get("match_weight", 0.0)) for lnk in qual), default=max(weights.values(), default=0.0)
-        ),
+        "bridge_weight": max(qual_weights, default=max(weights.values(), default=0.0)),
         "status": "pending",
         "model_version": model_version,
     }
+
+
+def _pair_key_cmp(u: str, v: str, src_canon_map: Mapping[str, str], *, is_ms: bool) -> tuple[str, str]:
+    ku = _uid_cmp_key(u, is_ms=is_ms, src_canon_map=src_canon_map)
+    kv = _uid_cmp_key(v, is_ms=is_ms, src_canon_map=src_canon_map)
+    return (ku, kv) if ku <= kv else (kv, ku)
+
+
+def _is_cl_link(
+    uid: str,
+    lnk: Mapping[str, Any],
+    cl_keys: AbstractSet[tuple[str, str]],
+    src_canon_map: Mapping[str, str],
+    *,
+    is_ms: bool,
+) -> bool:
+    if not cl_keys or (t_norm := _resolved_target_uid(lnk, is_ms, src_canon_map)) is None:
+        return False
+    return _pair_key_cmp(uid, t_norm, src_canon_map, is_ms=is_ms) in cl_keys
 
 
 def _qualifying_record_links(
@@ -207,15 +232,21 @@ def _qualifying_record_links(
     is_ms: bool,
     is_link_only: bool,
     threshold_weight: float,
+    cl_keys: AbstractSet[tuple[str, str]] = frozenset(),
 ) -> list[dict[str, Any]]:
+    thr = _finite_match_weight(threshold_weight)
+    if thr is None:
+        return []
     out: list[dict[str, Any]] = []
     for lnk in cand_links:
-        if float(lnk.get("match_weight", -10.0)) < float(threshold_weight):
+        if (w := _finite_match_weight(lnk.get("match_weight"))) is None or w < thr:
             continue
         if is_link_only and (
             (t_norm := _resolved_target_uid(lnk, is_ms, src_canon_map)) is None
             or not _is_cross_source_pair(uid, t_norm)
         ):
+            continue
+        if cl_keys and _is_cl_link(uid, lnk, cl_keys, src_canon_map, is_ms=is_ms):
             continue
         out.append(lnk)
     return out
@@ -302,6 +333,38 @@ def _find_batch_bridge_components(
     return bridge_by_idx
 
 
+def _merge_ml_links_into_qual(
+    uid: str,
+    qual: list[dict[str, Any]],
+    ml_links: Sequence[dict[str, Any]],
+    src_canon_map: Mapping[str, str],
+    *,
+    is_ms: bool,
+    bridge_uids: AbstractSet[str],
+    cl_keys: AbstractSet[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    if not ml_links:
+        return qual
+    seen = {
+        _uid_cmp_key(t, is_ms=is_ms, src_canon_map=src_canon_map)
+        for lnk in qual
+        if (t := _resolved_target_uid(lnk, is_ms, src_canon_map)) is not None
+    }
+    merged = list(qual)
+    for lnk in ml_links:
+        if bridge_uids and _is_bridge_target_link(lnk, bridge_uids, src_canon_map, is_ms=is_ms):
+            continue
+        if cl_keys and _is_cl_link(uid, lnk, cl_keys, src_canon_map, is_ms=is_ms):
+            continue
+        if (t := _resolved_target_uid(lnk, is_ms, src_canon_map)) is None:
+            continue
+        tk = _uid_cmp_key(t, is_ms=is_ms, src_canon_map=src_canon_map)
+        if tk not in seen:
+            seen.add(tk)
+            merged.append(lnk)
+    return merged
+
+
 def _stage_partition_inputs(
     recs: Sequence[dict[str, Any]],
     edges_by_uid: Mapping[str, list[dict[str, Any]]],
@@ -315,6 +378,8 @@ def _stage_partition_inputs(
     threshold_weight: float,
     bridge_uids: AbstractSet[str],
     in_job_new_cids: AbstractSet[str],
+    cl_keys: AbstractSet[tuple[str, str]] = frozenset(),
+    ml_links_by_uid: Mapping[str, Sequence[dict[str, Any]]] | None = None,
 ) -> tuple[list[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]], list[set[str]]]:
     ex_ci = (
         {_lower_pfx(k, is_ms=is_ms, source_canon_map=src_canon_map): v for k, v in existing_cl.items()}
@@ -337,12 +402,24 @@ def _stage_partition_inputs(
             is_ms=is_ms,
             is_link_only=is_link_only,
             threshold_weight=threshold_weight,
+            cl_keys=cl_keys,
         )
         qual = (
             [lnk for lnk in raw_qual if not _is_bridge_target_link(lnk, bridge_uids, src_canon_map, is_ms=is_ms)]
             if bridge_uids
             else raw_qual
         )
+        if ml_links_by_uid and uid:
+            u_cmp = _uid_cmp_key(uid, is_ms=is_ms, src_canon_map=src_canon_map)
+            qual = _merge_ml_links_into_qual(
+                uid,
+                qual,
+                ml_links_by_uid.get(u_cmp, ()),
+                src_canon_map,
+                is_ms=is_ms,
+                bridge_uids=bridge_uids,
+                cl_keys=cl_keys,
+            )
         matched_weights = _matched_cluster_weights_for_links(qual, existing_cl, ex_ci, src_canon_map, is_ms=is_ms)
         pre_weights = (
             {cid: w for cid, w in matched_weights.items() if cid not in in_job_new_cids}
@@ -386,6 +463,9 @@ def _subthreshold_record_links(
     threshold_weight: float,
     bridge_uids: AbstractSet[str],
 ) -> dict[str, list[dict[str, Any]]]:
+    thr = _finite_match_weight(threshold_weight)
+    if thr is None:
+        return {}
     out: dict[str, list[dict[str, Any]]] = {}
     for rec in recs:
         uid = (
@@ -400,7 +480,8 @@ def _subthreshold_record_links(
         neg = [
             lnk
             for lnk in raw_links
-            if float(lnk.get("match_weight", -10.0)) < float(threshold_weight)
+            if (w := _finite_match_weight(lnk.get("match_weight"))) is not None
+            and w < thr
             and (
                 not is_link_only
                 or (
@@ -431,6 +512,8 @@ def _partition_incremental_records(
     pending_bridge_uids: AbstractSet[str] = frozenset(),
     in_job_new_cids: AbstractSet[str] = frozenset(),
     rescored_prior_uids: AbstractSet[str] = frozenset(),
+    cl_keys: AbstractSet[tuple[str, str]] = frozenset(),
+    ml_links_by_uid: Mapping[str, Sequence[dict[str, Any]]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[str], list[tuple[str, list[dict[str, Any]]]]]:
     assigned, bridges, touched_cids, sg_records = (
         list[dict[str, Any]](),
@@ -451,6 +534,8 @@ def _partition_incremental_records(
         threshold_weight=threshold_weight,
         bridge_uids=bridge_uids,
         in_job_new_cids=in_job_new_cids,
+        cl_keys=cl_keys,
+        ml_links_by_uid=ml_links_by_uid,
     )
     eff_sbl = is_link_only if use_sbl is None else use_sbl
     bridge_comp_w = (

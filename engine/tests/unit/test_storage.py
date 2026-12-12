@@ -50,9 +50,9 @@ _PROP_SETTINGS = settings(max_examples=50, deadline=None)
 
 
 @given(
+    total_b=st.integers(min_value=1024 * 1024**2, max_value=128 * 1024**3),
     samples=st.lists(
         st.tuples(
-            st.integers(min_value=1024 * 1024**2, max_value=128 * 1024**3),
             st.integers(min_value=64 * 1024**2, max_value=128 * 1024**3),
             st.integers(min_value=256 * 1024**2, max_value=64 * 1024**3),
         ),
@@ -62,29 +62,26 @@ _PROP_SETTINGS = settings(max_examples=50, deadline=None)
     est_spill=st.integers(min_value=0, max_value=8 * 1024**3),
 )
 @example(
-    samples=[
-        (8 * 1024**3, LOW_MEMORY_THRESHOLD_BYTES - 1, 1024**3),
-        (8 * 1024**3, LOW_MEMORY_THRESHOLD_BYTES, 10 * 1024**3),
-    ],
+    total_b=8 * 1024**3,
+    samples=[(LOW_MEMORY_THRESHOLD_BYTES - 1, 1024**3), (LOW_MEMORY_THRESHOLD_BYTES, 10 * 1024**3)],
     est_spill=2 * 1024**3,
 )
 @_PROP_SETTINGS
 def test_memory_governor_hysteresis_and_monotonic_bounds_properties(
-    samples: list[tuple[int, int, int]], est_spill: int
+    total_b: int, samples: list[tuple[int, int]], est_spill: int
 ) -> None:
     """Property test: MemoryGovernor enforces exact low-memory/thread thresholds, >=256 MiB clamping, and spill hysteresis."""
     gov = MemoryGovernor()
     proj_tmp = Path("/virtual_proj/temp")
     fallback_tmp = Path(tempfile.gettempdir()) / "fused_temp"
     cpu_cnt = max(1, os.cpu_count() or 1)
-    prev_total: int | None = None
     prev_avail: int | None = None
     prev_limit: int | None = None
 
-    for raw_total, raw_avail, proj_free in samples:
-        total_b = max(raw_total, raw_avail)
+    for raw_avail, proj_free in samples:
+        avail_b = min(raw_avail, total_b)
         with (
-            patch.object(gov, "get_memory_info", return_value=MemoryInfo(total_b, raw_avail)),
+            patch.object(gov, "get_memory_info", return_value=MemoryInfo(total_b, avail_b)),
             patch.object(
                 gov,
                 "get_disk_free_bytes",
@@ -96,22 +93,15 @@ def test_memory_governor_hysteresis_and_monotonic_bounds_properties(
             limit_b = gov.calculate_duckdb_memory_limit()
             chosen_dir, max_spill = gov.resolve_temp_directory(proj_tmp, est_spill)
 
-        assert low_flag is (raw_avail < LOW_MEMORY_THRESHOLD_BYTES)
+        assert low_flag is (avail_b < LOW_MEMORY_THRESHOLD_BYTES)
         assert threads == min(cpu_cnt, max(1, limit_b // (384 << 20)))
         assert limit_b >= MIN_DUCKDB_MEMORY_BYTES
         assert max_spill >= MIN_DUCKDB_MEMORY_BYTES
         expected_dir = fallback_tmp if (proj_free < est_spill + (2 << 30) and proj_free < 32 * 1024**3) else proj_tmp
         assert chosen_dir == expected_dir
-        if (
-            prev_total is not None
-            and prev_avail is not None
-            and prev_limit is not None
-            and total_b == prev_total
-            and raw_avail >= prev_avail
-        ):
+        if prev_avail is not None and prev_limit is not None and avail_b >= prev_avail:
             assert limit_b >= prev_limit
-        prev_total = total_b
-        prev_avail = raw_avail
+        prev_avail = avail_b
         prev_limit = limit_b
 
 

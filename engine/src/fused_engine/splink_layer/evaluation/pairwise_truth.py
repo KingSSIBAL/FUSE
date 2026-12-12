@@ -39,7 +39,8 @@ def _k2_from_base(u_col: str, s_col: str) -> str:
 def _multisource_pairwise_truth_ctes(
     con: _Con, se: str, te: str, ue: str, sul_e: str, sur_e: str, clean_truth_sql: str, link_type: str
 ) -> tuple[str, int]:
-    ns, nsl, nsr = _ns_expr("source_dataset"), _ns_expr("s.source_dataset_l"), _ns_expr("s.source_dataset_r")
+    ns = _clean_src_expr("source_dataset")
+    nsl, nsr = _clean_src_expr("s.source_dataset_l"), _clean_src_expr("s.source_dataset_r")
     cnts = [int(r[0]) for r in con.execute(f"SELECT COUNT(*) FROM {te} GROUP BY {ns}").fetchall()]  # noqa: S608
     nt, multi = sum(cnts), len(cnts) > 1
     default_mode = (
@@ -85,7 +86,8 @@ def _multisource_pairwise_truth_ctes(
         f"SELECT CAST(s.match_weight AS DOUBLE) AS mw, {_clean_src_expr('s.source_dataset_l')} AS sl, {_clean_src_expr('s.source_dataset_r')} AS sr, "
         f"CAST({sul_e} AS VARCHAR) AS ul, regexp_replace(CAST({sul_e} AS VARCHAR), '^(src_|norm_)', '', 'i') AS ul_ss, "
         f"CAST({sur_e} AS VARCHAR) AS ur, regexp_replace(CAST({sur_e} AS VARCHAR), '^(src_|norm_)', '', 'i') AS ur_ss "
-        f"FROM {se} s WHERE {sul_e} IS NOT NULL AND {sur_e} IS NOT NULL"
+        f"FROM {se} s WHERE {sul_e} IS NOT NULL AND {sur_e} IS NOT NULL "
+        f"AND s.match_weight IS NOT NULL AND isfinite(CAST(s.match_weight AS DOUBLE))"
         f"), "
         f"s_keys AS ("
         f"SELECT mw, {k0_l} AS kl0, NULLIF({k1_l}, {k0_l}) AS kl1, NULLIF(NULLIF({k2_l}, {k0_l}), {k1_l}) AS kl2, "
@@ -139,7 +141,8 @@ def _pairwise_truth_ctes_sql(
         f"MAX(CAST(s.match_weight AS DOUBLE)) AS match_weight, "
         f"MAX(CASE WHEN tl.truth_cid IS NOT NULL AND tl.truth_cid = tr.truth_cid THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END) AS clerical_match_score "
         f"FROM {se} s JOIN tn tl ON {sul} = tl.uid JOIN tn tr ON {sur} = tr.uid "
-        f"WHERE {sul} != {sur} GROUP BY LEAST({sul}, {sur}), GREATEST({sul}, {sur})"
+        f"WHERE {sul} != {sur} AND s.match_weight IS NOT NULL AND isfinite(CAST(s.match_weight AS DOUBLE)) "
+        f"GROUP BY LEAST({sul}, {sur}), GREATEST({sul}, {sur})"
     )
     ctes = f"WITH tn AS (SELECT {tu} AS uid, {clean_truth_sql} AS truth_cid FROM {te}), pp AS (SELECT LEAST(l.uid, r.uid) AS uid_l, GREATEST(l.uid, r.uid) AS uid_r FROM tn l JOIN tn r ON l.truth_cid = r.truth_cid AND l.uid < r.uid WHERE l.truth_cid IS NOT NULL), sn AS ({sn_sql})"  # noqa: S608
     return ctes, tl

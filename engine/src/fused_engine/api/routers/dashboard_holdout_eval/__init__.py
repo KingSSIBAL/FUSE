@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import uuid
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, TypeGuard
 
 import duckdb
 import pyarrow as pa
@@ -64,20 +65,30 @@ if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
 
 
+def _is_finite_real(val: object) -> TypeGuard[int | float]:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(float(val))
+
+
 def compute_kish_effective_n(holdout_ctx: HoldoutEvalContext | None, single_src: str | None = None) -> float | None:
     if holdout_ctx is None or not holdout_ctx.rows:
         return None
     if not holdout_ctx.band_populations:
         return float(len(holdout_ctx.rows))
+    if not holdout_ctx.pair_band_ci:
+        return None
     band_n: dict[int, int] = {}
     for uid_l, uid_r, _, src_l, src_r in holdout_ctx.rows:
         b = _lookup_holdout_band(holdout_ctx.pair_band_ci, src_l, uid_l, src_r, uid_r, single_src)
-        band_n[b if b >= 0 else 0] = band_n.get(b if b >= 0 else 0, 0) + 1
+        if b < 0 or b >= len(holdout_ctx.band_populations):
+            return None
+        band_n[b] = band_n.get(b, 0) + 1
     sum_w = 0.0
     sum_w2 = 0.0
     for b, n_h in band_n.items():
-        n_pop = float(holdout_ctx.band_populations[b]) if 0 <= b < len(holdout_ctx.band_populations) else float(n_h)
-        w = max(n_pop, float(n_h)) / float(n_h)
+        n_pop = float(holdout_ctx.band_populations[b])
+        if n_pop <= 0.0 or n_h > n_pop + 1e-9:
+            return None
+        w = n_pop / float(n_h)
         sum_w += n_h * w
         sum_w2 += n_h * w * w
     return round((sum_w * sum_w) / sum_w2, 2) if sum_w2 > 0 else float(len(holdout_ctx.rows))
@@ -163,14 +174,17 @@ def _parse_oasis_decided_rows(
     band_n: dict[int, int] = {}
     parsed: list[tuple[int, float, float]] = []
     for r in decided_rows:
+        sc = r.get("clerical_match_score")
+        mw = r.get("match_weight")
+        if not _is_finite_real(sc) or not _is_finite_real(mw):
+            continue
+        sc_f = float(sc)
+        if sc_f < 0.0 or sc_f > 1.0:
+            continue
         b = int(r.get("band_id", 0))
         band_n[b] = band_n.get(b, 0) + 1
-        p = (
-            match_weight_to_probability(float(r.get("match_weight") or 0.0))
-            if bool(r.get("found_by_blocking_rules", True))
-            else 0.0
-        )
-        y = 1.0 if float(r.get("clerical_match_score") or 0.0) >= 0.5 else 0.0
+        p = match_weight_to_probability(float(mw)) if bool(r.get("found_by_blocking_rules", True)) else 0.0
+        y = 1.0 if sc_f >= 0.5 else 0.0
         parsed.append((b, p, y))
     has_pops = any(float(v) > 0.0 for v in band_populations)
     band_pop_map = {
@@ -181,35 +195,73 @@ def _parse_oasis_decided_rows(
         )
         for b, n_h in band_n.items()
     }
-    total_pop = sum(float(v) for v in band_populations if float(v) > 0.0) if has_pops else float(len(decided_rows))
+    total_pop = sum(float(v) for v in band_populations if float(v) > 0.0) if has_pops else float(len(parsed))
     return parsed, band_n, band_pop_map, total_pop, has_pops
+
+
+def _oasis_prob_stats(con: DuckCon, prob_sql: str) -> tuple[int, float, float, float] | None:
+    with contextlib.suppress(Exception):
+        row = con.execute(
+            f"SELECT COUNT(*)::BIGINT, MIN(p), MAX(p), AVG(p) FROM ("  # noqa: S608
+            f"SELECT LEAST(1.0, GREATEST(0.0, CAST(match_probability AS DOUBLE))) AS p FROM ({prob_sql}) AS _src "
+            f"WHERE match_probability IS NOT NULL AND isfinite(CAST(match_probability AS DOUBLE)))"
+        ).fetchone()
+        if row and row[0] and int(row[0]) > 0:
+            return int(row[0]), float(row[1]), float(row[2]), float(row[3])
+    return None
 
 
 def _resolve_oasis_covered_bands(
     con: DuckCon, scored_src: str | None, band_populations: Sequence[float], has_pops: bool
-) -> tuple[str | None, set[int]]:
+) -> tuple[str | None, set[int], tuple[int, float, float, float] | None]:
     if not scored_src or not has_pops:
-        return None, set()
+        return None, set(), None
     prob_sql: str | None = None
     with contextlib.suppress(Exception):
         prob_sql = _scored_prob_query(con, scored_src)
     if prob_sql is None:
-        return None, set()
-    n_scored = 0
-    with contextlib.suppress(Exception):
-        cnt_row = con.execute(
-            f"SELECT COUNT(*)::BIGINT FROM ({prob_sql}) AS _src "  # noqa: S608
-            "WHERE match_probability IS NOT NULL AND isfinite(CAST(match_probability AS DOUBLE))"
-        ).fetchone()
-        n_scored = int(cnt_row[0]) if cnt_row and cnt_row[0] is not None else 0
-    if n_scored <= 0:
-        return None, set()
+        return None, set(), None
+    stats = _oasis_prob_stats(con, prob_sql)
+    if stats is None:
+        return None, set(), None
+    n_scored = stats[0]
     pos_bands = [b for b, v in enumerate(band_populations) if float(v) > 0.0]
     for start in range(len(pos_bands)):
         suffix = pos_bands[start:]
         if round(sum(float(band_populations[b]) for b in suffix)) == n_scored:
-            return prob_sql, set(suffix)
-    return None, set()
+            return prob_sql, set(suffix), stats
+    return None, set(), None
+
+
+def _oasis_cov_probs_consistent(
+    cov_rows: Sequence[tuple[int, float, float]],
+    covered_bands: set[int],
+    band_n: Mapping[int, int],
+    band_pop_map: Mapping[int, float],
+    stats: tuple[int, float, float, float],
+) -> bool:
+    n_scored, min_p, max_p, avg_p = stats
+    if any(band_n.get(b, 0) <= 0 or band_n[b] > band_pop_map[b] + 1e-9 for b in covered_bands):
+        return False
+    if any(p < min_p - 1e-4 or p > max_p + 1e-4 for _, p, _ in cov_rows):
+        return False
+    by_band: dict[int, list[float]] = {}
+    for b, p, _ in cov_rows:
+        by_band.setdefault(b, []).append(p)
+    ht_sum = 0.0
+    var_sum = 0.0
+    for b, ps in by_band.items():
+        n_h = len(ps)
+        n_pop = band_pop_map[b]
+        mean_b = sum(ps) / n_h
+        ht_sum += n_pop * mean_b
+        if n_pop > n_h and n_h > 1:
+            s2 = sum((x - mean_b) ** 2 for x in ps) / (n_h - 1)
+            var_sum += (n_pop * n_pop) * (1.0 - n_h / n_pop) * (s2 / n_h)
+    ht_mean = ht_sum / float(n_scored)
+    se_mean = math.sqrt(var_sum) / float(n_scored) if var_sum > 0.0 else 0.0
+    tol = max(1e-4, 4.0 * se_mean)
+    return abs(ht_mean - avg_p) <= tol
 
 
 def _pure_ht_band_totals(
@@ -237,14 +289,35 @@ def compute_oasis_holdout_metrics(
     scored_src: str | None = None,
 ) -> dict[str, float]:
     """Compute OASIS active-inference metrics for holdout evaluation via DuckDB streaming."""
-    if not decided_rows:
+    if not decided_rows or not _is_finite_real(threshold_w):
         return {}
-    thr_p = match_weight_to_probability(threshold_w)
+    thr_p = match_weight_to_probability(float(threshold_w))
     parsed, band_n, band_pop_map, total_pop, has_pops = _parse_oasis_decided_rows(decided_rows, band_populations)
-    prob_sql, covered_bands = _resolve_oasis_covered_bands(con, scored_src, band_populations, has_pops)
+    if not parsed:
+        return {
+            "oasis_precision": 0.0,
+            "oasis_recall": 0.0,
+            "oasis_f1": 0.0,
+            "oasis_tp": 0.0,
+            "oasis_fp": 0.0,
+            "oasis_fn": 0.0,
+            "oasis_total_matches": 0.0,
+            "oasis_sample_size": 0.0,
+            "oasis_population_size": total_pop,
+        }
+    prob_sql, covered_bands, stats = _resolve_oasis_covered_bands(con, scored_src, band_populations, has_pops)
+    cov_rows = [(b, p, y) for b, p, y in parsed if b in covered_bands] if covered_bands else []
+    use_oasis = (
+        prob_sql is not None
+        and stats is not None
+        and bool(covered_bands)
+        and bool(cov_rows)
+        and _oasis_cov_probs_consistent(cov_rows, covered_bands, band_n, band_pop_map, stats)
+    )
+    if not use_oasis:
+        covered_bands = set()
     tp = fp = fn = total_matches = 0.0
-    if prob_sql is not None and covered_bands:
-        cov_rows = [(b, p, y) for b, p, y in parsed if b in covered_bands]
+    if use_oasis and prob_sql is not None:
         n_cov = len(cov_rows)
         cov_samples = [
             (p, y, min(1.0, band_n[b] / max(band_pop_map[b], float(band_n[b]))) / n_cov) for b, p, y in cov_rows
@@ -274,7 +347,7 @@ def compute_oasis_holdout_metrics(
         "oasis_fp": fp_c,
         "oasis_fn": fn_c,
         "oasis_total_matches": max(0.0, total_matches),
-        "oasis_sample_size": float(len(decided_rows)),
+        "oasis_sample_size": float(len(parsed)),
         "oasis_population_size": total_pop,
     }
 
@@ -292,10 +365,17 @@ def _eval_from_scored_holdout_rows(
     scored_src: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, float], list[BenchmarkErrorPair], int]:
     decided_rows = [
-        r for r in scored_rows if r.get("clerical_match_score") is not None and float(r["clerical_match_score"]) >= 0.0
+        r
+        for r in scored_rows
+        if _is_finite_real(r.get("clerical_match_score"))
+        and 0.0 <= float(r["clerical_match_score"]) <= 1.0
+        and _is_finite_real(r.get("match_weight"))
     ]
     unsure_rows = [
-        r for r in scored_rows if r.get("clerical_match_score") is None or float(r["clerical_match_score"]) < 0.0
+        r
+        for r in scored_rows
+        if r.get("clerical_match_score") is None
+        or (_is_finite_real(r.get("clerical_match_score")) and float(r["clerical_match_score"]) < 0.0)
     ]
     if not decided_rows:
         return [], extract_truth_space_metrics_at_threshold([], threshold_weight=threshold_w), [], 0
@@ -517,7 +597,11 @@ def compute_holdout_evaluation(
                 lbl_tbl,
             ):
                 scored_rows = score_holdout_labels_with_linker(
-                    linker, lbl_tbl, cutpoints=holdout_ctx.cutpoints, require_bands=bool(holdout_ctx.band_populations)
+                    linker,
+                    lbl_tbl,
+                    cutpoints=holdout_ctx.cutpoints,
+                    require_bands=bool(holdout_ctx.band_populations),
+                    include_unsure=True,
                 )
             with _HOLDOUT_CACHE_LOCK:
                 if len(_HOLDOUT_SCORED_CACHE) >= 16:

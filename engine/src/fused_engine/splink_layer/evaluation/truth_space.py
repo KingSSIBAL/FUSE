@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 from splink import DuckDBAPI
 
 from fused_engine.splink_layer import _compat as _c
+from fused_engine.splink_layer.em import CLERICAL_MATCH_THRESHOLD
 from fused_engine.splink_layer.em.probabilities import _is_finite_num
 from fused_engine.sqlutil import drop_rel, escape_identifier
 
@@ -24,11 +25,43 @@ SPLINK_BLOCKING_ANALYSIS_LOCK = _c.SPLINK_BLOCKING_ANALYSIS_LOCK
 _EVAL_M = ["f1", "accuracy", "specificity", "npv"]
 
 
+_VALID_CLERICAL_SQL = (
+    "TRY_CAST(clerical_match_score AS DOUBLE) IS NOT NULL "
+    "AND isfinite(TRY_CAST(clerical_match_score AS DOUBLE)) "
+    "AND TRY_CAST(clerical_match_score AS DOUBLE) >= 0.0 "
+    "AND TRY_CAST(clerical_match_score AS DOUBLE) <= 1.0"
+)
+_VALID_MW_SQL = "TRY_CAST(match_weight AS DOUBLE) IS NOT NULL AND isfinite(TRY_CAST(match_weight AS DOUBLE))"
+
+
 def _normalize_truth_space_records(rows: list[_Rec]) -> list[_Rec]:
+    out: list[_Rec] = []
     for r in rows:
-        if _is_finite_num(tt := r.get("truth_threshold")):
+        if "truth_threshold" not in r or r["truth_threshold"] is None:
+            out.append(r)
+        elif _is_finite_num(tt := r["truth_threshold"]):
             r["truth_threshold"] = round(float(tt), 6)
-    return rows
+            out.append(r)
+    return out
+
+
+def _sanitize_truth_space_table(con: _Con) -> int:
+    desc = con.execute("DESCRIBE __splink__labels_with_predictions").fetchall()
+    cnames = {str(r[0]).lower() for r in desc}
+    proj = ", ".join(escape_identifier(str(r[0])) for r in desc)
+    if "found_by_blocking_rules" not in cnames:
+        proj += ", TRUE AS found_by_blocking_rules"
+    conds: list[str] = []
+    if "clerical_match_score" in cnames:
+        conds.append(_VALID_CLERICAL_SQL)
+    if "match_weight" in cnames:
+        conds.append(_VALID_MW_SQL)
+    where_sql = f" WHERE {' AND '.join(conds)}" if conds else ""
+    con.execute(
+        f"CREATE OR REPLACE TEMP TABLE __splink__labels_with_predictions AS SELECT {proj} FROM __splink__labels_with_predictions{where_sql}"  # noqa: S608
+    )
+    cnt = con.execute("SELECT COUNT(*) FROM __splink__labels_with_predictions").fetchone()
+    return int(cnt[0]) if cnt else 0
 
 
 def compute_splink_truth_space_from_scored(con: _Con, labels_with_predictions_sql: str, **kw: Any) -> list[_Rec]:
@@ -36,19 +69,13 @@ def compute_splink_truth_space_from_scored(con: _Con, labels_with_predictions_sq
     with SPLINK_BLOCKING_ANALYSIS_LOCK:
         con.execute(f"CREATE OR REPLACE TEMP TABLE __splink__labels_with_predictions AS {labels_with_predictions_sql}")
         try:
-            if (
-                not (cnt := con.execute("SELECT COUNT(*) FROM __splink__labels_with_predictions").fetchone())
-                or int(cnt[0]) == 0
-            ):
+            if _sanitize_truth_space_table(con) == 0:
                 return []
-            desc = con.execute("DESCRIBE __splink__labels_with_predictions").fetchall()
-            if "found_by_blocking_rules" not in {str(r[0]).lower() for r in desc}:
-                con.execute(
-                    f"CREATE OR REPLACE TEMP TABLE __splink__labels_with_predictions AS SELECT {', '.join(escape_identifier(str(r[0])) for r in desc)}, TRUE AS found_by_blocking_rules FROM __splink__labels_with_predictions"  # noqa: S608
-                )
             pipe = _c.CTEPipeline()
             pipe.enqueue_list_of_sqls(
-                _c.truth_space_sqls(0.5, kw.get("match_weight_round_to_nearest", 0.1), kw.get("total_labels"), True)
+                _c.truth_space_sqls(
+                    CLERICAL_MATCH_THRESHOLD, kw.get("match_weight_round_to_nearest", 0.1), kw.get("total_labels"), True
+                )
             )
             sdf = api.sql_pipeline_to_splink_dataframe(pipe)
             return _normalize_truth_space_records(sdf.as_record_list())

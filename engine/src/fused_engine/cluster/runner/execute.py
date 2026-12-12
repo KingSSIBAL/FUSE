@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import sys
 import time
 import uuid
@@ -33,7 +34,7 @@ from .discovery import (
     _maybe_cache_edges_above_min,
     _resolve_store_model_version,
 )
-from .mlcl import _apply_human_mlcl_constraints, _resolve_human_mlcl_pairs
+from .mlcl import _apply_human_mlcl_constraints, _repair_cc_cannot_links, _resolve_human_mlcl_pairs
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -102,6 +103,8 @@ def _execute_clustering_mode(
     *,
     threshold_match_weight: float | None = None,
     has_ms: bool | None = None,
+    cl_pairs: Sequence[tuple[str, str]] = (),
+    ml_pairs: Sequence[tuple[str, str]] = (),
 ) -> None:
     if use_single_best:
         stream_sbl = (
@@ -134,9 +137,23 @@ def _execute_clustering_mode(
             if stream_sbl:
                 su.drop_rel(con, "_fused_sbl_out")
         return
-    con.execute(
-        "CREATE OR REPLACE TEMP TABLE _fused_active_edges_noself AS SELECT unique_id_l, unique_id_r FROM _fused_clustering_edges WHERE unique_id_l != unique_id_r; CREATE OR REPLACE TEMP TABLE _fused_active_nodes AS SELECT DISTINCT unique_id FROM (SELECT unique_id_l AS unique_id FROM _fused_active_edges_noself UNION ALL SELECT unique_id_r AS unique_id FROM _fused_active_edges_noself);"
-    )
+    if all_nodes_sql:
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE _fused_active_edges_noself AS "  # noqa: S608
+            f"WITH an AS ({all_nodes_sql}) "
+            "SELECT e.unique_id_l, e.unique_id_r FROM _fused_clustering_edges e "
+            "WHERE e.unique_id_l IS NOT NULL AND e.unique_id_r IS NOT NULL "
+            "AND CAST(e.unique_id_l AS VARCHAR) != CAST(e.unique_id_r AS VARCHAR) "
+            "AND EXISTS (SELECT 1 FROM an WHERE CAST(an.unique_id AS VARCHAR) = CAST(e.unique_id_l AS VARCHAR)) "
+            "AND EXISTS (SELECT 1 FROM an WHERE CAST(an.unique_id AS VARCHAR) = CAST(e.unique_id_r AS VARCHAR)); "
+            "CREATE OR REPLACE TEMP TABLE _fused_active_nodes AS SELECT DISTINCT unique_id FROM ("
+            "SELECT unique_id_l AS unique_id FROM _fused_active_edges_noself UNION ALL SELECT unique_id_r AS unique_id FROM _fused_active_edges_noself);"
+        )
+    else:
+        con.execute(
+            "CREATE OR REPLACE TEMP TABLE _fused_active_edges_noself AS SELECT unique_id_l, unique_id_r FROM _fused_clustering_edges WHERE unique_id_l IS NOT NULL AND unique_id_r IS NOT NULL AND unique_id_l != unique_id_r; "
+            "CREATE OR REPLACE TEMP TABLE _fused_active_nodes AS SELECT DISTINCT unique_id FROM (SELECT unique_id_l AS unique_id FROM _fused_active_edges_noself UNION ALL SELECT unique_id_r AS unique_id FROM _fused_active_edges_noself);"
+        )
     if (act_row := con.execute("SELECT COUNT(*) FROM _fused_active_nodes").fetchone()) and int(act_row[0]) > 0:
         sc.cluster_active_nodes_standalone(
             con=con,
@@ -144,6 +161,7 @@ def _execute_clustering_mode(
             active_edges_table="_fused_active_edges_noself",
             output_table_name="_fused_cc_nodes",
         )
+        _repair_cc_cannot_links(con, cl_pairs, ml_pairs, threshold_match_weight=threshold_match_weight)
         if ctx is not None:
             ctx.check_cancelled()
     else:
@@ -186,7 +204,7 @@ def _dispatch_clustering_method(
             seed=seed,
         )
         return
-    _apply_human_mlcl_constraints(
+    cl_pairs, ml_pairs = _apply_human_mlcl_constraints(
         con, ctx, all_nodes_sql, eff_canon, threshold_match_weight, has_ms=has_ms, use_sbl=use_sbl, eff_cfg=eff_cfg
     )
     if ctx is not None:
@@ -201,7 +219,40 @@ def _dispatch_clustering_method(
         seed=seed,
         threshold_match_weight=threshold_match_weight,
         has_ms=has_ms,
+        cl_pairs=cl_pairs,
+        ml_pairs=ml_pairs,
     )
+
+
+def _clustering_edge_select_clauses(
+    edge_cols: Sequence[str], *, threshold_match_weight: float, use_corr: bool, sbl_cross: str
+) -> tuple[str, str, str]:
+    col_set = {c.lower() for c in edge_cols}
+    has_mw, has_mp = "match_weight" in col_set, "match_probability" in col_set
+    if has_mw:
+        mw_val = "TRY_CAST(match_weight AS DOUBLE)"
+        mw_finite = f"match_weight IS NOT NULL AND isfinite({mw_val})"
+        sig_mw = f"1.0 / (1.0 + POW(2.0, -LEAST(1000.0, GREATEST(-1000.0, {mw_val}))))"
+        mp_sel = (
+            f"CASE WHEN match_probability IS NOT NULL AND isfinite(TRY_CAST(match_probability AS DOUBLE)) "
+            f"THEN LEAST(1.0, GREATEST(0.0, TRY_CAST(match_probability AS DOUBLE))) ELSE {sig_mw} END"
+            if has_mp
+            else sig_mw
+        )
+        where_sql = (
+            f" WHERE {mw_finite}"
+            if use_corr
+            else f" WHERE {mw_finite} AND {mw_val} >= {float(threshold_match_weight)}{sbl_cross}"
+        )
+        return mw_val, mp_sel, where_sql
+    mp_sel = (
+        "CASE WHEN match_probability IS NOT NULL AND isfinite(TRY_CAST(match_probability AS DOUBLE)) "
+        "THEN LEAST(1.0, GREATEST(0.0, TRY_CAST(match_probability AS DOUBLE))) ELSE 0.5::DOUBLE END"
+        if has_mp
+        else "0.5::DOUBLE"
+    )
+    where_sql = "" if use_corr else f" WHERE 0.0 >= {float(threshold_match_weight)}{sbl_cross}"
+    return "0.0::DOUBLE", mp_sel, where_sql
 
 
 def cluster_predictions(
@@ -219,6 +270,8 @@ def cluster_predictions(
 ) -> ClusterSummary:
     if ctx is not None:
         ctx.check_cancelled()
+    if isinstance(threshold_match_weight, bool) or not math.isfinite(float(threshold_match_weight)):
+        raise ValueError(f"threshold_match_weight must be finite, got {threshold_match_weight!r}")
     eff_cfg = (
         cfg
         if cfg is not None
@@ -279,14 +332,11 @@ def cluster_predictions(
         if (use_sbl and has_ms and edge_has_src)
         else ""
     )
-    mp_sel = (
-        "COALESCE(match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0))))"
-        if "match_probability" in {c.lower() for c in edge_cols}
-        else "1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0)))"
+    mw_sel, mp_sel, where_sql = _clustering_edge_select_clauses(
+        edge_cols, threshold_match_weight=threshold_match_weight, use_corr=use_corr, sbl_cross=sbl_cross
     )
-    where_sql = "" if use_corr else f" WHERE COALESCE(match_weight, 0.0) >= {float(threshold_match_weight)}{sbl_cross}"
     con.execute(
-        f"CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS WITH se AS ({edge_sql}) SELECT {ul} AS unique_id_l, {ur} AS unique_id_r, COALESCE(match_weight, 0.0) AS match_weight, {mp_sel} AS match_probability FROM se{where_sql}"  # noqa: S608
+        f"CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS WITH se AS ({edge_sql}) SELECT {ul} AS unique_id_l, {ur} AS unique_id_r, {mw_sel} AS match_weight, {mp_sel} AS match_probability FROM se{where_sql}"  # noqa: S608
     )
     try:
         _dispatch_clustering_method(

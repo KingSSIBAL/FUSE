@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 from fused_engine import sqlutil as su
 from fused_engine.cluster.incremental_common import (
     _clusters_uid_sql,
+    _finite_match_weight,
     _lower_pfx,
     _resolved_target_uid,
     _table_exists,
@@ -23,6 +24,21 @@ if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
 
 
+_MAX_UNBACKED_CLIQUE_SIZE = 32
+
+
+def _unbacked_cluster_edges(
+    members: Sequence[str], *, max_clique: int = _MAX_UNBACKED_CLIQUE_SIZE
+) -> list[tuple[str, str]]:
+    """Build hub-free symmetric edges (clique up to max_clique, else 2-connected ring) for unbacked clusters."""
+    n = len(members)
+    if n < 2:
+        return []
+    if n <= max_clique:
+        return [(members[i], members[j]) for i in range(n) for j in range(i + 1, n)]
+    return [(members[i], members[(i + 1) % n]) for i in range(n)]
+
+
 def _collect_real_intra_cluster_edges(
     ex_by_uid: Mapping[str, list[dict[str, Any]]],
     cmp_to_node: Mapping[str, str],
@@ -36,6 +52,7 @@ def _collect_real_intra_cluster_edges(
 ) -> list[tuple[str, str, float]]:
     use_cmp = is_ms or bool(src_canon_map)
     best: dict[tuple[str, str], tuple[str, str, float]] = {}
+    eff_min = float(threshold_weight) if min_weight is None else float(min_weight)
     for u_raw, links in ex_by_uid.items():
         u_k = _lower_pfx(u_raw, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else u_raw
         u_node = cmp_to_node.get(u_k)
@@ -45,10 +62,14 @@ def _collect_real_intra_cluster_edges(
             v_raw = str(lnk.get("target_uid") or "")
             v_k = _lower_pfx(v_raw, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else v_raw
             v_node = cmp_to_node.get(v_k)
-            mw = float(raw_w) if (raw_w := lnk.get("match_weight")) is not None else (float(threshold_weight) + 1e-6)
-            eff_min = float(threshold_weight) if min_weight is None else float(min_weight)
+            mw = (
+                (float(threshold_weight) + 1e-6)
+                if "match_weight" not in lnk
+                else _finite_match_weight(lnk.get("match_weight"))
+            )
             if (
-                v_node is None
+                mw is None
+                or v_node is None
                 or u_node == v_node
                 or (same_cluster_only and node_to_orig_cid.get(u_node) != node_to_orig_cid.get(v_node))
                 or mw < eff_min
@@ -77,7 +98,7 @@ def _rebuild_rescored_cluster_edges(
         for cid, ms in rescored_by_cid.items()
     }
     if not (_table_exists(con, existing_edges_table) or _table_exists(con, "_fused_inc_edges_overlay")):
-        return [(m, ms[0]) for ms in kept_by_cid.values() for m in ms[1:]]
+        return [e for ms in kept_by_cid.values() for e in _unbacked_cluster_edges(ms)]
     kept_nodes = [m for ms in kept_by_cid.values() for m in ms]
     if len(kept_nodes) < 2:
         return []
@@ -120,7 +141,7 @@ def _load_non_rescored_cluster_edges(
     if not multi:
         return []
     if not (_table_exists(con, existing_edges_table) or _table_exists(con, "_fused_inc_edges_overlay")):
-        return [(m, ms[0]) for ms in multi.values() for m in ms[1:]]
+        return [e for ms in multi.values() for e in _unbacked_cluster_edges(ms)]
     all_nodes = [m for ms in multi.values() for m in ms]
     cmp_to_node = {_uid_cmp_key(n, is_ms=is_ms, src_canon_map=src_canon_map): n for n in all_nodes}
     ex_by_uid: dict[str, list[dict[str, Any]]] = {}
@@ -145,14 +166,23 @@ def _load_non_rescored_cluster_edges(
         min_weight=float("-inf"),
     )
     # Preserve real scored intra-cluster edges for backed nodes (so CL splits work cleanly),
-    # while anchoring unbacked members (e.g. joined via explicit candidate_links without scored_pairs rows)
-    # so subsequent touches of the same cluster never silently detach them into singletons.
+    # while connecting unbacked members symmetrically (no single-hub star fragility) so
+    # subsequent touches never silently detach them or shatter them on a single CL cut.
     nodes_with_edges = {n for u, v, _ in any_intra for n in (u, v)}
     out = [(u, v) for u, v, w in any_intra if w >= float(threshold_weight)]
     active_nodes = {n for u, v in out for n in (u, v)}
     for ms in multi.values():
-        anchor = next((m for m in ms if m in active_nodes), next((m for m in ms if m in nodes_with_edges), ms[0]))
-        out.extend((m, anchor) for m in ms if m != anchor and m not in nodes_with_edges)
+        unbacked = [m for m in ms if m not in nodes_with_edges]
+        if not unbacked:
+            continue
+        backed = [m for m in ms if m in active_nodes] or [m for m in ms if m in nodes_with_edges]
+        if not backed:
+            out.extend(_unbacked_cluster_edges(unbacked))
+            continue
+        out.extend(_unbacked_cluster_edges(unbacked))
+        anchors = backed[:8]
+        for m in unbacked:
+            out.extend((m, a) for a in anchors)
     return out
 
 
@@ -237,9 +267,14 @@ def _collect_subgraph_pending(
                         else None
                     )
                 )
+                if "match_weight" in lnk:
+                    if (mw_v := _finite_match_weight(lnk.get("match_weight"))) is None:
+                        continue
+                else:
+                    mw_v = 0.0
                 if cid is not None:
                     touched_cids.add(str(cid))
-                pending.append((uid, t_norm, cid, float(lnk.get("match_weight") or 0.0)))
+                pending.append((uid, t_norm, cid, mw_v))
     return touched_cids, new_ids, pending
 
 
@@ -248,12 +283,14 @@ def _append_missing_fallback_edges(
     intra_edges: Sequence[tuple[str, str]],
     eligible: AbstractSet[str],
     fallback_w: float,
+    *,
+    backed_nodes: AbstractSet[str] = frozenset(),
 ) -> list[tuple[str, str, float]]:
     seen = {(u, v) if u <= v else (v, u) for u, v, _ in found}
     out = list(found)
     for u, v in intra_edges:
         key = (u, v) if u <= v else (v, u)
-        if u in eligible and v in eligible and key not in seen:
+        if u in eligible and v in eligible and key not in seen and (u not in backed_nodes or v not in backed_nodes):
             seen.add(key)
             out.append((u, v, fallback_w))
     return out
@@ -271,8 +308,9 @@ def _lookup_intra_edge_weights(
     threshold_weight: float,
     rescored_cmp_uids: AbstractSet[str] = frozenset(),
     min_weight: float | None = None,
+    fallback_margin: float = 1e-6,
 ) -> list[tuple[str, str, float]]:
-    fallback_w = float(threshold_weight) + 1e-6
+    fallback_w = float(threshold_weight) + float(fallback_margin)
     if not node_to_orig_cid:
         return []
     has_existing = _table_exists(con, existing_edges_table)
@@ -298,7 +336,7 @@ def _lookup_intra_edge_weights(
         is_ms=is_ms,
         edges_by_uid=ex_by_uid,
     )
-    found = _collect_real_intra_cluster_edges(
+    any_found = _collect_real_intra_cluster_edges(
         ex_by_uid,
         cmp_to_node,
         node_to_orig_cid,
@@ -306,12 +344,13 @@ def _lookup_intra_edge_weights(
         is_ms=is_ms,
         threshold_weight=threshold_weight,
         same_cluster_only=False,
-        min_weight=min_weight,
+        min_weight=float("-inf"),
     )
-    return (
-        found
-        if has_existing
-        else _append_missing_fallback_edges(found, intra_edges, set(cmp_to_node.values()), fallback_w)
+    eff_min = float(threshold_weight) if min_weight is None else float(min_weight)
+    found = [(u, v, w) for u, v, w in any_found if w >= eff_min]
+    backed_nodes = {n for u, v, _ in any_found for n in (u, v)}
+    return _append_missing_fallback_edges(
+        found, intra_edges, set(cmp_to_node.values()), fallback_w, backed_nodes=backed_nodes
     )
 
 
@@ -322,6 +361,27 @@ def _norm_pair_key(u: str, v: str, *, is_ms: bool, src_canon_map: Mapping[str, s
     return (ku, kv) if ku <= kv else (kv, ku)
 
 
+def _resolve_raw_mlcl_pairs(
+    store: ProjectStore | None,
+    eff_canon: Mapping[str, str],
+    *,
+    is_ms: bool,
+    is_link_only: bool,
+    cfg: Mapping[str, Any] | None,
+    use_sbl: bool | None,
+    preloaded_mlcl: tuple[Sequence[tuple[str, str]], Sequence[tuple[str, str]]] | None,
+) -> tuple[Sequence[tuple[str, str]], Sequence[tuple[str, str]]]:
+    if preloaded_mlcl is not None:
+        return preloaded_mlcl
+    if store is None:
+        return (), ()
+    from fused_engine.cluster.runner import resolve_store_mlcl_pairs
+
+    return resolve_store_mlcl_pairs(
+        store, eff_canon, has_ms=is_ms, use_sbl=(is_link_only if use_sbl is None else use_sbl), eff_cfg=cfg
+    )
+
+
 def _load_subgraph_mlcl_constraints(
     store: ProjectStore | None,
     all_nodes: Sequence[str],
@@ -330,13 +390,21 @@ def _load_subgraph_mlcl_constraints(
     source_canon_map: Mapping[str, str] | None,
     is_link_only: bool,
     cfg: Mapping[str, Any] | None,
+    use_sbl: bool | None = None,
+    preloaded_mlcl: tuple[Sequence[tuple[str, str]], Sequence[tuple[str, str]]] | None = None,
 ) -> tuple[set[tuple[str, str]], list[tuple[str, str]], list[tuple[str, str]]]:
-    if store is None or not all_nodes:
+    if not all_nodes:
         return set(), [], []
-    from fused_engine.cluster.runner import resolve_store_mlcl_pairs
-
     eff_canon = dict(source_canon_map or {})
-    cl_pairs, ml_pairs = resolve_store_mlcl_pairs(store, eff_canon, has_ms=is_ms, use_sbl=is_link_only, eff_cfg=cfg)
+    cl_pairs, ml_pairs = _resolve_raw_mlcl_pairs(
+        store,
+        eff_canon,
+        is_ms=is_ms,
+        is_link_only=is_link_only,
+        cfg=cfg,
+        use_sbl=use_sbl,
+        preloaded_mlcl=preloaded_mlcl,
+    )
     if not cl_pairs and not ml_pairs:
         return set(), [], []
     use_cmp = is_ms or bool(eff_canon)
@@ -444,6 +512,10 @@ def _collect_subgraph_negative_edges(
             if (t_norm := _resolved_target_uid(lnk, is_ms, source_canon_map)) is None:
                 continue
             v_node = node_by_cmp.get(_uid_cmp_key(t_norm, is_ms=is_ms, src_canon_map=source_canon_map))
-            if v_node is not None and v_node != u_node:
-                out.append((u_node, v_node, float(lnk.get("match_weight") or 0.0)))
+            if (
+                v_node is not None
+                and v_node != u_node
+                and (mw_v := _finite_match_weight(lnk.get("match_weight"))) is not None
+            ):
+                out.append((u_node, v_node, mw_v))
     return out

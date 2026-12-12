@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -20,6 +19,7 @@ from fused_engine.splink_layer.settings.levels import (
     _validate_cmp_dict,
     _validate_open_unit_prob,
 )
+from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX
 
 LinkTypeLiteral = Literal["dedupe_only", "link_only", "link_and_dedupe"]
 _LT_MAP: dict[str, str] = {
@@ -31,7 +31,6 @@ _LT_MAP: dict[str, str] = {
     "link_dedupe": "link_and_dedupe",
 }
 _BR_K = "blocking_rules_to_generate_predictions"
-_SPLINK_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _DEFAULTS: dict[str, Any] = {
     "probability_two_random_records_match": 0.0001,
     "em_convergence": 0.0001,
@@ -108,26 +107,31 @@ def _compile_blocking_rules(d: dict[str, Any]) -> list[Any]:
     return brs
 
 
+def _validate_em_params(raw_emc: Any, raw_mi: Any) -> tuple[float, int]:
+    if (
+        isinstance(raw_emc, bool)
+        or not isinstance(raw_emc, (int, float))
+        or not math.isfinite(emc := float(raw_emc))
+        or emc <= 0.0
+    ):
+        raise ValueError("em_convergence must be a positive finite number")
+    if isinstance(raw_mi, bool) or not isinstance(raw_mi, int) or raw_mi <= 0:
+        raise ValueError("max_iterations must be a positive integer")
+    return emc, raw_mi
+
+
 def _resolve_compile_kwargs(d: dict[str, Any]) -> dict[str, Any]:
     kw: dict[str, Any] = {k: d.get(k, v) if d.get(k) is not None else v for k, v in _DEFAULTS.items()}
     if "linker_uid" in d:
         kw["linker_uid"] = d["linker_uid"]
     for fn in ("unique_id_column_name", "source_dataset_column_name"):
         raw_cid = kw[fn]
-        if not isinstance(raw_cid, str) or not (cid := raw_cid.strip()) or not _SPLINK_IDENT_RE.fullmatch(cid):
+        if not isinstance(raw_cid, str) or not (cid := raw_cid.strip()) or not SAFE_IDENTIFIER_REGEX.fullmatch(cid):
             raise ValueError(f"'{raw_cid}' is not a valid identifier")
         kw[fn] = cid
     pr = _validate_open_unit_prob(kw["probability_two_random_records_match"], "probability_two_random_records_match")
     kw["probability_two_random_records_match"] = max(1e-9, min(1.0 - 1e-9, pr))
-    raw_emc, raw_mi = kw["em_convergence"], kw["max_iterations"]
-    if (
-        isinstance(raw_emc, bool)
-        or not math.isfinite(emc := float(raw_emc))
-        or emc <= 0.0
-        or isinstance(raw_mi, bool)
-        or int(raw_mi) <= 0
-    ):
-        raise ValueError("em_convergence and max_iterations must be positive")
+    kw["em_convergence"], kw["max_iterations"] = _validate_em_params(kw["em_convergence"], kw["max_iterations"])
     kw[_BR_K] = _compile_blocking_rules(d)
     return kw
 

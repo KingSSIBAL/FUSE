@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fused-engine"
-version = "0.6.0"
+version = "0.8.0"
 description = "FUSE: High-performance local record linkage and entity resolution engine"
 readme = "README.md"
 authors = [{ name = "Reijel C. Agub" }]
@@ -22,7 +22,6 @@ dependencies = [
     "splink==5.0.0",
     "igraph>=0.11.6",
     "tenacity>=8.5.0",
-    "orjson>=3.10.0",
     "sse-starlette>=2.1.0",
     "psutil>=6.0.0",
     "portalocker>=2.10.0",

@@ -40,13 +40,15 @@ function Copy-DirIfMissing([string]$SourceDir, [string]$TargetDir, [switch]$TopF
 if ($isLinked) {
     # Isolated copies (not NTFS junctions) so worktree teardown/PS5.1 Remove-Item can never delete main's files.
     Copy-DirIfMissing (Join-Path $mainRoot "graphify-out") (Join-Path $RepoRoot "graphify-out") -TopFilesOnly
-    foreach ($relDir in @(".agent", ".agents", "docs\adr")) {
+    foreach ($relDir in @(".agent", ".agents", ".opencode", "docs\adr")) {
         Copy-DirIfMissing (Join-Path $mainRoot $relDir) (Join-Path $RepoRoot $relDir)
     }
-    $mainGemini = Join-Path $mainRoot "GEMINI.md"
-    $wtGemini = Join-Path $RepoRoot "GEMINI.md"
-    if ((Test-Path -LiteralPath $mainGemini -PathType Leaf) -and -not (Test-Path -LiteralPath $wtGemini)) {
-        Copy-Item -LiteralPath $mainGemini -Destination $wtGemini
+    foreach ($rootFile in @("GEMINI.md", "AGENTS.md")) {
+        $mainFile = Join-Path $mainRoot $rootFile
+        $wtFile = Join-Path $RepoRoot $rootFile
+        if ((Test-Path -LiteralPath $mainFile -PathType Leaf) -and -not (Test-Path -LiteralPath $wtFile)) {
+            Copy-Item -LiteralPath $mainFile -Destination $wtFile
+        }
     }
     $mainDocs = Join-Path $mainRoot "docs"
     $wtDocs = Join-Path $RepoRoot "docs"

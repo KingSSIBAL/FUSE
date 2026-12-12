@@ -64,6 +64,14 @@ def _norm_rule_sql(raw: Any, avail: set[str] | None = None) -> str:
     return str(ast.sql("duckdb")) if ast is not None else s
 
 
+def _synthesize_fallback_em_rule(others: Sequence[str]) -> str:
+    q0 = others[0].replace('"', '""')
+    if len(others) >= 2:
+        q1 = others[1].replace('"', '""')
+        return f'l."{q0}" = r."{q0}" AND l."{q1}" = r."{q1}"'
+    return f'l."{q0}" = r."{q0}"'
+
+
 def _ensure_em_comparison_coverage(
     rules_to_train: list[str], comparisons: list[Any], candidate_blocking_rules: list[str] | None = None
 ) -> list[str]:
@@ -84,10 +92,10 @@ def _ensure_em_comparison_coverage(
         ) is not None:
             if cand not in out:
                 out.append(cand)
-        elif len(others := [c for c in all_cols if c.lower() not in {x.lower() for x in cs}]) >= 2:
-            q0, q1 = others[0].replace('"', '""'), others[1].replace('"', '""')
-            if (rule := f'l."{q0}" = r."{q0}" AND l."{q1}" = r."{q1}"') not in out:
-                out.append(rule)
+        elif (others := [c for c in all_cols if c.lower() not in {x.lower() for x in cs}]) and (
+            rule := _synthesize_fallback_em_rule(others)
+        ) not in out:
+            out.append(rule)
     return out
 
 

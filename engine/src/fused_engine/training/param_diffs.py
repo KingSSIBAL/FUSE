@@ -21,7 +21,8 @@ def _finite_prob(val: Any, digits: int = 9) -> float | None:
 def _raw_bayes_weight(m_prob: float | None, u_prob: float | None) -> float | None:
     if m_prob is None or u_prob is None or m_prob <= 0.0 or u_prob <= 0.0:
         return None
-    return math.log2(m_prob / u_prob)
+    w = math.log2(m_prob) - math.log2(u_prob)
+    return w if math.isfinite(w) else None
 
 
 def _bayes_weight(m_prob: float | None, u_prob: float | None) -> float | None:
@@ -46,7 +47,10 @@ def _diff_level_pair(l_lvl: Mapping[str, Any], r_lvl: Mapping[str, Any], fallbac
         and u_r_raw is None
     ):
         return None
-    w_l_raw, w_r_raw = _raw_bayes_weight(m_l_raw, u_l_raw), _raw_bayes_weight(m_r_raw, u_r_raw)
+    w_l_raw = 0.0 if l_lvl.get("is_null_level") else _raw_bayes_weight(m_l_raw, u_l_raw)
+    w_r_raw = 0.0 if r_lvl.get("is_null_level") else _raw_bayes_weight(m_r_raw, u_r_raw)
+    w_delta_raw = (w_r_raw - w_l_raw) if (w_l_raw is not None and w_r_raw is not None) else None
+    w_delta = round(w_delta_raw, 4) if (w_delta_raw is not None and math.isfinite(w_delta_raw)) else None
     return {
         "label": str(r_lvl.get("label_for_charts") or l_lvl.get("label_for_charts") or fallback_label),
         "sql_condition": str(r_lvl.get("sql_condition") or l_lvl.get("sql_condition") or ""),
@@ -58,7 +62,7 @@ def _diff_level_pair(l_lvl: Mapping[str, Any], r_lvl: Mapping[str, Any], fallbac
         "u_delta": round(u_r_raw - u_l_raw, 9) if u_l_raw is not None and u_r_raw is not None else None,
         "weight_left": round(w_l_raw, 4) if w_l_raw is not None else None,
         "weight_right": round(w_r_raw, 4) if w_r_raw is not None else None,
-        "weight_delta": round(w_r_raw - w_l_raw, 4) if w_l_raw is not None and w_r_raw is not None else None,
+        "weight_delta": w_delta,
         "changed": bool(l_lvl) != bool(r_lvl) or m_l_raw != m_r_raw or u_l_raw != u_r_raw,
     }
 

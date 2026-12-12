@@ -712,6 +712,7 @@ def test_canonical_dedup_unsure_suppression_colon_pk_and_multi_source_token_pars
             "unique_id_r": "orders:1001",
             "source_dataset_r": "orders",
             "clerical_match_score": None,
+            "_prio": 0,
         },
         {
             "unique_id_l": "orders:1001",
@@ -719,6 +720,7 @@ def test_canonical_dedup_unsure_suppression_colon_pk_and_multi_source_token_pars
             "unique_id_r": "erp:2001",
             "source_dataset_r": "erp",
             "clerical_match_score": 1.0,
+            "_prio": 1,
         },
         {
             "unique_id_l": "orders:orders:1002",

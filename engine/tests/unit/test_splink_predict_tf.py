@@ -1229,3 +1229,193 @@ def test_tf_base_table_nested_view_and_unregistered_fingerprints() -> None:
         assert fp_top2[2] != fp_top1[2]
     finally:
         con.close()
+
+
+def test_pr43_62_82_114_115_117_tf_nan_and_cache_invalidation(tmp_path: Path) -> None:
+    """Verify PR43-62 NaN exclusion, PR43-82 renamed view column update, PR43-114 WHERE Parquet view, PR43-115 cross-cache mount, PR43-117 DELETE invalidation."""
+    con = duckdb.connect(":memory:")
+    try:
+        # PR43-62: NaN in DOUBLE column must not enter TF groups or denominator
+        con.execute(
+            "CREATE TABLE dbl_t (id INT, amt DOUBLE); INSERT INTO dbl_t VALUES (1, 10.0), (2, 20.0), (3, 'NaN'::DOUBLE);"
+        )
+        splink_tf.compute_tf_table(con, "dbl_t", "amt", cache_dir=None)
+        amt_tf = dict(con.execute("SELECT amt, tf_amt FROM tf_amt").fetchall())
+        assert len(amt_tf) == 2
+        assert amt_tf[10.0] == pytest.approx(0.5)
+        assert amt_tf[20.0] == pytest.approx(0.5)
+
+        # PR43-82: renamed/derived view column invalidates on base table UPDATE
+        con.execute(
+            "CREATE TABLE raw_names (id INT, raw_sn VARCHAR); INSERT INTO raw_names VALUES (1, 'Smith'), (2, 'Jones'), (3, 'Brown'), (4, 'White');"
+        )
+        con.execute("CREATE VIEW v_renamed AS SELECT id, upper(raw_sn) AS surname FROM raw_names WHERE id > 0")
+        c_ren = tmp_path / "c_ren"
+        splink_tf.compute_tf_table(con, "v_renamed", "surname", cache_dir=c_ren)
+        assert dict(con.execute("SELECT surname, tf_surname FROM tf_surname").fetchall())["SMITH"] == pytest.approx(
+            0.25
+        )
+        con.execute("UPDATE raw_names SET raw_sn = 'Smith' WHERE id IN (2, 3, 4)")
+        splink_tf.compute_tf_table(con, "v_renamed", "surname", cache_dir=c_ren)
+        assert dict(con.execute("SELECT surname, tf_surname FROM tf_surname").fetchall())["SMITH"] == pytest.approx(1.0)
+
+        # PR43-114: WHERE/expression view directly over read_parquet(...) invalidates on in-place Parquet overwrite
+        pq_where = tmp_path / "where_src.parquet"
+        pq.write_table(pa.table({"id": [1, 2, 3, 4], "city": ["Manila", "Cebu", "Davao", "Iloilo"]}), pq_where)
+        con.execute(
+            f"CREATE VIEW v_pq_where AS SELECT id, upper(city) AS city FROM read_parquet({sql_str(pq_where)}) WHERE id > 0"
+        )
+        c_wh = tmp_path / "c_where"
+        splink_tf.compute_tf_table(con, "v_pq_where", "city", cache_dir=c_wh)
+        assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["MANILA"] == pytest.approx(0.25)
+        time.sleep(0.02)
+        pq.write_table(pa.table({"id": [1, 2, 3, 4], "city": ["Manila", "Manila", "Manila", "Manila"]}), pq_where)
+        splink_tf.compute_tf_table(con, "v_pq_where", "city", cache_dir=c_wh)
+        assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["MANILA"] == pytest.approx(1.0)
+
+        # PR43-115: shared DuckDB connection switching between two cache_dirs must remount tf_view to matching cache_dir
+        con.execute("CREATE TABLE ds_a (city VARCHAR); INSERT INTO ds_a VALUES ('A'), ('A'), ('B');")
+        con.execute("CREATE TABLE ds_b (city VARCHAR); INSERT INTO ds_b VALUES ('A'), ('B'), ('B');")
+        c_a, c_b = tmp_path / "c_a", tmp_path / "c_b"
+        splink_tf.compute_tf_table(con, "ds_a", "city", cache_dir=c_a)
+        assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["A"] == pytest.approx(2.0 / 3.0)
+        splink_tf.compute_tf_table(con, "ds_b", "city", cache_dir=c_b)
+        assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["A"] == pytest.approx(1.0 / 3.0)
+        splink_tf.compute_tf_table(con, "ds_a", "city", cache_dir=c_a)
+        assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["A"] == pytest.approx(2.0 / 3.0)
+
+        # PR43-117: DELETE FROM on base table must invalidate TF cache
+        con.execute(
+            "CREATE TABLE del_t (id INT, tag VARCHAR); INSERT INTO del_t VALUES (1, 'Rare'), (2, 'Common'), (3, 'Common'), (4, 'Common');"
+        )
+        c_del = tmp_path / "c_del"
+        splink_tf.compute_tf_table(con, "del_t", "tag", cache_dir=c_del)
+        assert dict(con.execute("SELECT tag, tf_tag FROM tf_tag").fetchall())["Rare"] == pytest.approx(0.25)
+        con.execute("DELETE FROM del_t WHERE tag = 'Common'")
+        splink_tf.compute_tf_table(con, "del_t", "tag", cache_dir=c_del)
+        assert dict(con.execute("SELECT tag, tf_tag FROM tf_tag").fetchall())["Rare"] == pytest.approx(1.0)
+    finally:
+        con.close()
+
+
+def test_predict_prior_threshold_and_empty_pool_flip_rate(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify prior-only +inf/-inf/NaN/bool threshold guards and empty-pool compute_pool_flip_rate handling."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE pr_src (unique_id INT, fn VARCHAR); INSERT INTO pr_src VALUES (1, 'Ada'), (2, 'Ada');")
+    con.execute("CREATE TABLE pr_pool (unique_id_l INT, unique_id_r INT); INSERT INTO pr_pool VALUES (1, 2);")
+    lnk = predict.create_splink_linker(
+        con,
+        "pr_src",
+        {"link_type": "dedupe_only", "probability_two_random_records_match": 0.5, "comparisons": []},
+        tmp_path / "pr_lnk",
+        validate_settings=False,
+    )
+    empty_prev = tmp_path / "empty_prev.parquet"
+    empty_curr = tmp_path / "empty_curr.parquet"
+    pq.write_table(
+        pa.table({"pair_id": pa.array([], type=pa.uint64()), "match_weight": pa.array([], type=pa.float64())}),
+        empty_prev,
+    )
+    pq.write_table(
+        pa.table({"pair_id": pa.array([], type=pa.uint64()), "match_weight": pa.array([], type=pa.float64())}),
+        empty_curr,
+    )
+
+    # Act
+    out_pos_inf = predict.score_pool_pairs(
+        lnk, "pr_pool", tmp_path / "pool_pinf.parquet", threshold_match_weight=float("inf")
+    )
+    out_neg_inf = predict.score_pool_pairs(
+        lnk, "pr_pool", tmp_path / "pool_ninf.parquet", threshold_match_weight=float("-inf")
+    )
+    flips_empty, rate_empty = predict.compute_pool_flip_rate(con, empty_prev, empty_curr, threshold_weight=0.0)
+
+    # Assert
+    assert con.read_parquet(str(out_pos_inf)).fetchall() == []
+    assert len(con.read_parquet(str(out_neg_inf)).fetchall()) == 1
+    assert (flips_empty, rate_empty) == (0, 0.0)
+    with pytest.raises(ValueError, match="real number"):
+        predict.score_pool_pairs(lnk, "pr_pool", tmp_path / "pool_bool.parquet", threshold_match_weight=True)
+    with pytest.raises(ValueError, match="NaN"):
+        predict.score_pool_pairs(lnk, "pr_pool", tmp_path / "pool_nan.parquet", threshold_match_weight=float("nan"))
+
+
+def test_tf_fingerprint_internals_storage_and_parquet_guards(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify _storage_table_has_updates, _base_table_content_sig, _parquet_ref_sigs, and _view_points_to_parquet."""
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tf_clean (id INT, city VARCHAR); INSERT INTO tf_clean VALUES (1, 'A'), (2, 'B');")
+    con.execute("CREATE TABLE tf_upd (id INT, raw_sn VARCHAR); INSERT INTO tf_upd VALUES (1, 'Smith'), (2, 'Jones');")
+    con.execute("UPDATE tf_upd SET raw_sn = 'Brown' WHERE id = 1")
+    con.execute("CREATE TABLE tf_alt (id INT, city VARCHAR); INSERT INTO tf_alt VALUES (1, 'A'), (2, 'C');")
+
+    missing_pq = tmp_path / "missing.parquet"
+    corrupt_pq = tmp_path / "corrupt.parquet"
+    corrupt_pq.write_text("not a parquet", encoding="utf-8")
+    valid_pq = tmp_path / "valid.parquet"
+    other_pq = tmp_path / "other.parquet"
+    pq.write_table(pa.table({"id": [1, 2], "city": ["A", "B"]}), valid_pq)
+    pq.write_table(pa.table({"id": [1], "city": ["C"]}), other_pq)
+    con.execute(f"CREATE VIEW v_two_pq AS SELECT * FROM read_parquet([{sql_str(valid_pq)}, {sql_str(other_pq)}])")
+    con.execute(f"CREATE VIEW v_other_pq AS SELECT * FROM read_parquet({sql_str(other_pq)})")
+
+    # Act / Assert: storage update & content sig & fingerprint
+    assert splink_tf._storage_table_has_updates(con, "tf_clean") is False
+    assert splink_tf._storage_table_has_updates(con, "tf_upd") is True
+    assert splink_tf._storage_table_has_updates(con, "missing_tbl_xyz") is False
+    sig_clean = splink_tf._base_table_content_sig(con, "tf_clean")
+    assert sig_clean is not None
+    assert sig_clean[0] == 2
+    assert sig_clean[1] != "2"
+    assert splink_tf._base_table_content_sig(con, "missing_tbl_xyz") is None
+
+    fp_upd = splink_tf._base_table_col_fingerprint(con, "tf_upd", "id", (1, 2, "CREATE TABLE tf_upd"), (0, 0))
+    assert fp_upd[2].startswith("dirty:")
+    fp_cnt = splink_tf._base_table_col_fingerprint(con, "tf_clean", "city", (1, 999, "CREATE TABLE tf_clean"), (0, 0))
+    assert fp_cnt[:2] == (2, 2)
+    with patch.object(splink_tf, "_storage_col_meta", return_value=([], False)):
+        fp_c1 = splink_tf._base_table_col_fingerprint(con, "tf_clean", "city", (1, 2, "CREATE TABLE"), (0, 0))
+        fp_c2 = splink_tf._base_table_col_fingerprint(con, "tf_alt", "city", (1, 2, "CREATE TABLE"), (0, 0))
+        assert fp_c1[2] != fp_c2[2]
+
+    # Parquet refs & _view_points_to_parquet
+    refs = splink_tf._parquet_ref_sigs([str(missing_pq), str(corrupt_pq), str(valid_pq)], "city")
+    assert len(refs) == 3
+    assert refs[0][0] == "missing"
+    assert refs[1][0] == "unreadable"
+    assert refs[2][3] == 2
+    assert splink_tf._view_points_to_parquet(con, "tf_clean", valid_pq) is False
+    assert splink_tf._view_points_to_parquet(con, "no_such_view", valid_pq) is False
+    assert splink_tf._view_points_to_parquet(con, "v_two_pq", valid_pq) is False
+    assert splink_tf._view_points_to_parquet(con, "v_other_pq", valid_pq) is False
+    assert splink_tf._view_points_to_parquet(con, "v_other_pq", other_pq) is True
+
+
+def test_tf_float_guards_and_reuse_existing_tf(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Verify _has_float_col, non-float sibling TF computation, and _can_reuse_existing_tf."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tf_clean (id INT, city VARCHAR); INSERT INTO tf_clean VALUES (1, 'A'), (2, 'B');")
+    con.execute(
+        "CREATE TABLE tf_flt_mix (a_dbl DOUBLE, z_dbl DOUBLE, city VARCHAR); INSERT INTO tf_flt_mix VALUES (1.0, 2.0, 'Manila');"
+    )
+    con.execute("CREATE TABLE tf_flt_only (city REAL); INSERT INTO tf_flt_only VALUES (1.5);")
+
+    # _has_float_col and non-float VARCHAR with float sibling columns
+    assert splink_tf._has_float_col(con, ["tf_flt_mix"], "city") is False
+    assert splink_tf._has_float_col(con, ["tf_flt_mix", "tf_flt_only"], "city") is True
+    assert splink_tf.compute_tf_table(con, "tf_flt_mix", "city", cache_dir=None) == "tf_city"
+
+    # _can_reuse_existing_tf prefers existing aligned view without remounting, and remounts when dropped
+    cdir = tmp_path / "reuse_cache"
+    splink_tf.compute_tf_table(con, "tf_clean", "city", cache_dir=cdir)
+    sig_tf = splink_tf._compute_tf_signature(con, ["tf_clean"], "city")
+    with patch.object(splink_tf, "_mount_cached_tf_parquet", side_effect=AssertionError("unexpected remount")):
+        assert splink_tf._can_reuse_existing_tf(con, "tf_city", '"tf_city"', cdir, sig_tf) is True
+    con.execute("DROP VIEW tf_city")
+    assert splink_tf._can_reuse_existing_tf(con, "tf_city", '"tf_city"', cdir, sig_tf) is True
+    assert table_exists(con, "tf_city")

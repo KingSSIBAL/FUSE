@@ -23,7 +23,7 @@ def _reject_mutation(*_args: Any, **_kwargs: Any) -> NoReturn:
 
 
 class _FrozenDict(dict[Any, Any]):
-    """Read-only dict subclass natively serialized by orjson and pydantic_core without copy overhead."""
+    """Read-only dict subclass natively serialized by pydantic_core without copy overhead."""
 
     _needs_thaw: bool = False
 
@@ -48,7 +48,7 @@ class _FrozenDict(dict[Any, Any]):
 
 
 class _FrozenList(list[Any]):
-    """Read-only list subclass natively serialized by orjson and pydantic_core without copy overhead."""
+    """Read-only list subclass natively serialized by pydantic_core without copy overhead."""
 
     _needs_thaw: bool = False
 

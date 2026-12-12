@@ -166,6 +166,35 @@ def _initial_lanczos_vec(n: int, v1: Sequence[float], seed: int) -> list[float] 
     return [xi / norm for xi in x]
 
 
+def _project_out_basis(vec: list[float], v1: Sequence[float], q_basis: Sequence[Sequence[float]]) -> list[float]:
+    w = list(vec)
+    for _ in range(2):
+        p1 = sum(wi * vi for wi, vi in zip(w, v1, strict=True))
+        w = [wi - p1 * vi for wi, vi in zip(w, v1, strict=True)]
+        for qj in q_basis:
+            pj = sum(wi * qji for wi, qji in zip(w, qj, strict=True))
+            w = [wi - pj * qji for wi, qji in zip(w, qj, strict=True)]
+    return w
+
+
+def _restart_lanczos_vec(
+    n: int, v1: Sequence[float], q_basis: Sequence[Sequence[float]], rng: random.Random
+) -> list[float] | None:
+    if len(q_basis) >= n - 1:
+        return None
+    x = _project_out_basis([rng.gauss(0.0, 1.0) for _ in range(n)], v1, q_basis)
+    norm = math.sqrt(sum(xi * xi for xi in x))
+    if norm > 1e-12:
+        return [xi / norm for xi in x]
+    for idx in range(n):
+        basis = [1.0 if i == idx else 0.0 for i in range(n)]
+        x = _project_out_basis(basis, v1, q_basis)
+        norm = math.sqrt(sum(xi * xi for xi in x))
+        if norm > 1e-12:
+            return [xi / norm for xi in x]
+    return None
+
+
 def _normalized_laplacian_fiedler(g: ig.Graph, *, seed: int = 42) -> float:
     n = int(g.vcount())
     deg: list[int] = list(g.degree())
@@ -177,6 +206,7 @@ def _normalized_laplacian_fiedler(g: ig.Graph, *, seed: int = 42) -> float:
     q0 = _initial_lanczos_vec(n, v1, seed)
     if q0 is None:
         return 2.0
+    rng = random.Random(seed + 1)
     adj: list[list[int]] = g.get_adjlist()
     max_steps = min(_FIEDLER_LANCZOS_STEPS, n - 1)
     q_basis: list[list[float]] = [q0]
@@ -186,7 +216,7 @@ def _normalized_laplacian_fiedler(g: ig.Graph, *, seed: int = 42) -> float:
         qk = q_basis[step]
         scaled = [qi * s for qi, s in zip(qk, inv_sqrt_d, strict=True)]
         w = [qk[i] + inv_sqrt_d[i] * sum(scaled[j] for j in adj[i]) for i in range(n)]
-        if step > 0:
+        if step > 0 and betas[-1] > 0.0:
             b_prev, q_prev = betas[-1], q_basis[step - 1]
             w = [wi - b_prev * qi for wi, qi in zip(w, q_prev, strict=True)]
         alpha_k = sum(qi * wi for qi, wi in zip(qk, w, strict=True))
@@ -194,8 +224,15 @@ def _normalized_laplacian_fiedler(g: ig.Graph, *, seed: int = 42) -> float:
         w = [wi - alpha_k * qi for wi, qi in zip(w, qk, strict=True)]
         w = _orthogonalize_twice(w, v1, q_basis)
         beta_k = math.sqrt(sum(wi * wi for wi in w))
-        if beta_k <= 1e-12 or step + 1 >= max_steps:
+        if step + 1 >= max_steps:
             break
+        if beta_k <= 1e-12:
+            q_next = _restart_lanczos_vec(n, v1, q_basis, rng)
+            if q_next is None:
+                break
+            betas.append(0.0)
+            q_basis.append(q_next)
+            continue
         betas.append(beta_k)
         q_basis.append([wi / beta_k for wi in w])
     mu_max = _tridiagonal_max_eig(alphas, betas)
@@ -211,6 +248,25 @@ def _bipartite_density(g: ig.Graph) -> float | None:
     return (float(g.ecount()) / float(n0 * n1)) if (n0 > 0 and n1 > 0) else 0.0
 
 
+def _bipartite_c4_surviving_edges(g: ig.Graph) -> list[tuple[int, int]]:
+    adj = [set(nbrs) for nbrs in g.get_adjlist()]
+    surviving: list[tuple[int, int]] = []
+    for u, v in g.get_edgelist():
+        nu_other = adj[u] - {v}
+        if any(adj[w] & nu_other for w in adj[v] if w != u):
+            surviving.append((u, v))
+    return surviving
+
+
+def _check_bipartite_hairball(g: ig.Graph, bip_dens: float, n: int, m: int, seed: int) -> bool:
+    if bip_dens >= _BIPARTITE_MIN_DENSITY:
+        return False
+    c4_edges = _bipartite_c4_surviving_edges(g)
+    if len(c4_edges) < m and not bool(ig.Graph(n=n, edges=c4_edges, directed=False).is_connected()):
+        return True
+    return _normalized_laplacian_fiedler(g, seed=seed) < _FIEDLER_HAIRBALL_THRESHOLD
+
+
 def detect_hairball_ktruss_cascade(
     g: ig.Graph, *, max_vertices: int = _MAX_KTRUSS_NODES, max_edges: int = _MAX_KTRUSS_EDGES, seed: int = 42
 ) -> bool:
@@ -220,15 +276,14 @@ def detect_hairball_ktruss_cascade(
     n, m = int(g.vcount()), int(g.ecount())
     if n > max_vertices or m > max_edges:
         return True
-    if n < 4 or m == 0:
+    if n < 4:
         return False
-    if not bool(g.is_connected()):
+    if m == 0 or not bool(g.is_connected()):
         return True
-    bridges: list[int] = list(g.bridges())
-    if bridges:
+    if g.bridges():
         return True
-    if (bip_dens := _bipartite_density(g)) is not None and bip_dens >= _BIPARTITE_MIN_DENSITY:
-        return False
+    if (bip_dens := _bipartite_density(g)) is not None:
+        return _check_bipartite_hairball(g, bip_dens, n, m, seed)
     truss = compute_edge_trussness(g.get_edgelist(), n, max_vertices=max_vertices, max_edges=max_edges)
     surviving = [e for e, k in truss.items() if k > 2]
     if len(surviving) < len(truss) and not bool(ig.Graph(n=n, edges=surviving, directed=False).is_connected()):
@@ -292,7 +347,7 @@ def compute_cluster_topology_diagnostics(
         return True, 0.0
     best = _dedup_prob_edges(weighted_edges)
     if not best:
-        return False, 0.0
+        return n_nodes >= 4, 0.0
     nodes = sorted({x for e in best for x in e})
     total_n = max(n_nodes, len(nodes))
     if total_n > max_vertices:

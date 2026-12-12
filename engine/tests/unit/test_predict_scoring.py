@@ -1786,3 +1786,117 @@ def test_f001_resolve_predict_model_rejects_nonexistent_and_blank_explicit_versi
             with pytest.raises(FuseProblemError) as exc_blank:
                 pred_mod._resolve_predict_model(ctx, {"model_version": blank_ver, "mode": "full"})
             assert (exc_blank.value.status_code, exc_blank.value.code) == (400, "INVALID_MODEL_VERSION")
+
+
+def test_pr43_67_127_pool_flip_rate_symmetric_and_prior_only_nonfinite_tmw(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """PR43-67 & PR43-127: compute_pool_flip_rate uses FULL OUTER JOIN symmetry; prior-only scoring handles inf/-inf/nan without BinderException."""
+    from fused_engine.splink_layer.predict import score_blocked_pairs_chunk
+
+    con = ephemeral_duckdb_con
+    p_prev, p_curr = tmp_path / "p_prev.parquet", tmp_path / "p_curr.parquet"
+    pq.write_table(pa.table({"pair_id": pa.array([1, 2], type=pa.uint64()), "match_weight": [1.0, -1.0]}), p_prev)
+    pq.write_table(
+        pa.table({"pair_id": pa.array([1, 2, 3], type=pa.uint64()), "match_weight": [1.0, -1.0, 2.0]}), p_curr
+    )
+    flips_fwd, rate_fwd = compute_pool_flip_rate(con, p_prev, p_curr, threshold_weight=0.0)
+    flips_rev, rate_rev = compute_pool_flip_rate(con, p_curr, p_prev, threshold_weight=0.0)
+    assert flips_fwd == 1
+    assert rate_fwd == pytest.approx(1.0 / 3.0, abs=1e-12)
+    assert flips_rev == flips_fwd
+    assert rate_rev == pytest.approx(rate_fwd, abs=1e-12)
+
+    # PR43-127: prior-only chunk & pool scoring handle -inf / +inf / nan cleanly
+    con.execute("CREATE TABLE pr43_127 (unique_id INT, fn VARCHAR); INSERT INTO pr43_127 VALUES (1, 'A'), (2, 'A');")
+    lnk = create_splink_linker(
+        con,
+        "pr43_127",
+        {"link_type": "dedupe_only", "probability_two_random_records_match": 0.5, "comparisons": []},
+        validate_settings=False,
+    )
+    blk = tmp_path / "blk127.parquet"
+    pq.write_table(pa.table({"join_key_l": [1], "join_key_r": [2], "match_key": ["0"]}), blk)
+    out_ninf = score_blocked_pairs_chunk(lnk, blk, tmp_path / "sc_ninf.parquet", threshold_match_weight=float("-inf"))
+    out_pinf = score_blocked_pairs_chunk(lnk, blk, tmp_path / "sc_pinf.parquet", threshold_match_weight=float("inf"))
+    assert pq.read_metadata(out_ninf).num_rows == 1
+    assert pq.read_metadata(out_pinf).num_rows == 0
+    with pytest.raises(ValueError, match="NaN"):
+        score_blocked_pairs_chunk(lnk, blk, tmp_path / "sc_nan.parquet", threshold_match_weight=float("nan"))
+
+    pool_ninf = score_pool_pairs(lnk, blk, tmp_path / "pl_ninf.parquet", threshold_match_weight=float("-inf"))
+    pool_pinf = score_pool_pairs(lnk, blk, tmp_path / "pl_pinf.parquet", threshold_match_weight=float("inf"))
+    assert pq.read_metadata(pool_ninf).num_rows == 1
+    assert pq.read_metadata(pool_pinf).num_rows == 0
+    with pytest.raises(ValueError, match="NaN"):
+        score_pool_pairs(lnk, blk, tmp_path / "pl_nan.parquet", threshold_match_weight=float("nan"))
+
+
+def test_pr43_106_generate_review_pool_custom_source_dataset_column(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """PR43-106: generate_review_pool resolves custom source_dataset_column_name avoiding pair_id collisions and false flips."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE cust_a (unique_id INT, origin VARCHAR, surname VARCHAR); "
+        "INSERT INTO cust_a VALUES (1, 'cust_a', 'Smith'), (2, 'cust_a', 'Smith');"
+    )
+    con.execute(
+        "CREATE TABLE cust_b (unique_id INT, origin VARCHAR, surname VARCHAR); "
+        "INSERT INTO cust_b VALUES (1, 'cust_b', 'Smith'), (2, 'cust_b', 'Smith');"
+    )
+    rows_l, rows_r, src_l, src_r, mws = [], [], [], [], []
+    # 4 cross-source pairs + 2 intra-source pairs across cust_a and cust_b using custom 'origin_l'/'origin_r'
+    pairs = [
+        ("cust_a", 1, "cust_b", 1),
+        ("cust_a", 1, "cust_b", 2),
+        ("cust_a", 2, "cust_b", 1),
+        ("cust_a", 2, "cust_b", 2),
+        ("cust_a", 1, "cust_a", 2),
+        ("cust_b", 1, "cust_b", 2),
+    ]
+    for sl, ul, sr, ur in pairs:
+        src_l.append(sl)
+        rows_l.append(ul)
+        src_r.append(sr)
+        rows_r.append(ur)
+        mws.append(1.0)
+    sc_pq, pool_v1, pool_v2 = (
+        tmp_path / "sc106.parquet",
+        tmp_path / "pool106_v1.parquet",
+        tmp_path / "pool106_v2.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "origin_l": src_l,
+                "unique_id_l": rows_l,
+                "origin_r": src_r,
+                "unique_id_r": rows_r,
+                "match_weight": mws,
+                "match_key": ["0"] * len(pairs),
+            }
+        ),
+        sc_pq,
+    )
+    pred_mod.generate_review_pool(con, sc_pq, pool_v1, threshold_weight=0.0, pool_size=20, seed=42)
+    t_v1 = pq.read_table(pool_v1)
+    assert len(set(t_v1.column("pair_id").to_pylist())) == len(pairs)
+    assert all("-__-" in str(jk) for jk in t_v1.column("join_key_l").to_pylist())
+    assert "source_dataset_l" in t_v1.schema.names
+
+    lnk = create_splink_linker(
+        con,
+        {"cust_a": "cust_a", "cust_b": "cust_b"},
+        {
+            "link_type": "link_and_dedupe",
+            "source_dataset_column_name": "origin",
+            "probability_two_random_records_match": 0.5,
+            "comparisons": [_sn_cmp()],
+            "blocking_rules_to_generate_predictions": ["l.surname = r.surname"],
+        },
+        tmp_path / "lnk106",
+        validate_settings=False,
+    )
+    score_pool_pairs(lnk, pool_v1, pool_v2, threshold_match_weight=None)
+    assert compute_pool_flip_rate(con, pool_v1, pool_v2, threshold_weight=0.0) == (0, 0.0)

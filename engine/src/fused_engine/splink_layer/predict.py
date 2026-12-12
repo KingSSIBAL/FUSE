@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import math
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -134,6 +135,19 @@ def _prior_side_id_exprs(cols: set[str], uc: str, sc: str, multi: bool) -> str:
     return f"{ul}, {ur}"
 
 
+def _prior_threshold_where_sql(mw: float, tmw: Any) -> str:
+    if tmw is None:
+        return ""
+    if isinstance(tmw, bool):
+        raise ValueError(f"threshold_match_weight must be a real number, got {tmw!r}")
+    ft = float(tmw)
+    if math.isnan(ft):
+        raise ValueError(f"threshold_match_weight must not be NaN, got {tmw!r}")
+    if math.isinf(ft):
+        return " WHERE 1=0" if ft > 0.0 else ""
+    return f" WHERE ({mw}::DOUBLE) >= ({ft}::DOUBLE)"
+
+
 def _score_blocked_chunk_prior_only(con: _Con, linker: Linker, inp: Path, tgt: Path, tmw: float | None) -> Path:
     mw, mp = _c.linker_prior_mw_mp(linker)
     uc, sc = _pool_settings_cols(linker)
@@ -141,7 +155,7 @@ def _score_blocked_chunk_prior_only(con: _Con, linker: Linker, inp: Path, tgt: P
     cols = set(con.read_parquet(str(inp)).columns)
     id_sql = _prior_side_id_exprs(cols, uc, sc, multi)
     mk = 'CAST("match_key" AS VARCHAR) AS "match_key"' if "match_key" in cols else "'0' AS \"match_key\""
-    where_sql = f" WHERE ({mw}::DOUBLE) >= ({tmw}::DOUBLE)" if tmw is not None else ""
+    where_sql = _prior_threshold_where_sql(mw, tmw)
     sql = f"SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, {id_sql}, {mk} FROM read_parquet({sql_str(inp)}){where_sql}"  # noqa: S608
     copy_parquet_atomic(con, sql, tgt)
     return tgt
@@ -285,7 +299,7 @@ def _score_pool_prior_only(
     tmp_sc = f"_fuse_pool_sc_{uuid.uuid4().hex[:8]}"
     con.register(tmp_in, adapted)
     try:
-        where_sql = f" WHERE ({mw}::DOUBLE) >= ({float(tmw)}::DOUBLE)" if tmw is not None else ""
+        where_sql = _prior_threshold_where_sql(mw, tmw)
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp_sc)} AS SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, {id_sql}, match_key FROM {escape_identifier(tmp_in)}{where_sql}"  # noqa: S608
         )
@@ -418,13 +432,12 @@ def compute_pool_flip_rate(
     ps = sql_str(pp.as_posix())
     cs = sql_str(cp.as_posix())
     q = (
-        'SELECT COUNT(*), COALESCE(SUM(CASE WHEN (p."match_weight" >= CAST(? AS DOUBLE) '  # noqa: S608
-        'AND (c."match_weight" IS NULL OR c."match_weight" < CAST(? AS DOUBLE))) '
-        'OR (p."match_weight" < CAST(? AS DOUBLE) AND c."match_weight" IS NOT NULL '
-        'AND c."match_weight" >= CAST(? AS DOUBLE)) '
-        f"THEN 1 ELSE 0 END), 0) FROM read_parquet({ps}) p LEFT JOIN read_parquet({cs}) c ON {jc}"
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN "  # noqa: S608
+        '(COALESCE(p."match_weight" IS NOT NULL AND NOT isnan(p."match_weight") AND p."match_weight" >= CAST(? AS DOUBLE), FALSE) '
+        '<> COALESCE(c."match_weight" IS NOT NULL AND NOT isnan(c."match_weight") AND c."match_weight" >= CAST(? AS DOUBLE), FALSE)) '
+        f"THEN 1 ELSE 0 END), 0) FROM read_parquet({ps}) p FULL OUTER JOIN read_parquet({cs}) c ON {jc}"
     )
-    if not (row := con.execute(q, [ptw, ctw, ptw, ctw]).fetchone()) or not row[0]:
+    if not (row := con.execute(q, [ptw, ctw]).fetchone()) or not row[0]:
         return 0, 0.0
     flips = int(row[1] or 0)
     return flips, float(flips) / float(int(row[0]))

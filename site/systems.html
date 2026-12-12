@@ -177,7 +177,7 @@
           <circle cx="12" cy="12" r="3.2" fill="currentColor" />
         </svg>
         <span>FUSE</span>
-        <span class="version-pill">v0.6.0</span>
+        <span class="version-pill">v0.8.0</span>
       </a>
 
       <nav class="site-nav" aria-label="Research portal navigation">
@@ -211,7 +211,7 @@
         <h1 class="paper-title">Out-of-core execution, graph topology, and spillable O(N) Extended B-Cubed</h1>
         <p class="paper-subtitle">Bounded-memory 1D blocking slices, narrow columnar scoring, dictionary-accelerated normalization, active-node graph partitioning, and linear-time contingency evaluation on commodity 8 GB Windows x64 hardware.</p>
         <div class="author-byline">
-          <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Independent Systems &amp; Entity Resolution Research · FUSE <code>v0.6.0</code>
+          <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Independent Systems &amp; Entity Resolution Research · FUSE <code>v0.8.0</code>
         </div>
         <div class="meta-strip">
           <span class="meta-pill">DuckDB 1.5.6 zero-WAL <code>:memory:</code></span>
@@ -509,7 +509,7 @@ LEFT JOIN "__dict_0_48291"
           <li><strong>Zero external links (<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>k</mi><mo>=</mo><mn>0</mn></math> touched clusters in <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>E</mi></math>):</strong> Assigned deterministic new cluster IDs immediately without touching existing partitions.</li>
           <li><strong>Single-cluster attachment (<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>k</mi><mo>=</mo><mn>1</mn></math> touched cluster <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>C</mi><mi>a</mi></msub><mo>∈</mo><mi>E</mi></math>):</strong> Extracts and re-clusters <em>only</em> the induced subgraph <code>WHERE cluster_id IN (touched_ids)</code>, preserving 100% of untouched cluster identifiers across <math xmlns="http://www.w3.org/1998/Math/MathML"><mi>E</mi></math> via bipartite overlap matching (Kuhn, 1955; Csárdi &amp; Nepusz, 2006).</li>
           <li><strong>Multi-cluster bridge quarantine (<math xmlns="http://www.w3.org/1998/Math/MathML"><mi>k</mi><mo>≥</mo><mn>2</mn></math> distinct clusters <math xmlns="http://www.w3.org/1998/Math/MathML"><msub><mi>C</mi><mi>a</mi></msub><mo>≠</mo><msub><mi>C</mi><mi>b</mi></msub></math>):</strong> Quarantined into <code>bridge_resolutions</code> rather than auto-merging established clusters. Reviewers adjudicate each bridge in Focus Mode (<em>Merge clusters</em>, <em>Attach to cluster</em>, or <em>Create new cluster</em>) backed by atomic Parquet rollback snapshots.</li>
-          <li><strong>Immutable-baseline Sequential E-C2ST drift &amp; gated Online EM:</strong> Step 0 snapshots up to 4,000 baseline edges once into an immutable Parquet/temp reference (<code>drift_ref_&lt;mv&gt;.parquet</code>) so subsequent persisted batches never contaminate reference offsets; disjoint slices feed a Sequential E-C2ST classifier two-sample test (Pandeva et al., 2024) and gated Cappé–Moulines Online EM (Cappé &amp; Moulines, 2009). Downstream Stack F exports resolve golden records via Unary-FD Minimum-Penalty Disagreement survivorship (Bohannon et al., 2005; <code>export/survivorship_rules.py</code>) and pool <math><mi>M</mi></math> stochastic cluster imputations using Rubin's Rules with Barnard–Rubin small-sample Student-<em>t</em> degrees of freedom (Rubin, 1987; Barnard &amp; Rubin, 1999; <code>export/imputation.py</code>).</li>
+          <li><strong>Immutable-baseline Sequential E-C2ST drift &amp; gated Online EM:</strong> Step 0 snapshots up to 4,000 baseline edges once into an immutable Parquet/temp reference (<code>drift_ref_&lt;mv&gt;.parquet</code>) so subsequent persisted batches never contaminate reference offsets; disjoint slices feed a Sequential E-C2ST classifier two-sample test (Pandeva et al., 2024) and gated Cappé–Moulines Online EM (Cappé &amp; Moulines, 2009). Downstream Stack F exports resolve golden records via a deterministic medoid-anchored, Laplace-smoothed log-support heuristic constrained to the valid Unary-FD manifold (Bohannon et al., 2005; <code>export/survivorship_rules.py</code>; a heuristic, not a closed-form Minimum Posterior Distortion estimator) and pool <math><mi>M</mi></math> posterior cluster partitions, sampled from an Ewens(<math><mi>&#x3B1;</mi><mo>=</mo><mn>1</mn></math>) prior with pairwise log-odds Potts weights by per-component Gibbs sampling, using Rubin's Rules with an entity-level delta-method duplicate-rate variance and Barnard–Rubin small-sample Student-<em>t</em> degrees of freedom (Rubin, 1987; Barnard &amp; Rubin, 1999; <code>export/imputation.py</code>).</li>
         </ul>
       </section>
 
@@ -835,7 +835,7 @@ r16, T12, P5</textarea>
 
   <footer class="site-footer">
     <div class="site-footer-inner">
-      <p><strong>FUSE v0.6.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <p><strong>FUSE v0.8.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
       <p><a href="index.html">Paper &amp; Architecture</a> · <a href="methodology.html">Statistical Methodology</a> · <a href="systems.html">Out-of-Core Systems &amp; B³</a> · <a href="benchmarks.html">Benchmark Suite</a> · <a href="cite.html">Cite &amp; Supply Chain</a> · <a href="https://github.com/KingSSIBAL/FUSE">GitHub Repository</a></p>
     </div>
   </footer>

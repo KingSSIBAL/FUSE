@@ -22,6 +22,7 @@ from fused_engine.schemas import BlockingRule
 from fused_engine.schemas.matching_models import MetablockingPreviewRequest, MetablockingPreviewResponse
 from fused_engine.sqlutil import (
     TRUTH_COL_CANDIDATES,
+    canonical_link_type,
     count_table_rows,
     derive_table_sample_seed,
     describe_cols,
@@ -69,7 +70,10 @@ def _suggestion_sql(
             f" USING SAMPLE bernoulli(5 PERCENT) REPEATABLE ({derive_table_sample_seed(seed, idx)})" if sampled else ""
         )
 
-    if link_type == "dedupe_only" or len(tbls) == 1:
+    lt = canonical_link_type(link_type)
+    if lt == "link_only" and len(tbls) < 2:
+        return "SELECT 0::BIGINT"
+    if lt == "dedupe_only" or len(tbls) == 1:
         tcols = [escape_identifier(col_maps[0][c.lower()]) for c in key_cols]
         nn = " AND ".join(f"{qc} IS NOT NULL" for qc in tcols)
         tcol_list = ", ".join(tcols)
@@ -80,7 +84,7 @@ def _suggestion_sql(
             else f"{escape_identifier(tbls[0])} WHERE {nn}"
         )
         return f"SELECT COALESCE(SUM(cnt * (cnt - 1) / 2), 0)::BIGINT FROM (SELECT COUNT(*)::BIGINT AS cnt FROM {src} GROUP BY {tcol_list})"  # noqa: S608
-    if link_type == "link_only":
+    if lt == "link_only":
         parts = [
             _sug_part(t, cm, key_cols, _smp(idx), with_cnt=True)
             for idx, (t, cm) in enumerate(zip(tbls, col_maps, strict=True))
@@ -103,12 +107,15 @@ def estimate_suggestion_pairs(
     seed: int = 42,
     store: Any = None,
 ) -> int:
+    lt = canonical_link_type(link_type)
+    if lt == "link_only" and len(tbls) < 2:
+        return 0
     count_rows_fn = _pkg_attr("count_table_rows", count_table_rows)
     total_pairs_fn = _pkg_attr("compute_total_possible_pairs", compute_total_possible_pairs)
     sampled = any(count_rows_fn(con, t, store) > 1_000_000 for t in tbls)
-    row = con.execute(_suggestion_sql(tbls, key_cols, link_type, col_maps, sampled=sampled, seed=int(seed))).fetchone()
+    row = con.execute(_suggestion_sql(tbls, key_cols, lt, col_maps, sampled=sampled, seed=int(seed))).fetchone()
     raw_est = (max(0, int(row[0])) * (400 if sampled else 1)) if row and row[0] is not None else 0
-    return int(min(raw_est, total_pairs_fn(con, tbls, link_type=link_type, store=store))) if sampled else raw_est
+    return int(min(raw_est, total_pairs_fn(con, tbls, link_type=lt, store=store))) if sampled else raw_est
 
 
 def _excluded_suggestion_cols(cfg: dict[str, Any]) -> set[str]:
@@ -139,11 +146,11 @@ def _mb_preview_select(con: DuckCon, alias: str, tbl: str, uid_col: str) -> str:
 
 
 def _prepare_mb_preview_table(
-    con: DuckCon, input_tables: dict[str, str], cfg: dict[str, Any]
+    con: DuckCon, input_tables: dict[str, str], cfg: dict[str, Any], *, link_type: str = "link_and_dedupe"
 ) -> tuple[str, str, str | None, str | None]:
     first_src, first_tbl = next(iter(input_tables.items()))
     uid_col = resolve_unique_id_col(con, first_tbl, cfg=cfg, source_name=first_src)
-    if len(input_tables) == 1:
+    if len(input_tables) == 1 or canonical_link_type(link_type) == "dedupe_only":
         return first_tbl, uid_col, None, None
     vn = f"_fuse_mb_prev_{uuid.uuid4().hex[:8]}"
     parts = [
@@ -176,11 +183,8 @@ def _resolve_mb_preview_inputs(
 def _mb_link_type(link_type: str, has_src: bool) -> MetaBlockingLinkType:
     if not has_src:
         return "dedupe_only"
-    return (
-        "link_only"
-        if link_type == "link_only"
-        else ("link_and_dedupe" if link_type == "link_and_dedupe" else "dedupe_only")
-    )
+    lt = canonical_link_type(link_type)
+    return "link_only" if lt == "link_only" else ("link_and_dedupe" if lt == "link_and_dedupe" else "dedupe_only")
 
 
 def _compute_mb_preview(
@@ -197,7 +201,7 @@ def _compute_mb_preview(
     temp_view: str | None = None
     mb_tbl: str | None = None
     try:
-        in_tbl, uid_col, src_col, temp_view = _prepare_mb_preview_table(con, input_tables, cfg)
+        in_tbl, uid_col, src_col, temp_view = _prepare_mb_preview_table(con, input_tables, cfg, link_type=link_type)
         block_cols, exact_rules = _resolve_mb_preview_inputs(con, in_tbl, req, enabled_rules, cfg)
         if not block_cols and not exact_rules:
             return MetablockingPreviewResponse(

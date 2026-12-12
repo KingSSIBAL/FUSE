@@ -1864,6 +1864,48 @@ def test_em_prop_max_pairs_tf_override_comp_cols_and_diff_precision(
         assert "__fuse_threshold_calibrated" not in mv_out.settings_json
 
 
+def test_resolve_em_rule_max_pairs_probe_fallback_and_tf_em_default(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _resolve_em_rule_max_pairs avoids probing 1.0 when >0, falls back on 0.0, and _run_em_sessions defaults estimate_without_term_frequencies from linker TF columns."""
+    from types import SimpleNamespace
+
+    probe_props: list[float] = []
+
+    def _probe_nonzero(_lnk: Any, _rule: str, prop: float) -> float:
+        probe_props.append(prop)
+        return 50.0 if prop < 1.0 else 999.0
+
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", _probe_nonzero)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.2) == 2
+    assert probe_props == [pytest.approx(0.2)]
+
+    probe_props.clear()
+
+    def _probe_zero_then_full(_lnk: Any, _rule: str, prop: float) -> float:
+        probe_props.append(prop)
+        return 0.0 if prop < 1.0 else 100.0
+
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", _probe_zero_then_full)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.2) == 4
+    assert probe_props == [pytest.approx(0.2), pytest.approx(1.0)]
+
+    seen_no_tf: list[bool] = []
+
+    def _fake_em(_lnk: Any, **kw: Any) -> tuple[None, Any]:
+        seen_no_tf.append(bool(kw["estimate_without_term_frequencies"]))
+        return (None, _lnk)
+
+    monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda lnk: lnk)
+    monkeypatch.setattr(tr_mod, "estimate_parameters_using_expectation_maximisation", _fake_em)
+    lnk_tf = SimpleNamespace(_settings_obj=SimpleNamespace(_term_frequency_columns=[SimpleNamespace(name="fn")]))
+    lnk_no_tf = SimpleNamespace(_settings_obj=SimpleNamespace(_term_frequency_columns=[]))
+    ctx = JobContext("j_em_tf_def", "train_em", {}, t_store, threading.Event())
+    tr_mod._run_em_sessions(ctx, lnk_tf, ["l.fn = r.fn"], 1, 100, {})
+    tr_mod._run_em_sessions(ctx, lnk_no_tf, ["l.fn = r.fn"], 1, 100, {})
+    assert seen_no_tf == [False, True]
+
+
 def test_holdout_benchmark_defaults_seen_pair_mirroring_and_token_edges(
     t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3086,7 +3128,10 @@ def test_run_em_sessions_preserves_unobserved_levels_and_f118_medians(
             for c in trained._settings_obj.comparisons
         }
         assert m_exact["b1"] == pytest.approx(0.80, abs=0.01)
-        assert m_exact["dval"] == pytest.approx(0.20, abs=0.01)
+        assert m_exact["dval"] == pytest.approx(0.20 / 1.10, abs=0.01)
+        for comp in trained._settings_obj.comparisons:
+            ms = [float(lv.m_probability or 0.0) for lv in comp._comparison_levels_excluding_null]
+            assert sum(ms) == pytest.approx(1.0, abs=1e-9)
         assert m_exact["tgt"] == pytest.approx(0.7958, abs=0.02)
         vals = ((charts.get("parameter_estimate_comparisons_chart") or {}).get("data") or {}).get("values") or []
         assert {"b1", "b2", "dval", "tgt"} <= {v.get("comparison_name") for v in vals}
@@ -3421,3 +3466,69 @@ def test_stabilize_reconcile_and_pec_edge_branches(monkeypatch: pytest.MonkeyPat
     assert isinstance(pec_nonlist["data"]["values"], list)
     tr_runner._merge_prior_pec(pec_nonlist, [])
     tr_runner._merge_prior_pec({"data": "bad"}, [{"comparison_name": "a"}])
+
+
+def test_pr43_68_69_88_100_em_retry_tf_default_single_col_coverage_and_param_diffs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """PR43-68/69/88/100: sparse probe fallback to 1.0, TF-aware EM default, 2-comparison coverage, null & extreme param diffs."""
+    import math
+
+    # PR43-68: _resolve_em_rule_max_pairs retries at 1.0 when sparse em_prop returns 0.0
+    seen_props: list[float] = []
+
+    def _probe(_lnk: Any, _rule: str, prop: float) -> float:
+        seen_props.append(prop)
+        return 0.0 if prop < 1.0 else 4000.0
+
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", _probe)
+    assert tr_mod._resolve_em_rule_max_pairs(None, "l.a = r.a", None, 0.05) == 10
+    assert seen_props == [0.05, 1.0]
+
+    # PR43-88: 2-comparison single-column model synthesizes single-column fallback EM rule
+    cov2 = tr_mod._ensure_em_comparison_coverage(
+        ["l.first_name = r.first_name"], [{"output_column_name": "first_name"}, {"output_column_name": "surname"}], []
+    )
+    assert cov2 == ["l.first_name = r.first_name", 'l."surname" = r."surname"']
+
+    # PR43-100: null levels with stale m/u yield weight_delta == 0.0; extreme ratios stay finite
+    left_s = {
+        "comparisons": [
+            {
+                "output_column_name": "email",
+                "comparison_levels": [
+                    {
+                        "sql_condition": "email_l IS NULL",
+                        "is_null_level": True,
+                        "m_probability": 0.2,
+                        "u_probability": 0.8,
+                    },
+                    {"sql_condition": "email_l = email_r", "m_probability": 1e300, "u_probability": 1e-300},
+                ],
+            }
+        ]
+    }
+    right_s = {
+        "comparisons": [
+            {
+                "output_column_name": "email",
+                "comparison_levels": [
+                    {
+                        "sql_condition": "email_l IS NULL",
+                        "is_null_level": True,
+                        "m_probability": 0.9,
+                        "u_probability": 0.1,
+                    },
+                    {"sql_condition": "email_l = email_r", "m_probability": 1e250, "u_probability": 1e-250},
+                ],
+            }
+        ]
+    }
+    diff = tr_mod.compute_model_parameter_diffs(left_s, right_s)
+    lvs = diff["comparisons"][0]["levels"]
+    assert lvs[0]["weight_left"] == 0.0
+    assert lvs[0]["weight_right"] == 0.0
+    assert lvs[0]["weight_delta"] == 0.0
+    assert math.isfinite(lvs[1]["weight_left"])
+    assert math.isfinite(lvs[1]["weight_right"])
+    assert math.isfinite(lvs[1]["weight_delta"])

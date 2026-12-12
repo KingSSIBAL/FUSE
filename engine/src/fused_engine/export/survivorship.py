@@ -17,7 +17,7 @@ from fused_engine.schemas.project_config import SurvivorshipConfig
 from fused_engine.storage.store import find_scored_source_for_con
 
 from .clusters import _resolve_export_clusters_table, is_multisource_clusters
-from .survivorship_rules import _fd_temp_tables, _load_batch_fd_indices
+from .survivorship_rules import _fd_temp_tables, _json_safe, _load_batch_fd_indices
 from .survivorship_rules import parse_survivorship_config as parse_survivorship_config
 from .survivorship_rules import resolve_cluster_golden_record as resolve_cluster_golden_record
 from .survivorship_rules import resolve_golden_record_fd_mpd as resolve_golden_record_fd_mpd
@@ -120,9 +120,11 @@ def _clusters_use_composite_keys(
 ) -> bool:
     if is_multisource_clusters(cur, tbl, cfg, scored_src=scored_src):
         return True
+    if _clusters_has_prefixed_uids(cur, tbl, uid_col, input_tables, _configured_source_canon_map(cfg)):
+        return True
     if cfg.get("link_mode") is not None and su.normalize_link_mode(cfg.get("link_mode")) in ("dedupe", "dedupe_only"):
         return False
-    return _clusters_has_prefixed_uids(cur, tbl, uid_col, input_tables, _configured_source_canon_map(cfg))
+    return False
 
 
 def _build_source_enrich_branches(
@@ -137,7 +139,7 @@ def _build_source_enrich_branches(
     branches: list[str] = []
     all_attrs: list[str] = []
     seen_attrs: set[str] = set()
-    for src_name, src_tbl in input_tables.items():
+    for src_ord, (src_name, src_tbl) in enumerate(input_tables.items()):
         s_cols = su.describe_cols(cur, src_tbl)
         s_uid = su.resolve_unique_id_col(cur, src_tbl, cfg=cfg, source_name=src_name)
         canon_src = src_canon_map.get(su.canonical_source_name(src_name.lower()), src_name)
@@ -155,7 +157,7 @@ def _build_source_enrich_branches(
                 all_attrs.append(c)
         attr_sql = (", " + ", ".join(f"s.{su.escape_identifier(c)}" for c in s_attrs)) if s_attrs else ""
         branches.append(
-            f"SELECT {s_key} AS __fuse_jkey, {su.sql_str(canon_src)} AS __fuse_src_ds{attr_sql} FROM {su.escape_identifier(src_tbl)} s"  # noqa: S608
+            f"SELECT {s_key} AS __fuse_jkey, {src_ord}::INT AS __fuse_src_ord, {su.sql_str(canon_src)} AS __fuse_src_ds{attr_sql} FROM {su.escape_identifier(src_tbl)} s"  # noqa: S608
         )
     return branches, all_attrs
 
@@ -197,7 +199,7 @@ def _enriched_clusters_relation(cur: Any, store: Any, tbl: str, cfg: Mapping[str
     cur.execute(
         f"CREATE OR REPLACE TEMP VIEW {q_view} AS "  # noqa: S608
         f"WITH src_union AS ({' UNION ALL BY NAME '.join(branches)}), "
-        f"src_dedup AS (SELECT {dedup_cols} FROM src_union QUALIFY ROW_NUMBER() OVER (PARTITION BY __fuse_jkey ORDER BY __fuse_src_ds) = 1) "
+        f"src_dedup AS (SELECT {dedup_cols} FROM src_union QUALIFY ROW_NUMBER() OVER (PARTITION BY __fuse_jkey ORDER BY __fuse_src_ord, __fuse_src_ds) = 1) "
         f"SELECT c.{su.escape_identifier(low.get('cluster_id', 'cluster_id'))} AS cluster_id, c.{su.escape_identifier(uid_col)}, {src_expr} AS source_dataset, {attr_proj} "
         f"FROM {q_tbl} c LEFT JOIN src_dedup s ON {c_join_key} = s.__fuse_jkey"
     )
@@ -243,7 +245,7 @@ def preview_golden_records(
                         {
                             "cluster_id": cid,
                             "cluster_size": len(recs),
-                            "golden_record": golden,
+                            "golden_record": _json_safe(golden),
                             "conflict_count": len(conflicts),
                             "conflicts": conflicts,
                         }
@@ -398,7 +400,9 @@ def _resolve_golden_chunk(
         if include_audit:
             row["conflict_count"] = len(conflicts)
             row["conflicted_columns"] = ",".join(str(c["column"]) for c in conflicts)
-            row["conflict_audit_json"] = json.dumps(conflicts, sort_keys=True, separators=(",", ":"), default=str)
+            row["conflict_audit_json"] = json.dumps(
+                conflicts, sort_keys=True, separators=(",", ":"), default=str, allow_nan=False
+            )
         batch_rows.append(row)
     return batch_rows, conflicted
 

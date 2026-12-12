@@ -183,7 +183,7 @@ def _cleanup_prior_linker(con: _Con, lnk: Any, table_name: str, input_tables: An
 
 
 def _run_prior_linker_estimate(
-    con: _Con, tgt: Any, lt: str, uc: str, rules: list[Any], recall: float, tot: int, rsp: float
+    con: _Con, tgt: Any, lt: str, uc: str, rules: list[Any], recall: float, rsp: float
 ) -> tuple[Any, float]:
     lnk = create_splink_linker(
         con, tgt, {"link_type": lt, "unique_id_column_name": uc, "comparisons": []}, validate_settings=False
@@ -191,11 +191,10 @@ def _run_prior_linker_estimate(
     try:
         with SPLINK_BLOCKING_ANALYSIS_LOCK:
             lnk.training.estimate_probability_two_random_records_match(
-                rules, recall=recall, record_sample_proportion=1.0 if tot <= 100_000 else rsp
+                rules, recall=recall, record_sample_proportion=rsp
             )
-    except ValueError as ve:
-        if "recall must be at least" in str(ve):
-            return lnk, 1.0 - 1e-9
+    except Exception:
+        _c.drop_created_tables(con, lnk)
         raise
     rp = _c.linker_settings_dict(lnk).get("probability_two_random_records_match")
     return lnk, float(max(1e-9, min(1.0 - 1e-9, float(rp) if _is_finite_num(rp) else 0.0001)))
@@ -224,12 +223,14 @@ def estimate_probability_two_random_records_match(
     uc, tgt, lt = _build_prior_targets(con, table_name, cols, {c.lower(): c for c in cols}, kw, non_empty_map)
     lnk: Any = None
     try:
-        lnk, est = _run_prior_linker_estimate(con, tgt, lt, uc, rules, recall, tot, rsp)
+        lnk, est = _run_prior_linker_estimate(con, tgt, lt, uc, rules, recall, rsp)
         return est
     except Exception as exc:
+        if isinstance(exc, ValueError) and "recall must be at least" in str(exc):
+            raise
         if re.search(r"\b1\s*=\s*0\b", " ".join(getattr(r, "sql_condition", None) or str(r) for r in rules)):
             return 1e-9
-        logger.warning("Prior estimation failed: %s; falling back to 0.001", exc)
-        return 0.001
+        logger.warning("Prior estimation failed: %s; falling back to 0.0001", exc)
+        return 0.0001
     finally:
         _cleanup_prior_linker(con, lnk, table_name, input_tables)

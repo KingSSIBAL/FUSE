@@ -15,7 +15,10 @@ from fused_engine.schemas import FuseBaseModel
 _I = re.IGNORECASE
 COMPILED_PATTERNS: dict[str, re.Pattern[str]] = {
     "email": re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+$"),
-    "phone": re.compile(r"^\+?[0-9]{1,4}?[-.\s]?\(?[0-9]{1,4}?\)?[-.\s]?[0-9]{1,4}[-.\s]?[0-9]{1,4}[-.\s]?[0-9]{1,9}$"),
+    # Require 7-15 total digits so 5-digit US ZIP codes never tie phone (PR43-99).
+    "phone": re.compile(
+        r"^(?=(?:\D*\d){7,15}\D*$)\+?[0-9]{1,4}?[-.\s]?\(?[0-9]{1,4}?\)?[-.\s]?[0-9]{1,4}[-.\s]?[0-9]{1,4}[-.\s]?[0-9]{1,9}$"
+    ),
     "person_name": re.compile(r"^[A-Za-zÀ-ÖØ-öø-ÿ'\u2019\-\.\s]{2,50}$"),
     "date_iso": re.compile(r"^\d{4}-\d{2}-\d{2}(?:[T\s]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$"),
     "date_us": re.compile(r"^\d{1,2}/\d{1,2}/\d{2,4}$"),
@@ -99,6 +102,24 @@ _NEG_NAMES: dict[str, tuple[str, ...]] = {
 }
 _NORM_RAW = "email:trim lower|phone:trim phone_e164|person_name:trim strip_accents title double_metaphone|date:trim date_iso|datetime:trim date_iso|url:trim lower|ip_address:trim lower|postal_code:trim upper|numeric_id:trim|uuid:trim lower|boolean:trim lower|categorical:trim upper|free_text:trim collapse_spaces|address:trim title collapse_spaces|company_name:trim strip_accents upper|numeric:trim|unknown:"
 _NORMS: dict[str, list[str]] = {k: v.split() for part in _NORM_RAW.split("|") for k, v in [part.split(":", 1)]}
+# Prefer more specific structured semantic types on equal-confidence ties (PR43-99).
+_SEMANTIC_TIE_PRIORITY: dict[str, int] = {
+    "uuid": 0,
+    "email": 1,
+    "ip_address": 2,
+    "url": 3,
+    "postal_code": 4,
+    "date": 5,
+    "phone": 6,
+    "boolean": 7,
+    "person_name": 8,
+    "company_name": 9,
+    "address": 10,
+    "numeric_id": 11,
+    "numeric": 12,
+    "categorical": 13,
+    "free_text": 14,
+}
 
 
 class SemanticSuggestion(FuseBaseModel):
@@ -137,7 +158,8 @@ def _score_text_patterns(
     sc["boolean"] = (sum(1 for v in vs if v.lower() in bool_set) / n) if distinct_count <= 2 else 0.0
     sc["address"] = sum(1 for v in vs if p["address_suffix"].search(v)) / n
     sc["company_name"] = sum(1 for v in vs if p["company_suffix"].search(v)) / n
-    if sc["email"] < 0.2 and sc["url"] < 0.2 and not any(any(ch.isdigit() for ch in v) for v in vs):
+    digit_ratio = sum(1 for v in vs if any(ch.isdigit() for ch in v)) / n
+    if sc["email"] < 0.2 and sc["url"] < 0.2 and digit_ratio < 0.2:
         mw = sum(1 for v in vs if len(v.split()) >= 2) / n
         sc["person_name"] = (sum(1 for v in vs if p["person_name"].match(v)) / n) * (0.95 if mw >= 0.5 else 0.4)
     if (nid := sum(1 for v in vs if p["numeric_id"].match(v)) / n) >= 0.8:
@@ -263,7 +285,11 @@ def suggest_semantic_type(
         combined[sem], r = _combine_pair(sem, ns.get(sem, 0.0), vs.get(sem, 0.0), is_num, bool(samples))
         if r:
             rules.append(r)
-    best_type, best_conf = min(combined.items(), key=lambda x: (-x[1], x[0])) if combined else ("unknown", 0.0)
+    best_type, best_conf = (
+        min(combined.items(), key=lambda x: (-x[1], _SEMANTIC_TIE_PRIORITY.get(x[0], 99), x[0]))
+        if combined
+        else ("unknown", 0.0)
+    )
     best_type, best_conf, norms = _apply_junk_adjustments(best_type, best_conf, junk_stats)
     return SemanticSuggestion(
         column=column_name,

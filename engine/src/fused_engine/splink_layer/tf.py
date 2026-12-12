@@ -35,6 +35,7 @@ type _Con = duckdb.DuckDBPyConnection
 _INMEM_TF_SIGS: weakref.WeakKeyDictionary[Any, dict[str, str]] = weakref.WeakKeyDictionary()
 _TABLE_MUTATION_GEN: weakref.WeakKeyDictionary[Any, dict[str, int]] = weakref.WeakKeyDictionary()
 _SELECT_MODS = ("joins", "where", "group", "having", "limit", "offset", "sample", "distinct")
+_FLOAT_TYPES = frozenset({"FLOAT", "DOUBLE", "REAL", "FLOAT4", "FLOAT8"})
 
 
 def track_table_mutation(con: _Con, table_name: str) -> int:
@@ -271,19 +272,47 @@ def _storage_col_meta(con: _Con, tbl: str, col_low: str) -> tuple[list[tuple[int
     return [], False
 
 
+def _storage_table_has_updates(con: _Con, tbl: str) -> bool:
+    with contextlib.suppress(Exception):
+        row = con.execute("SELECT BOOL_OR(has_updates) FROM pragma_storage_info(?)", [tbl]).fetchone()
+        return bool(row and row[0])
+    return False
+
+
+def _base_table_content_sig(con: _Con, tbl: str) -> tuple[int, str] | None:
+    with contextlib.suppress(Exception):
+        qt = escape_identifier(tbl)
+        row = con.execute(
+            f"SELECT COUNT(*), COALESCE(SUM(CAST(hash(__fuse_row) AS HUGEINT)), 0) FROM {qt} AS __fuse_row"  # noqa: S608
+        ).fetchone()
+        if row is not None:
+            return int(row[0]), str(row[1])
+    return None
+
+
 def _base_table_col_fingerprint(
     con: _Con, tbl: str, col: str, meta: tuple[int, int, str], gen: tuple[int, int]
 ) -> tuple[int, int, str]:
     table_oid, est_size, ddl_sql = meta
-    rg_meta, has_updates = _storage_col_meta(con, tbl, col.lower())
-    if has_updates:
+    rg_meta, col_updates = _storage_col_meta(con, tbl, col.lower())
+    if col_updates or _storage_table_has_updates(con, tbl):
         # DuckDB pragma_storage_info only exposes a boolean has_updates flag (not an update counter),
-        # so bypass TF caching on in-place UPDATED/DELETED tables rather than risking stale TF weights.
+        # so bypass TF caching on in-place UPDATED base tables (including renamed/filter columns in views).
         return est_size, est_size, f"dirty:{uuid.uuid4().hex}"
+    content_sig = _base_table_content_sig(con, tbl)
+    row_cnt = content_sig[0] if content_sig is not None else est_size
     payload = json.dumps(
-        {"oid": table_oid, "est": est_size, "sql": ddl_sql, "rg": rg_meta, "gen": list(gen)}, sort_keys=True
+        {
+            "oid": table_oid,
+            "est": est_size,
+            "sql": ddl_sql,
+            "rg": rg_meta,
+            "content": list(content_sig) if content_sig is not None else None,
+            "gen": list(gen),
+        },
+        sort_keys=True,
     )
-    return est_size, est_size, hashlib.sha256(payload.encode("utf-8")).hexdigest()
+    return row_cnt, row_cnt, hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def _extract_view_ref_tables(ddl: str) -> list[str]:
@@ -293,6 +322,31 @@ def _extract_view_ref_tables(ddl: str) -> list[str]:
         refs = {t.name for t in ast.find_all(exp.Table) if t.name and t.name.lower() not in ctes}
         return sorted(refs)
     return []
+
+
+def _extract_view_parquet_paths(ddl: str) -> list[str]:
+    with contextlib.suppress(Exception):
+        ast = sqlglot.parse_one(ddl, read="duckdb")
+        paths: list[str] = []
+        for node in (*ast.find_all(exp.ReadParquet), *ast.find_all(exp.Anonymous)):
+            if extracted := _extract_parquet_paths(node):
+                paths.extend(extracted)
+        return sorted(dict.fromkeys(paths))
+    return []
+
+
+def _parquet_ref_sigs(pq_paths: Sequence[str], col_low: str) -> list[Any]:
+    out: list[Any] = []
+    for raw_p in pq_paths:
+        p = Path(raw_p).resolve()
+        if not p.is_file():
+            out.append(["missing", raw_p, uuid.uuid4().hex])
+            continue
+        with contextlib.suppress(Exception):
+            out.append(list(_parquet_file_col_meta(p, col_low)))
+            continue
+        out.append(["unreadable", p.as_posix(), uuid.uuid4().hex])
+    return out
 
 
 def _relation_describe_sig(con: _Con, tbl: str) -> list[tuple[str, str]]:
@@ -320,8 +374,16 @@ def _complex_view_fingerprint(
         for ref in _extract_view_ref_tables(ddl)
         if ref.lower() not in next_seen
     ]
+    pq_sigs = _parquet_ref_sigs(_extract_view_parquet_paths(ddl), col.lower())
     payload = json.dumps(
-        {"view": tbl_low, "sql": ddl, "schema": _relation_describe_sig(con, tbl), "refs": ref_fps, "gen": list(gen)},
+        {
+            "view": tbl_low,
+            "sql": ddl,
+            "schema": _relation_describe_sig(con, tbl),
+            "refs": ref_fps,
+            "pq_refs": pq_sigs,
+            "gen": list(gen),
+        },
         sort_keys=True,
     )
     return 0, 0, hashlib.sha256(payload.encode("utf-8")).hexdigest()
@@ -386,6 +448,25 @@ def _mount_cached_tf_parquet(con: _Con, tf_view: str, qtf: str, cache_dir: Path 
     return True
 
 
+def _view_points_to_parquet(con: _Con, tf_view: str, tf_pq: Path) -> bool:
+    tf_low = unquote_identifier(tf_view).lower()
+    if tf_low in _load_table_meta(con):
+        return False
+    if (ddl := _load_view_sqls(con).get(tf_low)) is None:
+        return False
+    pq_paths = _extract_view_parquet_paths(ddl)
+    return len(pq_paths) == 1 and Path(pq_paths[0]).resolve() == tf_pq.resolve()
+
+
+def _has_float_col(con: _Con, tbl_list: Sequence[str], col: str) -> bool:
+    col_low = col.lower()
+    for tbl in tbl_list:
+        for cname, ctype in _relation_describe_sig(con, tbl):
+            if cname == col_low and ctype.strip().upper() in _FLOAT_TYPES:
+                return True
+    return False
+
+
 def _can_reuse_existing_tf(con: _Con, tf_view: str, qtf: str, cache_dir: Path | None, sig: str) -> bool:
     if cache_dir is None:
         return table_exists(con, tf_view) and _get_inmem_sig(con, tf_view) == sig
@@ -394,7 +475,7 @@ def _can_reuse_existing_tf(con: _Con, tf_view: str, qtf: str, cache_dir: Path | 
         return False
     if _read_tf_meta_sig(_tf_meta_path(cache_dir, tf_view)) != sig:
         return False
-    return table_exists(con, tf_view) or _mount_cached_tf_parquet(con, tf_view, qtf, cache_dir)
+    return _view_points_to_parquet(con, tf_view, tf_pq) or _mount_cached_tf_parquet(con, tf_view, qtf, cache_dir)
 
 
 def compute_tf_table(
@@ -415,12 +496,14 @@ def compute_tf_table(
     if not force and _can_reuse_existing_tf(con, tf_view, qtf, cdir, sig):
         return tf_view
     qc = escape_identifier(col)
+    # Multi-source UNION ALL pooling matches Splink 5's default population TF semantics.
     src_sql = (
         escape_identifier(tbl_list[0])
         if len(tbl_list) == 1
         else f"({' UNION ALL '.join(f'SELECT {qc} FROM {escape_identifier(t)}' for t in tbl_list)})"  # noqa: S608
     )
-    tf_sql = f"SELECT {qc}, CAST(COUNT(*) AS DOUBLE) / NULLIF(CAST(SUM(COUNT(*)) OVER () AS DOUBLE), 0.0) AS {qtf} FROM {src_sql} WHERE {qc} IS NOT NULL GROUP BY {qc}"  # noqa: S608
+    where_sql = f"{qc} IS NOT NULL AND NOT isnan({qc})" if _has_float_col(con, tbl_list, col) else f"{qc} IS NOT NULL"
+    tf_sql = f"SELECT {qc}, CAST(COUNT(*) AS DOUBLE) / NULLIF(CAST(SUM(COUNT(*)) OVER () AS DOUBLE), 0.0) AS {qtf} FROM {src_sql} WHERE {where_sql} GROUP BY {qc}"  # noqa: S608
     if cdir is not None:
         tf_pq = cdir / f"{tf_view}.parquet"
         copy_parquet_atomic(con, tf_sql, tf_pq)

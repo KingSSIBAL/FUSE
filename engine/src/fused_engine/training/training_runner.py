@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 import fused_engine.splink_layer.training as _st
 from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
+from fused_engine.splink_layer._compat import linker_tf_column_names
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.models import LabelSet, ReviewRound
 
@@ -212,6 +213,8 @@ def _resolve_em_rule_max_pairs(linker: Any, rule: str, base_max: int | None, em_
     if base_max is not None or not (0.0 < em_prop < 1.0):
         return base_max
     p_hat = _st.probe_em_rule_pair_count(linker, rule, em_prop)
+    if p_hat is not None and p_hat == 0.0:
+        p_hat = _st.probe_em_rule_pair_count(linker, rule, 1.0)
     if p_hat is None or p_hat <= 0.0:
         return None
     return max(1, round(p_hat * (em_prop**2)))
@@ -240,7 +243,7 @@ def _run_em_sessions(
     em_prop = _resolve_em_proportion(total_rows, params)
     fix_u = True if params.get("fix_u_probabilities") is None else bool(params["fix_u_probabilities"])
     est_no_tf = (
-        True
+        not bool(linker_tf_column_names(linker))
         if params.get("estimate_without_term_frequencies") is None
         else bool(params["estimate_without_term_frequencies"])
     )

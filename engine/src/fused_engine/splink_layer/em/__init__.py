@@ -12,8 +12,11 @@ from fused_engine.splink_layer.em.blocking_analysis import (
 from fused_engine.splink_layer.em.blocking_analysis import (
     count_splink_comparisons_from_blocking_rules as count_splink_comparisons_from_blocking_rules,
 )
+from fused_engine.splink_layer.em.estimation import ACTIVE_LEARNING_QUEUE_SOURCES as ACTIVE_LEARNING_QUEUE_SOURCES
+from fused_engine.splink_layer.em.estimation import CLERICAL_MATCH_THRESHOLD as CLERICAL_MATCH_THRESHOLD
 from fused_engine.splink_layer.em.estimation import _chk_lbls as _chk_lbls
 from fused_engine.splink_layer.em.estimation import _shrink_comparison_m_dict as _shrink_comparison_m_dict
+from fused_engine.splink_layer.em.estimation import build_oof_scored_labels_table as build_oof_scored_labels_table
 from fused_engine.splink_layer.em.estimation import estimate_m_from_pairwise_labels as estimate_m_from_pairwise_labels
 from fused_engine.splink_layer.em.estimation import (
     estimate_parameters_using_expectation_maximisation as estimate_parameters_using_expectation_maximisation,
@@ -35,8 +38,11 @@ from fused_engine.splink_layer.em.probabilities import reconcile_em_session_medi
 from fused_engine.splink_layer.em.probabilities import stabilize_em_subfloor as stabilize_em_subfloor
 
 __all__ = [
+    "ACTIVE_LEARNING_QUEUE_SOURCES",
+    "CLERICAL_MATCH_THRESHOLD",
     "PROB_EPSILON",
     "SPLINK_BLOCKING_ANALYSIS_LOCK",
+    "build_oof_scored_labels_table",
     "clamp_linker_probabilities",
     "compute_splink_n_largest_blocks",
     "count_splink_comparisons_from_blocking_rules",

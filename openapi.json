@@ -3,7 +3,7 @@
   "info": {
     "title": "FUSE Engine API",
     "description": "FUSE record linkage, deduplication, and entity resolution engine REST API",
-    "version": "0.6.0"
+    "version": "0.8.0"
   },
   "paths": {
     "/health": {
@@ -9349,6 +9349,11 @@
             "title": "Alarmed",
             "default": false
           },
+          "pool_exhausted": {
+            "type": "boolean",
+            "title": "Pool Exhausted",
+            "default": false
+          },
           "online_em_m_hat": {
             "anyOf": [
               {
@@ -9805,7 +9810,7 @@
           "version": {
             "type": "string",
             "title": "Version",
-            "default": "0.6.0"
+            "default": "0.8.0"
           }
         },
         "additionalProperties": false,
@@ -12614,7 +12619,10 @@
           "unique_id_column_name": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
               },
               {
                 "type": "null"
@@ -13878,7 +13886,10 @@
           "unique_id_col": {
             "anyOf": [
               {
-                "type": "string"
+                "type": "string",
+                "maxLength": 128,
+                "minLength": 1,
+                "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$"
               },
               {
                 "type": "null"
@@ -14104,6 +14115,9 @@
           },
           "unique_id_col": {
             "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
             "title": "Unique Id Col",
             "default": "id"
           },
@@ -14318,6 +14332,9 @@
           },
           "unique_id_col": {
             "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
             "title": "Unique Id Col"
           }
         },
@@ -14343,6 +14360,9 @@
           },
           "unique_id_col": {
             "type": "string",
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]{0,127}$",
             "title": "Unique Id Col"
           }
         },

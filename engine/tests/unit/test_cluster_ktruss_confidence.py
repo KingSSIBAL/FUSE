@@ -138,7 +138,7 @@ def test_lanczos_orth_reorthogonalization_and_tridiag_shapes_unit(monkeypatch: p
     assert topo_mod._normalized_laplacian_fiedler(ig.Graph.Full(4), seed=42) == pytest.approx(4.0 / 3.0, abs=1e-9)
     assert len(orth_dots) >= 4
     assert max(orth_dots) < 1e-10
-    assert tridiag_shapes == [(4, 3), (1, 0)]
+    assert tridiag_shapes == [(4, 3), (3, 2)]
 
 
 def test_edge_trussness_handles_empty_invalid_and_duplicate_edges() -> None:
@@ -188,7 +188,7 @@ def test_hairball_cascade_preserves_pairs_small_graphs_and_clean_cliques() -> No
     k4 = ig.Graph.Full(4)
     k6 = ig.Graph.Full(6)
 
-    assert detect_hairball_ktruss_cascade(empty_4) is False
+    assert detect_hairball_ktruss_cascade(empty_4) is True
     assert detect_hairball_ktruss_cascade(pair) is False
     assert detect_hairball_ktruss_cascade(triangle) is False
     assert detect_hairball_ktruss_cascade(path3) is False
@@ -395,7 +395,8 @@ def test_truss_cascading_peel_oob_boundaries_and_bipartite_075_boundary() -> Non
 
     g_bip_below = ig.Graph(n=16, edges=bip_48[:-1], directed=False)
     assert g_bip_below.ecount() == 47
-    assert detect_hairball_ktruss_cascade(g_bip_below) is True
+    # PR43-46: 47/64 bipartite has dense C4 butterfly support and high Fiedler >> 0.25 -> not a hairball
+    assert detect_hairball_ktruss_cascade(g_bip_below) is False
 
     # Disconnected K_{10,10} + K_{2,2} has bipartite density 104 / 144 < 0.75, and K_{20,20} + K_{2,2} has 404 / 484 > 0.75 -> still hairball!
     disconn_edges = [(i, 20 + j) for i in range(20) for j in range(20)] + [
@@ -456,7 +457,7 @@ def test_default_ktruss_caps_and_cluster_topology_diagnostics() -> None:
         True,
         0.0,
     )
-    assert corr_mod.compute_cluster_topology_diagnostics(4, [("a", "a", 0.9)]) == (False, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(4, [("a", "a", 0.9)]) == (True, 0.0)
     assert corr_mod.compute_cluster_topology_diagnostics(
         2, [("a", "b", 0.9), ("b", "a", 0.7), ("a", "b", float("nan"))]
     ) == (False, 0.9)

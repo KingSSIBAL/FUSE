@@ -204,6 +204,23 @@ def compute_pairwise_truth_metrics(
     return extract_truth_space_metrics_at_threshold(recs, threshold_weight=threshold_weight)
 
 
+def _bcubed_src_key_sql(
+    col_expr: str, src_expr: str, src_canon_map: Mapping[str, str] | None, *, strip_same_src_pfx: bool = False
+) -> str:
+    u_str = f"CAST({col_expr} AS VARCHAR)"
+    c_src = su.canon_src_sql(src_expr, src_canon_map, lower=True, default_empty=None)
+    if strip_same_src_pfx:
+        pfx = f"split_part({u_str}, ':', 1)"
+        rest = f"substr({u_str}, strpos({u_str}, ':') + 1)"
+        c_pfx = su.canon_src_sql(pfx, src_canon_map, lower=True, default_empty=None)
+        u_norm = f"CASE WHEN strpos({u_str}, ':') > 0 AND TRIM({pfx}) != '' AND {c_pfx} = {c_src} THEN {rest} ELSE {u_str} END"
+    else:
+        u_norm = u_str
+    s_blank = f"({src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '')"
+    s_part = f"CASE WHEN {s_blank} THEN 'N:' ELSE 'S' || CAST(length({c_src}) AS VARCHAR) || ':' || {c_src} || ':' END"
+    return f"CASE WHEN {col_expr} IS NULL THEN NULL ELSE ({s_part} || {u_norm}) END"
+
+
 def _bcubed_join_and_uid_sql(
     con: duckdb.DuckDBPyConnection,
     c_id: str,
@@ -222,14 +239,9 @@ def _bcubed_join_and_uid_sql(
             _has_native_src_colon_pks(con, t_id, q_tu, q_ts, src_canon_map)
             or _has_native_src_colon_pks(con, c_id, q_cu, q_cs, src_canon_map)
         )
-        c_qual = _qualify_uid_sql(
-            f"c.{q_cu}", f"c.{q_cs}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both
-        )
-        t_qual = _qualify_uid_sql(
-            f"t.{q_tu}", f"t.{q_ts}", src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_both
-        )
-        join_cond = f"{c_qual} = {t_qual} AND {su.canon_src_sql(f'c.{q_cs}', src_canon_map, default_empty=None)} = {su.canon_src_sql(f't.{q_ts}', src_canon_map, default_empty=None)}"
-        return join_cond, t_qual, c_qual
+        c_key = _bcubed_src_key_sql(f"c.{q_cu}", f"c.{q_cs}", src_canon_map, strip_same_src_pfx=strip_both)
+        t_key = _bcubed_src_key_sql(f"t.{q_tu}", f"t.{q_ts}", src_canon_map, strip_same_src_pfx=strip_both)
+        return f"{c_key} = {t_key}", t_key, c_key
     if "source_dataset" in t_cols:
         q_ts = su.escape_identifier(t_cols["source_dataset"])
         t_src_ref = f"t.{q_ts}"
@@ -244,7 +256,7 @@ def _bcubed_join_and_uid_sql(
                     f"t.{q_tu}", t_src_ref, src_canon_map, lower_pfx=True, strip_same_src_pfx=strip_t
                 )
                 return f"{ncu} = {ntu}", ntu, ncu
-        uid_expr = f"CASE WHEN {t_src_ref} IS NULL OR TRIM(CAST({t_src_ref} AS VARCHAR)) = '' THEN CAST(t.{q_tu} AS VARCHAR) ELSE ({su.canon_src_sql(t_src_ref, src_canon_map, default_empty=None)} || ':' || CAST(t.{q_tu} AS VARCHAR)) END"
+        uid_expr = _bcubed_src_key_sql(f"t.{q_tu}", t_src_ref, src_canon_map, strip_same_src_pfx=False)
         return f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)", uid_expr, f"CAST(c.{q_cu} AS VARCHAR)"
     return (
         f"CAST(c.{q_cu} AS VARCHAR) = CAST(t.{q_tu} AS VARCHAR)",

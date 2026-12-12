@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmark Suite &amp; Evaluation Protocol — FUSE Research Portal</title>
-  <meta name="description" content="Reproducible offline Splink 5 benchmark presets (fake_1000, febrl3, febrl3_link_and_dedupe, febrl4, historical_50k, transactions_origin_destination), 50M-pair ground-truth combinatorial guards, oracle active-learning simulation, and commodity hardware calibration in FUSE v0.6.0.">
+  <meta name="description" content="Reproducible offline Splink 5 benchmark presets (fake_1000, febrl3, febrl3_link_and_dedupe, febrl4, historical_50k, transactions_origin_destination), 50M-pair ground-truth combinatorial guards, oracle active-learning simulation, and commodity hardware calibration in FUSE v0.8.0.">
   <meta name="author" content="Reijel C. Agub">
   <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -87,7 +87,7 @@
           <circle cx="12" cy="12" r="3.4" fill="currentColor"/>
         </svg>
         <span>FUSE</span>
-        <span class="version-pill">v0.6.0</span>
+        <span class="version-pill">v0.8.0</span>
       </a>
 
       <nav class="site-nav" aria-label="Research portal navigation">
@@ -157,7 +157,7 @@
 
         <div class="table-wrap" tabindex="0" role="region" aria-label="Comparative matrix of the six bundled offline Splink 5 benchmark presets">
           <table class="data-table">
-            <caption>Table 4.1. Summary of offline benchmark presets bundled in FUSE <code>v0.6.0</code>.</caption>
+            <caption>Table 4.1. Summary of offline benchmark presets bundled in FUSE <code>v0.8.0</code>.</caption>
             <thead>
               <tr>
                 <th scope="col">Preset identifier</th>
@@ -459,9 +459,9 @@ l."email" = r."email"</code></pre>
           </table>
         </div>
 
-        <h3>Empirical constrained-RAM scale baselines (<code>v0.6.0</code>)</h3>
+        <h3>Empirical constrained-RAM scale baselines (<code>v0.8.0</code>)</h3>
         <p>Measured directly with <code>tools/bench_10m_scale.py</code> on Windows x64 (16 logical CPUs, Python 3.12.10, DuckDB 1.5.6, Splink 5.0.0) exercising Stacks A–F: compound conjunctive ARCS RCNP meta-blocking with Parquet-spilled <code>SEMI JOIN</code> pruning (Stack A; Papadakis et al., 2014, 2016), Leiden CPM correlation clustering + k-Truss / 60-step Lanczos Fiedler / MaxST diagnostics (Stack D; Cohen, 2008; Wang &amp; Cheng, 2012; Traag et al., 2019), Hungarian incremental ID stability (Stack E; Kuhn, 1955), and Unary-FD MPD golden-record export (Stack F; Bohannon et al., 2005). Nothing is extrapolated across scales. On the financial linkage preset <code>transactions_origin_destination</code> (90,652 rows), adding tiered sentinel Jaro-Winkler memo levels (<code>0.92 / 0.85 / 0.75</code>) yields unsupervised Pairwise <code>F₁ = 0.9027</code>, Extended <code>B³ F₁ = 0.9725</code>, and <code>PR-AUC = 0.9050</code>.</p>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="Empirical v0.6.0 scale benchmark measurements across 100k, 1M, and 10M synthetic rows">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Empirical v0.8.0 scale benchmark measurements across 100k, 1M, and 10M synthetic rows">
           <table class="data-table">
             <caption>Table 4.3. Direct empirical measurements recorded with <code>tools/bench_10m_scale.py</code> under explicit DuckDB RAM caps (Peak RSS budget <code>≤ 1.35×</code> cap).</caption>
             <thead>
@@ -510,7 +510,7 @@ l."email" = r."email"</code></pre>
 
       <section id="monte-carlo-verification" class="section-block">
         <h2>Publication-grade R = 10,000 Monte Carlo statistical verification</h2>
-        <p>Every statistical estimator in Stacks B–F and organizational signature primitive in FUSE was audited across <code>R = 10,000</code> independent Monte Carlo replications via <code>tools/verify_math_mc.py</code> (<code>seed_base = 20260700</code>, 12 workers, total runtime <code>330.005 s</code>, <code>all_passed = true</code> in <code>docs/perf/math_mc_10k.json</code>). All values below are reported verbatim from that artifact without interpolation.</p>
+        <p>Every statistical estimator in Stacks B–F and organizational signature primitive in FUSE was audited across <code>R = 10,000</code> independent Monte Carlo replications via <code>tools/verify_math_mc.py</code> (<code>seed_base = 20260700</code>, 12 workers, total runtime <code>318.622 s</code>, <code>all_passed = true</code> in <code>docs/perf/math_mc_10k.json</code>). All values below are reported verbatim from that artifact without interpolation.</p>
 
         <div class="table-wrap" tabindex="0" role="region" aria-label="R = 10,000 Monte Carlo statistical verification across seven mathematical suites">
           <table class="data-table">
@@ -528,19 +528,19 @@ l."email" = r."email"</code></pre>
               <tr>
                 <td rowspan="4"><strong>1. Stratified HT + KG / WS CI</strong><br><small>(Horvitz &amp; Thompson, 1952; Korn &amp; Graubard, 1998; Wendell &amp; Schmee, 1996; Clopper &amp; Pearson, 1934)</small></td>
                 <td>Dense 3-band 95% coverage</td>
-                <td class="num">F₁ 0.9627 · P 0.9816 · R 0.9807</td>
+                <td class="num">F₁ 0.9709 · P 0.9816 · R 0.9815</td>
                 <td class="num">Bias +0.000406 / −0.000548 / +0.00441 (SE ≤ 0.000591)</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
                 <td>Rare Band-0 zero-hit (94.9% rate)</td>
-                <td class="num">F₁ cov95 0.9979 · R cov95 0.9971</td>
+                <td class="num">F₁ cov95 0.9979 · R cov95 0.9972</td>
                 <td class="num">SE 0.000728 / 0.001066</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
                 <td>Zero-FP precision boundary (7.25% rate)</td>
-                <td class="num">Precision cov95 0.9974</td>
+                <td class="num">Precision cov95 0.9886</td>
                 <td class="num">Bias +0.00087 · SE 0.001301</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
@@ -578,14 +578,14 @@ l."email" = r."email"</code></pre>
               </tr>
               <tr>
                 <td>Weighted hetero boundary (<code>W ∈ {1, 20}</code>)</td>
-                <td class="num">Empirical FWER 0.0047</td>
-                <td class="num">SE 0.00068 (≤ 0.05654)</td>
+                <td class="num">Empirical FWER 0.0</td>
+                <td class="num">SE 0.0 (upper bound 0.05654)</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
                 <td>Unweighted boundary</td>
-                <td class="num">Empirical FWER 0.0004</td>
-                <td class="num">SE 0.0002 (≤ 0.05654)</td>
+                <td class="num">Empirical FWER 0.0</td>
+                <td class="num">SE 0.0 (upper bound 0.05654)</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
@@ -609,7 +609,7 @@ l."email" = r."email"</code></pre>
               </tr>
               <tr>
                 <td>H₀ telemetry multi-batch (<code>ProjectStore</code>)</td>
-                <td class="num">FA 0.0 · E[wealth] 0.99364</td>
+                <td class="num">FA 0.0 · E[wealth] 0.99361</td>
                 <td class="num">Wealth SE 0.01082 (bound 0.05654)</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
@@ -634,8 +634,8 @@ l."email" = r."email"</code></pre>
               </tr>
               <tr>
                 <td>Bidirectional edge inclusion (<code>p ∈ {0.2, 0.5, 0.8}</code>)</td>
-                <td class="num">0.1958 · 0.5039 · 0.8041</td>
-                <td class="num">Bias −0.0042 / +0.0039 / +0.0041 (SE ≤ 0.005)</td>
+                <td class="num">0.198 · 0.4954 · 0.7999</td>
+                <td class="num">Bias −0.002 / −0.0046 / −0.0001 (SE ≤ 0.005)</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
@@ -654,8 +654,8 @@ l."email" = r."email"</code></pre>
               <tr>
                 <td rowspan="4"><strong>7. Cleanlab &amp; Dirichlet Shrinkage</strong><br><small>(Northcutt et al., 2021)</small></td>
                 <td>Cleanlab 15% symmetric noise</td>
-                <td class="num">Recall 0.93473 · false-flag 0.0</td>
-                <td class="num">Recall SE 0.00079</td>
+                <td class="num">Recall 0.94958 · false-flag 0.00666</td>
+                <td class="num">Recall SE 0.00072 · false-flag SE 6×10⁻⁵</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
@@ -681,7 +681,7 @@ l."email" = r."email"</code></pre>
         </div>
 
         <h3>Four-pillar formal verification certificate (21/21 checks)</h3>
-        <p>Complementing Monte Carlo replication, <code>tools/verify_math_formal.py</code> (<code>just verify-formal</code>) executes <code>21/21</code> independent formal checks in <code>34.617 s</code> (<code>all_passed = true</code> in <code>docs/perf/math_formal_cert.json</code>, using ephemeral <code>z3 5.5.0</code>, <code>scipy 1.18.1</code>, <code>mpmath 1.3.0</code>, <code>sympy 1.14.0</code>, and <code>networkx 3.7</code> with zero production dependencies added).</p>
+        <p>Complementing Monte Carlo replication, <code>tools/verify_math_formal.py</code> (<code>just verify-formal</code>) executes <code>21/21</code> independent formal checks in <code>25.471 s</code> (<code>all_passed = true</code> in <code>docs/perf/math_formal_cert.json</code>, which embeds a <code>git_commit</code> and <code>14</code> LF-normalized <code>source_sha256</code> freshness hashes of the verified production math modules; run with ephemeral <code>z3 5.5.0</code>, <code>scipy 1.18.1</code>, <code>mpmath 1.3.0</code>, <code>sympy 1.14.0</code>, and <code>networkx 3.7</code> with zero production dependencies added).</p>
 
         <div class="table-wrap" tabindex="0" role="region" aria-label="Four-pillar formal mathematical verification certificate across 21 checks">
           <table class="data-table">
@@ -704,19 +704,19 @@ l."email" = r."email"</code></pre>
               <tr>
                 <td><strong>2. Exact finite-universe enumeration &amp; minimax</strong></td>
                 <td class="num">5 / 5</td>
-                <td>Exact HT draws (<code>52,920</code>, <code>30,697,920</code>, and <code>225</code> straddling-stratum draws; <code>cov95 = 1.0</code>, Woodruff var err <code>≤ 1.88×10⁻¹⁶</code>); OASIS <code>6⁴ = 1,296</code> exact draws (VRR <code>1.4336×</code>); LTT adversarial minimax FWER <code>0.02920 ≤ 0.05</code> (non-vacuous 3-zone <code>0.000705</code>); E-C2ST <code>C(12,6) = 924</code> splits / <code>665,280</code> pairings (<code>E_H0 = 1.0 − 8.6×10⁻¹³</code>); 2-source SBL brute-force (<code>203</code> matchings, err <code>0.0</code>).</td>
+                <td>Exact HT draws (<code>52,920</code>, <code>30,697,920</code>, and <code>11,760</code> mixed-stratum random-denominator draws; <code>cov95 ∈ [0.9772, 1.0]</code>, Woodruff var err <code>≤ 1.87×10⁻¹⁶</code> on precision and <code>≤ 3.47×10⁻¹⁸</code> across all three metrics, Korn–Graubard interior endpoint err <code>0.0</code>); OASIS <code>6⁴ = 1,296</code> exact draws (VRR <code>1.4336×</code>); LTT adversarial minimax FWER <code>0.02920 ≤ 0.05</code>; non-vacuous multi-threshold LTT (<code>fwer_multi = 0.002598 &gt; fwer_single = 0.000722 ≤ 0.025</code>, <code>τ = 0.95</code> certifies <code>21</code> cells with mass <code>0.001876</code>); E-C2ST <code>C(12,6) = 924</code> splits / <code>665,280</code> pairings (<code>E_H0 = 1.0 − 8.6×10⁻¹³</code>); SBL brute-force (<code>11</code> cases, <code>247</code> matchings, err <code>0.0</code>, three distinct tie selections verified).</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>3. Algebraic &amp; KKT certificates</strong><br><small>(<code>sympy 1.14.0</code>)</small></td>
                 <td class="num">5 / 5</td>
-                <td><code>50/50</code> bounded-simplex KKT (<code>‖∇L‖∞ ≤ 2.23×10⁻¹⁶</code>, comp. slack <code>0.0</code>); Dirichlet MSE dominance (err <code>3.47×10⁻¹⁸</code>); 6 Woodruff Jacobians (<code>3.47×10⁻¹⁸</code>); Barnard–Rubin exact <code>df_br</code> substitution (max err <code>7.11×10⁻¹⁵</code>); Davis–Goadrich PR-AUC integral vs. <code>quad</code> (<code>5.55×10⁻¹⁷</code>).</td>
+                <td><code>50/50</code> bounded-simplex KKT (<code>‖∇L‖∞ ≤ 2.22×10⁻¹⁶</code>, comp. slack <code>0.0</code>); Dirichlet MSE dominance (err <code>3.47×10⁻¹⁸</code>); 6 Woodruff Jacobians (<code>3.47×10⁻¹⁸</code>); Barnard–Rubin exact <code>df_br</code> substitution (max err <code>2.66×10⁻¹⁵</code>); Davis–Goadrich PR-AUC integral vs. <code>quad</code> (<code>5.55×10⁻¹⁷</code>).</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
               <tr>
                 <td><strong>4. Independent reference oracles</strong><br><small>(<code>mpmath</code> 50-digit, <code>scipy</code>, <code>networkx</code>)</small></td>
                 <td class="num">7 / 7</td>
-                <td><code>betainc</code> up to <code>10¹²</code> (<code>mpmath50 ≤ 1.23×10⁻¹³</code>, <code>scipy ≤ 5.32×10⁻¹²</code>), <code>beta_ppf</code> (<code>4.66×10⁻¹⁵</code>), <code>student_t_975</code> (<code>≤ 1.18×10⁻¹⁰</code>), Wendell–Schmee (<code>6/6</code>), <code>binom_cdf</code> (<code>1.96×10⁻¹³</code>), L2 logistic vs. BFGS (<code>θ ≤ 1.06×10⁻⁷</code>, NLL <code>≤ 1.71×10⁻¹³</code>), 60-step Lanczos Fiedler (<code>n ≤ 120</code>, barbell/cycle <code>≤ 3.13×10⁻¹⁶</code>), k-truss &amp; MaxST (<code>0.0</code>), Hungarian vs. <code>linear_sum_assignment</code> (<code>0.0</code>), SBL vs. <code>networkx</code> (<code>7.11×10⁻¹⁵</code>), and DuckDB B³ vs. O(N²) (<code>4.63×10⁻⁷ ≤ 5×10⁻⁷</code>).</td>
+                <td><code>betainc</code> up to <code>10¹²</code> (<code>mpmath50 ≤ 1.23×10⁻¹³</code>, <code>scipy ≤ 5.32×10⁻¹²</code>), <code>beta_ppf</code> (<code>4.66×10⁻¹⁵</code>), <code>student_t_975</code> (<code>≤ 1.18×10⁻¹⁰</code>), Wendell–Schmee (<code>6/6</code>), <code>binom_cdf</code> (<code>1.96×10⁻¹³</code>), L2 logistic vs. BFGS (<code>θ ≤ 1.05×10⁻⁷</code>, NLL <code>≤ 1.71×10⁻¹³</code>), 60-step Lanczos Fiedler (<code>n ≤ 120</code>, barbell/cycle <code>≤ 3.13×10⁻¹⁶</code>), k-truss &amp; MaxST (<code>0.0</code>), Hungarian vs. <code>linear_sum_assignment</code> (<code>0.0</code>), SBL vs. <code>networkx</code> (<code>7.11×10⁻¹⁵</code>), and DuckDB B³ vs. O(N²) (<code>4.63×10⁻⁷ ≤ 5×10⁻⁷</code>).</td>
                 <td><span class="badge-match">PASS</span></td>
               </tr>
             </tbody>
@@ -739,7 +739,7 @@ l."email" = r."email"</code></pre>
 
   <footer class="site-footer">
     <div class="site-footer-inner">
-      <p><strong>FUSE v0.6.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <p><strong>FUSE v0.8.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
       <div class="site-footer-links">
         <a href="index.html">Paper &amp; Architecture</a>
         <a href="methodology.html">Statistical Methodology</a>

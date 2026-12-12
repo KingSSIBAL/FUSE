@@ -1332,3 +1332,38 @@ def test_resolve_local_abs_path_expand_user_and_confine_case_and_roots(
             assert str(su.confine_path_to_root(r"C:\sub\out.parquet", "C:\\")) == r"C:\sub\out.parquet"
         else:
             assert str(su.confine_path_to_root("/sub/out.parquet", "/")) == "/sub/out.parquet"
+
+
+def test_pr43_64_safe_identifier_and_ingest_schema_length_cap() -> None:
+    """Verify PR43-64 aligns SAFE_IDENTIFIER_REGEX (<=128 chars) with compiler.py and ingest_projects schemas."""
+    from pydantic import ValidationError
+
+    from fused_engine.schemas.ingest_projects import (
+        ProjectConfigDetailResponse,
+        SourceConfigEntry,
+        SourceIngestRequest,
+        SourceUniqueIdRequest,
+        SourceUniqueIdUpdateResponse,
+    )
+
+    ok_128 = "a" * 128
+    bad_129 = "a" * 129
+    assert su.SAFE_IDENTIFIER_REGEX.fullmatch(ok_128) is not None
+    assert su.SAFE_IDENTIFIER_REGEX.fullmatch(bad_129) is None
+    assert SourceIngestRequest(name="src", file_path="data/a.csv", unique_id_col=ok_128).unique_id_col == ok_128
+    assert SourceUniqueIdRequest(source_name="src", unique_id_col=ok_128).unique_id_col == ok_128
+    assert SourceConfigEntry(name="src", unique_id_col=ok_128).unique_id_col == ok_128
+    assert SourceUniqueIdUpdateResponse(source_name="src", unique_id_col=ok_128).unique_id_col == ok_128
+    assert ProjectConfigDetailResponse(name="p", unique_id_column_name=ok_128).unique_id_column_name == ok_128
+
+    for bad_id in (bad_129, "bad-id", "123id", "record id", ""):
+        with pytest.raises(ValidationError):
+            SourceIngestRequest(name="src", file_path="data/a.csv", unique_id_col=bad_id)
+        with pytest.raises(ValidationError):
+            SourceUniqueIdRequest(source_name="src", unique_id_col=bad_id)
+        with pytest.raises(ValidationError):
+            SourceConfigEntry(name="src", unique_id_col=bad_id)
+        with pytest.raises(ValidationError):
+            SourceUniqueIdUpdateResponse(source_name="src", unique_id_col=bad_id)
+        with pytest.raises(ValidationError):
+            ProjectConfigDetailResponse(name="p", unique_id_column_name=bad_id)

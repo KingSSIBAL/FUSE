@@ -994,3 +994,160 @@ def test_parquet_spilled_semi_join_handles_reversed_pairs_and_cleans_temp(tmp_pa
         assert not any(t.startswith("_fuse_mb_") for t in temp_tbls)
     finally:
         con.close()
+
+
+def test_pr43_27_apply_metablocking_accepts_link_alias(tmp_path: Path) -> None:
+    """PR43-27: apply_metablocking_to_blocked_files with link_type='link' must canonicalize to link_only, not dedupe_only."""
+    with contextlib.closing(duckdb.connect(":memory:")) as con:
+        con.execute("CREATE TABLE t1 (unique_id VARCHAR, surname VARCHAR)")
+        con.execute("CREATE TABLE t2 (unique_id VARCHAR, surname VARCHAR)")
+        con.executemany("INSERT INTO t1 VALUES (?, ?)", [("1", "Smith"), ("2", "Jones")])
+        con.executemany("INSERT INTO t2 VALUES (?, ?)", [("1", "Smith"), ("3", "Brown")])
+        bf = tmp_path / "blocked_link_alias.parquet"
+        pq.write_table(
+            pa.table(
+                {"source_dataset_l": ["s1"], "unique_id_l": ["1"], "source_dataset_r": ["s2"], "unique_id_r": ["1"]}
+            ),
+            bf,
+        )
+        apply_metablocking_to_blocked_files(
+            con,
+            {"s1": "t1", "s2": "t2"},
+            ["l.surname = r.surname"],
+            [bf],
+            uid_col="unique_id",
+            link_type="link",
+            mode="arcs_rcnp",
+            k=5,
+            max_block_size=100,
+        )
+        assert pq.read_metadata(bf).num_rows == 1
+
+
+def test_pr43_63_metablocking_custom_source_dataset_column_without_join_key(tmp_path: Path) -> None:
+    """PR43-63: Custom source_dataset_column_name without join_key_l/r must preserve source-qualified matching."""
+    with contextlib.closing(duckdb.connect(":memory:")) as con:
+        con.execute("CREATE TABLE ta (unique_id VARCHAR, surname VARCHAR)")
+        con.execute("CREATE TABLE tb (unique_id VARCHAR, surname VARCHAR)")
+        # Colliding UIDs ('1', '2') across two sources; ONLY (src_a:1, src_b:2) shares surname 'Smith'.
+        con.executemany("INSERT INTO ta VALUES (?, ?)", [("1", "Smith"), ("2", "Alpha")])
+        con.executemany("INSERT INTO tb VALUES (?, ?)", [("1", "Beta"), ("2", "Smith")])
+        bf = tmp_path / "blocked_custom_src.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "src_name_l": ["src_a", "src_a"],
+                    "unique_id_l": ["1", "2"],
+                    "src_name_r": ["src_b", "src_b"],
+                    "unique_id_r": ["2", "1"],
+                }
+            ),
+            bf,
+        )
+        apply_metablocking_to_blocked_files(
+            con,
+            {"src_a": "ta", "src_b": "tb"},
+            ["l.surname = r.surname"],
+            [bf],
+            uid_col="unique_id",
+            link_type="link_only",
+            mode="arcs_rcnp",
+            k=5,
+            max_block_size=100,
+            source_dataset_col="src_name",
+        )
+        rows = pq.read_table(bf).to_pylist()
+        assert rows == [{"src_name_l": "src_a", "unique_id_l": "1", "src_name_r": "src_b", "unique_id_r": "2"}]
+
+        # Also verify auto-detection without explicit source_dataset_col
+        bf2 = tmp_path / "blocked_custom_src_auto.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "src_name_l": ["src_a", "src_a"],
+                    "unique_id_l": ["1", "2"],
+                    "src_name_r": ["src_b", "src_b"],
+                    "unique_id_r": ["2", "1"],
+                }
+            ),
+            bf2,
+        )
+        apply_metablocking_to_blocked_files(
+            con,
+            {"src_a": "ta", "src_b": "tb"},
+            ["l.surname = r.surname"],
+            [bf2],
+            uid_col="unique_id",
+            link_type="link_only",
+            mode="arcs_rcnp",
+            k=5,
+            max_block_size=100,
+        )
+        assert pq.read_table(bf2).to_pylist() == [
+            {"src_name_l": "src_a", "unique_id_l": "1", "src_name_r": "src_b", "unique_id_r": "2"}
+        ]
+
+
+def test_pr43_85_dedupe_only_multitable_metablocking_preview_consistent_raw_and_kept(tmp_path: Path) -> None:
+    """PR43-85: dedupe_only preview with 2+ configured tables must scope kept_pairs to table 0 just like raw_pairs."""
+    store = ProjectStore.open_project(tmp_path / "mb_pr43_85", project_name="PR43-85")
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("CREATE TABLE norm_t1 (unique_id VARCHAR, blk VARCHAR, tight VARCHAR)")
+        con.execute("CREATE TABLE norm_t2 (unique_id VARCHAR, blk VARCHAR, tight VARCHAR)")
+        # Table 1: 10 rows sharing blk='B' (45 raw pairs), 2 sharing tight='T' -> max_block_size=4 keeps 1 pair (97.78% reduction)
+        t1_rows = [("1", "B", "T"), ("2", "B", "T"), *[(str(i), "B", f"U{i}") for i in range(3, 11)]]
+        # Table 2: 20 rows in small blocks (50+ kept pairs) that must NOT leak into dedupe_only preview
+        t2_rows = [(str(i), f"S{i // 3}", f"K{i // 3}") for i in range(1, 31)]
+        con.executemany("INSERT INTO norm_t1 VALUES (?, ?, ?)", t1_rows)
+        con.executemany("INSERT INTO norm_t2 VALUES (?, ?, ?)", t2_rows)
+    store.write_config(
+        {
+            "link_mode": "dedupe_only",
+            "sources": [
+                {"name": "t1", "raw_table": "norm_t1", "norm_table": "norm_t1", "unique_id_col": "unique_id"},
+                {"name": "t2", "raw_table": "norm_t2", "norm_table": "norm_t2", "unique_id_col": "unique_id"},
+            ],
+            "blocking": [
+                {"id": "r1", "rule_sql": "l.blk = r.blk", "enabled": True},
+                {"id": "r2", "rule_sql": "l.tight = r.tight", "enabled": True},
+            ],
+        }
+    )
+    client = _build_client(store)
+    res = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 2, "max_block_size": 4},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["raw_pairs"] == 45
+    assert body["kept_pairs"] == 1
+    assert body["edge_reduction_pct"] == pytest.approx(round((1.0 - 1 / 45) * 100.0, 2))
+
+    # Route call when multi-table input_tables are resolved under dedupe_only must also stay scoped to table 0
+    from unittest.mock import patch
+
+    with patch(
+        "fused_engine.api.routers.blocking.resolve_input_tables", return_value={"t1": "norm_t1", "t2": "norm_t2"}
+    ):
+        res_multi = client.post(
+            "/api/v1/blocking/metablocking/preview",
+            json={"enabled": True, "method": "arcs_rcnp", "k": 2, "max_block_size": 4},
+        )
+    assert res_multi.status_code == 200
+    multi_body = res_multi.json()
+    assert multi_body["raw_pairs"] == 45
+    assert multi_body["kept_pairs"] == 1
+    assert multi_body["edge_reduction_pct"] == pytest.approx(round((1.0 - 1 / 45) * 100.0, 2))
+
+
+def test_pr43_126_estimate_suggestion_pairs_single_table_link_only_returns_zero() -> None:
+    """PR43-126: estimate_suggestion_pairs on a single table with link_type='link_only' must return 0, not within-table pairs."""
+    from fused_engine.api.routers.blocking.metablocking import estimate_suggestion_pairs
+
+    with contextlib.closing(duckdb.connect(":memory:")) as con:
+        con.execute("CREATE TABLE solo AS SELECT i AS unique_id, 'SAME' AS k FROM range(1, 11) t(i)")
+        est = estimate_suggestion_pairs(con, ["solo"], ["k"], "link_only", [{"k": "k", "unique_id": "unique_id"}])
+        assert est == 0
+        est_alias = estimate_suggestion_pairs(con, ["solo"], ["k"], "link", [{"k": "k", "unique_id": "unique_id"}])
+        assert est_alias == 0

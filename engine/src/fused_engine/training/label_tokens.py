@@ -11,6 +11,8 @@ from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
 from fused_engine.storage.models import LabelSet, Meta, ReviewRound
 
+from .model_registry import is_finite_num
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -202,7 +204,7 @@ def _collect_holdout_quarantine_pairs(
 
 def _query_retrain_label_rows(session: Session, lsid: str) -> list[dict[str, Any]]:
     q_lbl = text(
-        "SELECT unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, clerical_match_score, queue_source FROM ("
+        "SELECT unique_id_l, source_dataset_l, unique_id_r, source_dataset_r, clerical_match_score, queue_source, __prio FROM ("
         "SELECT lc.unique_id_l, lc.source_dataset_l, lc.unique_id_r, lc.source_dataset_r, lc.clerical_match_score, lc.queue_source, "
         "CASE WHEN lc.label_set_id = :lsid THEN 0 ELSE 1 END AS __prio, lc.created_at AS __created_at, lc.id AS __id, "
         "ROW_NUMBER() OVER (PARTITION BY lc.source_dataset_l, CAST(lc.unique_id_l AS TEXT), lc.source_dataset_r, CAST(lc.unique_id_r AS TEXT) "
@@ -217,8 +219,9 @@ def _query_retrain_label_rows(session: Session, lsid: str) -> list[dict[str, Any
             "source_dataset_l": str(r[1] or "default"),
             "unique_id_r": str(r[2]),
             "source_dataset_r": str(r[3] or "default"),
-            "clerical_match_score": None if r[4] is None else float(r[4]),
+            "clerical_match_score": float(r[4]) if is_finite_num(r[4]) else None,
             "queue_source": None if r[5] is None else str(r[5]),
+            "_prio": int(r[6]),
         }
         for r in rows
     ]

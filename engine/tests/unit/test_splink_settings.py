@@ -24,7 +24,7 @@ def _cmp(col: str = "name", *, m: float | None = None, u: float | None = None) -
     el: dict[str, Any] = {"sql_condition": "ELSE"}
     if m is not None and u is not None:
         ex.update(m_probability=m, u_probability=u, fix_m_probability=True, fix_u_probability=True)
-        el.update(m_probability=u, u_probability=m, fix_m_probability=True, fix_u_probability=True)
+        el.update(m_probability=1.0 - m, u_probability=1.0 - u, fix_m_probability=True, fix_u_probability=True)
     nl = {"sql_condition": f'"{col}_l" IS NULL OR "{col}_r" IS NULL', "is_null_level": True}
     return {"output_column_name": col, "comparison_levels": [nl, ex, el]}
 
@@ -1294,3 +1294,535 @@ def test_f120_compile_settings_identifier_and_empty_comparison_guards() -> None:
         allow_empty_comparisons=True,
     )
     assert sc_empty.create_settings_dict("duckdb")["unique_id_column_name"] == "person_id"
+
+
+def test_pr43_05_31_65_empty_string_null_and_single_threshold_hoisting(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Verify PR43-05, PR43-31, PR43-65: single-threshold/sentinel_hoisting=False jaccard never crashes on '' and fuzzy comparators map ('','')/('','abc') to gamma=-1."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE emp_t (unique_id INT, bio VARCHAR); INSERT INTO emp_t VALUES (1, ''), (2, ''), (3, 'abc');"
+    )
+    for kw in ({"score_thresholds": [0.8]}, {"score_thresholds": [0.8], "sentinel_hoisting": False}):
+        jac_cfg = settings.compile_settings_dict(
+            {
+                "link_type": "dedupe_only",
+                "comparisons": [settings.build_splink_comparison("JaccardAtThresholds", "bio", **kw)],
+                "blocking_rules": ["l.unique_id < r.unique_id"],
+            }
+        )
+        rows = (
+            predict.create_splink_linker(con, "emp_t", jac_cfg, validate_settings=False)
+            .inference.predict()
+            .as_record_list()
+        )
+        assert len(rows) == 3
+        assert all(r["gamma_bio"] == -1 for r in rows)
+
+    fuzzy_cases: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("JaroWinklerAtThresholds", {"score_thresholds": [0.8]}),
+        ("JaroWinklerAtThresholds", {"score_thresholds": [0.9, 0.7]}),
+        ("JaroAtThresholds", {"score_thresholds": [0.8]}),
+        ("LevenshteinAtThresholds", {"distance_thresholds": [1]}),
+        ("DamerauLevenshteinAtThresholds", {"distance_thresholds": [1]}),
+    )
+    for ctype, fkw in fuzzy_cases:
+        cfg = settings.compile_settings_dict(
+            {
+                "link_type": "dedupe_only",
+                "comparisons": [settings.build_splink_comparison(ctype, "bio", **fkw)],
+                "blocking_rules": ["l.unique_id < r.unique_id"],
+            }
+        )
+        null_sql = cfg["comparisons"][0]["comparison_levels"][0]["sql_condition"]
+        assert "-100" in null_sql
+        rows = (
+            predict.create_splink_linker(con, "emp_t", cfg, validate_settings=False)
+            .inference.predict()
+            .as_record_list()
+        )
+        by_pair = {(r["unique_id_l"], r["unique_id_r"]): r["gamma_bio"] for r in rows}
+        assert by_pair[(1, 2)] == -1
+        assert by_pair[(1, 3)] == -1
+
+
+def test_pr43_08_33_125_132_tf_bounds_prob_normalization_and_duplicate_else() -> None:
+    """Verify PR43-08, PR43-33, PR43-125, PR43-132: TF bounds, prob simplex renormalization, fuzzy TF error, duplicate ELSE, and _configure_cmp m/u validation."""
+    for bad_tw in (-1.0, -0.5, 2.5, float("nan"), float("inf"), float("-inf"), True):
+        with pytest.raises(ValueError, match="tf_adjustment_weight"):
+            settings.compile_settings(
+                {
+                    "link_type": "dedupe_only",
+                    "comparisons": [
+                        {
+                            "output_column_name": "sn",
+                            "comparison_levels": [
+                                {"sql_condition": '"sn_l" IS NULL OR "sn_r" IS NULL', "is_null_level": True},
+                                {
+                                    "sql_condition": '"sn_l" = "sn_r"',
+                                    "tf_adjustment_column": "sn",
+                                    "tf_adjustment_weight": bad_tw,
+                                },
+                                {"sql_condition": "ELSE"},
+                            ],
+                        }
+                    ],
+                }
+            )
+
+    for bad_min_u in (0.0, -0.5, 1.0, 1.5, float("nan"), float("inf"), False):
+        with pytest.raises(ValueError, match="tf_minimum_u_value"):
+            settings.compile_settings(
+                {
+                    "link_type": "dedupe_only",
+                    "comparisons": [
+                        {
+                            "output_column_name": "sn",
+                            "comparison_levels": [
+                                {"sql_condition": '"sn_l" IS NULL OR "sn_r" IS NULL', "is_null_level": True},
+                                {
+                                    "sql_condition": '"sn_l" = "sn_r"',
+                                    "tf_adjustment_column": "sn",
+                                    "tf_minimum_u_value": bad_min_u,
+                                },
+                                {"sql_condition": "ELSE"},
+                            ],
+                        }
+                    ],
+                }
+            )
+
+    # PR43-33: clipped probs must renormalize to 1.0; unnormalized [0.8, 0.8] and silent fuzzy TF drop rejected
+    clipped = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                {
+                    "output_column_name": "sn",
+                    "comparison_levels": [
+                        {"sql_condition": '"sn_l" IS NULL OR "sn_r" IS NULL', "is_null_level": True},
+                        {"sql_condition": '"sn_l" = "sn_r"', "m_probability": 1e-9, "u_probability": 0.1},
+                        {
+                            "sql_condition": 'jaro_winkler_similarity("sn_l", "sn_r") >= 0.8',
+                            "m_probability": 0.5,
+                            "u_probability": 0.2,
+                        },
+                        {"sql_condition": "ELSE", "m_probability": 0.5 - 1e-9, "u_probability": 0.7},
+                    ],
+                }
+            ],
+        }
+    )
+    m_vals = [
+        lv["m_probability"] for lv in clipped["comparisons"][0]["comparison_levels"] if not lv.get("is_null_level")
+    ]
+    assert sum(m_vals) == pytest.approx(1.0, abs=1e-12)
+    assert all(1e-6 <= p <= 1.0 - 1e-6 for p in m_vals)
+
+    with pytest.raises(ValueError, match=r"sum to 1\.0"):
+        settings.compile_settings(
+            {
+                "link_type": "dedupe_only",
+                "comparisons": [
+                    {
+                        "output_column_name": "sn",
+                        "comparison_levels": [
+                            {"sql_condition": '"sn_l" = "sn_r"', "m_probability": 0.8},
+                            {"sql_condition": "ELSE", "m_probability": 0.8},
+                        ],
+                    }
+                ],
+            }
+        )
+
+    with pytest.raises(ValueError, match="exact match level"):
+        settings.compile_settings(
+            {
+                "link_type": "dedupe_only",
+                "comparisons": [
+                    {
+                        "output_column_name": "sn",
+                        "comparison_levels": [
+                            {"sql_condition": '"sn_l" IS NULL OR "sn_r" IS NULL', "is_null_level": True},
+                            {"sql_condition": 'jaro_winkler_similarity("sn_l", "sn_r") >= 0.9', "tf_adjustment": True},
+                            {"sql_condition": "ELSE"},
+                        ],
+                    }
+                ],
+            }
+        )
+
+    # PR43-125: duplicate ELSE before final level rejected
+    with pytest.raises(ValueError, match="ELSE"):
+        settings.compile_settings(
+            {
+                "link_type": "dedupe_only",
+                "comparisons": [
+                    {
+                        "output_column_name": "sn",
+                        "comparison_levels": [
+                            {"sql_condition": '"sn_l" = "sn_r"'},
+                            {"sql_condition": "ELSE"},
+                            {"sql_condition": "ELSE"},
+                        ],
+                    }
+                ],
+            }
+        )
+
+    # PR43-132: _configure_cmp validates m_probabilities/u_probabilities
+    for bad_probs in ([float("nan"), 0.5], [float("inf"), 0.5], [1.0, 0.5], [True, 0.5], [0.8, 0.8]):
+        with pytest.raises(ValueError, match=r"probabilities|must be in|sum to 1\.0"):
+            settings.build_splink_comparison("ExactMatch", "sn", m_probabilities=bad_probs)
+        with pytest.raises(ValueError, match=r"probabilities|must be in|sum to 1\.0"):
+            settings.build_splink_comparison("ExactMatch", "sn", u_probabilities=bad_probs)
+
+
+def test_pr43_35_84_96_threshold_ordering_uppercase_sim_and_max_iterations() -> None:
+    """Verify PR43-35 threshold sorting, PR43-84 case-insensitive similarity detection, and PR43-96 strict int max_iterations."""
+    jw = settings.build_splink_comparison(
+        "JaroWinklerAtThresholds", "sn", score_thresholds=[0.7, 0.92]
+    ).create_comparison_dict("duckdb")
+    jw_sqls = [lv["sql_condition"] for lv in jw["comparison_levels"]]
+    assert jw_sqls.index('jaro_winkler_similarity("sn_l", "sn_r") >= 0.92') < jw_sqls.index(
+        'jaro_winkler_similarity("sn_l", "sn_r") >= 0.7'
+    )
+
+    lev = settings.build_splink_comparison(
+        "LevenshteinAtThresholds", "sn", distance_thresholds=[3, 1, 2]
+    ).create_comparison_dict("duckdb")
+    lev_sqls = [lv["sql_condition"] for lv in lev["comparison_levels"]]
+    assert lev_sqls.index('levenshtein("sn_l", "sn_r") <= 1') < lev_sqls.index('levenshtein("sn_l", "sn_r") <= 3')
+
+    # PR43-84: uppercase JARO_WINKLER_SIMILARITY emits >= descending, not <=
+    df_up = settings.build_splink_comparison(
+        "DistanceFunctionAtThresholds", "sn", distance_function_name="JARO_WINKLER_SIMILARITY", thresholds=[0.7, 0.92]
+    ).create_comparison_dict("duckdb")
+    df_sqls = [lv["sql_condition"] for lv in df_up["comparison_levels"]]
+    assert any(">= 0.92" in s for s in df_sqls)
+    assert not any("<=" in s for s in df_sqls)
+    assert next(i for i, s in enumerate(df_sqls) if ">= 0.92" in s) < next(
+        i for i, s in enumerate(df_sqls) if ">= 0.7" in s
+    )
+
+    # PR43-96: non-integer float / inf / nan max_iterations rejected with ValueError
+    for bad_mi in (1.7, float("inf"), float("-inf"), float("nan"), 0, -5, True):
+        with pytest.raises(ValueError, match="max_iterations"):
+            settings.compile_settings(
+                {"link_type": "dedupe_only", "max_iterations": bad_mi, "comparisons": [_cmp("fn")]}
+            )
+
+
+def test_pr43_83_105_array_blocking_transforms_and_cross_column_preds(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Verify PR43-83 preserves list_filter/slice transforms and PR43-105 avoids cross-column auto-explosion and single-explode crash."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE arr_tf (unique_id INT, tags VARCHAR[]); "
+        "INSERT INTO arr_tf VALUES (1, ['stop', 'a']), (2, ['stop', 'b']), (3, ['stop', 'a']);"
+    )
+    filt_rule = "list_has_any(list_filter(l.tags, x -> x != 'stop'), list_filter(r.tags, x -> x != 'stop'))"
+    slice_rule = "len(list_intersect(l.tags[2:2], r.tags[2:2])) > 0"
+    for r_sql in (filt_rule, slice_rule):
+        compiled = settings.compile_settings_dict(
+            {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("unique_id")], "blocking_rules": [r_sql]}
+        )
+        br = compiled["blocking_rules_to_generate_predictions"][0]
+        assert not br.get("arrays_to_explode")
+        rows = (
+            predict.create_splink_linker(con, "arr_tf", compiled, validate_settings=False)
+            .inference.predict()
+            .as_record_list()
+        )
+        assert [(r["unique_id_l"], r["unique_id_r"]) for r in rows] == [(1, 3)]
+
+    con.execute(
+        "CREATE TABLE org_arr (unique_id INT, legal_tokens VARCHAR[], dba_tokens VARCHAR[]); "
+        "INSERT INTO org_arr VALUES (1, ['acme'], []), (2, ['beta'], ['acme']), (3, ['gamma'], NULL);"
+    )
+    # Cross-column auto-inference must NOT explode both columns (which drops rows with []/NULL in opposite col)
+    cross_compiled = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [cl.ExactMatch("unique_id")],
+            "blocking_rules": ["list_has_any(l.legal_tokens, r.dba_tokens)"],
+        }
+    )
+    assert not cross_compiled["blocking_rules_to_generate_predictions"][0].get("arrays_to_explode")
+    cross_rows = (
+        predict.create_splink_linker(con, "org_arr", cross_compiled, validate_settings=False)
+        .inference.predict()
+        .as_record_list()
+    )
+    assert [(r["unique_id_l"], r["unique_id_r"]) for r in cross_rows] == [(1, 2)]
+
+    # Explicit single-column arrays_to_explode on cross-column predicate must not crash DuckDB
+    single_exp = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [cl.ExactMatch("unique_id")],
+            "blocking_rules": [
+                {"rule_sql": "list_has_any(l.legal_tokens, r.dba_tokens)", "arrays_to_explode": ["legal_tokens"]}
+            ],
+        }
+    )
+    single_rows = (
+        predict.create_splink_linker(con, "org_arr", single_exp, validate_settings=False)
+        .inference.predict()
+        .as_record_list()
+    )
+    assert [(r["unique_id_l"], r["unique_id_r"]) for r in single_rows] == [(1, 2)]
+
+
+def test_pr43_property_threshold_sort_and_simplex_invariants() -> None:
+    """Property check via Hypothesis: arbitrary finite thresholds sort monotonically and clipped m/u vectors always sum to 1.0."""
+    from hypothesis import given
+    from hypothesis import settings as hyp_settings
+    from hypothesis import strategies as st
+
+    @hyp_settings(max_examples=30, deadline=None)
+    @given(
+        ts=st.lists(
+            st.floats(min_value=0.05, max_value=0.99, allow_nan=False, allow_infinity=False),
+            min_size=2,
+            max_size=5,
+            unique=True,
+        )
+    )
+    def _check_thresholds(ts: list[float]) -> None:
+        d = settings.build_splink_comparison(
+            "JaroWinklerAtThresholds", "sn", score_thresholds=ts
+        ).create_comparison_dict("duckdb")
+        emitted = [
+            float(str(lv["sql_condition"]).split(">=")[-1].strip())
+            for lv in d["comparison_levels"]
+            if ">=" in str(lv.get("sql_condition") or "")
+        ]
+        assert emitted == sorted(ts, reverse=True)
+
+    @hyp_settings(max_examples=30, deadline=None)
+    @given(p0=st.floats(min_value=1e-12, max_value=1e-7, allow_nan=False, allow_infinity=False))
+    def _check_simplex(p0: float) -> None:
+        p1 = 0.5
+        p2 = 1.0 - p0 - p1
+        d = settings.build_splink_comparison(
+            "JaroWinklerAtThresholds", "sn", score_thresholds=[0.9], m_probabilities=[p0, p1, p2]
+        ).create_comparison_dict("duckdb")
+        ms = [lv["m_probability"] for lv in d["comparison_levels"] if not lv.get("is_null_level")]
+        assert sum(ms) == pytest.approx(1.0, abs=1e-12)
+        assert all(1e-6 <= m <= 1.0 - 1e-6 for m in ms)
+
+    _check_thresholds()
+    _check_simplex()
+
+
+def test_settings_comparison_defaults_dedup_and_blocking_arg_guards() -> None:
+    """Verify default thresholds, _num_thresholds dedup/order, max_iterations=1, non-jaccard sentinel_hoisting=False, and _afn_cols_and_eq guards."""
+    from fused_engine.splink_layer.settings import blocking as sb
+    from fused_engine.splink_layer.settings import comparisons as sc
+
+    # compiler max_iterations=1 boundary
+    assert (
+        settings.compile_settings({"link_type": "dedupe_only", "max_iterations": 1, "comparisons": [_cmp("fn")]})
+        is not None
+    )
+
+    # _num_thresholds: descending=None preserves order, descending=True/False deduplicates int/float duplicates
+    assert sc._num_thresholds([3, 1, 2], [9], descending=None) == [3, 1, 2]
+    assert sc._num_thresholds([0.8, 0.9, float("0.8"), 0.8], [0.5], descending=True) == [0.9, 0.8]
+    assert sc._num_thresholds([2, 1, 1.0], [5], descending=False) == [1, 2]
+
+    # Default thresholds across all 7 comparison builders + non-jaccard sentinel_hoisting=False
+    d_fs = settings.build_splink_comparison(
+        "ForenameSurnameComparison", "fn", surname_col_name="sn"
+    ).create_comparison_dict("duckdb")
+    assert any(">= 0.92" in str(lv.get("sql_condition")) for lv in d_fs["comparison_levels"])
+    assert any(">= 0.88" in str(lv.get("sql_condition")) for lv in d_fs["comparison_levels"])
+
+    d_km = settings.build_splink_comparison("DistanceInKMAtThresholds", "lat", long_col="lon").create_comparison_dict(
+        "duckdb"
+    )
+    assert any("<= 5" in str(lv.get("sql_condition")) for lv in d_km["comparison_levels"])
+    assert any("<= 25" in str(lv.get("sql_condition")) for lv in d_km["comparison_levels"])
+
+    d_pw_jw = settings.build_splink_comparison(
+        "PairwiseStringDistanceFunctionAtThresholds", "sn", distance_function_name="jaro_winkler"
+    ).create_comparison_dict("duckdb")
+    d_pw_lv = settings.build_splink_comparison(
+        "PairwiseStringDistanceFunctionAtThresholds", "sn", distance_function_name="levenshtein"
+    ).create_comparison_dict("duckdb")
+    assert any(">= 0.92" in str(lv.get("sql_condition")) for lv in d_pw_jw["comparison_levels"])
+    assert any("<= 2" in str(lv.get("sql_condition")) for lv in d_pw_lv["comparison_levels"])
+
+    d_df_j = settings.build_splink_comparison(
+        "DistanceFunctionAtThresholds", "sn", distance_function_name="jaro"
+    ).create_comparison_dict("duckdb")
+    d_df_l = settings.build_splink_comparison(
+        "DistanceFunctionAtThresholds",
+        "sn",
+        distance_function_name="levenshtein",
+        higher_is_more_similar=False,
+        thresholds=[3, 1],
+    ).create_comparison_dict("duckdb")
+    assert any(">= 0.9" in str(lv.get("sql_condition")) for lv in d_df_j["comparison_levels"])
+    assert any("<= 1" in str(lv.get("sql_condition")) for lv in d_df_l["comparison_levels"])
+
+    d_cos = settings.build_splink_comparison("CosineSimilarityAtThresholds", "vec").create_comparison_dict("duckdb")
+    assert any(">= 0.7" in str(lv.get("sql_condition")) for lv in d_cos["comparison_levels"])
+
+    d_arr = settings.build_splink_comparison("ArrayIntersectAtSizes", "tags").create_comparison_dict("duckdb")
+    d_arr_s = settings.build_splink_comparison(
+        "ArrayIntersectAtSizes", "tags", size_thresholds=[1, 3]
+    ).create_comparison_dict("duckdb")
+    assert any(">= 1" in str(lv.get("sql_condition")) for lv in d_arr["comparison_levels"])
+    assert [lv["sql_condition"] for lv in d_arr_s["comparison_levels"][1:3]] == [
+        'array_length(list_intersect("tags_l", "tags_r")) >= 3',
+        'array_length(list_intersect("tags_l", "tags_r")) >= 1',
+    ]
+
+    d_nm = settings.build_splink_comparison("NameComparison", "fn").create_comparison_dict("duckdb")
+    d_pc = settings.build_splink_comparison(
+        "PostcodeComparison", "pc", lat_col="lat", long_col="lon"
+    ).create_comparison_dict("duckdb")
+    assert any(">= 0.7" in str(lv.get("sql_condition")) for lv in d_nm["comparison_levels"])
+    assert any("<= 100" in str(lv.get("sql_condition")) for lv in d_pc["comparison_levels"])
+
+    d_lev_nosent = settings.build_splink_comparison(
+        "LevenshteinAtThresholds", "sn", distance_thresholds=[1], sentinel_hoisting=False
+    ).create_comparison_dict("duckdb")
+    assert "-100" not in str(d_lev_nosent["comparison_levels"][0]["sql_condition"])
+
+    # Blocking AST helpers: 1-arg, 3-arg, literal arg, same/bad sides, reversed r./l., and single-side explode
+    for non_pair_sql in (
+        "len(list_unique(l.tags)) > 0",
+        "len(list_slice(l.tags, 1, 2)) > 0",
+        "array_has_any(l.tags, ['a'])",
+        "array_has_any(['a'], r.tags)",
+        "array_has_any(l.tags, l.tags)",
+        "array_has_any(l.tags, x.tags)",
+    ):
+        br_np = settings.compile_settings_dict(
+            {"link_type": "dedupe_only", "comparisons": [_cmp("fn")], "blocking_rules": [non_pair_sql]}
+        )["blocking_rules_to_generate_predictions"][0]
+        assert not br_np.get("arrays_to_explode")
+
+    br_rev = settings.compile_settings_dict(
+        {"link_type": "dedupe_only", "comparisons": [_cmp("fn")], "blocking_rules": ["array_has_any(r.tags, l.tags)"]}
+    )["blocking_rules_to_generate_predictions"][0]
+    assert br_rev["arrays_to_explode"] == ["tags"]
+    assert br_rev["blocking_rule"].lower() == "l.tags = r.tags"
+
+    br_single_r = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [_cmp("fn")],
+            "blocking_rules": [
+                {"rule_sql": "array_has_any(r.dba_tokens, l.legal_tokens)", "arrays_to_explode": ["dba_tokens"]}
+            ],
+        }
+    )["blocking_rules_to_generate_predictions"][0]
+    assert "list_contains(l.legal_tokens, r.dba_tokens)" in br_single_r["blocking_rule"].lower()
+    assert sb._infer_explode_arrays("array_has_any(l.tags, r.tags)") == ["tags"]
+
+
+def test_settings_levels_simplex_reconcile_and_tf_validation_boundaries() -> None:
+    """Verify _clamp_and_normalize_probs, _validate_prob_vector, _apply_tf_config, leading ELSE, and _reconcile_comparison_levels edge cases."""
+    from types import SimpleNamespace
+
+    import splink.comparison_level_library as cll
+
+    from fused_engine.splink_layer.settings import levels as sl
+
+    # _clamp_and_normalize_probs: n=0, n=1, total<1.0, multi-iteration redistribution, free==[]
+    assert sl._clamp_and_normalize_probs([]) == []
+    assert sl._clamp_and_normalize_probs([0.0], eps=1e-6) == [1e-6]
+    up = sl._clamp_and_normalize_probs([0.99995, 0.00001], eps=1e-6)
+    assert sum(up) == pytest.approx(1.0, abs=1e-12)
+    assert up[0] > 0.99995
+    multi = sl._clamp_and_normalize_probs([1e-9, 1.01e-6, 0.6, 0.5], eps=1e-6)
+    assert sum(multi) == pytest.approx(1.0, abs=1e-12)
+    assert multi[:2] == [1e-6, 1e-6]
+    assert multi[2] / multi[3] == pytest.approx(0.6 / 0.5, abs=1e-12)
+    saturated = sl._clamp_and_normalize_probs([0.1, 0.1], eps=0.6)
+    assert saturated == [0.6, 0.6]
+
+    # _validate_prob_vector boundaries
+    for bad_seq in ("0.5", [], [0.5, 0.5002], [0.4, 0.4]):
+        with pytest.raises(ValueError, match=r"sequence|sum to 1\.0"):
+            sl._validate_prob_vector(bad_seq, "m_probabilities")
+    assert sum(sl._validate_prob_vector([0.5, 0.50005], "m_probabilities")) == pytest.approx(1.0, abs=1e-12)
+
+    # _apply_tf_config non-zero tf_adjustment_weight + _validate_cmp_dict leading ELSE
+    tf_d = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+                        {"sql_condition": '"fn_l" = "fn_r"', "tf_adjustment_column": "fn", "tf_adjustment_weight": 0.5},
+                        {"sql_condition": "ELSE"},
+                    ],
+                }
+            ],
+        }
+    )
+    assert tf_d["comparisons"][0]["comparison_levels"][1]["tf_adjustment_weight"] == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="ELSE"):
+        settings.compile_settings(
+            {
+                "link_type": "dedupe_only",
+                "comparisons": [
+                    {
+                        "output_column_name": "fn",
+                        "comparison_levels": [
+                            {"sql_condition": "ELSE"},
+                            {"sql_condition": '"fn_l" = "fn_r"'},
+                            {"sql_condition": "ELSE"},
+                        ],
+                    }
+                ],
+            }
+        )
+
+    # _reconcile_comparison_levels: partial <1.0 ok, partial >=1.0 raises, full <1.0 raises, type="NullLevel", SimpleNamespace, ComparisonLevelCreator
+    ok_partial = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "type": "NullLevel"},
+                        {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.7},
+                        {"sql_condition": "ELSE"},
+                    ],
+                }
+            ],
+        }
+    )
+    assert ok_partial["comparisons"][0]["comparison_levels"][1]["m_probability"] == pytest.approx(0.7)
+
+    for bad_lvs in (
+        [
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.5},
+            {"sql_condition": 'levenshtein("fn_l", "fn_r") <= 1', "m_probability": 0.5},
+            {"sql_condition": "ELSE"},
+        ],
+        [{"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.4}, {"sql_condition": "ELSE", "m_probability": 0.4}],
+    ):
+        with pytest.raises(ValueError, match=r"sum to"):
+            settings.compile_settings(
+                {
+                    "link_type": "dedupe_only",
+                    "comparisons": [{"output_column_name": "fn", "comparison_levels": bad_lvs}],
+                }
+            )
+
+    reconciled_ns = sl._reconcile_comparison_levels([SimpleNamespace(sql_condition="ELSE", m_probability=None)])
+    assert isinstance(reconciled_ns[0], dict)
+    mixed = sl._reconcile_comparison_levels([cll.ExactMatchLevel("fn"), {"sql_condition": "ELSE"}])
+    assert isinstance(mixed[0], _compat.ComparisonLevelCreator)

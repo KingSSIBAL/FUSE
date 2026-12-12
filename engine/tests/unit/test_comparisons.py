@@ -163,3 +163,42 @@ async def test_compile_comparison_casts_mixed_case_non_string_columns(
     assert any(tok in low_sqls.upper() for tok in ("AS TEXT", "AS VARCHAR"))
     assert "CAST(" in up_sqls.upper()
     assert "CAST(" in fs_sqls.upper()
+
+
+@pytest.mark.asyncio
+async def test_pr43_84_98_compile_uppercase_similarity_and_hoist_cast_text_nonzero_null(client: AsyncClient) -> None:
+    """Verify PR43-84 /compile uppercase JARO_WINKLER_SIMILARITY and PR43-98 CAST(... AS TEXT) + is_null_level at index > 0."""
+    resp = await client.post(
+        "/api/v1/comparisons/compile",
+        json={
+            "comparison_type": "DistanceFunctionAtThresholds",
+            "column": "surname",
+            "params": {"distance_function_name": "JARO_WINKLER_SIMILARITY", "thresholds": [0.75, 0.9]},
+        },
+    )
+    assert resp.status_code == 200
+    sqls = [lv["sql_condition"] for lv in resp.json()["comparison_levels"]]
+    assert any(">= 0.9" in s for s in sqls)
+    assert not any("<=" in s for s in sqls)
+
+    hoisted = hoist_sentinel_null_level(
+        {
+            "output_column_name": "zip",
+            "comparison_levels": [
+                {"sql_condition": '"zip_l" = "zip_r"', "label_for_charts": "Exact"},
+                {
+                    "sql_condition": '"zip_l" IS NULL OR "zip_r" IS NULL',
+                    "is_null_level": True,
+                    "label_for_charts": "Null",
+                },
+                {
+                    "sql_condition": 'jaro_winkler_similarity(CAST("zip_l" AS TEXT), CAST("zip_r" AS TEXT)) >= 0.9',
+                    "label_for_charts": "JW >= 0.9",
+                },
+                {"sql_condition": "ELSE", "label_for_charts": "Else"},
+            ],
+        }
+    )
+    null_cond = hoisted.comparison_levels[1].sql_condition
+    assert 'jaro_winkler_similarity(CAST("zip_l" AS TEXT), CAST("zip_r" AS TEXT)) = -100' in null_cond
+    assert 'length(CAST("zip_l" AS TEXT)) = 0' in null_cond

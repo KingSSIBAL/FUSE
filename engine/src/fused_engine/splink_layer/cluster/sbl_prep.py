@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -25,22 +26,34 @@ _VALID_TIES = frozenset({"drop", "lowest_id", "highest_weight", "random"})
 _SBL_SAFE_SRC_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
-def _sbl_score_exprs(ec: set[str]) -> tuple[str, str]:
+def _sbl_score_exprs(ec: set[str], threshold_match_weight: float | None = None) -> tuple[str, str, str]:
     has_mw, has_mp = "match_weight" in ec, "match_probability" in ec
-    w_expr = (
-        "MAX(COALESCE(match_weight, 0.0))"
-        if has_mw
-        else ("MAX(COALESCE(match_probability, 0.5))" if has_mp else "0.0::DOUBLE")
-    )
-    if has_mp and has_mw:
-        p_expr = "MAX(COALESCE(match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0)))))"
-    elif has_mw:
-        p_expr = "1.0 / (1.0 + POW(2.0, -MAX(COALESCE(match_weight, 0.0))))"
-    elif has_mp:
-        p_expr = "MAX(COALESCE(match_probability, 0.5))"
-    else:
-        p_expr = "0.5::DOUBLE"
-    return w_expr, p_expr
+    if has_mw:
+        mw_val = "TRY_CAST(match_weight AS DOUBLE)"
+        mw_ok = f"match_weight IS NOT NULL AND isfinite({mw_val})"
+        thr_sql = f" AND {mw_val} >= {float(threshold_match_weight)}" if threshold_match_weight is not None else ""
+        sig_mw = f"1.0 / (1.0 + POW(2.0, -LEAST(1000.0, GREATEST(-1000.0, {mw_val}))))"
+        w_expr = f"MAX({mw_val})"
+        if has_mp:
+            mp_val = "TRY_CAST(match_probability AS DOUBLE)"
+            p_expr = (
+                f"MAX(CASE WHEN match_probability IS NOT NULL AND isfinite({mp_val}) "
+                f"THEN LEAST(1.0, GREATEST(0.0, {mp_val})) ELSE {sig_mw} END)"
+            )
+        else:
+            p_expr = f"1.0 / (1.0 + POW(2.0, -LEAST(1000.0, GREATEST(-1000.0, MAX({mw_val})))))"
+        return w_expr, p_expr, f" AND {mw_ok}{thr_sql}"
+    if has_mp:
+        mp_val = "TRY_CAST(match_probability AS DOUBLE)"
+        mp_ok = f"match_probability IS NOT NULL AND isfinite({mp_val})"
+        thr_sql = ""
+        if threshold_match_weight is not None:
+            tw = float(threshold_match_weight)
+            p_thr = 0.0 if tw <= -1000.0 else (1.0 if tw >= 1000.0 else 1.0 / (1.0 + math.pow(2.0, -tw)))
+            thr_sql = f" AND {mp_val} >= {p_thr}"
+        return f"MAX({mp_val})", f"MAX(LEAST(1.0, GREATEST(0.0, {mp_val})))", f" AND {mp_ok}{thr_sql}"
+    thr_sql = " AND 1=0" if (threshold_match_weight is not None and float(threshold_match_weight) > 0.0) else ""
+    return "0.0::DOUBLE", "0.5::DOUBLE", thr_sql
 
 
 def _sbl_mode_clauses(ties: str, seed: int = 42) -> tuple[str, str, str]:
@@ -154,10 +167,23 @@ def _prepare_sbl_tables(
     *,
     src_sql: str = "",
     build_edges: bool = True,
+    threshold_match_weight: float | None = None,
 ) -> str:
-    w_expr, p_expr = _sbl_score_exprs(ec)
+    w_expr, p_expr, score_where = _sbl_score_exprs(ec, threshold_match_weight)
+    nodes_sql = (
+        f"CREATE OR REPLACE TEMP TABLE _fused_sbl_nodes AS SELECT {n_uid} AS unique_id, MIN({src_sql}) AS source_dataset FROM {nt_q} WHERE {n_uid} IS NOT NULL GROUP BY 1"  # noqa: S608
+        if src_sql
+        else f"CREATE OR REPLACE TEMP TABLE _fused_sbl_nodes AS SELECT DISTINCT {n_uid} AS unique_id FROM {nt_q} WHERE {n_uid} IS NOT NULL"  # noqa: S608
+    )
+    con.execute(nodes_sql)
     con.execute(
-        f"CREATE OR REPLACE TEMP TABLE _fused_sbl_raw AS SELECT LEAST({e_ul}, {e_ur}) AS u, GREATEST({e_ul}, {e_ur}) AS v, {w_expr} AS w, {p_expr} AS p FROM {et_q} WHERE {e_ul} != {e_ur} GROUP BY 1, 2"  # noqa: S608
+        f"CREATE OR REPLACE TEMP TABLE _fused_sbl_raw AS "  # noqa: S608
+        f"SELECT LEAST({e_ul}, {e_ur}) AS u, GREATEST({e_ul}, {e_ur}) AS v, {w_expr} AS w, {p_expr} AS p "
+        f"FROM {et_q} "
+        f"WHERE {e_ul} IS NOT NULL AND {e_ur} IS NOT NULL AND {e_ul} != {e_ur}{score_where} "
+        f"AND EXISTS (SELECT 1 FROM _fused_sbl_nodes n WHERE n.unique_id = {e_ul}) "
+        f"AND EXISTS (SELECT 1 FROM _fused_sbl_nodes n WHERE n.unique_id = {e_ur}) "
+        f"GROUP BY 1, 2"
     )
     valid_sql, edge_ord_sql, mp = _sbl_mode_clauses(ties, seed=seed)
     if src_sql:
@@ -167,9 +193,6 @@ def _prepare_sbl_tables(
             else valid_sql
         )
         con.execute(ms_valid)
-        con.execute(
-            f"CREATE OR REPLACE TEMP TABLE _fused_sbl_nodes AS SELECT {n_uid} AS unique_id, MIN({src_sql}) AS source_dataset FROM {nt_q} GROUP BY 1"  # noqa: S608
-        )
         if build_edges:
             con.execute(
                 "CREATE OR REPLACE TEMP TABLE _fused_sbl_edges AS "  # noqa: S608

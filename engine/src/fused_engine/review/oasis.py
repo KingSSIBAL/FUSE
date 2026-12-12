@@ -18,6 +18,16 @@ if TYPE_CHECKING:
     from collections.abc import Iterable, Sequence
 
 _OASIS_CHUNK_SIZE: int = 65_536
+_Z_975: float = 1.959963984540054
+
+
+def _resolve_f1_override(f1_estimate: float | None) -> float | None:
+    if f1_estimate is None:
+        return None
+    val = _finite_float(f1_estimate, "f1_estimate")
+    if not (0.0 <= val <= 1.0):
+        raise ValueError("f1_estimate must lie in [0, 1]")
+    return val
 
 
 def _oasis_f1_baseline(probs: Sequence[float], thr: float) -> float:
@@ -38,10 +48,12 @@ def compute_oasis_f1_propensities(
     *,
     exploration_floor: float = 0.15,
     max_population: int = 1_000_000,
+    f1_estimate: float | None = None,
 ) -> list[float]:
     thr = _finite_float(threshold_p, "threshold_p")
     flr = _finite_float(exploration_floor, "exploration_floor")
     cap = _non_bool_int(max_population, "max_population")
+    f1_ov = _resolve_f1_override(f1_estimate)
     if not (0.0 <= thr <= 1.0) or not (0.0 <= flr <= 1.0) or cap < 1:
         raise ValueError("threshold_p and exploration_floor must lie in [0, 1] and max_population >= 1")
     n = len(probs)
@@ -49,7 +61,8 @@ def compute_oasis_f1_propensities(
         raise ValueError(f"probs length ({n}) exceeds max_population ({cap})")
     if n == 0:
         return []
-    f1_0 = _oasis_f1_baseline(probs, thr)
+    f1_base = _oasis_f1_baseline(probs, thr)
+    f1_0 = f1_base if f1_ov is None else f1_ov
     w_pos, w_neg = 1.0 - 0.5 * f1_0, 0.5 * f1_0
     u_buf = array.array("d")
     u_sum = 0.0
@@ -92,10 +105,12 @@ def compute_oasis_f1_propensities_duckdb(
     exploration_floor: float = 0.15,
     output_table: str | None = None,
     order_by: str | None = None,
+    f1_estimate: float | None = None,
 ) -> tuple[str, int]:
     """Compute OASIS F1 propensities inside DuckDB with O(1) Python memory."""
     thr = _finite_float(threshold_p, "threshold_p")
     flr = _finite_float(exploration_floor, "exploration_floor")
+    f1_ov = _resolve_f1_override(f1_estimate)
     if not (0.0 <= thr <= 1.0) or not (0.0 <= flr <= 1.0):
         raise ValueError("threshold_p and exploration_floor must lie in [0, 1]")
     over_clause = _validate_oasis_order_by(order_by)
@@ -115,7 +130,7 @@ def compute_oasis_f1_propensities_duckdb(
         return target, 0
     e_tp, sum_yh, sum_p = float(row[1]), float(row[2]), float(row[3])
     f1_den = sum_yh + sum_p
-    f1_0 = (2.0 * e_tp / f1_den) if f1_den > 0.0 else 0.0
+    f1_0 = ((2.0 * e_tp / f1_den) if f1_den > 0.0 else 0.0) if f1_ov is None else f1_ov
     w_pos, w_neg = 1.0 - 0.5 * f1_0, 0.5 * f1_0
     u_expr = "(CASE WHEN p >= ? THEN ? ELSE ? END) * SQRT(GREATEST(1e-4, p * (1.0 - p)))"
     mat_sql = (
@@ -143,30 +158,50 @@ def _accumulate_pop_plugin(pop_probs: Sequence[float], thr: float) -> tuple[floa
     return tp, fp, fn, total_matches
 
 
-def _sample_row_corrections(sample_rows: Sequence[tuple[float, float, float]], thr: float) -> tuple[float, float]:
+def _sample_influence_vectors(
+    sample_rows: Sequence[tuple[float, float, float]], thr: float
+) -> tuple[list[float], list[float]]:
+    z_tp: list[float] = []
+    z_fn: list[float] = []
     n_samp = len(sample_rows)
-    corr_tp = corr_fn = 0.0
     for p_raw, y_raw, prob_raw in sample_rows:
         p_idx = min(1.0, max(0.0, _finite_float(p_raw, "sample_p")))
         y_f = _finite_float(y_raw, "sample_labels")
         prob_f = _finite_float(prob_raw, "sample_probs")
         if prob_f <= 0.0:
             raise ValueError("Invalid non-positive sampling probability")
-        delta = (y_f - p_idx) / (n_samp * prob_f)
+        resid = y_f - p_idx
+        u_val = resid / prob_f
+        step_val = resid / (n_samp * prob_f)
+        if not math.isfinite(u_val) or not math.isfinite(step_val):
+            raise ValueError("Sampling probability too small; importance-weighted correction overflowed")
         if p_idx >= thr:
-            corr_tp += delta
+            z_tp.append(u_val)
+            z_fn.append(0.0)
         else:
-            corr_fn += delta
+            z_tp.append(0.0)
+            z_fn.append(u_val)
+    return z_tp, z_fn
+
+
+def _sample_row_corrections(sample_rows: Sequence[tuple[float, float, float]], thr: float) -> tuple[float, float]:
+    n_samp = len(sample_rows)
+    if n_samp == 0:
+        return 0.0, 0.0
+    z_tp, z_fn = _sample_influence_vectors(sample_rows, thr)
+    corr_tp = math.fsum(z_tp) / n_samp
+    corr_fn = math.fsum(z_fn) / n_samp
+    if not math.isfinite(corr_tp) or not math.isfinite(corr_fn):
+        raise ValueError("Sampling probability too small; importance-weighted correction overflowed")
     return corr_tp, corr_fn
 
 
-def _active_inference_corrections(
+def _extract_indexed_sample_rows(
     pop_probs: Sequence[float],
-    thr: float,
     sample_indices: Sequence[int],
     sample_labels: Sequence[int],
     sample_probs: Sequence[float],
-) -> tuple[float, float]:
+) -> list[tuple[float, float, float]]:
     n_pop = len(pop_probs)
     rows: list[tuple[float, float, float]] = []
     for idx_raw, y_raw, prob_raw in zip(sample_indices, sample_labels, sample_probs, strict=True):
@@ -180,11 +215,68 @@ def _active_inference_corrections(
                 float(_finite_float(prob_raw, "sample_probs")),
             )
         )
-    return _sample_row_corrections(rows, thr)
+    return rows
+
+
+def _wald_ci95(est: float, var_val: float) -> tuple[float, float]:
+    hw = _Z_975 * math.sqrt(max(0.0, var_val)) if math.isfinite(var_val) else 0.0
+    return max(0.0, min(1.0, est - hw)), max(0.0, min(1.0, est + hw))
+
+
+def _oasis_variance_and_cis(
+    tp: float,
+    fp: float,
+    fn: float,
+    precision: float,
+    recall: float,
+    f1: float,
+    z_tp: Sequence[float],
+    z_fn: Sequence[float],
+) -> dict[str, float]:
+    n = len(z_tp)
+    v_p = v_r = v_f1 = 0.0
+    if n >= 2:
+        m_tp, m_fn = math.fsum(z_tp) / n, math.fsum(z_fn) / n
+        denom_cov = float(n * (n - 1))
+        v_tp = math.fsum((x - m_tp) ** 2 for x in z_tp) / denom_cov
+        v_fn = math.fsum((x - m_fn) ** 2 for x in z_fn) / denom_cov
+        c_tf = math.fsum((a - m_tp) * (b - m_fn) for a, b in zip(z_tp, z_fn, strict=True)) / denom_cov
+        tp_c, fp_c, fn_c = max(0.0, tp), max(0.0, fp), max(0.0, fn)
+        den_p = tp_c + fp_c
+        if den_p > 0.0:
+            v_p = max(0.0, v_tp / (den_p * den_p))
+        den_r = tp_c + fn_c
+        if den_r > 0.0:
+            gp, gf = fn_c / (den_r * den_r), -tp_c / (den_r * den_r)
+            v_r = max(0.0, gp * gp * v_tp + 2.0 * gp * gf * c_tf + gf * gf * v_fn)
+        den_f1 = 2.0 * tp_c + fp_c + fn_c
+        if den_f1 > 0.0:
+            gt = (2.0 * (tp_c + fp_c + fn_c)) / (den_f1 * den_f1)
+            gn = (-2.0 * tp_c) / (den_f1 * den_f1)
+            v_f1 = max(0.0, gt * gt * v_tp + 2.0 * gt * gn * c_tf + gn * gn * v_fn)
+    p_lo, p_hi = _wald_ci95(precision, v_p)
+    r_lo, r_hi = _wald_ci95(recall, v_r)
+    f_lo, f_hi = _wald_ci95(f1, v_f1)
+    return {
+        "precision_var": v_p,
+        "recall_var": v_r,
+        "f1_var": v_f1,
+        "precision_ci_95_lower": p_lo,
+        "precision_ci_95_upper": p_hi,
+        "recall_ci_95_lower": r_lo,
+        "recall_ci_95_upper": r_hi,
+        "f1_ci_95_lower": f_lo,
+        "f1_ci_95_upper": f_hi,
+    }
 
 
 def _classification_ratios(tp: float, fp: float, fn: float) -> tuple[float, float, float]:
     tp_c, fp_c, fn_c = max(0.0, tp), max(0.0, fp), max(0.0, fn)
+    scale = max(tp_c, fp_c, fn_c)
+    if not math.isfinite(scale) or scale <= 0.0:
+        return 0.0, 0.0, 0.0
+    if scale > 1e150:
+        tp_c, fp_c, fn_c = tp_c / scale, fp_c / scale, fn_c / scale
     precision = tp_c / (tp_c + fp_c) if (tp_c + fp_c) > 0.0 else 0.0
     recall = tp_c / (tp_c + fn_c) if (tp_c + fn_c) > 0.0 else 0.0
     f1_den = 2.0 * tp_c + fp_c + fn_c
@@ -193,16 +285,32 @@ def _classification_ratios(tp: float, fp: float, fn: float) -> tuple[float, floa
 
 
 def _finalize_active_metrics(
-    tp: float, fp: float, fn: float, total_matches: float, sample_rows: Sequence[tuple[float, float, float]], thr: float
+    tp: float,
+    fp: float,
+    fn: float,
+    total_matches: float,
+    sample_rows: Sequence[tuple[float, float, float]],
+    thr: float,
+    *,
+    include_variance: bool = False,
 ) -> dict[str, float]:
+    z_tp: list[float] = []
+    z_fn: list[float] = []
     if sample_rows:
-        corr_tp, corr_fn = _sample_row_corrections(sample_rows, thr)
+        z_tp, z_fn = _sample_influence_vectors(sample_rows, thr)
+        n_samp = len(sample_rows)
+        corr_tp = math.fsum(z_tp) / n_samp
+        corr_fn = math.fsum(z_fn) / n_samp
+        if not math.isfinite(corr_tp) or not math.isfinite(corr_fn):
+            raise ValueError("Sampling probability too small; importance-weighted correction overflowed")
         tp += corr_tp
         fp -= corr_tp
         fn += corr_fn
         total_matches += corr_tp + corr_fn
+    if not all(map(math.isfinite, (tp, fp, fn, total_matches))):
+        raise ValueError("Sampling probability too small; importance-weighted correction overflowed")
     precision, recall, f1 = _classification_ratios(tp, fp, fn)
-    return {
+    out = {
         "tp": tp,
         "fp": fp,
         "fn": fn,
@@ -211,6 +319,9 @@ def _finalize_active_metrics(
         "recall": recall,
         "f1": f1,
     }
+    if include_variance:
+        out.update(_oasis_variance_and_cis(tp, fp, fn, precision, recall, f1, z_tp, z_fn))
+    return out
 
 
 def estimate_active_inference_metrics_chunked(
@@ -218,6 +329,7 @@ def estimate_active_inference_metrics_chunked(
     sample_rows: Sequence[tuple[float, float, float]],
     *,
     threshold_p: float = 0.5,
+    include_variance: bool = False,
 ) -> dict[str, float]:
     """Stream population probability chunks in O(1) memory and apply active-inference sample corrections."""
     thr = _finite_float(threshold_p, "threshold_p")
@@ -235,8 +347,8 @@ def estimate_active_inference_metrics_chunked(
     if n_pop == 0:
         if sample_rows:
             raise ValueError("Invalid sample index on empty population")
-        return {"tp": 0.0, "fp": 0.0, "fn": 0.0, "total_matches": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0}
-    return _finalize_active_metrics(tp, fp, fn, total_matches, sample_rows, thr)
+        return _finalize_active_metrics(0.0, 0.0, 0.0, 0.0, [], thr, include_variance=include_variance)
+    return _finalize_active_metrics(tp, fp, fn, total_matches, sample_rows, thr, include_variance=include_variance)
 
 
 def estimate_active_inference_metrics_duckdb(
@@ -246,6 +358,7 @@ def estimate_active_inference_metrics_duckdb(
     *,
     prob_col: str = "match_probability",
     threshold_p: float = 0.5,
+    include_variance: bool = False,
 ) -> dict[str, float]:
     """Compute OASIS active-inference metrics by streaming population plug-in totals inside DuckDB."""
     thr = _finite_float(threshold_p, "threshold_p")
@@ -262,18 +375,13 @@ def estimate_active_inference_metrics_duckdb(
     if n_pop == 0:
         if sample_rows:
             raise ValueError("Invalid sample index on empty population")
-        return {
-            "tp": 0.0,
-            "fp": 0.0,
-            "fn": 0.0,
-            "total_matches": 0.0,
-            "precision": 0.0,
-            "recall": 0.0,
-            "f1": 0.0,
-            "population_size": 0.0,
-            "sample_size": 0.0,
-        }
-    res = _finalize_active_metrics(float(row[1]), float(row[2]), float(row[3]), float(row[4]), sample_rows, thr)
+        res = _finalize_active_metrics(0.0, 0.0, 0.0, 0.0, [], thr, include_variance=include_variance)
+        res["population_size"] = 0.0
+        res["sample_size"] = 0.0
+        return res
+    res = _finalize_active_metrics(
+        float(row[1]), float(row[2]), float(row[3]), float(row[4]), sample_rows, thr, include_variance=include_variance
+    )
     res["population_size"] = float(n_pop)
     res["sample_size"] = float(len(sample_rows))
     return res
@@ -287,6 +395,7 @@ def estimate_active_inference_metrics(
     *,
     threshold_p: float = 0.5,
     max_population: int = 1_000_000,
+    include_variance: bool = False,
 ) -> dict[str, float]:
     thr = _finite_float(threshold_p, "threshold_p")
     cap = _non_bool_int(max_population, "max_population")
@@ -299,21 +408,34 @@ def estimate_active_inference_metrics(
     if not pop_probs:
         if sample_indices:
             raise ValueError("Invalid sample index on empty population")
-        return {"tp": 0.0, "fp": 0.0, "fn": 0.0, "total_matches": 0.0, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+        return _finalize_active_metrics(0.0, 0.0, 0.0, 0.0, [], thr, include_variance=include_variance)
     tp, fp, fn, total_matches = _accumulate_pop_plugin(pop_probs, thr)
-    if sample_indices:
-        corr_tp, corr_fn = _active_inference_corrections(pop_probs, thr, sample_indices, sample_labels, sample_probs)
-        tp += corr_tp
-        fp -= corr_tp
-        fn += corr_fn
-        total_matches += corr_tp + corr_fn
-    precision, recall, f1 = _classification_ratios(tp, fp, fn)
-    return {
-        "tp": tp,
-        "fp": fp,
-        "fn": fn,
-        "total_matches": total_matches,
-        "precision": precision,
-        "recall": recall,
-        "f1": f1,
-    }
+    sample_rows = (
+        _extract_indexed_sample_rows(pop_probs, sample_indices, sample_labels, sample_probs) if sample_indices else []
+    )
+    return _finalize_active_metrics(tp, fp, fn, total_matches, sample_rows, thr, include_variance=include_variance)
+
+
+def update_oasis_f1_propensities(
+    probs: Sequence[float],
+    sample_indices: Sequence[int],
+    sample_labels: Sequence[int],
+    sample_probs: Sequence[float],
+    *,
+    threshold_p: float = 0.5,
+    exploration_floor: float = 0.15,
+    max_population: int = 1_000_000,
+) -> tuple[list[float], float]:
+    """Adaptively update OASIS instrumental propensities from running active-inference F1 estimate."""
+    est = estimate_active_inference_metrics(
+        probs, sample_indices, sample_labels, sample_probs, threshold_p=threshold_p, max_population=max_population
+    )
+    running_f1 = min(1.0, max(0.0, est["f1"]))
+    updated_q = compute_oasis_f1_propensities(
+        probs,
+        threshold_p=threshold_p,
+        exploration_floor=exploration_floor,
+        max_population=max_population,
+        f1_estimate=running_f1,
+    )
+    return updated_q, running_f1

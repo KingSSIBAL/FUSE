@@ -7,6 +7,7 @@ import uuid
 from typing import TYPE_CHECKING, Any, cast
 
 from fused_engine.splink_layer import _compat as _c
+from fused_engine.splink_layer.em import CLERICAL_MATCH_THRESHOLD
 from fused_engine.splink_layer.em.estimation import _chk_lbls
 from fused_engine.splink_layer.evaluation.horvitz_thompson import (
     _normalize_band_populations,
@@ -53,14 +54,30 @@ _INT_SQL_TYPES = frozenset(
 )
 
 
+_VALID_DECIDED_SCORE_SQL = (
+    "TRY_CAST(clerical_match_score AS DOUBLE) IS NOT NULL "
+    "AND isfinite(TRY_CAST(clerical_match_score AS DOUBLE)) "
+    "AND TRY_CAST(clerical_match_score AS DOUBLE) >= 0.0 "
+    "AND TRY_CAST(clerical_match_score AS DOUBLE) <= 1.0"
+)
+_VALID_OR_UNSURE_SCORE_SQL = (
+    "TRY_CAST(clerical_match_score AS DOUBLE) IS NOT NULL "
+    "AND isfinite(TRY_CAST(clerical_match_score AS DOUBLE)) "
+    "AND ((TRY_CAST(clerical_match_score AS DOUBLE) >= 0.0 AND TRY_CAST(clerical_match_score AS DOUBLE) <= 1.0) "
+    "OR TRY_CAST(clerical_match_score AS DOUBLE) = -1.0)"
+)
+
+
 def evaluate_thresholds_from_labels(linker: Linker, labels_table_name: str | None = None, **kw: Any) -> list[_Rec]:
     con, tbl, te, cnames, ecols, _, need_alias = _chk_lbls(linker, labels_table_name or kw.get("labels_table"))
     before, et, tmp, df = _c.splink_table_names(linker), tbl, None, None
     try:
         if "clerical_match_score" in cnames or need_alias:
             et = tmp = f"_fuse_eval_labels_{uuid.uuid4().hex[:8]}"
-            where_sql = " WHERE clerical_match_score IS NOT NULL" if "clerical_match_score" in cnames else ""
+            where_sql = f" WHERE {_VALID_DECIDED_SCORE_SQL}" if "clerical_match_score" in cnames else ""
             con.execute(f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp)} AS SELECT {ecols} FROM {te}{where_sql}")  # noqa: S608
+            if int((con.execute(f"SELECT COUNT(*) FROM {escape_identifier(tmp)}").fetchone() or (0,))[0]) == 0:  # noqa: S608
+                return []
         if not _c.linker_has_comparisons(linker):
             df = _run_unfloored_labels_pipeline(linker, et)
             return compute_splink_truth_space_from_scored(
@@ -69,7 +86,7 @@ def evaluate_thresholds_from_labels(linker: Linker, labels_table_name: str | Non
                 match_weight_round_to_nearest=kw.get("match_weight_round_to_nearest", 0.1),
             )
         ak: _Rec = {
-            "threshold_match_probability": float(kw.get("threshold_match_probability", 0.5)),
+            "threshold_match_probability": float(kw.get("threshold_match_probability", CLERICAL_MATCH_THRESHOLD)),
             "match_weight_round_to_nearest": kw.get("match_weight_round_to_nearest", 0.1),
             "output_type": "table",
             "add_metrics": kw.get("add_metrics") or _EVAL_M,
@@ -130,7 +147,9 @@ def _eval_label_alias_map(cnames: set[str], uid_col: str, src_col: Any) -> dict[
     return alias_map
 
 
-def _prepare_eval_labels_temp(linker: Linker, labels_table_name: str | None) -> tuple[_Con, str, str, str, int]:
+def _prepare_eval_labels_temp(
+    linker: Linker, labels_table_name: str | None, *, include_unsure: bool = False
+) -> tuple[_Con, str, str, str, int]:
     con, _tbl, te, cnames, _ecols, _cnt, _need_alias = _chk_lbls(linker, labels_table_name)
     uid_col, raw_src_col = _c.linker_uid_and_src_cols(linker, default_src=None)
     int_sql_type = _linker_uid_int_sql_type(con, linker, uid_col)
@@ -147,7 +166,8 @@ def _prepare_eval_labels_temp(linker: Linker, labels_table_name: str | None) -> 
         )
         proj_parts.append(f"{expr} AS {qout}" if expr != qout else qout)
     tmp_name = f"_fuse_eval_lbls_{uuid.uuid4().hex[:8]}"
-    where_sql = " WHERE clerical_match_score IS NOT NULL" if "clerical_match_score" in cnames else ""
+    score_pred = _VALID_OR_UNSURE_SCORE_SQL if include_unsure else _VALID_DECIDED_SCORE_SQL
+    where_sql = f" WHERE {score_pred}" if "clerical_match_score" in cnames else ""
     con.execute(
         f"CREATE OR REPLACE TEMP TABLE {escape_identifier(tmp_name)} AS SELECT {', '.join(proj_parts)} FROM {te}{where_sql}"  # noqa: S608
     )
@@ -231,11 +251,12 @@ def _build_holdout_band_join_sql(
     psl = f"COALESCE(CAST(p.{escape_identifier(psl_c)} AS VARCHAR), '')" if psl_c else "''"
     psr = f"COALESCE(CAST(p.{psr_c and escape_identifier(psr_c)} AS VARCHAR), '')" if psr_c else "''"
     cp_case = cutpoint_band_case_sql("CAST(p.match_weight AS DOUBLE)", cutpoints)
+    mw_finite_where = " WHERE p.match_weight IS NOT NULL AND isfinite(CAST(p.match_weight AS DOUBLE))"
     if "band_id" not in l_cols:
         return (
             f"SELECT CAST(p.{pul} AS VARCHAR) AS uid_l, CAST(p.{pur} AS VARCHAR) AS uid_r, {psl} AS src_l, {psr} AS src_r, "  # noqa: S608
             f"CAST(p.clerical_match_score AS DOUBLE) AS clerical_match_score, CAST(p.match_weight AS DOUBLE) AS match_weight, "
-            f"CAST(p.found_by_blocking_rules AS BOOLEAN) AS found_by_blocking_rules, {cp_case} AS band_id FROM {pe} p"
+            f"CAST(p.found_by_blocking_rules AS BOOLEAN) AS found_by_blocking_rules, {cp_case} AS band_id FROM {pe} p{mw_finite_where}"
         )
     band_sel, _ = _holdout_band_select_expr(con, le, cp_case, require_bands=require_bands)
     lul = escape_identifier(l_cols.get(f"{uid_col.lower()}_l", "unique_id_l"))
@@ -257,6 +278,7 @@ def _build_holdout_band_join_sql(
         f"CAST(p.found_by_blocking_rules AS BOOLEAN) AS found_by_blocking_rules, "
         f"{band_sel} AS band_id "
         f"FROM {pe} p LEFT JOIN band_lookup bl ON CAST(p.{pul} AS VARCHAR) = bl.u_l AND CAST(p.{pur} AS VARCHAR) = bl.u_r{ps_cond} "
+        f"{mw_finite_where} "
         f"GROUP BY p.{pul}, p.{pur}{ps_grp}, p.clerical_match_score, p.match_weight, p.found_by_blocking_rules"
     )
 
@@ -267,9 +289,12 @@ def score_holdout_labels_with_linker(
     *,
     cutpoints: Sequence[float] = (-4.0, 0.0, 4.0),
     require_bands: bool = False,
+    include_unsure: bool = False,
 ) -> list[_Rec]:
     before = _c.splink_table_names(linker)
-    con, tmp_tbl, uid_col, src_col, decided = _prepare_eval_labels_temp(linker, labels_table_name)
+    con, tmp_tbl, uid_col, src_col, decided = _prepare_eval_labels_temp(
+        linker, labels_table_name, include_unsure=include_unsure
+    )
     sdf: _c.SplinkDataFrame | None = None
     try:
         if decided == 0:

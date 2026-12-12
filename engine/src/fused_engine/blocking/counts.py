@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import math
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
@@ -96,15 +97,16 @@ def _count_kwargs(ctx: Mapping[str, Any], con: Any, raw_cfg: Any, raw_uid: Any) 
 
 def _prepare_sampled_count_tables(
     raw: Any, use_t: list[str], eff_prop: float, seed: int, lt_splink: str, store: Any
-) -> tuple[list[str], float, list[str]]:
+) -> tuple[list[str], list[int], list[int], list[str]]:
+    pop_cnts = [su.count_table_rows(raw, t, store) for t in use_t]
     if eff_prop >= 1.0:
-        return use_t, 1.0, []
+        return use_t, pop_cnts, list(pop_cnts), []
     tok = uuid.uuid4().hex[:8]
-    sampled, temps, pop_cnts, smp_cnts = list[str](), list[str](), list[int](), list[int]()
-    for idx, t in enumerate(use_t):
-        t_rows = su.count_table_rows(raw, t, store)
-        pop_cnts.append(t_rows)
-        ns = max(1, round(eff_prop * t_rows))
+    # Floor dedupe/link_and_dedupe samples at >=2 rows so smp_pairs >= 1 (PR43-36).
+    min_ns = 1 if lt_splink == "link_only" else 2
+    sampled, temps, smp_cnts = list[str](), list[str](), list[int]()
+    for idx, (t, t_rows) in enumerate(zip(use_t, pop_cnts, strict=True)):
+        ns = min(t_rows, max(min_ns, round(eff_prop * t_rows)))
         if t_rows > ns:
             tmp = f"_fuse_bcnt_{idx}_{tok}"
             t_seed = su.derive_table_sample_seed(seed, idx)
@@ -117,10 +119,42 @@ def _prepare_sampled_count_tables(
         else:
             sampled.append(t)
             smp_cnts.append(t_rows)
-    pop_pairs = total_pairs_from_counts(pop_cnts, lt_splink)
-    smp_pairs = total_pairs_from_counts(smp_cnts, lt_splink)
-    scale = (pop_pairs / smp_pairs) if smp_pairs > 0 else (1.0 / (eff_prop**2))
-    return sampled, scale, temps
+    return sampled, pop_cnts, smp_cnts, temps
+
+
+def _collect_multi_strata(
+    sdfs: list[Any], pop_cnts: Sequence[int], smp_cnts: Sequence[int], lt_splink: str
+) -> list[tuple[list[Any], str, float]]:
+    strata: list[tuple[list[Any], str, float]] = []
+    for i in range(len(sdfs)):
+        for j in range(i + 1, len(sdfs)):
+            if smp_cnts[i] > 0 and smp_cnts[j] > 0:
+                strata.append(
+                    ([sdfs[i], sdfs[j]], "link_only", (pop_cnts[i] * pop_cnts[j]) / (smp_cnts[i] * smp_cnts[j]))
+                )
+        if lt_splink == "link_and_dedupe" and smp_cnts[i] >= 2:
+            strata.append(
+                ([sdfs[i]], "dedupe_only", (pop_cnts[i] * (pop_cnts[i] - 1)) / (smp_cnts[i] * (smp_cnts[i] - 1)))
+            )
+    return strata
+
+
+def _build_count_strata(
+    sdfs: list[Any], pop_cnts: Sequence[int], smp_cnts: Sequence[int], lt_splink: str, eff_prop: float
+) -> list[tuple[list[Any], str, float]]:
+    if eff_prop >= 1.0:
+        return [(sdfs, lt_splink, 1.0)]
+    if len(sdfs) == 1 or lt_splink == "dedupe_only":
+        pop_p = pop_cnts[0] * (pop_cnts[0] - 1) / 2.0
+        smp_p = smp_cnts[0] * (smp_cnts[0] - 1) / 2.0
+        return [(sdfs[:1], "dedupe_only", (pop_p / smp_p) if smp_p > 0 else 1.0)]
+    strata = _collect_multi_strata(sdfs, pop_cnts, smp_cnts, lt_splink)
+    if not strata:
+        return [(sdfs, lt_splink, 1.0 / (eff_prop**2))]
+    w0 = strata[0][2]
+    if all(math.isclose(w, w0, rel_tol=1e-9, abs_tol=1e-12) for _, _, w in strata):
+        return [(sdfs, lt_splink, w0)]
+    return strata
 
 
 def _synth_fuse_uid_expr(cols_types: Sequence[tuple[str, str]]) -> str:
@@ -197,12 +231,10 @@ def _scale_count_records(
 def _eval_rules_on_shared_sdfs(
     raw: Any,
     api: DuckDBAPI,
-    sdfs: list[Any],
+    strata: Sequence[tuple[list[Any], str, float]],
     keep: set[str],
     srules: Sequence[Any],
-    lt_splink: Any,
     eff_uid: str,
-    scale: float,
     eff_prop: float,
     max_pairs: int,
 ) -> list[dict[str, Any]]:
@@ -212,24 +244,68 @@ def _eval_rules_on_shared_sdfs(
         else create_custom_blocking_rule(str(r))
         for r in srules
     ]
-    try:
-        with SPLINK_BLOCKING_ANALYSIS_LOCK:
-            raw_recs = cast(
-                "list[dict[str, Any]]",
-                ba.count_comparisons_from_blocking_rules(
-                    sdfs if len(sdfs) > 1 else sdfs[0],
-                    blocking_rules=brs,
-                    link_type=lt_splink,
-                    unique_id_column_name=eff_uid,
-                    record_sample_proportion=1.0,
-                ),
-            )
-        return _scale_count_records(raw_recs, scale, eff_prop, max_pairs)
-    finally:
-        with contextlib.suppress(Exception):
-            raw.unregister("result_df")
-        su.drop_rel(raw, "result_df")
-        drop_created_tables(raw, api, keep=keep)
+    if len(strata) == 1:
+        st_sdfs, st_lt, st_w = strata[0]
+        try:
+            with SPLINK_BLOCKING_ANALYSIS_LOCK:
+                raw_recs = cast(
+                    "list[dict[str, Any]]",
+                    ba.count_comparisons_from_blocking_rules(
+                        st_sdfs if len(st_sdfs) > 1 else st_sdfs[0],
+                        blocking_rules=brs,
+                        link_type=cast("Any", st_lt),
+                        unique_id_column_name=eff_uid,
+                        record_sample_proportion=1.0,
+                    ),
+                )
+            return _scale_count_records(raw_recs, st_w, eff_prop, max_pairs)
+        finally:
+            with contextlib.suppress(Exception):
+                raw.unregister("result_df")
+            su.drop_rel(raw, "result_df")
+            drop_created_tables(raw, api, keep=keep)
+    # Stratified Horvitz-Thompson summation across heterogeneous table-pair sampling fractions (PR43-26).
+    base_recs: list[dict[str, Any]] = []
+    marg_totals: list[float] = []
+    for st_sdfs, st_lt, st_w in strata:
+        try:
+            with SPLINK_BLOCKING_ANALYSIS_LOCK:
+                st_recs = cast(
+                    "list[dict[str, Any]]",
+                    ba.count_comparisons_from_blocking_rules(
+                        st_sdfs if len(st_sdfs) > 1 else st_sdfs[0],
+                        blocking_rules=brs,
+                        link_type=cast("Any", st_lt),
+                        unique_id_column_name=eff_uid,
+                        record_sample_proportion=1.0,
+                    ),
+                )
+            if not base_recs:
+                base_recs = [dict(r) for r in st_recs]
+                marg_totals = [0.0] * len(st_recs)
+            for idx, r in enumerate(st_recs):
+                marg_totals[idx] += int(r.get("marginal_comparison_count") or 0) * st_w
+        finally:
+            with contextlib.suppress(Exception):
+                raw.unregister("result_df")
+            su.drop_rel(raw, "result_df")
+            drop_created_tables(raw, api, keep=keep)
+    out: list[dict[str, Any]] = []
+    cum = 0
+    for r, mt in zip(base_recs, marg_totals, strict=True):
+        marg = round(mt)
+        cum += marg
+        out.append(
+            {
+                **r,
+                "marginal_comparison_count": marg,
+                "cumulative_comparison_count": cum,
+                "total_possible_comparison_count": max_pairs,
+                "record_sample_proportion": eff_prop,
+                "is_estimate": True,
+            }
+        )
+    return out
 
 
 def _count_with_shared_sdfs(
@@ -247,22 +323,23 @@ def _count_with_shared_sdfs(
     lt_splink: Any = ("link_only" if lt_in == "link" else lt_in) if multi else "dedupe_only"
     eff_prop = float(ckw["record_sample_proportion"])
     max_pairs = int(ctx["max_pairs"])
-    sampled_t, scale, temp_tbls = _prepare_sampled_count_tables(
+    sampled_t, pop_cnts, smp_cnts, temp_tbls = _prepare_sampled_count_tables(
         raw, targets if multi else targets[:1], eff_prop, int(ctx["seed"]), lt_splink, ctx["store"]
     )
     sdfs: list[Any] = []
     try:
         sdfs, eff_uid = _register_shared_count_sdfs(raw, api, sampled_t, ckw)
+        strata = _build_count_strata(sdfs, pop_cnts, smp_cnts, lt_splink, eff_prop)
         keep = splink_table_names(api) | {str(getattr(s, "physical_name", "")) for s in sdfs}
         crecs = _eval_rules_on_shared_sdfs(
-            raw, api, sdfs, keep, [sr for _, _, _, sr, _ in norm], lt_splink, eff_uid, scale, eff_prop, max_pairs
+            raw, api, strata, keep, [sr for _, _, _, sr, _ in norm], eff_uid, eff_prop, max_pairs
         )
         miss_recs = {
             i: (
                 single[0]
                 if (
                     single := _eval_rules_on_shared_sdfs(
-                        raw, api, sdfs, keep, [norm[i][3]], lt_splink, eff_uid, scale, eff_prop, max_pairs
+                        raw, api, strata, keep, [norm[i][3]], eff_uid, eff_prop, max_pairs
                     )
                 )
                 else {}
@@ -291,9 +368,10 @@ def _run_count_queries(
     ckw: Mapping[str, Any],
 ) -> tuple[list[ComparisonCountResult], list[dict[str, Any]]]:
     fn = _pkg_attr("count_splink_comparisons_from_blocking_rules", count_splink_comparisons_from_blocking_rules)
-    cap = int(ctx["max_pairs"]) if float(ckw["record_sample_proportion"]) < 1.0 else None
+    is_sampled = float(ckw["record_sample_proportion"]) < 1.0
+    cap = int(ctx["max_pairs"]) if is_sampled else None
     misses = [i for i in range(1, len(norm)) if i not in hit]
-    if misses and not _is_replaced_count_fn(fn):
+    if (misses or is_sampled) and not _is_replaced_count_fn(fn):
         crecs, miss_recs = _count_with_shared_sdfs(con, ctx, norm, misses, ckw)
     else:
         crecs = fn(con, ctx["targets"], [sr for _, _, _, sr, _ in norm], **ckw)
@@ -328,7 +406,10 @@ def count_or_rule_union(con: Any, input_tables: Any, branches: Sequence[Any], **
     if 0 in (hit := _lookup_blocking_cache(ctx["store"], [h])):
         return _clamp_est(hit[0], cap)
     fn = _pkg_attr("count_splink_comparisons_from_blocking_rules", count_splink_comparisons_from_blocking_rules)
-    crecs = fn(con, ctx["targets"], [sr for _, _, _, sr, _ in norm], **ckw)
+    if float(ckw["record_sample_proportion"]) < 1.0 and not _is_replaced_count_fn(fn):
+        crecs, _ = _count_with_shared_sdfs(con, ctx, norm, [], ckw)
+    else:
+        crecs = fn(con, ctx["targets"], [sr for _, _, _, sr, _ in norm], **ckw)
     est = _clamp_est(max(0, int((crecs[-1] if crecs else {}).get("cumulative_comparison_count") or 0)), cap)
     upsert_blocking_cache(ctx["store"], [BlockingCache(rule_hash=h, input_fingerprint=f"{pfx}|{fp}", est_pairs=est)])
     return est

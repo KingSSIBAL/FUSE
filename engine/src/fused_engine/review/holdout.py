@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 import math
 import random
 import uuid
@@ -18,7 +19,7 @@ from .sampling import _pair_excl_sql, _register_pair_table, _source_meta, materi
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
-
+logger = logging.getLogger(__name__)
 HOLDOUT_PAIR_SEP = ":::"
 
 
@@ -82,12 +83,15 @@ def _holdout_norm_rel_sql(
     def_src_sql = su.sql_str(default_source or "default")
     s_l, u_l = _holdout_endpoint_exprs(cols, "l", preferred_uid, def_src_sql, split_join_key=split_join_key)
     s_r, u_r = _holdout_endpoint_exprs(cols, "r", preferred_uid, def_src_sql, split_join_key=split_join_key)
-    mw_expr = (
-        f"COALESCE(CAST({su.escape_identifier(mw)} AS DOUBLE), 0.0)"
-        if with_scores and mw.lower() in cols
+    has_mw = with_scores and mw.lower() in cols
+    q_mw = su.escape_identifier(mw)
+    mw_expr = f"CAST({q_mw} AS DOUBLE)" if has_mw else "NULL::DOUBLE"
+    mp_expr = (
+        f"CASE WHEN isfinite(CAST({mp} AS DOUBLE)) THEN CAST({mp} AS DOUBLE) ELSE NULL::DOUBLE END"
+        if has_mw
         else "NULL::DOUBLE"
     )
-    mp_expr = f"CAST({mp} AS DOUBLE)" if with_scores and mw.lower() in cols else "NULL::DOUBLE"
+    score_fin = f" AND {q_mw} IS NOT NULL AND isfinite(CAST({q_mw} AS DOUBLE))" if has_mw else ""
     pair_excl = _pair_excl_sql(pair_tbl, u_l, s_l, u_r, s_r)
     return (
         "SELECT hash(canon_src_l, uid_l, canon_src_r, uid_r)::UBIGINT AS pair_id, "  # noqa: S608
@@ -101,7 +105,7 @@ def _holdout_norm_rel_sql(
         "(raw_src_l < raw_src_r OR (raw_src_l = raw_src_r AND raw_uid_l <= raw_uid_r)) AS is_canon "
         f"FROM (SELECT {s_l} AS raw_src_l, {u_l} AS raw_uid_l, {s_r} AS raw_src_r, {u_r} AS raw_uid_r, "
         f"{mw_expr} AS match_weight, {mp_expr} AS match_probability FROM {src_sql} "
-        f"WHERE ({u_l} != {u_r} OR {s_l} != {s_r}){pair_excl})))"
+        f"WHERE ({u_l} != {u_r} OR {s_l} != {s_r}){score_fin}{pair_excl})))"
     ), cols
 
 
@@ -112,8 +116,8 @@ def _format_band_sample_rows(
     for row in fetched:
         sl, ul, sr, ur, mw, mp = row[:6]
         c_sl, c_ul, c_sr, c_ur, pkey = canonical_holdout_pair_key(str(sl), str(ul), str(sr), str(ur))
-        mw_val = float(mw) if mw is not None else float(default_mw)
-        mp_val = float(mp) if mp is not None else (1.0 / (1.0 + math.pow(2.0, -mw_val)))
+        mw_val = float(mw) if (mw is not None and math.isfinite(float(mw))) else float(default_mw)
+        mp_val = float(mp) if (mp is not None and math.isfinite(float(mp))) else su.match_weight_to_probability(mw_val)
         by_key.setdefault(
             pkey,
             {
@@ -199,10 +203,11 @@ def _band0_rel_sql(
             "GROUP BY b.pair_id"
         )
     return (
-        "SELECT pair_id, ANY_VALUE(canon_src_l) AS canon_src_l, ANY_VALUE(uid_l) AS uid_l, "  # noqa: S608
-        "ANY_VALUE(canon_src_r) AS canon_src_r, ANY_VALUE(uid_r) AS uid_r, "
-        "MAX(match_weight) AS match_weight, MAX(match_probability) AS match_probability "
-        f"FROM ({scored_norm_sql}) WHERE match_weight < {c0} GROUP BY pair_id"
+        "SELECT b.pair_id, ANY_VALUE(b.canon_src_l) AS canon_src_l, ANY_VALUE(b.uid_l) AS uid_l, "  # noqa: S608
+        "ANY_VALUE(b.canon_src_r) AS canon_src_r, ANY_VALUE(b.uid_r) AS uid_r, "
+        "MAX(b.match_weight) AS match_weight, MAX(b.match_probability) AS match_probability "
+        f"FROM ({scored_norm_sql}) b ANTI JOIN {q_ho_scored} s ON b.pair_id = s.pair_id "
+        f"WHERE b.match_weight < {c0} GROUP BY b.pair_id"
     )
 
 
@@ -291,6 +296,13 @@ def sample_holdout_bands(
             n_h[0], band_samples[0] = _sample_band0_count_and_rows(con, b0_sql, limit_k, sd, default_mw=c0 - 2.0)
         finally:
             su.drop_rel(con, ho_tbl)
+    has_blocked = blocked_src is not None and (not isinstance(blocked_src, (list, tuple)) or len(blocked_src) > 0)
+    band0_truncated = (not has_blocked) and (n_h[0] == 0)
+    if band0_truncated:
+        logger.warning(
+            "Holdout Band 0 has N_h[0]=0 without blocked_src (likely floored scored_src at >= %s); Band 0 is truncated.",
+            c0,
+        )
     ordered, record_ids, pair_band = _interleave_holdout_bands(band_samples)
     return {
         "kind": "holdout_4band",
@@ -300,6 +312,7 @@ def sample_holdout_bands(
         "pair_band": pair_band,
         "record_ids": record_ids,
         "pairs": ordered,
+        "band0_truncated": band0_truncated,
     }
 
 

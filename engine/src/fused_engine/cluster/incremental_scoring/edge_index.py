@@ -11,7 +11,9 @@ from fused_engine.cluster.incremental_common import (
     _bridge_src_and_bare_uid,
     _ci_get,
     _extract_uid,
+    _finite_match_weight,
     _lower_pfx,
+    _match_weight_to_prob,
     _normalize_uid_col_sql,
     _qualify_uid,
     _qualify_uid_sql,
@@ -61,14 +63,16 @@ def _upsert_edge_link(
     keep_max: bool = False,
     edge_idx: dict[str, dict[str, dict[str, Any]]] | None = None,
 ) -> None:
+    if not math.isfinite(mw_f):
+        return
     use_cmp = is_ms or bool(src_canon_map)
     t_cmp = _lower_pfx(target_uid, is_ms=is_ms, source_canon_map=src_canon_map) if use_cmp else target_uid
     bucket, omap = _owner_edge_index(
         edges_by_uid, owner_uid, src_canon_map, use_cmp=use_cmp, is_ms=is_ms, edge_idx=edge_idx
     )
     if (item := omap.get(t_cmp)) is not None:
-        prev = float(raw_p) if (raw_p := item.get("match_weight")) is not None else mw_f
-        item["match_weight"] = max(prev, mw_f) if keep_max else mw_f
+        prev = _finite_match_weight(item.get("match_weight"))
+        item["match_weight"] = max(prev, mw_f) if (keep_max and prev is not None) else mw_f
         return
     new_item: dict[str, Any] = {"target_uid": target_uid, "match_weight": mw_f}
     bucket.append(new_item)
@@ -151,7 +155,8 @@ def _fetch_sdf_edge_rows(con: duckdb.DuckDBPyConnection, sdf: Any, uid_col: str)
     sr_sql = f"CAST({su.escape_identifier(sr_c)} AS VARCHAR)" if sr_c else "NULL::VARCHAR"
     mp_sql = f"CAST({su.escape_identifier(mp_c)} AS DOUBLE)" if mp_c else "NULL::DOUBLE"
     return con.execute(
-        f"SELECT CAST({su.escape_identifier(ul_c)} AS VARCHAR), CAST({su.escape_identifier(ur_c)} AS VARCHAR), {sl_sql}, {sr_sql}, COALESCE(match_weight, 0.0)::DOUBLE, {mp_sql} FROM {pt}"  # noqa: S608
+        f"SELECT CAST({su.escape_identifier(ul_c)} AS VARCHAR), CAST({su.escape_identifier(ur_c)} AS VARCHAR), {sl_sql}, {sr_sql}, CAST(match_weight AS DOUBLE), {mp_sql} "  # noqa: S608
+        f"FROM {pt} WHERE match_weight IS NOT NULL AND isfinite(CAST(match_weight AS DOUBLE))"
     ).fetchall()
 
 
@@ -196,8 +201,10 @@ def _record_scored_sdf_edges(
             or _is_stale_batch_self_cross_pair(within, ul, ul_cmp, ur, ur_cmp, q_to_raw)
         ):
             continue
-        mw_f = float(mw or 0.0)
-        mp_f = float(mp) if mp is not None else 1.0 / (1.0 + math.pow(2.0, -mw_f))
+        if (mw_f := _finite_match_weight(mw)) is None:
+            continue
+        mp_cand = _finite_match_weight(mp)
+        mp_f = min(1.0, max(0.0, mp_cand)) if mp_cand is not None else _match_weight_to_prob(mw_f)
         persisted_rows.append(
             (
                 sl_can,
@@ -244,9 +251,15 @@ def _lookup_staged_overlay_edges(
     ul_cmp = _normalize_uid_col_sql(ul_sql, src_canon_map, lower_pfx=True, is_ms=is_ms) if use_cmp else ul_sql
     ur_cmp = _normalize_uid_col_sql(ur_sql, src_canon_map, lower_pfx=True, is_ms=is_ms) if use_cmp else ur_sql
     cmp_set = set(query_cmp)
-    q = f"SELECT {ul_sql}, {ur_sql}, {ul_cmp}, {ur_cmp}, COALESCE(match_weight, 0.0) FROM _fused_inc_edges_overlay WHERE {ul_cmp} IN (SELECT UNNEST(?::VARCHAR[])) OR {ur_cmp} IN (SELECT UNNEST(?::VARCHAR[]))"  # noqa: S608
+    q = (
+        f"SELECT {ul_sql}, {ur_sql}, {ul_cmp}, {ur_cmp}, CAST(match_weight AS DOUBLE) FROM _fused_inc_edges_overlay "  # noqa: S608
+        f"WHERE match_weight IS NOT NULL AND isfinite(CAST(match_weight AS DOUBLE)) "
+        f"AND ({ul_cmp} IN (SELECT UNNEST(?::VARCHAR[])) OR {ur_cmp} IN (SELECT UNNEST(?::VARCHAR[])))"
+    )
     for ul, ur, ul_c, ur_c, mw in con.execute(q, [query_cmp, query_cmp]).fetchall():
-        ul_s, ur_s, ul_cs, ur_cs, mw_f = str(ul), str(ur), str(ul_c), str(ur_c), float(mw or 0.0)
+        if (mw_f := _finite_match_weight(mw)) is None:
+            continue
+        ul_s, ur_s, ul_cs, ur_cs = str(ul), str(ur), str(ul_c), str(ur_c)
         if ul_cs in cmp_set:
             _upsert_edge_link(
                 edges_by_uid, cmp_to_raw.get(ul_cs, ul_s), ur_s, mw_f, src_canon_map, is_ms=is_ms, edge_idx=eff_idx
@@ -324,16 +337,17 @@ def _lookup_existing_scored_edges(
             ul_sql, ur_sql, ul_cmp, ur_cmp = _scored_edge_uid_exprs(
                 edge_cols, su.escape_identifier(el_col), su.escape_identifier(er_col), src_canon_map, is_ms=is_ms
             )
-            mw_sql = "COALESCE(match_weight, 0.0)" if "match_weight" in edge_cols else "0.0::DOUBLE"
-            q = f"SELECT {ul_sql}, {ur_sql}, {ul_cmp}, {ur_cmp}, {mw_sql} FROM {su.escape_identifier(existing_edges_table)} WHERE {ul_cmp} IN (SELECT UNNEST(?::VARCHAR[])) OR {ur_cmp} IN (SELECT UNNEST(?::VARCHAR[]))"  # noqa: S608
+            has_mw = "match_weight" in edge_cols
+            mw_sql = "CAST(match_weight AS DOUBLE)" if has_mw else "0.0::DOUBLE"
+            mw_guard = "match_weight IS NOT NULL AND isfinite(CAST(match_weight AS DOUBLE)) AND " if has_mw else ""
+            q = (
+                f"SELECT {ul_sql}, {ur_sql}, {ul_cmp}, {ur_cmp}, {mw_sql} FROM {su.escape_identifier(existing_edges_table)} "  # noqa: S608
+                f"WHERE {mw_guard}({ul_cmp} IN (SELECT UNNEST(?::VARCHAR[])) OR {ur_cmp} IN (SELECT UNNEST(?::VARCHAR[])))"
+            )
             for ul, ur, ul_c, ur_c, mw in con.execute(q, [query_cmp, query_cmp]).fetchall():
-                ul_s, ur_s, ul_cs, ur_cs, mw_f = (
-                    str(ul),
-                    str(ur),
-                    str(ul_c),
-                    str(ur_c),
-                    float(mw if mw is not None else 0.0),
-                )
+                if (mw_f := _finite_match_weight(mw)) is None:
+                    continue
+                ul_s, ur_s, ul_cs, ur_cs = str(ul), str(ur), str(ul_c), str(ur_c)
                 if rescored_cmp and (ul_cs in rescored_cmp or ur_cs in rescored_cmp):
                     continue
                 if ul_cs in cmp_set:
@@ -391,8 +405,9 @@ def _collect_explicit_rescored_links(
                 t_norm, is_ms=is_ms, src_canon_map=src_canon_map
             ) == _uid_cmp_key(q_u, is_ms=is_ms, src_canon_map=src_canon_map):
                 continue
-            mw_f = float(lnk.get("match_weight") or 0.0)
-            mp_f = 1.0 / (1.0 + math.pow(2.0, -mw_f))
+            if (mw_f := _finite_match_weight(lnk.get("match_weight"))) is None:
+                continue
+            mp_f = _match_weight_to_prob(mw_f)
             t_src = _strip_src_pfx(
                 str(
                     _ci_get(lnk, "target_source_dataset", "source_dataset")

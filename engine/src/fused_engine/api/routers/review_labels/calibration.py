@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import math
+import random
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -16,9 +17,11 @@ from sqlalchemy import text
 from fused_engine.api.deps import find_scored_source, get_model_version, prob
 from fused_engine.api.routers.review_common import known_sources_from_cfg, strip_src_norm_ci
 from fused_engine.review import apply_beta_calibration
+from fused_engine.review.calibration import fit_asymmetric_beta_calibration
 from fused_engine.schemas import CalibrationReliabilityBin
 from fused_engine.sqlutil import (
     escape_identifier,
+    match_probability_sql,
     match_weight_to_probability,
     preferred_uid_from_cfg,
     resolve_link_type,
@@ -50,6 +53,9 @@ _INT_SQL_TYPES = frozenset(
 )
 
 
+_ACTIVE_QUEUE_SOURCES = frozenset({"uncertain", "suspicious", "bridge"})
+
+
 @dataclass(frozen=True, slots=True)
 class _LabeledScoredPair:
     uid_l: str
@@ -62,6 +68,11 @@ class _LabeledScoredPair:
     features: tuple[float, ...]
     label_set_id: str | None
     round_id: str | None
+    queue_source: str = "manual"
+
+    @property
+    def pair_key(self) -> str:
+        return f"{self.src_l}:{self.uid_l}:{self.src_r}:{self.uid_r}"
 
 
 def _cast_scored_uid(expr: str, col_type: str) -> str:
@@ -122,14 +133,14 @@ def _query_non_holdout_label_rows(session: Session, label_set_id: str | None) ->
                 "Select a non-holdout ('human' or 'imported') label set or omit label_set_id.",
             )
         sql = (
-            "SELECT lc.uid_l, lc.src_l, lc.uid_r, lc.src_r, lc.clerical_match_score, lc.label_set_id, lc.round_id, lc.created_at, lc.id "
+            "SELECT lc.uid_l, lc.src_l, lc.uid_r, lc.src_r, lc.clerical_match_score, lc.label_set_id, lc.round_id, lc.created_at, lc.id, lc.queue_source "
             "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
             "WHERE ls.kind != 'holdout' AND lc.label_set_id = :lsid "
             "ORDER BY lc.created_at DESC, lc.id DESC"
         )
         return list(session.execute(text(sql), {"lsid": label_set_id}).all())
     sql = (
-        "SELECT lc.uid_l, lc.src_l, lc.uid_r, lc.src_r, lc.clerical_match_score, lc.label_set_id, lc.round_id, lc.created_at, lc.id "
+        "SELECT lc.uid_l, lc.src_l, lc.uid_r, lc.src_r, lc.clerical_match_score, lc.label_set_id, lc.round_id, lc.created_at, lc.id, lc.queue_source "
         "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
         "WHERE ls.kind != 'holdout' "
         "ORDER BY CASE WHEN ls.kind = 'imported' THEN 1 ELSE 0 END ASC, lc.created_at DESC, lc.id DESC"
@@ -137,25 +148,33 @@ def _query_non_holdout_label_rows(session: Session, label_set_id: str | None) ->
     return list(session.execute(text(sql)).all())
 
 
+def _valid_decided_score(raw_score: object) -> float | None:
+    if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+        return None
+    val = float(raw_score)
+    return val if (math.isfinite(val) and 0.0 <= val <= 1.0) else None
+
+
 def _fetch_decided_labels(
     session: Session, label_set_id: str | None, *, cfg: Mapping[str, Any] | None = None
-) -> list[tuple[str, str, str, str, float, str | None, str | None]]:
+) -> list[tuple[str, str, str, str, float, str | None, str | None, str]]:
     raw_rows = _query_non_holdout_label_rows(session, label_set_id)
     if not raw_rows:
         return []
     single_src = _infer_single_label_src(cfg, raw_rows)
     seen: set[tuple[str, str, str, str]] = set()
-    kept: list[tuple[str, str, tuple[str, str, str, str, float, str | None, str | None]]] = []
+    kept: list[tuple[str, str, tuple[str, str, str, str, float, str | None, str | None, str]]] = []
     for r in raw_rows:
         ul, sl, ur, sr = str(r[0]), str(r[1] or "default"), str(r[2]), str(r[3] or "default")
         key = _canon_label_dedup_key(ul, sl, ur, sr, single_src)
         if key in seen:
             continue
         seen.add(key)
-        if r[4] is not None:
+        if (score_f := _valid_decided_score(r[4])) is not None:
             ls_v = None if r[5] is None else str(r[5])
             rr_v = None if r[6] is None else str(r[6])
-            kept.append((str(r[7] or ""), str(r[8] or ""), (ul, sl, ur, sr, float(r[4]), ls_v, rr_v)))
+            q_src = str(r[9] or "manual").strip().lower() if len(r) > 9 else "manual"
+            kept.append((str(r[7] or ""), str(r[8] or ""), (ul, sl, ur, sr, score_f, ls_v, rr_v, q_src)))
     kept.sort(key=lambda item: (item[0], item[1]))
     return [item[2] for item in kept]
 
@@ -163,7 +182,7 @@ def _fetch_decided_labels(
 def _query_scored_features(
     con: DuckCon,
     scored_src: str,
-    lbl_rows: list[tuple[str, str, str, str, float, str | None, str | None]],
+    lbl_rows: list[tuple[str, str, str, str, float, str | None, str | None, str]],
     preferred_uid: str | None,
 ) -> dict[int, tuple[float, tuple[float, ...]]]:
     is_tbl = not scored_src.lstrip().lower().startswith("read_parquet")
@@ -194,9 +213,20 @@ def _query_scored_features(
         q_a = escape_identifier(alias)
         t_l, t_r = col_types.get(ul_col.lower(), ""), col_types.get(ur_col.lower(), "")
         w_src = _scored_src_match_clause("source_dataset_l" in col_types and "source_dataset_r" in col_types)
-        p_sql = f"MAX(CAST(s.{escape_identifier(prob_col)} AS DOUBLE))" if prob_col else "NULL::DOUBLE"
-        w_sql = f"MAX(CAST(s.{escape_identifier(mw_col)} AS DOUBLE))" if mw_col else "NULL::DOUBLE"
-        g_sql = "".join(f", COALESCE(MAX(CAST(s.{escape_identifier(gc)} AS DOUBLE)), 0.0::DOUBLE)" for gc in gamma_cols)
+        p_sql = (
+            f"MAX(CAST(s.{escape_identifier(prob_col)} AS DOUBLE)) FILTER (WHERE isfinite(CAST(s.{escape_identifier(prob_col)} AS DOUBLE)))"
+            if prob_col
+            else "NULL::DOUBLE"
+        )
+        w_sql = (
+            f"MAX(CAST(s.{escape_identifier(mw_col)} AS DOUBLE)) FILTER (WHERE isfinite(CAST(s.{escape_identifier(mw_col)} AS DOUBLE)))"
+            if mw_col
+            else "NULL::DOUBLE"
+        )
+        g_sql = "".join(
+            f", COALESCE(MAX(CAST(s.{escape_identifier(gc)} AS DOUBLE)) FILTER (WHERE isfinite(CAST(s.{escape_identifier(gc)} AS DOUBLE))), 0.0::DOUBLE)"
+            for gc in gamma_cols
+        )
         sql = (
             f"WITH exp AS ("  # noqa: S608
             f"SELECT _idx, {_cast_scored_uid('uid_l', t_l)} AS ul, {_cast_scored_uid('uid_r', t_r)} AS ur, src_l, src_r FROM {q_a} "
@@ -210,7 +240,9 @@ def _query_scored_features(
             gammas = tuple(
                 float(v) if isinstance(v, (int, float)) and math.isfinite(float(v)) else 0.0 for v in row[3:]
             )
-            out[int(row[0])] = (p_clean, (w_clean, *gammas))
+            # Avoid leaking Splink match_weight into Cleanlab OOF features when independent gamma_* vectors exist
+            feats = gammas if gammas else (w_clean,)
+            out[int(row[0])] = (p_clean, feats)
         return out
     finally:
         with contextlib.suppress(Exception):
@@ -247,6 +279,7 @@ def _load_labeled_scored_pairs(
             features=matched[i][1],
             label_set_id=r[5],
             round_id=r[6],
+            queue_source=r[7],
         )
         for i, r in enumerate(lbl_rows)
         if i in matched
@@ -254,34 +287,140 @@ def _load_labeled_scored_pairs(
     return mv, pairs
 
 
+def _compute_active_importance_weights(
+    store: ProjectStore, mv_ver: str | None, rows: Sequence[_LabeledScoredPair], *, bins: int = 10
+) -> tuple[list[float] | None, float | None]:
+    """Compute bounded population/sample density-ratio weights when active-learning queue labels are present."""
+    if not rows or not any(r.queue_source in _ACTIVE_QUEUE_SOURCES for r in rows):
+        return None, None
+    scored_src = find_scored_source(store, mv_ver, fallback_any=(mv_ver is None), include_pool=True)
+    if scored_src is None:
+        return None, None
+    con = store.get_duckdb_cursor()
+    try:
+        is_tbl = not scored_src.lstrip().lower().startswith("read_parquet")
+        desc_q = f"DESCRIBE {escape_identifier(scored_src.strip(chr(34)))}" if is_tbl else f"DESCRIBE FROM {scored_src}"
+        cols = {str(r[0]).lower(): str(r[0]) for r in con.execute(desc_q).fetchall()}
+        prob_sql = match_probability_sql(scored_src, cols)
+        if prob_sql is None:
+            return None, None
+        hist_sql = (
+            f"SELECT LEAST({bins - 1}, GREATEST(0, CAST(FLOOR(LEAST(1.0, GREATEST(0.0, CAST(match_probability AS DOUBLE))) * {bins}) AS INTEGER))) AS b, "  # noqa: S608
+            f"COUNT(*)::DOUBLE FROM ({prob_sql}) AS _s "
+            f"WHERE match_probability IS NOT NULL AND isfinite(CAST(match_probability AS DOUBLE)) GROUP BY 1"
+        )
+        pop_hist = {int(b): float(c) for b, c in con.execute(hist_sql).fetchall()}
+    finally:
+        con.close()
+    pop_tot = sum(pop_hist.values())
+    if pop_tot <= 0.0:
+        return None, None
+    samp_hist: dict[int, float] = {}
+    row_bins: list[int] = []
+    for r in rows:
+        b_idx = min(bins - 1, max(0, int(r.predicted_probability * bins)))
+        row_bins.append(b_idx)
+        samp_hist[b_idx] = samp_hist.get(b_idx, 0.0) + 1.0
+    n_s = float(len(rows))
+    raw_ws = [
+        min(10.0, max(0.1, (pop_hist.get(b_idx, 0.0) / pop_tot) / (samp_hist[b_idx] / n_s)))
+        if pop_hist.get(b_idx, 0.0) > 0.0
+        else 0.1
+        for b_idx in row_bins
+    ]
+    mean_w = sum(raw_ws) / len(raw_ws)
+    norm_ws = [w / mean_w for w in raw_ws] if mean_w > 0.0 else [1.0] * len(raw_ws)
+    if all(abs(w - norm_ws[0]) <= 1e-6 for w in norm_ws):
+        return None, None
+    return norm_ws, max(10.0 / max(mean_w, 1e-6), max(norm_ws))
+
+
+def _oof_beta_calibrated_probs(
+    raw_probs: Sequence[float], ys: Sequence[int], *, max_eta: float, weights: Sequence[float] | None, seed: int
+) -> list[float]:
+    n = len(raw_probs)
+    pos = [i for i, y in enumerate(ys) if y == 1]
+    neg = [i for i, y in enumerate(ys) if y == 0]
+    k = min(5, len(pos), len(neg))
+    if k < 2:
+        a, b, c, _, _ = fit_asymmetric_beta_calibration(raw_probs, ys, max_eta=max_eta, weights=weights)
+        return apply_beta_calibration(raw_probs, a, b, c)
+    rng = random.Random(seed)
+    rng.shuffle(pos)
+    rng.shuffle(neg)
+    fold_ids = [0] * n
+    for rank, idx in enumerate(pos):
+        fold_ids[idx] = rank % k
+    for rank, idx in enumerate(neg):
+        fold_ids[idx] = rank % k
+    oof = [0.5] * n
+    for f in range(k):
+        tr_idx = [i for i in range(n) if fold_ids[i] != f]
+        va_idx = [i for i in range(n) if fold_ids[i] == f]
+        tr_w = [weights[i] for i in tr_idx] if weights is not None else None
+        a, b, c, _, _ = fit_asymmetric_beta_calibration(
+            [raw_probs[i] for i in tr_idx], [ys[i] for i in tr_idx], max_eta=max_eta, weights=tr_w
+        )
+        va_cal = apply_beta_calibration([raw_probs[i] for i in va_idx], a, b, c)
+        for idx, val in zip(va_idx, va_cal, strict=True):
+            oof[idx] = val
+    return oof
+
+
+def _stratified_beta_ltt_split(
+    rows: Sequence[_LabeledScoredPair], *, seed: int, fit_fraction: float = 0.30
+) -> tuple[list[int], list[int]]:
+    pos = [i for i, r in enumerate(rows) if r.binary_label == 1]
+    neg = [i for i, r in enumerate(rows) if r.binary_label == 0]
+    rng = random.Random(seed)
+    rng.shuffle(pos)
+    rng.shuffle(neg)
+    n_fit_pos = max(1, round(len(pos) * fit_fraction)) if len(pos) >= 2 else 0
+    n_fit_neg = max(1, round(len(neg) * fit_fraction)) if len(neg) >= 2 else 0
+    fit_idx = sorted(pos[:n_fit_pos] + neg[:n_fit_neg])
+    cert_idx = sorted(pos[n_fit_pos:] + neg[n_fit_neg:])
+    return fit_idx, cert_idx
+
+
 def _calibration_reliability(
-    probs: Sequence[float], ys: Sequence[int], bins: int
+    probs: Sequence[float],
+    ys: Sequence[int],
+    bins: int,
+    *,
+    weights: Sequence[float] | None = None,
+    eta_01: float = 0.0,
+    eta_10: float = 0.0,
 ) -> tuple[float, float, list[CalibrationReliabilityBin]]:
-    n = len(probs)
-    brier = sum((p - float(y)) ** 2 for p, y in zip(probs, ys, strict=True)) / n
-    buckets: list[list[tuple[float, int]]] = [[] for _ in range(bins)]
-    for p, y in zip(probs, ys, strict=True):
+    ws = [1.0] * len(probs) if weights is None else list(weights)
+    w_tot = sum(ws)
+    denom_noise = max(1e-6, 1.0 - eta_01 - eta_10)
+    brier_acc = 0.0
+    buckets: list[list[tuple[float, float, float]]] = [[] for _ in range(bins)]
+    for p, y, w in zip(probs, ys, ws, strict=True):
+        y_hat = (float(y) - eta_01) / denom_noise
+        brier_acc += w * (p * p + (1.0 - 2.0 * p) * y_hat)
         idx = min(bins - 1, max(0, int(p * bins)))
-        buckets[idx].append((p, y))
+        buckets[idx].append((p, y_hat, w))
+    brier = min(1.0, max(0.0, brier_acc / max(1e-12, w_tot)))
     ece = 0.0
     rel_bins: list[CalibrationReliabilityBin] = []
     for i, bkt in enumerate(buckets):
         if not bkt:
             continue
-        cnt = len(bkt)
-        mean_p = sum(p for p, _ in bkt) / cnt
-        emp_r = sum(y for _, y in bkt) / cnt
-        ece += (cnt / n) * abs(mean_p - emp_r)
+        bw = sum(w for _, _, w in bkt)
+        mean_p = sum(p * w for p, _, w in bkt) / bw
+        emp_r = min(1.0, max(0.0, sum(yh * w for _, yh, w in bkt) / bw))
+        ece += (bw / max(1e-12, w_tot)) * abs(mean_p - emp_r)
         rel_bins.append(
             CalibrationReliabilityBin(
                 bin_lower=round(i / bins, 6),
                 bin_upper=round((i + 1) / bins, 6),
-                count=cnt,
-                mean_predicted=round(mean_p, 6),
+                count=len(bkt),
+                mean_predicted=round(min(1.0, max(0.0, mean_p)), 6),
                 empirical_positive_rate=round(emp_r, 6),
             )
         )
-    return round(min(1.0, ece), 6), round(min(1.0, brier), 6), rel_bins
+    return round(min(1.0, ece), 6), round(brier, 6), rel_bins
 
 
 def _zone_empirical_stats(

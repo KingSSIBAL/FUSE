@@ -12,7 +12,11 @@ from splink import ColumnExpression
 
 from fused_engine.splink_layer import _compat as _c
 from fused_engine.splink_layer.settings.blocking import _first_not_none, _norm
-from fused_engine.splink_layer.settings.levels import _build_custom_comparison_from_levels, _is_exact
+from fused_engine.splink_layer.settings.levels import (
+    _build_custom_comparison_from_levels,
+    _is_exact,
+    _validate_prob_vector,
+)
 from fused_engine.sqlutil import SAFE_IDENTIFIER_REGEX, unquote_identifier, validate_where_clause
 
 _DA, _SA = "distance_threshold_or_thresholds", "score_threshold_or_thresholds"
@@ -80,7 +84,7 @@ def _is_str(kw: dict[str, Any]) -> bool:
     )
 
 
-def _num_thresholds(raw: Any, default: list[Any]) -> list[int | float]:
+def _num_thresholds(raw: Any, default: list[Any], *, descending: bool | None = None) -> list[int | float]:
     if raw is None or raw == [] or raw == ():
         return list(default)
     vals = (
@@ -92,7 +96,13 @@ def _num_thresholds(raw: Any, default: list[Any]) -> list[int | float]:
         isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(float(x)) for x in vals
     ):
         raise ValueError("Thresholds must be finite numbers")
-    return vals
+    if descending is None:
+        return vals
+    deduped: list[int | float] = []
+    for v in sorted(vals, reverse=descending):
+        if not deduped or float(v) != float(deduped[-1]):
+            deduped.append(v)
+    return deduped
 
 
 def _safe_dt_fmt(fmt: Any) -> str | None:
@@ -119,7 +129,7 @@ def _build_forename_surname_cmp(col: Any, kw: dict[str, Any]) -> _c.ComparisonCr
     if not (sn := kw.get("surname_col_name") or kw.get("surname_col") or kw.get("surname")):
         raise ValueError("ForenameSurnameComparison requires 'surname_col_name'")
     jw_raw = _first_not_none(kw, "jaro_winkler_thresholds", "score_thresholds")
-    jw_t = [float(x) for x in _num_thresholds(jw_raw, [0.92, 0.88])]
+    jw_t = [float(x) for x in _num_thresholds(jw_raw, [0.92, 0.88], descending=True)]
     cast_sn = isinstance(col, ColumnExpression) or is_non_string_col_type(kw.get("surname_column_type"))
     sn_arg: Any = _col_expr(str(sn), cast_sn)
     return cl.ForenameSurnameComparison(
@@ -168,18 +178,19 @@ def _build_distance_km_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator
     if not lon:
         raise ValueError("DistanceInKMAtThresholds requires 'long_col'")
     raw_km = _first_not_none(kw, "km_thresholds", "thresholds")
-    km_t = [float(x) for x in _num_thresholds(raw_km, [5, 25])]
+    km_t = [float(x) for x in _num_thresholds(raw_km, [5, 25], descending=False)]
     return cl.DistanceInKMAtThresholds(lat, str(lon), km_thresholds=km_t)
 
 
 def _build_pairwise_str_dist_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator:
-    fn = str(kw.get("distance_function_name") or "levenshtein")
+    fn = str(kw.get("distance_function_name") or "levenshtein").strip().lower()
     if fn not in ("levenshtein", "damerau_levenshtein", "jaro_winkler", "jaro"):
         raise ValueError(f"Invalid pairwise string distance function '{fn}'")
+    is_sim = fn in ("jaro_winkler", "jaro")
     raw_thr = _first_not_none(
         kw, "distance_threshold_or_thresholds", "distance_thresholds", "score_thresholds", "thresholds"
     )
-    thr = _num_thresholds(raw_thr, [0.92, 0.8] if fn in ("jaro_winkler", "jaro") else [1, 2])
+    thr = _num_thresholds(raw_thr, [0.92, 0.8] if is_sim else [1, 2], descending=is_sim)
     return cl.PairwiseStringDistanceFunctionAtThresholds(
         col, distance_function_name=cast("Any", fn), distance_threshold_or_thresholds=thr
     )
@@ -190,12 +201,13 @@ def _build_distance_fn_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator
     if not SAFE_IDENTIFIER_REGEX.fullmatch(fn):
         raise ValueError(f"Invalid distance_function_name '{fn}'")
     validate_where_clause(f"{fn}(1, 2) <= 1")
-    sim_fn = "similarity" in fn or fn in ("jaro", "jaro_winkler", "jaccard")
+    fn_low = fn.lower()
+    sim_fn = "similarity" in fn_low or fn_low in ("jaro", "jaro_winkler", "jaccard")
+    hims = bool(kw["higher_is_more_similar"]) if kw.get("higher_is_more_similar") is not None else sim_fn
     raw_thr = _first_not_none(
         kw, "distance_threshold_or_thresholds", "distance_thresholds", "score_thresholds", "thresholds"
     )
-    thr = [float(x) for x in _num_thresholds(raw_thr, [0.9, 0.8] if sim_fn else [1, 2])]
-    hims = bool(kw["higher_is_more_similar"]) if kw.get("higher_is_more_similar") is not None else sim_fn
+    thr = [float(x) for x in _num_thresholds(raw_thr, [0.9, 0.8] if sim_fn else [1, 2], descending=hims)]
     return cl.DistanceFunctionAtThresholds(
         col, distance_function_name=fn, distance_threshold_or_thresholds=thr, higher_is_more_similar=hims
     )
@@ -203,23 +215,23 @@ def _build_distance_fn_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator
 
 def _build_cosine_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator:
     raw_t = _first_not_none(kw, "score_thresholds", _SA, "thresholds")
-    thr = [float(x) for x in _num_thresholds(raw_t, [0.9, 0.8, 0.7])]
+    thr = [float(x) for x in _num_thresholds(raw_t, [0.9, 0.8, 0.7], descending=True)]
     return cl.CosineSimilarityAtThresholds(col, score_threshold_or_thresholds=thr)
 
 
 def _build_array_cmp(col: str, kw: dict[str, Any]) -> _c.ComparisonCreator:
     raw_s = _first_not_none(kw, "size_thresholds", "size_threshold_or_thresholds", "sizes")
-    sizes = [int(x) for x in _num_thresholds(raw_s, [1])]
+    sizes = [int(x) for x in _num_thresholds(raw_s, [1], descending=True)]
     return cl.ArrayIntersectAtSizes(col, size_threshold_or_thresholds=sizes)
 
 
 def _build_name_cmp(col: Any, kw: dict[str, Any]) -> _c.ComparisonCreator:
-    jw_t = [float(x) for x in _num_thresholds(kw.get("jaro_winkler_thresholds"), [0.92, 0.88, 0.7])]
+    jw_t = [float(x) for x in _num_thresholds(kw.get("jaro_winkler_thresholds"), [0.92, 0.88, 0.7], descending=True)]
     return cl.NameComparison(col, jaro_winkler_thresholds=jw_t, dmeta_col_name=kw.get("dmeta_col_name"))
 
 
 def _build_postcode_cmp(col: Any, kw: dict[str, Any]) -> _c.ComparisonCreator:
-    km_t = [float(x) for x in _num_thresholds(kw.get("km_thresholds"), [1, 10, 100])]
+    km_t = [float(x) for x in _num_thresholds(kw.get("km_thresholds"), [1, 10, 100], descending=False)]
     return cl.PostcodeComparison(
         col,
         lat_col=kw.get("lat_col"),
@@ -271,9 +283,9 @@ def _configure_cmp(comp: _c.ComparisonCreator, kw: dict[str, Any]) -> _c.Compari
     if kw.get("term_frequency_adjustments") is not None:
         cfg["term_frequency_adjustments"] = bool(kw["term_frequency_adjustments"])
     if (mp := kw.get("m_probabilities")) is not None:
-        cfg["m_probabilities"] = list(mp)
+        cfg["m_probabilities"] = _validate_prob_vector(mp, "m_probabilities")
     if (up := kw.get("u_probabilities")) is not None:
-        cfg["u_probabilities"] = list(up)
+        cfg["u_probabilities"] = _validate_prob_vector(up, "u_probabilities")
     return comp.configure(**cfg) if cfg else comp
 
 
@@ -282,9 +294,11 @@ def _build_str_m_cmp(
 ) -> _c.ComparisonCreator:
     cls, fn, arg, dt = _STR_M[base]
     g = kw.get
-    t = _num_thresholds(_first_not_none(kw, "score_thresholds", "distance_thresholds", arg, "thresholds"), dt)
+    t = _num_thresholds(
+        _first_not_none(kw, "score_thresholds", "distance_thresholds", arg, "thresholds"), dt, descending=(arg == _SA)
+    )
     comp: _c.ComparisonCreator = _configure_cmp(cls(col_name=col_arg, **{arg: t}), kw)
-    if g("sentinel_hoisting", True) and len(t) >= 2:
+    if g("sentinel_hoisting", True) or base == "jaccard":
         if lvs := list[Any](comp.get_configured_comparison_levels()):
             sc = column_name.strip('"').replace('"', '""')
             al = f'CAST("{sc}_l" AS VARCHAR)' if cast_str else f'"{sc}_l"'
@@ -292,7 +306,7 @@ def _build_str_m_cmp(
             null_sql = (
                 f'"{sc}_l" IS NULL OR "{sc}_r" IS NULL OR length({al}) = 0 OR length({ar}) = 0'
                 if base == "jaccard"
-                else f'{fn}({al}, {ar}) = -100 OR "{sc}_l" IS NULL OR "{sc}_r" IS NULL'
+                else f'{fn}({al}, {ar}) = -100 OR "{sc}_l" IS NULL OR "{sc}_r" IS NULL OR length({al}) = 0 OR length({ar}) = 0'
             )
             nl = cll.CustomLevel(null_sql, "Null")
             nl.configure(is_null_level=True)

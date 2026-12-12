@@ -153,19 +153,90 @@ def _stratified_fold_ids(labels: Sequence[int], k: int, *, seed: int = 42) -> li
     return fold_ids
 
 
-def _clean_cl_inputs(features: Sequence[Sequence[float]], labels: Sequence[int]) -> tuple[list[list[float]], list[int]]:
+def _binary_label(raw_y: float | int) -> int:
+    val = _finite_float(raw_y, "labels")
+    if not (0.0 <= val <= 1.0):
+        raise ValueError(f"labels must lie in [0.0, 1.0], got {raw_y!r}")
+    return 1 if val >= 0.5 else 0
+
+
+def _clean_cl_inputs(
+    features: Sequence[Sequence[float]], labels: Sequence[float | int]
+) -> tuple[list[list[float]], list[int]]:
     d = len(features[0])
     clean_x: list[list[float]] = []
     for row in features:
         if len(row) != d:
             raise ValueError("Invalid inconsistent feature dimensions")
         clean_x.append([_finite_float(x, "features") for x in row])
-    bin_y = [1 if int(_finite_float(y, "labels")) else 0 for y in labels]
+    bin_y = [_binary_label(y) for y in labels]
     return clean_x, bin_y
 
 
+def _confident_joint_counts(oof_p: Sequence[float], bin_y: Sequence[int], t_0: float, t_1: float) -> list[list[int]]:
+    counts = [[0, 0], [0, 0]]
+    eps = 1e-12
+    for p, y in zip(oof_p, bin_y, strict=True):
+        p0, p1 = 1.0 - p, p
+        m0, m1 = p0 >= t_0 - eps, p1 >= t_1 - eps
+        if m0 and m1:
+            counts[y][1 if p1 >= p0 else 0] += 1
+        elif m1:
+            counts[y][1] += 1
+        elif m0:
+            counts[y][0] += 1
+    return counts
+
+
+def compute_calibrated_confident_joint(
+    oof_p: Sequence[float], bin_y: Sequence[int]
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """Compute Northcutt et al. (2021) Eqs. 1-3 calibrated confident joint Q_{y_tilde, y*}."""
+    n = len(bin_y)
+    if n == 0 or len(oof_p) != n:
+        return ((0.0, 0.0), (0.0, 0.0))
+    pos_scores = [oof_p[i] for i in range(n) if bin_y[i] == 1]
+    neg_scores = [1.0 - oof_p[i] for i in range(n) if bin_y[i] == 0]
+    if not pos_scores or not neg_scores:
+        return ((0.0, 0.0), (0.0, 0.0))
+    counts = _confident_joint_counts(oof_p, bin_y, sum(neg_scores) / len(neg_scores), sum(pos_scores) / len(pos_scores))
+    n_by_cls = (len(neg_scores), len(pos_scores))
+    cal = [[0.0, 0.0], [0.0, 0.0]]
+    for cls in (0, 1):
+        row_s = counts[cls][0] + counts[cls][1]
+        if row_s > 0:
+            scale = n_by_cls[cls] / row_s
+            cal[cls][0], cal[cls][1] = counts[cls][0] * scale, counts[cls][1] * scale
+    tot = cal[0][0] + cal[0][1] + cal[1][0] + cal[1][1]
+    if tot <= 0.0:
+        return ((0.0, 0.0), (0.0, 0.0))
+    return ((cal[0][0] / tot, cal[0][1] / tot), (cal[1][0] / tot, cal[1][1] / tot))
+
+
+def _pbnr_keep_mask(oof_p: Sequence[float], bin_y: Sequence[int]) -> list[bool]:
+    n = len(bin_y)
+    q_joint = compute_calibrated_confident_joint(oof_p, bin_y)
+    keep = [True] * n
+    k_01 = min(sum(1 for y in bin_y if y == 0), round(n * q_joint[0][1]))
+    k_10 = min(sum(1 for y in bin_y if y == 1), round(n * q_joint[1][0]))
+    if k_01 > 0:
+        neg_ranked = sorted((i for i in range(n) if bin_y[i] == 0), key=lambda i: (-oof_p[i], i))
+        for idx in neg_ranked[:k_01]:
+            keep[idx] = False
+    if k_10 > 0:
+        pos_ranked = sorted((i for i in range(n) if bin_y[i] == 1), key=lambda i: (oof_p[i], i))
+        for idx in pos_ranked[:k_10]:
+            keep[idx] = False
+    return keep
+
+
 def detect_noisy_labels_confident_learning(
-    features: Sequence[Sequence[float]], labels: Sequence[int], *, folds: int = 5, l2: float = 2.0, seed: int = 42
+    features: Sequence[Sequence[float]],
+    labels: Sequence[float | int],
+    *,
+    folds: int = 5,
+    l2: float = 2.0,
+    seed: int = 42,
 ) -> tuple[list[bool], list[float]]:
     folds_i = _non_bool_int(folds, "folds")
     l2_f = _finite_float(l2, "l2")
@@ -191,17 +262,8 @@ def detect_noisy_labels_confident_learning(
             if fold_ids[i] == f:
                 z_row = _apply_standardize_row(clean_x[i], stats)
                 oof_p[i] = _sigmoid(theta[0] + sum(t * x for t, x in zip(theta[1:], z_row, strict=True)))
-    pos_scores = [oof_p[i] for i in range(n) if bin_y[i] == 1]
-    neg_scores = [1.0 - oof_p[i] for i in range(n) if bin_y[i] == 0]
-    t_1, t_0 = sum(pos_scores) / len(pos_scores), sum(neg_scores) / len(neg_scores)
     self_conf = [oof_p[i] if bin_y[i] == 1 else 1.0 - oof_p[i] for i in range(n)]
-    keep_mask = [
-        not ((1.0 - p) >= t_0 and (p < t_1 or (1.0 - p) > p))
-        if y == 1
-        else not (p >= t_1 and ((1.0 - p) < t_0 or p > (1.0 - p)))
-        for p, y in zip(oof_p, bin_y, strict=True)
-    ]
-    return keep_mask, self_conf
+    return _pbnr_keep_mask(oof_p, bin_y), self_conf
 
 
 def apply_beta_calibration(raw_probs: Sequence[float], a: float, b: float, c: float) -> list[float]:
@@ -211,30 +273,49 @@ def apply_beta_calibration(raw_probs: Sequence[float], a: float, b: float, c: fl
     return [_sigmoid(a_f * math.log(cp := _clip_prob(p)) - b_f * math.log(1.0 - cp) + c_f) for p in raw_probs]
 
 
-def _beta_nll(
-    params: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float
-) -> float:
-    a, b, c, eta = params
-    pen = (1e4 * a * a if a < 0.0 else 0.0) + (1e4 * b * b if b < 0.0 else 0.0)
+def _eta_penalty(eta: float, max_eta: float) -> float:
     if eta < 0.0:
-        pen += 1e4 * eta * eta
-    elif eta > max_eta:
-        pen += 1e4 * (eta - max_eta) ** 2
-    a_c, b_c, eta_c = max(0.0, a), max(0.0, b), min(max_eta, max(0.0, eta))
-    one_m_2eta = 1.0 - 2.0 * eta_c
+        return 1e4 * eta * eta
+    if eta > max_eta:
+        return 1e4 * (eta - max_eta) ** 2
+    return 0.0
+
+
+def _beta_nll(
+    params: Sequence[float],
+    lp: Sequence[float],
+    l1p: Sequence[float],
+    ys: Sequence[float],
+    max_eta: float,
+    weights: Sequence[float] | None = None,
+) -> float:
+    is_asym = len(params) == 5
+    a, b, c = params[0], params[1], params[2]
+    eta_01 = params[3]
+    eta_10 = params[4] if is_asym else params[3]
+    pen = (1e4 * a * a if a < 0.0 else 0.0) + (1e4 * b * b if b < 0.0 else 0.0) + _eta_penalty(eta_01, max_eta)
+    if is_asym:
+        pen += _eta_penalty(eta_10, max_eta)
+    a_c, b_c = max(0.0, a), max(0.0, b)
+    e01_c = min(max_eta, max(0.0, eta_01))
+    e10_c = min(max_eta, max(0.0, eta_10))
+    slope = 1.0 - e01_c - e10_c
     nll = 0.0
-    for lpi, l1pi, y in zip(lp, l1p, ys, strict=True):
+    w_sum = 0.0
+    w_sq = 0.0
+    for idx, (lpi, l1pi, y) in enumerate(zip(lp, l1p, ys, strict=True)):
+        w = 1.0 if weights is None else weights[idx]
         z = a_c * lpi - b_c * l1pi + c
-        if z >= 0.0:
-            q = 1.0 / (1.0 + math.exp(-min(z, 500.0)))
-        else:
-            ez = math.exp(max(z, -500.0))
-            q = ez / (1.0 + ez)
-        q_obs = eta_c + one_m_2eta * q
+        q = (1.0 / (1.0 + math.exp(-min(z, 500.0)))) if z >= 0.0 else ((ez := math.exp(max(z, -500.0))) / (1.0 + ez))
+        q_obs = e01_c + slope * q
         q_obs = 1e-12 if q_obs < 1e-12 else (1.0 - 1e-12 if q_obs > 1.0 - 1e-12 else q_obs)
-        nll -= y * math.log(q_obs) + (1.0 - y) * math.log(1.0 - q_obs)
-    reg = (0.05 / max(1, len(ys))) * ((a_c - 1.0) ** 2 + (b_c - 1.0) ** 2 + c * c + eta_c * eta_c)
-    return nll / len(ys) + reg + pen
+        nll -= w * (y * math.log(q_obs) + (1.0 - y) * math.log(1.0 - q_obs))
+        w_sum += w
+        w_sq += w * w
+    n_eff = ((w_sum * w_sum) / w_sq) if (weights is not None and w_sq > 0.0) else float(max(1, len(ys)))
+    eta_reg = (e01_c * e01_c + e10_c * e10_c) if is_asym else (e01_c * e01_c)
+    reg = (0.05 / max(1.0, n_eff)) * ((a_c - 1.0) ** 2 + (b_c - 1.0) ** 2 + c * c + eta_reg)
+    return nll / max(1e-12, w_sum) + reg + pen
 
 
 def _nm_contract_or_shrink(
@@ -246,18 +327,19 @@ def _nm_contract_or_shrink(
     l1p: Sequence[float],
     ys: Sequence[float],
     max_eta: float,
+    weights: Sequence[float] | None = None,
 ) -> list[tuple[float, list[float]]]:
     dim = len(simplex) - 1
     worst_val, worst_pt = simplex[-1]
     if f_refl < worst_val:
         out_c = [centroid[j] + 0.5 * (refl[j] - centroid[j]) for j in range(dim)]
-        f_out = _beta_nll(out_c, lp, l1p, ys, max_eta)
+        f_out = _beta_nll(out_c, lp, l1p, ys, max_eta, weights)
         if f_out <= f_refl:
             simplex[-1] = (f_out, out_c)
             return simplex
     else:
         in_c = [centroid[j] + 0.5 * (worst_pt[j] - centroid[j]) for j in range(dim)]
-        f_in = _beta_nll(in_c, lp, l1p, ys, max_eta)
+        f_in = _beta_nll(in_c, lp, l1p, ys, max_eta, weights)
         if f_in < worst_val:
             simplex[-1] = (f_in, in_c)
             return simplex
@@ -265,7 +347,12 @@ def _nm_contract_or_shrink(
     return [simplex[0]] + [
         (
             _beta_nll(
-                pt := [best_pt[j] + 0.5 * (simplex[i][1][j] - best_pt[j]) for j in range(dim)], lp, l1p, ys, max_eta
+                pt := [best_pt[j] + 0.5 * (simplex[i][1][j] - best_pt[j]) for j in range(dim)],
+                lp,
+                l1p,
+                ys,
+                max_eta,
+                weights,
             ),
             pt,
         )
@@ -279,54 +366,93 @@ def _nm_simplex_step(
     l1p: Sequence[float],
     ys: Sequence[float],
     max_eta: float,
+    weights: Sequence[float] | None = None,
 ) -> list[tuple[float, list[float]]]:
     dim = len(simplex) - 1
     centroid = [sum(simplex[i][1][j] for i in range(dim)) / dim for j in range(dim)]
     worst_pt = simplex[-1][1]
     refl = [centroid[j] + (centroid[j] - worst_pt[j]) for j in range(dim)]
-    f_refl = _beta_nll(refl, lp, l1p, ys, max_eta)
+    f_refl = _beta_nll(refl, lp, l1p, ys, max_eta, weights)
     if simplex[0][0] <= f_refl < simplex[-2][0]:
         simplex[-1] = (f_refl, refl)
         return simplex
     if f_refl < simplex[0][0]:
         exp_pt = [centroid[j] + 2.0 * (refl[j] - centroid[j]) for j in range(dim)]
-        f_exp = _beta_nll(exp_pt, lp, l1p, ys, max_eta)
+        f_exp = _beta_nll(exp_pt, lp, l1p, ys, max_eta, weights)
         simplex[-1] = (f_exp, exp_pt) if f_exp < f_refl else (f_refl, refl)
         return simplex
-    return _nm_contract_or_shrink(simplex, centroid, refl, f_refl, lp, l1p, ys, max_eta)
+    return _nm_contract_or_shrink(simplex, centroid, refl, f_refl, lp, l1p, ys, max_eta, weights)
 
 
 def _run_beta_nelder_mead(
-    start: Sequence[float], lp: Sequence[float], l1p: Sequence[float], ys: Sequence[float], max_eta: float
+    start: Sequence[float],
+    lp: Sequence[float],
+    l1p: Sequence[float],
+    ys: Sequence[float],
+    max_eta: float,
+    weights: Sequence[float] | None = None,
 ) -> tuple[float, list[float]]:
-    steps = (0.5, 0.5, 0.5, max(0.05, 0.3 * max_eta))
-    pts = [list(start)] + [[start[j] + (steps[j] if j == i else 0.0) for j in range(4)] for i in range(4)]
-    simplex = [(_beta_nll(pt, lp, l1p, ys, max_eta), pt) for pt in pts]
-    for _ in range(600):
+    dim = len(start)
+    eta_step = max(0.05, 0.3 * max_eta)
+    steps = (0.5, 0.5, 0.5, eta_step, eta_step)[:dim]
+    pts = [list(start)] + [[start[j] + (steps[j] if j == i else 0.0) for j in range(dim)] for i in range(dim)]
+    simplex = [(_beta_nll(pt, lp, l1p, ys, max_eta, weights), pt) for pt in pts]
+    for _ in range(380):
         simplex.sort(key=lambda item: item[0])
-        if simplex[-1][0] - simplex[0][0] < 1e-9:
+        if simplex[-1][0] - simplex[0][0] < 1e-8:
             break
-        simplex = _nm_simplex_step(simplex, lp, l1p, ys, max_eta)
+        simplex = _nm_simplex_step(simplex, lp, l1p, ys, max_eta, weights)
     simplex.sort(key=lambda item: item[0])
     return simplex[0]
 
 
-def fit_noise_aware_beta_calibration(
-    raw_probs: Sequence[float], labels: Sequence[int], *, max_eta: float = 0.30
-) -> tuple[float, float, float, float]:
+def _validate_beta_weights(weights: Sequence[float] | None, n: int) -> list[float] | None:
+    if weights is None:
+        return None
+    if len(weights) != n:
+        raise ValueError("weights and raw_probs must have equal length")
+    ws = [_finite_float(w, "weights") for w in weights]
+    if any(w <= 0.0 for w in ws):
+        raise ValueError("weights must be strictly positive")
+    return ws
+
+
+def fit_asymmetric_beta_calibration(
+    raw_probs: Sequence[float],
+    labels: Sequence[float | int],
+    *,
+    max_eta: float = 0.30,
+    weights: Sequence[float] | None = None,
+) -> tuple[float, float, float, float, float]:
+    """Fit class-conditional asymmetric noise-aware Beta calibration (a, b, c, eta_01, eta_10)."""
     eta_f = _finite_float(max_eta, "max_eta")
     if len(raw_probs) != len(labels) or not (0.0 <= eta_f < 0.5):
         raise ValueError("raw_probs and labels must match in length and max_eta must lie in [0, 0.5)")
+    ws = _validate_beta_weights(weights, len(raw_probs))
     if not raw_probs:
-        return 1.0, 1.0, 0.0, 0.0
+        return 1.0, 1.0, 0.0, 0.0, 0.0
     clipped = [_clip_prob(p) for p in raw_probs]
     lp = [math.log(p) for p in clipped]
     l1p = [math.log(1.0 - p) for p in clipped]
-    ys = [1.0 if int(_finite_float(y, "labels")) else 0.0 for y in labels]
-    cand_a = _run_beta_nelder_mead((1.0, 1.0, 0.0, 0.0), lp, l1p, ys, eta_f)
-    cand_b = _run_beta_nelder_mead((1.0, 1.0, 0.0, min(0.10, eta_f)), lp, l1p, ys, eta_f)
-    _, best = cand_a if cand_a[0] <= cand_b[0] else cand_b
-    return max(0.0, best[0]), max(0.0, best[1]), best[2], min(eta_f, max(0.0, best[3]))
+    ys = [float(_binary_label(y)) for y in labels]
+    m_eta = min(0.10, eta_f)
+    starts: list[tuple[float, ...]] = [(1.0, 1.0, 0.0, 0.0, 0.0)]
+    if eta_f > 0.0:
+        starts.extend(((1.0, 1.0, 0.0, m_eta, m_eta), (1.0, 1.0, 0.0, 0.0, m_eta)))
+    best_val, best = min((_run_beta_nelder_mead(st, lp, l1p, ys, eta_f, ws) for st in starts), key=lambda item: item[0])
+    _ = best_val
+    return (max(0.0, best[0]), max(0.0, best[1]), best[2], min(eta_f, max(0.0, best[3])), min(eta_f, max(0.0, best[4])))
+
+
+def fit_noise_aware_beta_calibration(
+    raw_probs: Sequence[float],
+    labels: Sequence[float | int],
+    *,
+    max_eta: float = 0.30,
+    weights: Sequence[float] | None = None,
+) -> tuple[float, float, float, float]:
+    a, b, c, e01, e10 = fit_asymmetric_beta_calibration(raw_probs, labels, max_eta=max_eta, weights=weights)
+    return a, b, c, 0.5 * (e01 + e10)
 
 
 def _binom_cdf_le(k: int, n: int, alpha: float) -> float:
@@ -334,7 +460,9 @@ def _binom_cdf_le(k: int, n: int, alpha: float) -> float:
         return 1.0
     if k < 0:
         return 0.0
-    la, l1a = math.log(alpha), math.log(1.0 - alpha)
+    if not (0.0 < alpha < 1.0):
+        return 1.0
+    la, l1a = math.log(alpha), math.log1p(-alpha)
     ln_fact_n = math.lgamma(n + 1)
     log_terms = [ln_fact_n - math.lgamma(j + 1) - math.lgamma(n - j + 1) + j * la + (n - j) * l1a for j in range(k + 1)]
     m_log = max(log_terms)
@@ -365,7 +493,7 @@ def _weighted_betting_p_value(
     ws: Sequence[float], errs: Sequence[int] | None, max_weight: float, alpha: float
 ) -> float:
     """Finite-sample valid Waudby-Smith & Ramdas (2024) fixed-prior betting-mixture e-value p-value."""
-    if not ws or max_weight <= 0.0:
+    if not ws or max_weight <= 0.0 or not (0.0 < alpha < 1.0) or (1.0 - alpha) <= 0.0:
         return 1.0
     log_terms: list[float] = []
     for frac, prior in zip(_BET_FRACS, _BET_PRIORS, strict=True):
@@ -431,7 +559,9 @@ def _resolve_ltt_weights(
         raise ValueError("Specify only one of weights or sample_weights")
     raw = weights if weights is not None else sample_weights
     if raw is None:
-        return None, True, _validate_ltt_max_weight(max_weight, None, is_uniform=True)
+        eff_mw = _validate_ltt_max_weight(max_weight, 1.0 if n_probs > 0 else None, is_uniform=True)
+        is_unif = max_weight is None or n_probs == 0 or abs(eff_mw - 1.0) <= 1e-9 * max(1.0, abs(eff_mw))
+        return None, is_unif, eff_mw
     if len(raw) != n_probs:
         raise ValueError("weights and cal_probs must have equal length")
     if not raw:
@@ -440,8 +570,9 @@ def _resolve_ltt_weights(
     if any(w <= 0.0 for w in ws):
         raise ValueError("weights must be strictly positive")
     w0 = ws[0]
-    is_uniform = all(abs(w - w0) <= 1e-9 * max(1.0, abs(w0)) for w in ws)
-    eff_mw = _validate_ltt_max_weight(max_weight, max(ws), is_uniform=is_uniform)
+    sample_uniform = all(abs(w - w0) <= 1e-9 * max(1.0, abs(w0)) for w in ws)
+    eff_mw = _validate_ltt_max_weight(max_weight, max(ws), is_uniform=sample_uniform)
+    is_uniform = sample_uniform and abs(eff_mw - w0) <= 1e-9 * max(1.0, abs(eff_mw))
     return ws, is_uniform, eff_mw
 
 
@@ -467,30 +598,39 @@ def _fst_certify_tail(
     max_weight: float,
     is_upper: bool,
 ) -> list[float]:
-    m_min = math.ceil(math.log(delta_half) / math.log(1.0 - alpha))
-    certified: list[float] = []
-    prev_m = 0
-    last_skipped_m = 0
+    """Holm-Bonferroni finite-sample FWER-controlled LTT certification over all grid thresholds."""
+    if not grid or delta_half <= 0.0:
+        return []
+    k_grid = len(grid)
+    p_vals: list[float] = []
+    first_for_m: list[bool] = []
+    prev_m = -1
+    prev_p = 1.0
     for tau in grid:
         ws, errs = _region_items(pairs, tau, is_upper=is_upper)
         m = len(ws)
-        if m == 0 or (not certified and m == last_skipped_m):
-            continue
-        if not certified and (
-            m < m_min if uniform else _weighted_betting_p_value(ws, None, max_weight, alpha) > delta_half
-        ):
-            last_skipped_m = m
-            continue
-        if certified and m == prev_m:
-            continue
-        p_val = (
-            _binom_cdf_le(sum(errs), m, alpha) if uniform else _weighted_betting_p_value(ws, errs, max_weight, alpha)
-        )
-        if p_val > delta_half:
+        if m == 0:
+            p_val = 1.0
+            first_for_m.append(False)
+        elif m == prev_m:
+            p_val = prev_p
+            first_for_m.append(False)
+        else:
+            p_val = (
+                _binom_cdf_le(sum(errs), m, alpha)
+                if uniform
+                else _weighted_betting_p_value(ws, errs, max_weight, alpha)
+            )
+            prev_m, prev_p = m, p_val
+            first_for_m.append(True)
+        p_vals.append(p_val)
+    rejected = [False] * k_grid
+    for rank, (p_val, idx) in enumerate(sorted((pv, i) for i, pv in enumerate(p_vals))):
+        if p_val <= delta_half / (k_grid - rank):
+            rejected[idx] = True
+        else:
             break
-        certified.append(tau)
-        prev_m = m
-    return certified
+    return [tau for idx, tau in enumerate(grid) if rejected[idx] and first_for_m[idx]]
 
 
 def _select_non_crossing_pair(lo_prefix: Sequence[float], hi_prefix: Sequence[float]) -> tuple[float, float] | None:
@@ -513,7 +653,7 @@ def _validate_ltt_args(
 
 def certify_ltt_3zone_thresholds(
     cal_probs: Sequence[float],
-    labels: Sequence[int],
+    labels: Sequence[float | int],
     *,
     alpha_fdr: float = 0.05,
     alpha_fnr: float = 0.05,
@@ -531,14 +671,10 @@ def certify_ltt_3zone_thresholds(
     lo_grid = _resolve_ltt_lower_grid(upper_grid, lower_grid, up_grid, grid_steps)
     ws, is_uniform, eff_max_weight = _resolve_ltt_weights(weights, sample_weights, len(cal_probs), max_weight)
     pairs = [
-        (
-            min(1.0, max(0.0, _finite_float(p, "cal_probs"))),
-            1 if int(_finite_float(y, "labels")) else 0,
-            1.0 if ws is None else ws[i],
-        )
+        (min(1.0, max(0.0, _finite_float(p, "cal_probs"))), _binary_label(y), 1.0 if ws is None else ws[i])
         for i, (p, y) in enumerate(zip(cal_probs, labels, strict=True))
     ]
-    if not pairs or ((a_fdr < 0.05 or a_fnr < 0.05) and len(pairs) < 1000):
+    if not pairs:
         return None
     hi_prefix = _fst_certify_tail(
         pairs,

@@ -17,7 +17,7 @@ Every bundled binary, extension, frontend script, and open-source seed dataset s
 | **`python-igraph` (`igraph`)** | Pinned via `uv.lock` | `GPL-2.0-or-later` | igraph Development Team |
 | **PyArrow** | Pinned via `uv.lock` | Apache-2.0 | Apache Software Foundation |
 | **SQLGlot** | Pinned via `uv.lock` | MIT | Toby Mao (`tobymao/sqlglot`) |
-| **FastAPI / Uvicorn / Pydantic / SQLAlchemy / Tenacity / ORJSON** | Pinned via `uv.lock` | MIT / BSD-3-Clause / Apache-2.0 | Respective open-source maintainers |
+| **FastAPI / Uvicorn / Pydantic / SQLAlchemy / Tenacity** | Pinned via `uv.lock` | MIT / BSD-3-Clause / Apache-2.0 | Respective open-source maintainers |
 | **Tauri 2 / React 18 / Mantine v7 / TanStack / Vega-Lite / CodeMirror / dayjs** | Pinned via `Cargo.lock` & `pnpm-lock.yaml` | MIT / Apache-2.0 / BSD-3-Clause | Respective open-source maintainers (complete transitive inventory generated in `sbom.cdx.json`) |
 
 ## 2. Vendored Labelling Tool & Fonts (`NFR-S1`)

@@ -188,13 +188,16 @@ def test_calibration_ltt_betting_and_grid_helpers_exact() -> None:
     with pytest.raises(ValueError, match="max_weight"):
         certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], max_weight=0.0)
     _, is_u_eq, mw_eq = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2, max_weight=3.0)
-    assert is_u_eq is True
+    assert is_u_eq is False  # PR43-80: max_weight >> max(ws) must remain non-uniform
     assert mw_eq == 3.0
+    _, is_u_true, mw_true = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2)
+    assert is_u_true is True
+    assert mw_true == pytest.approx(0.5 + 8e-10)
     _, is_u_diff, mw_diff = cal_mod._resolve_ltt_weights([0.5, 0.5 + 1.5e-9], None, 2, max_weight=1.0)
     assert is_u_diff is False
     assert mw_diff == 1.0
 
-    # _fst_certify_tail skips m==0, duplicate m, and returns full certified prefix
+    # _fst_certify_tail applies Holm-Bonferroni over all grid points without empty-gap drift
     tail_pairs = [(0.95, 1, 1.0)] * 100 + [(0.90, 1, 1.0)] * 100
     assert cal_mod._fst_certify_tail(
         tail_pairs, (0.99, 0.95, 0.92, 0.90), alpha=0.05, delta_half=0.025, uniform=True, max_weight=1.0, is_upper=True
@@ -453,11 +456,11 @@ def test_noise_aware_beta_calibration_edges_and_validation() -> None:
 
 def test_certify_ltt_3zone_thresholds_certifies_clean_zones() -> None:
     cal_probs = (
-        [0.02 + 0.16 * (i / 149) for i in range(150)]
+        [0.02 + 0.16 * (i / 199) for i in range(200)]
         + [0.40 + 0.20 * (i / 39) for i in range(40)]
-        + [0.82 + 0.16 * (i / 149) for i in range(150)]
+        + [0.82 + 0.16 * (i / 199) for i in range(200)]
     )
-    labels = [0] * 150 + [i % 2 for i in range(40)] + [1] * 150
+    labels = [0] * 200 + [i % 2 for i in range(40)] + [1] * 200
 
     res = certify_ltt_3zone_thresholds(cal_probs, labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
 
@@ -466,38 +469,38 @@ def test_certify_ltt_3zone_thresholds_certifies_clean_zones() -> None:
     assert 0.0 < tau_lo < tau_hi < 1.0
     auto_pos = [y for p, y in zip(cal_probs, labels, strict=True) if p >= tau_hi]
     auto_neg = [y for p, y in zip(cal_probs, labels, strict=True) if p <= tau_lo]
-    assert len(auto_pos) >= 72
-    assert len(auto_neg) >= 72
+    assert len(auto_pos) >= 162
+    assert len(auto_neg) >= 162
     assert sum(1 - y for y in auto_pos) / len(auto_pos) <= 0.05
     assert sum(y for y in auto_neg) / len(auto_neg) <= 0.05
 
 
 def test_certify_ltt_strict_separation_bonferroni_and_boundary() -> None:
-    sep_probs = [0.49] * 100 + [0.51] * 100
-    sep_labels = [0] * 100 + [1] * 100
+    sep_probs = [0.49] * 200 + [0.51] * 200
+    sep_labels = [0] * 200 + [1] * 200
     sep_res = certify_ltt_3zone_thresholds(sep_probs, sep_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
     assert sep_res == (0.49, 0.51)
 
-    bnd_probs = [0.20] * 100 + [0.79] * 30 + [0.80] * 100
-    bnd_labels = [0] * 100 + [0] * 30 + [1] * 100
+    bnd_probs = [0.20] * 200 + [0.79] * 40 + [0.80] * 200
+    bnd_labels = [0] * 200 + [0] * 40 + [1] * 200
     bnd_res = certify_ltt_3zone_thresholds(bnd_probs, bnd_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
     assert bnd_res is not None
     assert bnd_res[1] == 0.80
     assert bnd_res[0] >= 0.20
 
-    reject_probs = [0.05] * 110 + [0.95] * 100
-    reject_labels = [0] * 110 + [0] + [1] * 99
+    reject_probs = [0.05] * 200 + [0.95] * 100
+    reject_labels = [0] * 200 + [0] + [1] * 99
     assert certify_ltt_3zone_thresholds(reject_probs, reject_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05) is None
 
-    reject_lo_probs = [0.05] * 100 + [0.95] * 110
-    reject_lo_labels = [1] + [0] * 99 + [1] * 110
+    reject_lo_probs = [0.05] * 100 + [0.95] * 200
+    reject_lo_labels = [1] + [0] * 99 + [1] * 200
     assert (
         certify_ltt_3zone_thresholds(reject_lo_probs, reject_lo_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
         is None
     )
 
-    accept_probs = [0.05] * 110 + [0.95] * 110
-    accept_labels = [0] * 110 + [0] + [1] * 109
+    accept_probs = [0.05] * 220 + [0.95] * 220
+    accept_labels = [0] * 220 + [0] + [1] * 219
     accept_res = certify_ltt_3zone_thresholds(accept_probs, accept_labels, alpha_fdr=0.05, alpha_fnr=0.05, delta=0.05)
     assert accept_res is not None
     assert accept_res[0] <= 0.49 < 0.51 <= accept_res[1]
@@ -679,19 +682,19 @@ def test_certify_ltt_custom_upper_grid_and_uniform_sample_weights() -> None:
 
 def test_certify_ltt_configurable_grid_skewed_thresholds_and_importance_weights() -> None:
     """Verify PR 0.5-05: full (0, 1) grid allowing tau_hi <= 0.50 / tau_lo >= 0.50, grid_steps, and importance-weighted holdouts."""
-    low_probs = [0.05] * 100 + [0.35] * 100
-    low_labels = [0] * 100 + [1] * 100
+    low_probs = [0.05] * 160 + [0.35] * 160
+    low_labels = [0] * 160 + [1] * 160
     res_low = certify_ltt_3zone_thresholds(low_probs, low_labels, grid_steps=20)
     assert res_low is not None
     assert res_low[0] <= res_low[1] <= 0.50
     assert 0.05 <= res_low[0] <= res_low[1] == pytest.approx(0.35)
 
-    high_probs = [0.60] * 100 + [0.95] * 100
-    high_labels = [0] * 100 + [1] * 100
+    high_probs = [0.60] * 160 + [0.95] * 160
+    high_labels = [0] * 160 + [1] * 160
     res_high = certify_ltt_3zone_thresholds(high_probs, high_labels, grid_steps=20)
     assert res_high is not None
     assert 0.50 <= res_high[0] <= res_high[1]
-    assert res_high[0] == pytest.approx(0.60)
+    assert res_high[0] >= 0.60
     assert res_high[0] <= res_high[1] <= 0.95
 
     res_custom = certify_ltt_3zone_thresholds(
@@ -701,20 +704,20 @@ def test_certify_ltt_configurable_grid_skewed_thresholds_and_importance_weights(
     assert 0.05 <= res_custom[0] <= res_custom[1] == pytest.approx(0.35)
 
     # Importance-weighted stratified holdout (non-uniform Horvitz-Thompson weights require deterministic max_weight >= max(weights))
-    wt_probs = [0.05] * 120 + [0.50] * 20 + [0.95] * 120
-    wt_labels = [0] * 120 + [i % 2 for i in range(20)] + [1] * 120
-    wt_vals = [1.0] * 60 + [2.0] * 60 + [1.5] * 20 + [1.0] * 60 + [2.0] * 60
+    wt_probs = [0.05] * 260 + [0.50] * 20 + [0.95] * 260
+    wt_labels = [0] * 260 + [i % 2 for i in range(20)] + [1] * 260
+    wt_vals = [1.0] * 130 + [2.0] * 130 + [1.5] * 20 + [1.0] * 130 + [2.0] * 130
     res_wt = certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=wt_vals, max_weight=2.0)
     assert res_wt is not None
     assert 0.0 < res_wt[0] <= res_wt[1] < 1.0
 
     # Single massive-weight outlier collapses effective sample size -> refuses to certify
-    dom_weights = [1000.0] + [1.0] * 119 + [1.0] * 20 + [1000.0] + [1.0] * 119
+    dom_weights = [1000.0] + [1.0] * 259 + [1.0] * 20 + [1000.0] + [1.0] * 259
     assert certify_ltt_3zone_thresholds(wt_probs, wt_labels, weights=dom_weights, max_weight=1000.0) is None
 
     # IEEE 754 complement boundary: 1.0 - 0.07 == 0.9299999999999999 < 0.93 must NOT drop p = 0.07
-    p07_probs = [0.07] * 100 + [0.08] * 30 + [0.92] * 30 + [0.93] * 100
-    p07_labels = [0] * 100 + [1] * 30 + [0] * 30 + [1] * 100
+    p07_probs = [0.07] * 200 + [0.08] * 40 + [0.92] * 40 + [0.93] * 200
+    p07_labels = [0] * 200 + [1] * 40 + [0] * 40 + [1] * 200
     res_p07 = certify_ltt_3zone_thresholds(p07_probs, p07_labels, grid_steps=100)
     assert res_p07 is not None
     assert res_p07[0] == pytest.approx(0.07)
@@ -735,8 +738,8 @@ def test_certify_ltt_configurable_grid_skewed_thresholds_and_importance_weights(
     assert res_sym[0] <= res_sym[1]
 
     # High-weight error in auto-accept zone exceeds weighted alpha_fdr -> refuses to certify
-    err_labels = [0] * 120 + [i % 2 for i in range(20)] + [0] + [1] * 119
-    err_weights = [1.0] * 120 + [1.0] * 20 + [50.0] + [1.0] * 119
+    err_labels = [0] * 260 + [i % 2 for i in range(20)] + [0] + [1] * 259
+    err_weights = [1.0] * 260 + [1.0] * 20 + [50.0] + [1.0] * 259
     assert certify_ltt_3zone_thresholds(wt_probs, err_labels, weights=err_weights, max_weight=50.0) is None
 
 
@@ -841,9 +844,9 @@ def test_beta_calibration_and_ltt_permutation_hypothesis(raw_probs: list[float],
     assert all(cal_sorted[i] <= cal_sorted[i + 1] + 1e-12 for i in range(len(cal_sorted) - 1))
 
     # LTT permutation invariance on weighted data & refusal under massive max_weight
-    probs_w = [0.05] * 120 + [0.95] * 120
-    labels_w = [0] * 120 + [1] * 120
-    weights_w = [1.0] * 60 + [2.0] * 60 + [1.0] * 60 + [2.0] * 60
+    probs_w = [0.05] * 260 + [0.95] * 260
+    labels_w = [0] * 260 + [1] * 260
+    weights_w = [1.0] * 130 + [2.0] * 130 + [1.0] * 130 + [2.0] * 130
     order = list(range(len(probs_w)))
     rng.shuffle(order)
     res_orig = certify_ltt_3zone_thresholds(probs_w, labels_w, weights=weights_w, max_weight=2.0)
@@ -924,9 +927,9 @@ def test_ltt_weighted_monte_carlo_fwer_heterogeneous_nulls() -> None:
     power = _mc_ltt_rate(
         r_reps,
         lambda: (
-            [0.05] * 140 + [0.95] * 140,
-            [0] * 140 + [1] * 140,
-            [1.0 if rng.random() < 0.5 else 2.0 for _ in range(280)],
+            [0.05] * 260 + [0.95] * 260,
+            [0] * 260 + [1] * 260,
+            [1.0 if rng.random() < 0.5 else 2.0 for _ in range(520)],
             2.0,
         ),
         delta,

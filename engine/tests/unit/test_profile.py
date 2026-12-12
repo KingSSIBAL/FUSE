@@ -702,3 +702,101 @@ def test_suggest_semantic_type_name_only_and_confidence_ordering() -> None:
     sample_wins = suggest_semantic_type("address", "VARCHAR", sample_values=["a@b.com", "c@d.com"])
     assert sample_wins.suggested_type == "email"
     assert sample_wins.confidence > 0.75
+
+
+def test_pr43_32_profile_num_bins_guard_inf_minmax_denominator_parity_and_tiny_bounds(
+    mem_db: duckdb.DuckDBPyConnection,
+) -> None:
+    """PR43-32: Reject num_bins<=0, exclude ±inf from float min/max, align hist/top-freq denominators, and preserve [1e-9, 5e-9] bounds."""
+    mem_db.execute(
+        "CREATE TABLE t_pr32 (v DOUBLE); "
+        "INSERT INTO t_pr32 VALUES (1.0), (2.0), (3.0), (4.0), (5.0), (6.0), (NULL), (NULL), (NULL), (NULL);"
+    )
+    with pytest.raises(ValueError, match="num_bins"):
+        compute_histogram_buckets(mem_db, "t_pr32", "v", dtype="DOUBLE", num_bins=0)
+
+    # Denominator parity: 6 non-nulls out of 10 total rows -> both top-freq and histogram sum to 60.0%
+    top_f = compute_top_frequencies(mem_db, "t_pr32", "v", limit=10, total_rows=10)
+    hist_b = compute_histogram_buckets(mem_db, "t_pr32", "v", dtype="DOUBLE", num_bins=3, total_rows=10)
+    assert sum(f.percentage for f in top_f) == pytest.approx(60.0, abs=0.01)
+    assert sum(b.percentage for b in hist_b) == pytest.approx(60.0, abs=0.01)
+
+    # ±inf excluded from float min/max
+    mem_db.execute(
+        "CREATE TABLE t_inf (v DOUBLE); "
+        "INSERT INTO t_inf VALUES (CAST('-inf' AS DOUBLE)), (1.5), (4.5), (CAST('inf' AS DOUBLE)), (CAST('NaN' AS DOUBLE));"
+    )
+    m_inf, _ = profile_column_metrics_and_junk(mem_db, "t_inf", "v", dtype="DOUBLE", total_rows=5)
+    assert m_inf.min_value == "1.5"
+    assert m_inf.max_value == "4.5"
+
+    # Tiny range [1e-9, 5e-9] must not collapse bounds to (0.0, 0.0)
+    mem_db.execute("CREATE TABLE t_tiny (v DOUBLE); INSERT INTO t_tiny VALUES (1e-9), (2e-9), (3e-9), (4e-9), (5e-9);")
+    tiny_b = compute_histogram_buckets(mem_db, "t_tiny", "v", dtype="DOUBLE", num_bins=4, total_rows=5)
+    assert len(tiny_b) == 4
+    assert tiny_b[0].bucket_min == pytest.approx(1e-9, rel=1e-6)
+    assert tiny_b[-1].bucket_max == pytest.approx(5e-9, rel=1e-6)
+    assert all(
+        isinstance(b.bucket_min, float) and isinstance(b.bucket_max, float) and b.bucket_max > b.bucket_min
+        for b in tiny_b
+    )
+
+
+def test_pr43_61_uts39_confusables_detect_extended_latin_whole_script_cyrillic_and_armenian(
+    mem_db: duckdb.DuckDBPyConnection,
+) -> None:
+    """PR43-61: UTS #39 confusable detection covers Extended Latin+Cyrillic, whole-script Cyrillic homoglyphs, and Armenian without false-flagging normal Russian."""
+    mem_db.execute(
+        "CREATE TABLE t_uts39 (s VARCHAR); INSERT INTO t_uts39 VALUES "
+        "('\u00e9\u00f1\u0440\u0430'), "  # Extended Latin (zero ASCII) + Cyrillic
+        "('p\u0585st'), "  # Latin + Armenian oh
+        "('\u0430\u043e\u0440\u0435\u0441\u0445'), "  # Whole-script Cyrillic Latin-confusable homoglyphs
+        "('\u041e\u041e\u041e \u0420\u043e\u043c\u0430\u0448\u043a\u0430'), "  # Legitimate Russian (not confusable)
+        "('PE\u00d1A CAF\u00c9');"  # Legitimate Extended Latin
+    )
+    _, junk = profile_column_metrics_and_junk(mem_db, "t_uts39", "s", dtype="VARCHAR", total_rows=5)
+    assert junk.mixed_script_count == 3
+
+
+def test_pr43_124_date_infinity_excluded_and_subnormal_double_histogram_preserved(
+    mem_db: duckdb.DuckDBPyConnection,
+) -> None:
+    """PR43-124: DATE ±infinity must be excluded from finite histogram buckets and subnormal DOUBLE (0.0, 5e-324) must not underflow to []."""
+    mem_db.execute(
+        "CREATE TABLE t_dinf (d DATE); "
+        "INSERT INTO t_dinf VALUES (DATE '2020-01-01'), (DATE '2020-06-01'), (DATE '2020-12-31'), (DATE 'infinity'), (DATE '-infinity');"
+    )
+    dbuckets = compute_histogram_buckets(mem_db, "t_dinf", "d", dtype="DATE", num_bins=3, total_rows=5)
+    assert len(dbuckets) == 3
+    assert sum(b.count for b in dbuckets) == 3
+    assert sum(b.percentage for b in dbuckets) == pytest.approx(60.0, abs=0.01)
+
+    mem_db.execute("CREATE TABLE t_subn (v DOUBLE); INSERT INTO t_subn VALUES (0.0), (5e-324);")
+    sbuckets = compute_histogram_buckets(mem_db, "t_subn", "v", dtype="DOUBLE", num_bins=2, total_rows=2)
+    assert len(sbuckets) == 2
+    assert sum(b.count for b in sbuckets) == 2
+
+
+def test_pr43_34_single_noisy_digit_does_not_flip_person_name_column() -> None:
+    """PR43-34: A single row with a digit in 100 person names must keep full_name classified as person_name."""
+    firsts = ["Alice", "Bob", "Carol", "David", "Eve", "Frank", "Grace", "Henry", "Iris", "Jack"]
+    lasts = ["Smith", "Jones", "Brown", "Taylor", "Wilson", "Davis", "Clark", "Lewis", "Walker", "Hall"]
+    samples = [f"{firsts[i % 10]} {lasts[i // 10]}" for i in range(99)] + ["John Smith 2"]
+    sug = suggest_semantic_type("full_name", "VARCHAR", sample_values=samples, total_count=100, distinct_count=100)
+    assert sug.suggested_type == "person_name"
+    assert sug.confidence >= 0.9
+
+
+def test_pr43_99_five_digit_us_zip_codes_classify_as_postal_code_not_phone() -> None:
+    """PR43-99: 5-digit US ZIP codes must classify as postal_code instead of tying phone and breaking alphabetically."""
+    zips = ["10001", "90210", "02138", "60601", "94105", "30301", "78701", "98101"]
+    sug = suggest_semantic_type("col_x", "VARCHAR", sample_values=zips, total_count=len(zips), distinct_count=len(zips))
+    assert sug.suggested_type == "postal_code"
+    assert sug.confidence >= 0.8
+
+    # Valid 7+ digit phone numbers still classify as phone
+    phones = ["555-1234", "(415) 555-0199", "+1-212-555-0100", "4155550199"]
+    sug_ph = suggest_semantic_type(
+        "col_y", "VARCHAR", sample_values=phones, total_count=len(phones), distinct_count=len(phones)
+    )
+    assert sug_ph.suggested_type == "phone"

@@ -15,6 +15,7 @@ from fused_engine import blocking as bc
 from fused_engine import sqlutil as su
 from fused_engine.predict.chunked import block_pairs_chunked
 from fused_engine.predict.preflight import _pkg_attr
+from fused_engine.splink_layer._compat import linker_uid_and_src_cols
 from fused_engine.splink_layer.slt_scoring import drop_temp_views
 
 if TYPE_CHECKING:
@@ -45,15 +46,52 @@ def _prepare_metablocking_input(
     return vn, "source_dataset"
 
 
-def _mb_filter_mode(cols: Sequence[str], *, has_src: bool) -> str:
+def _resolve_mb_src_cols(cols: Sequence[str], source_dataset_col: str | None = None) -> tuple[str, str] | None:
+    col_map = {c.lower(): c for c in cols}
+    cands = (
+        [source_dataset_col.strip().lower(), "source_dataset"]
+        if source_dataset_col and source_dataset_col.strip()
+        else ["source_dataset"]
+    )
+    for base in dict.fromkeys(cands):
+        if (sl := col_map.get(f"{base}_l")) and (sr := col_map.get(f"{base}_r")):
+            return sl, sr
+    return None
+
+
+def _mb_filter_mode(cols: Sequence[str], *, has_src: bool, source_dataset_col: str | None = None) -> str:
     if not has_src:
         return "uid"
-    col_map = {c.lower(): c for c in cols}
-    if col_map.get("source_dataset_l") and col_map.get("source_dataset_r"):
+    if _resolve_mb_src_cols(cols, source_dataset_col) is not None:
         return "src_uid"
+    col_map = {c.lower(): c for c in cols}
     if col_map.get("join_key_l") and col_map.get("join_key_r"):
         return "join_key"
     return "uid"
+
+
+def _detect_custom_src_col(
+    con: duckdb.DuckDBPyConnection, bf: Path, cols: Sequence[str], *, preferred_uid: str | None, known_sources: set[str]
+) -> str | None:
+    if not known_sources:
+        return None
+    uid_l = (su.resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "").lower()
+    uid_r = (su.resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "").lower()
+    col_map = {c.lower(): c for c in cols}
+    for low, cname in col_map.items():
+        if not low.endswith("_l") or low == uid_l:
+            continue
+        base = low[:-2]
+        r_low = f"{base}_r"
+        if not base or r_low not in col_map or r_low == uid_r:
+            continue
+        ql, qr = su.escape_identifier(cname), su.escape_identifier(col_map[r_low])
+        rows = con.execute(
+            f"SELECT CAST({ql} AS VARCHAR), CAST({qr} AS VARCHAR) FROM read_parquet({su.sql_str(bf)}) WHERE {ql} IS NOT NULL AND {qr} IS NOT NULL LIMIT 8"  # noqa: S608
+        ).fetchall()
+        if rows and all(str(r[0]) in known_sources and str(r[1]) in known_sources for r in rows):
+            return cname[:-2]
+    return None
 
 
 def _symmetrized_mb_select_sql(mb_table: str, mode: str) -> str:
@@ -79,7 +117,9 @@ def _symmetrized_mb_select_sql(mb_table: str, mode: str) -> str:
     )
 
 
-def _mb_join_predicate(cols: Sequence[str], *, preferred_uid: str | None, mode: str) -> str:
+def _mb_join_predicate(
+    cols: Sequence[str], *, preferred_uid: str | None, mode: str, source_dataset_col: str | None = None
+) -> str:
     col_map = {c.lower(): c for c in cols}
     if mode == "join_key":
         q_jkl, q_jkr = su.escape_identifier(col_map["join_key_l"]), su.escape_identifier(col_map["join_key_r"])
@@ -87,24 +127,28 @@ def _mb_join_predicate(cols: Sequence[str], *, preferred_uid: str | None, mode: 
     uid_l = su.resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
     uid_r = su.resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
     q_ul, q_ur = su.escape_identifier(uid_l), su.escape_identifier(uid_r)
-    if mode == "src_uid":
-        q_sl, q_sr = (
-            su.escape_identifier(col_map["source_dataset_l"]),
-            su.escape_identifier(col_map["source_dataset_r"]),
-        )
+    if mode == "src_uid" and (src_pair := _resolve_mb_src_cols(cols, source_dataset_col)) is not None:
+        q_sl, q_sr = su.escape_identifier(src_pair[0]), su.escape_identifier(src_pair[1])
         return f"CAST(b.{q_sl} AS VARCHAR) = m.sl AND CAST(b.{q_ul} AS VARCHAR) = m.ul AND CAST(b.{q_sr} AS VARCHAR) = m.sr AND CAST(b.{q_ur} AS VARCHAR) = m.ur"
     return f"CAST(b.{q_ul} AS VARCHAR) = m.ul AND CAST(b.{q_ur} AS VARCHAR) = m.ur"
 
 
 def build_metablocking_filter_sql(
-    bf: Path, mb_table: str, cols: Sequence[str], *, preferred_uid: str | None, has_src: bool, symmetrized: bool = False
+    bf: Path,
+    mb_table: str,
+    cols: Sequence[str],
+    *,
+    preferred_uid: str | None,
+    has_src: bool,
+    symmetrized: bool = False,
+    source_dataset_col: str | None = None,
 ) -> str:
     """Build a spillable HASH_JOIN SQL query filtering blocked parquet pairs against mb_table."""
-    mode = _mb_filter_mode(cols, has_src=has_src)
+    mode = _mb_filter_mode(cols, has_src=has_src, source_dataset_col=source_dataset_col)
     b_proj = ", ".join(f"b.{su.escape_identifier(c)}" for c in cols)
     m_ref = su.escape_identifier(mb_table) if symmetrized else "_mb_pairs"
     cte = "" if symmetrized else f"WITH _mb_pairs AS ({_symmetrized_mb_select_sql(mb_table, mode)}) "
-    join_on = _mb_join_predicate(cols, preferred_uid=preferred_uid, mode=mode)
+    join_on = _mb_join_predicate(cols, preferred_uid=preferred_uid, mode=mode, source_dataset_col=source_dataset_col)
     return f"{cte}SELECT {b_proj} FROM read_parquet({su.sql_str(bf)}) AS b INNER JOIN {m_ref} AS m ON {join_on}"  # noqa: S608
 
 
@@ -156,9 +200,15 @@ def _pack_src_uid_expr(src_expr: str, uid_expr: str) -> str:
 
 
 def _canonical_mb_semi_join_sql(
-    bf: Path, m_source_sql: str, cols: Sequence[str], *, preferred_uid: str | None, has_src: bool
+    bf: Path,
+    m_source_sql: str,
+    cols: Sequence[str],
+    *,
+    preferred_uid: str | None,
+    has_src: bool,
+    source_dataset_col: str | None = None,
 ) -> str:
-    mode = _mb_filter_mode(cols, has_src=has_src)
+    mode = _mb_filter_mode(cols, has_src=has_src, source_dataset_col=source_dataset_col)
     b_proj = ", ".join(f"b.{su.escape_identifier(c)}" for c in cols)
     col_map = {c.lower(): c for c in cols}
     if mode == "join_key":
@@ -170,11 +220,8 @@ def _canonical_mb_semi_join_sql(
         uid_l = su.resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
         uid_r = su.resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
         q_ul, q_ur = su.escape_identifier(uid_l), su.escape_identifier(uid_r)
-        if mode == "src_uid":
-            q_sl, q_sr = (
-                su.escape_identifier(col_map["source_dataset_l"]),
-                su.escape_identifier(col_map["source_dataset_r"]),
-            )
+        if mode == "src_uid" and (src_pair := _resolve_mb_src_cols(cols, source_dataset_col)) is not None:
+            q_sl, q_sr = su.escape_identifier(src_pair[0]), su.escape_identifier(src_pair[1])
             b_l, b_r = _pack_src_uid_expr(f"b.{q_sl}", f"b.{q_ul}"), _pack_src_uid_expr(f"b.{q_sr}", f"b.{q_ur}")
             m_l = _pack_src_uid_expr('m."source_dataset_l"', 'm."unique_id_l"')
             m_r = _pack_src_uid_expr('m."source_dataset_r"', 'm."unique_id_r"')
@@ -194,13 +241,20 @@ def _filter_pending_mb_chunks(
     has_src: bool,
     record_ckpt: bool,
     ctx: JobContext | None,
+    source_dataset_col: str | None = None,
+    known_sources: set[str] | None = None,
 ) -> None:
     for rf, tf in pending:
         if ctx is not None:
             ctx.check_cancelled()
         t0 = time.perf_counter()
         cols = list(pq.read_schema(rf).names)
-        q = _canonical_mb_semi_join_sql(rf, m_source_sql, cols, preferred_uid=uid_col, has_src=has_src)
+        eff_src_col = source_dataset_col
+        if has_src and _mb_filter_mode(cols, has_src=True, source_dataset_col=eff_src_col) == "uid" and known_sources:
+            eff_src_col = _detect_custom_src_col(con, rf, cols, preferred_uid=uid_col, known_sources=known_sources)
+        q = _canonical_mb_semi_join_sql(
+            rf, m_source_sql, cols, preferred_uid=uid_col, has_src=has_src, source_dataset_col=eff_src_col
+        )
         tf.parent.mkdir(parents=True, exist_ok=True)
         su.copy_parquet_atomic(con, q, tf)
         if record_ckpt and ctx is not None:
@@ -216,9 +270,10 @@ def _filter_pending_mb_chunks(
 def _mb_link_type_for_predict(src_col: str | None, link_type: str) -> bc.MetaBlockingLinkType:
     if src_col is None:
         return "dedupe_only"
-    if link_type == "link_only":
+    lt = su.canonical_link_type(link_type)
+    if lt == "link_only":
         return "link_only"
-    return "link_and_dedupe" if link_type == "link_and_dedupe" else "dedupe_only"
+    return "link_and_dedupe" if lt == "link_and_dedupe" else "dedupe_only"
 
 
 def _resolve_mb_pending(
@@ -243,6 +298,7 @@ def apply_metablocking_to_blocked_files(
     max_block_size: int = 400,
     output_dir: Path | None = None,
     ctx: JobContext | None = None,
+    source_dataset_col: str | None = None,
 ) -> list[Path]:
     """Optionally prune blocked candidate-pair parquet files using DuckDB meta-blocking."""
     out_dir = Path(output_dir).resolve() if output_dir is not None else None
@@ -292,6 +348,8 @@ def apply_metablocking_to_blocked_files(
             has_src=src_col is not None,
             record_ckpt=out_dir is not None,
             ctx=ctx,
+            source_dataset_col=source_dataset_col,
+            known_sources=set(aligned_tables.keys()),
         )
         return [tf for _, tf in pairs]
     finally:
@@ -332,6 +390,7 @@ def _block_and_metablock(
     )
     if not use_mb:
         return raw_bfiles
+    _, linker_src_col = linker_uid_and_src_cols(linker)
     return apply_metablocking_to_blocked_files(
         con,
         aligned_tables,
@@ -344,4 +403,5 @@ def _block_and_metablock(
         max_block_size=mb_cfg[3],
         output_dir=bdir,
         ctx=ctx,
+        source_dataset_col=linker_src_col,
     )

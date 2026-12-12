@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 import duckdb
-import orjson
+import pydantic_core
 
 from fused_engine import sqlutil as su
 from fused_engine.schemas import FrequencyItem, HistogramBucket, JunkStats
@@ -140,8 +140,10 @@ def ensure_profile_table(con: duckdb.DuckDBPyConnection, source_name: str) -> st
 
 
 def _jstr(obj: Any) -> str:
-    return orjson.dumps(
-        {} if obj is None else obj, default=lambda x: x.model_dump() if hasattr(x, "model_dump") else asdict(x)
+    return pydantic_core.to_json(
+        {} if obj is None else obj,
+        inf_nan_mode="null",
+        fallback=lambda x: x.model_dump() if hasattr(x, "model_dump") else asdict(x),
     ).decode()
 
 
@@ -176,14 +178,14 @@ def _row_to_col(row: tuple[Any, ...]) -> ColumnProfile:
         FrequencyItem(
             value=str(x.get("value", "")), count=int(x.get("count", 0)), percentage=float(x.get("percentage", 0.0))
         )
-        for x in orjson.loads(fj or "[]")
+        for x in pydantic_core.from_json(fj or "[]")
     ]
     hb_keys, jk_keys = {"bucket_index", "bucket_min", "bucket_max", "count", "percentage"}, set(JunkStats.model_fields)
     hists = [
         HistogramBucket(**{"bucket_index": i, **{k: v for k, v in b.items() if k in hb_keys}})
-        for i, b in enumerate(orjson.loads(hj or "[]"))
+        for i, b in enumerate(pydantic_core.from_json(hj or "[]"))
     ]
-    jd = {k: v for k, v in orjson.loads(jj or "{}").items() if k in jk_keys}
+    jd = {k: v for k, v in pydantic_core.from_json(jj or "{}").items() if k in jk_keys}
     ts = pat if isinstance(pat, datetime) else datetime.now(UTC)
     if isinstance(pat, str):
         with contextlib.suppress(ValueError):

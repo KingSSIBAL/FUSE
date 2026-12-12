@@ -3,12 +3,17 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.6.0
+ * OpenAPI spec version: 0.8.0
  */
 
 export interface SourceIngestRequest {
   name: string;
   file_path: string;
+  /**
+     * @minLength 1
+     * @maxLength 128
+     * @pattern ^[A-Za-z_][A-Za-z0-9_]{0,127}$
+     */
   unique_id_col?: string;
   truth_col?: string | null;
 }

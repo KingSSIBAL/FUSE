@@ -77,7 +77,7 @@ def _probe_bcubed_thresholds(
     cluster_fn = _runner_cluster_fn()
     best_b3, best_cut = -1.0, opt_tw
     summary: ClusterSummary | None = None
-    for c_tw in (opt_tw, opt_tw + 1.0, opt_tw + 2.0, opt_tw + 3.0):
+    for c_tw in (opt_tw, opt_tw - 3.0, opt_tw - 2.0, opt_tw - 1.0, opt_tw + 1.0, opt_tw + 2.0, opt_tw + 3.0):
         pr: ClusterSummary = cluster_fn(
             con=con,
             scored_dir=scored_input,
@@ -123,7 +123,7 @@ def _auto_tune_cluster_threshold(
                     con, eval_tbl, t_tbl, t_col, threshold_weight=threshold, link_type=eff_lt, cfg=cfg
                 ).get("optimal_threshold_weight", threshold)
             )
-            if is_link_only or su.count_table_rows(con, t_tbl, ctx.store) > 25_000:
+            if su.count_table_rows(con, t_tbl, ctx.store) > 25_000:
                 threshold = opt_tw
             else:
                 threshold, summary = _probe_bcubed_thresholds(

@@ -6,6 +6,7 @@ import uuid
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
+from fused_engine.splink_layer.em import CLERICAL_MATCH_THRESHOLD
 from fused_engine.splink_layer.em.probabilities import _is_finite_num
 from fused_engine.splink_layer.evaluation.truth_space import _normalize_truth_space_records
 from fused_engine.sqlutil import drop_rel, escape_identifier
@@ -31,19 +32,29 @@ def _normalize_band_populations(
     return out
 
 
+_VALID_HT_ROW_SQL = (
+    "TRY_CAST(clerical_match_score AS DOUBLE) IS NOT NULL "
+    "AND isfinite(TRY_CAST(clerical_match_score AS DOUBLE)) "
+    "AND TRY_CAST(clerical_match_score AS DOUBLE) >= 0.0 "
+    "AND TRY_CAST(clerical_match_score AS DOUBLE) <= 1.0 "
+    "AND TRY_CAST(match_weight AS DOUBLE) IS NOT NULL "
+    "AND isfinite(TRY_CAST(match_weight AS DOUBLE))"
+)
+
+
 def _ht_truth_space_query_sql(
     ht_tbl_q: str, pops_sql: str, fb_expr: str, band_expr: str, threshold_actual: float, tt_adj_expr: str
 ) -> str:
     return (
         f"WITH band_pops AS ({pops_sql}), "  # noqa: S608
         f"decided_obs AS ("
-        f"SELECT {band_expr} AS band_id, CAST(clerical_match_score AS DOUBLE) AS clerical_match_score, "
-        f"CAST(match_weight AS DOUBLE) AS match_weight, {fb_expr} AS found_by_blocking_rules "
-        f"FROM {ht_tbl_q} WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL"
+        f"SELECT {band_expr} AS band_id, TRY_CAST(clerical_match_score AS DOUBLE) AS clerical_match_score, "
+        f"TRY_CAST(match_weight AS DOUBLE) AS match_weight, {fb_expr} AS found_by_blocking_rules "
+        f"FROM {ht_tbl_q} WHERE {_VALID_HT_ROW_SQL}"
         f"), "
         f"band_counts AS (SELECT band_id, COUNT(*)::DOUBLE AS n_decided FROM decided_obs GROUP BY band_id), "
         f"band_weights AS ("
-        f"SELECT bc.band_id, CASE WHEN bc.n_decided > 0.0 AND bp.n_pop > 0.0 THEN GREATEST(bp.n_pop, bc.n_decided) / bc.n_decided "
+        f"SELECT bc.band_id, CASE WHEN bc.n_decided > 0.0 AND bp.n_pop > 0.0 THEN bp.n_pop / bc.n_decided "
         f"WHEN bc.n_decided > 0.0 AND bp.n_pop IS NULL THEN 1.0::DOUBLE ELSE 0.0::DOUBLE END AS ht_weight "
         f"FROM band_counts bc LEFT JOIN band_pops bp ON bp.band_id = bc.band_id"
         f"), "
@@ -87,40 +98,48 @@ def _ht_truth_space_query_sql(
         f"CASE WHEN ((4.0 * tp * tn) + ((tp + tn) * (fp + fn))) <= 0.0 THEN 0.0::DOUBLE ELSE CAST((4.0 * tp * tn) / ((4.0 * tp * tn) + ((tp + tn) * (fp + fn))) AS DOUBLE) END AS p4, "
         f"CASE WHEN (tn + fn) <= 0.0 OR (tp + fp) <= 0.0 OR p <= 0.0 OR n <= 0.0 THEN 0.0::DOUBLE "
         f"ELSE CAST(((tp * tn) - (fp * fn)) / SQRT((tp + fp) * p * n * (tn + fn)) AS DOUBLE) END AS phi "
-        f"FROM truth_stats WHERE truth_threshold >= -998.0::DOUBLE ORDER BY truth_threshold ASC"
+        f"FROM truth_stats WHERE isfinite(truth_threshold) AND truth_threshold >= -998.0::DOUBLE ORDER BY truth_threshold ASC"
     )
 
 
 def _check_ht_band_coverage(con: _Con, ht_tbl_q: str, pops: Mapping[int, float], pops_sql: str, band_expr: str) -> bool:
+    counts_sub = (
+        f"SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM {ht_tbl_q} WHERE {_VALID_HT_ROW_SQL} GROUP BY 1"  # noqa: S608
+    )
     if pops:
         invalid_sql = (
-            f"SELECT bc.band_id, bp.n_pop, bc.n_decided FROM ("  # noqa: S608
-            f"SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM {ht_tbl_q} "
-            f"WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL GROUP BY 1"
-            f") bc LEFT JOIN ({pops_sql}) bp ON bp.band_id = bc.band_id "
+            f"SELECT bc.band_id, bp.n_pop, bc.n_decided FROM ({counts_sub}) bc "  # noqa: S608
+            f"LEFT JOIN ({pops_sql}) bp ON bp.band_id = bc.band_id "
             f"WHERE bc.n_decided > 0 AND (bc.band_id IS NULL OR bc.band_id < 0 OR bp.n_pop IS NULL OR bp.n_pop <= 0.0) LIMIT 1"
         )
         if (bad := con.execute(invalid_sql).fetchone()) is not None:
             raise ValueError(
-                f"Holdout band {bad[0]} has non-positive population N_h={bad[1]} for {int(bad[2])} decided label(s)."
+                f"HOLDOUT_INVALID_BANDS: Holdout band {bad[0]} has non-positive population N_h={bad[1]} for {int(bad[2])} decided label(s)."
             )
     if any(v > 0.0 for v in pops.values()):
         missing_sql = (
-            f"SELECT 1 FROM ({pops_sql}) bp "  # noqa: S608
-            f"LEFT JOIN (SELECT {band_expr} AS band_id, COUNT(*) AS n_decided FROM {ht_tbl_q} "
-            f"WHERE clerical_match_score IS NOT NULL AND match_weight IS NOT NULL GROUP BY 1) bc "
+            f"SELECT 1 FROM ({pops_sql}) bp LEFT JOIN ({counts_sub}) bc "  # noqa: S608
             f"ON bc.band_id = bp.band_id WHERE bp.n_pop > 0.0 AND COALESCE(bc.n_decided, 0) = 0 LIMIT 1"
         )
         if con.execute(missing_sql).fetchone() is not None:
             return False
+    if pops:
+        over_sql = (
+            f"SELECT bc.band_id, bp.n_pop, bc.n_decided FROM ({counts_sub}) bc "  # noqa: S608
+            f"INNER JOIN ({pops_sql}) bp ON bp.band_id = bc.band_id "
+            f"WHERE bc.n_decided > bp.n_pop + 1e-9 LIMIT 1"
+        )
+        if (over := con.execute(over_sql).fetchone()) is not None:
+            raise ValueError(
+                f"HOLDOUT_INVALID_BANDS: Holdout band {over[0]} has decided count n_h={int(over[2])} exceeding population N_h={over[1]}."
+            )
     return True
 
 
 def _validate_ht_float_params(kw: Mapping[str, Any]) -> tuple[float, str]:
-    raw_ta = kw.get("threshold_actual", 0.5)
-    if not _is_finite_num(raw_ta):
-        raise ValueError("threshold_actual must be a finite number")
-    ta = float(raw_ta)
+    raw_ta = kw.get("threshold_actual", CLERICAL_MATCH_THRESHOLD)
+    if not _is_finite_num(raw_ta) or not (0.0 <= (ta := float(raw_ta)) <= 1.0):
+        raise ValueError("threshold_actual must be a finite number in [0.0, 1.0]")
     r_near = kw.get("match_weight_round_to_nearest")
     if r_near is None:
         return ta, "d.match_weight"

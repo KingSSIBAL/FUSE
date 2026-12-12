@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -112,8 +113,13 @@ def _format_suspicious_item(
 def _compute_ktruss_and_maxst_by_cluster(
     con: duckdb.DuckDBPyConnection, *, seed: int = 42
 ) -> dict[str, tuple[bool, float]]:
+    ms_cols = {c.lower() for c in su.describe_cols(con, "_fused_multi_stats")}
+    prob_ord = "min_prob ASC, " if "min_prob" in ms_cols else ""
     meta_rows = con.execute(
-        "SELECT CAST(cluster_id AS VARCHAR), cluster_size, n_edges FROM _fused_multi_stats ORDER BY cluster_size DESC, density ASC, CAST(cluster_id AS VARCHAR) ASC LIMIT 200"
+        f"SELECT CAST(cluster_id AS VARCHAR), cluster_size, n_edges FROM _fused_multi_stats "  # noqa: S608
+        f"ORDER BY (cluster_size > {_MAX_KTRUSS_NODES} OR n_edges > {_MAX_KTRUSS_EDGES}) DESC, "
+        "(n_edges < (cluster_size::BIGINT * (cluster_size::BIGINT - 1)) // 2) DESC, "
+        f"density ASC, {prob_ord}cluster_size DESC, CAST(cluster_id AS VARCHAR) ASC LIMIT 200"
     ).fetchall()
     if not meta_rows:
         return {}
@@ -126,7 +132,7 @@ def _compute_ktruss_and_maxst_by_cluster(
         elif ec > 0:
             elig_sizes[cid_s] = sz
         else:
-            topo[cid_s] = (False, 0.0)
+            topo[cid_s] = (sz >= 4, 0.0)
     if not elig_sizes:
         return topo
     edges_by_cid: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
@@ -141,8 +147,9 @@ def _compute_ktruss_and_maxst_by_cluster(
 def _build_multi_stats(con: duckdb.DuckDBPyConnection) -> None:
     con.execute(
         "CREATE OR REPLACE TEMP TABLE _fused_multi_stats AS "
-        "WITH ec AS (SELECT cluster_id, COUNT(*)::BIGINT AS n_edges FROM _fused_active_edges GROUP BY cluster_id) "
+        "WITH ec AS (SELECT cluster_id, COUNT(*)::BIGINT AS n_edges, COALESCE(MIN(match_probability), 0.0)::DOUBLE AS min_prob FROM _fused_active_edges GROUP BY cluster_id) "
         "SELECT s.cluster_id, s.cluster_size, COALESCE(ec.n_edges, 0)::BIGINT AS n_edges, "
+        "COALESCE(ec.min_prob, 0.0)::DOUBLE AS min_prob, "
         "CASE WHEN s.cluster_size > 1 "
         "THEN LEAST(1.0, GREATEST(0.0, 2.0 * COALESCE(ec.n_edges, 0)::DOUBLE / (s.cluster_size::DOUBLE * (s.cluster_size::DOUBLE - 1.0)))) "
         "ELSE 1.0 END AS density "
@@ -324,6 +331,28 @@ def _graph_metrics_uid_exprs(
     return raw_l, raw_r, cl_l_cmp, cl_r_cmp, cl_l_uid, cl_r_uid, m_uid
 
 
+def _active_edge_weight_clauses(edge_cols: Sequence[str]) -> tuple[str, str, str]:
+    col_set = {c.lower() for c in edge_cols}
+    has_mw, has_mp = "match_weight" in col_set, "match_probability" in col_set
+    if has_mw:
+        mw_val = "TRY_CAST(e.match_weight AS DOUBLE)"
+        sig_mw = f"1.0 / (1.0 + POW(2.0, -LEAST(1000.0, GREATEST(-1000.0, {mw_val}))))"
+        mp_sel = (
+            f"CASE WHEN e.match_probability IS NOT NULL AND isfinite(TRY_CAST(e.match_probability AS DOUBLE)) "
+            f"THEN LEAST(1.0, GREATEST(0.0, TRY_CAST(e.match_probability AS DOUBLE))) ELSE {sig_mw} END"
+            if has_mp
+            else sig_mw
+        )
+        return mw_val, mp_sel, f"WHERE e.match_weight IS NOT NULL AND isfinite({mw_val})"
+    mp_sel = (
+        "CASE WHEN e.match_probability IS NOT NULL AND isfinite(TRY_CAST(e.match_probability AS DOUBLE)) "
+        "THEN LEAST(1.0, GREATEST(0.0, TRY_CAST(e.match_probability AS DOUBLE))) ELSE 0.5::DOUBLE END"
+        if has_mp
+        else "0.5::DOUBLE"
+    )
+    return "0.0::DOUBLE", mp_sel, ""
+
+
 def compute_cluster_graph_metrics(
     con: duckdb.DuckDBPyConnection,
     clusters_table: str,
@@ -334,6 +363,8 @@ def compute_cluster_graph_metrics(
     hairball_node_cutoff: int = HAIRBALL_NODE_LIMIT,
     cfg: Mapping[str, Any] | None = None,
 ) -> GraphMetricsSummary:
+    if isinstance(threshold_match_weight, bool) or not math.isfinite(float(threshold_match_weight)):
+        raise ValueError(f"threshold_match_weight must be finite, got {threshold_match_weight!r}")
     hb_limit = max(1, int(hairball_node_cutoff))
     c_ident = su.escape_identifier(clusters_table.strip('"'))
     if (
@@ -405,13 +436,9 @@ def compute_cluster_graph_metrics(
             con, c_ident, c_uid, q_c_uid, c_cols, edge_sql, edge_cols, q_el, q_er, src_canon_map, cfg
         )
         min_gm_sz = 2 if inc_cent else 3
-        mp_sel = (
-            "LEAST(1.0, GREATEST(0.0, COALESCE(e.match_probability, 1.0 / (1.0 + POW(2.0, -COALESCE(e.match_weight, 0.0))))))"
-            if "match_probability" in {c.lower() for c in edge_cols}
-            else "1.0 / (1.0 + POW(2.0, -COALESCE(e.match_weight, 0.0)))"
-        )
+        mw_sel, mp_sel, mw_where = _active_edge_weight_clauses(edge_cols)
         con.execute(
-            f"CREATE OR REPLACE TEMP TABLE _fused_active_edges AS WITH src_edges AS ({edge_sql}), prep AS (SELECT {raw_l} AS uid_l, {raw_r} AS uid_r, COALESCE(e.match_weight, 0.0) AS match_weight, {mp_sel}::DOUBLE AS match_probability FROM src_edges e) "  # noqa: S608
+            f"CREATE OR REPLACE TEMP TABLE _fused_active_edges AS WITH src_edges AS ({edge_sql}), prep AS (SELECT {raw_l} AS uid_l, {raw_r} AS uid_r, {mw_sel} AS match_weight, {mp_sel}::DOUBLE AS match_probability FROM src_edges e {mw_where}) "  # noqa: S608
             f"SELECT CASE WHEN CAST({cl_l_uid} AS VARCHAR) <= CAST({cl_r_uid} AS VARCHAR) THEN {cl_l_uid} ELSE {cl_r_uid} END AS unique_id_l, CASE WHEN CAST({cl_l_uid} AS VARCHAR) <= CAST({cl_r_uid} AS VARCHAR) THEN {cl_r_uid} ELSE {cl_l_uid} END AS unique_id_r, "
             f"MAX(p.match_weight) AS match_weight, MAX(p.match_probability)::DOUBLE AS match_probability, cl.cluster_id AS cluster_id FROM prep p JOIN {c_ident} cl ON CAST(p.uid_l AS VARCHAR) = {cl_l_cmp} JOIN {c_ident} cr ON CAST(p.uid_r AS VARCHAR) = {cl_r_cmp} "
             f"WHERE p.match_weight >= {float(threshold_match_weight)} AND CAST(p.uid_l AS VARCHAR) != CAST(p.uid_r AS VARCHAR) AND cl.cluster_id = cr.cluster_id GROUP BY 1, 2, 5;"

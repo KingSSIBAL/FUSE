@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 from typing import TYPE_CHECKING, Any, cast
 
 from sqlalchemy import func, select
@@ -10,6 +11,7 @@ from sqlalchemy import func, select
 import fused_engine.splink_layer.training as _st
 from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
+from fused_engine.splink_layer.em import ACTIVE_LEARNING_QUEUE_SOURCES
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, resolve_model_version
 
@@ -189,7 +191,7 @@ def _resolve_parent_threshold_anchor(store: ProjectStore, parent_ver: str | None
         return None
     with store.get_sqlite_session() as session:
         root = _find_em_root(session, parent_ver)
-        return float(root.threshold_weight) if _is_calibrated_threshold(root) and root is not None else None
+        return float(root.threshold_weight) if root is not None and root.threshold_weight is not None else None
 
 
 def _compute_parent_baseline_f1(
@@ -262,7 +264,12 @@ def _retrain_estimate_m_stage(
             ):
                 saved["baseline_f1"] = sanitize_float(_rec_at_threshold(in_recs, prior_thr).get("f1", 0.0))
     if has_pos:
-        linker = pkg.estimate_m_from_pairwise_labels(linker, labels_table_name=labels_tbl) or linker
+        linker = (
+            pkg.estimate_m_from_pairwise_labels(
+                linker, labels_table_name=labels_tbl, exclude_queue_sources=ACTIVE_LEARNING_QUEUE_SOURCES
+            )
+            or linker
+        )
     saved.setdefault("parent_version", parent_ver)
     saved.setdefault("threshold_weight", round(prior_thr, 1))
     saved["settings_dict"] = _as_dict(linker)
@@ -333,6 +340,7 @@ def run_retrain_round_job(ctx: JobContext) -> None:
     anchor_thr = _resolve_parent_threshold_anchor(store, parent_ver)
     con: Any = None
     linker: Any = None
+    oof_prior_linker: Any = None
     labels_tbl: str | None = None
     temp_views: list[str] = []
     try:
@@ -378,6 +386,7 @@ def run_retrain_round_job(ctx: JobContext) -> None:
                 parent_thr,
             )
 
+        pre_m_settings = copy.deepcopy(_as_dict(linker))
         linker = (
             _retrain_estimate_m_stage(
                 ctx,
@@ -393,8 +402,35 @@ def run_retrain_round_job(ctx: JobContext) -> None:
             )
             or linker
         )
+        if pos_cnt >= 2 and neg_cnt >= 2 and _as_dict(linker) != pre_m_settings:
+            with contextlib.suppress(Exception):
+                oof_prior_linker = create_splink_linker(
+                    con=con,
+                    input_tables=aligned_tables,
+                    settings=pre_m_settings,
+                    temp_dir=_resolve_temp_dir(store),
+                    validate_settings=False,
+                )
+                with contextlib.suppress(Exception):
+                    pkg.materialize_tf_tables(
+                        con,
+                        oof_prior_linker,
+                        list(aligned_tables.values()),
+                        cache_dir=None if getattr(store, "in_memory", False) else store.cache_dir,
+                        force=False,
+                    )
         metrics, thr_w = pkg._retrain_evaluate_thresholds_stage(
-            ctx, linker, labels_tbl, lcnt, pos_cnt, neg_cnt, eff_prior_thr, saved, ckpt_file, anchor_thr=anchor_thr
+            ctx,
+            linker,
+            labels_tbl,
+            lcnt,
+            pos_cnt,
+            neg_cnt,
+            eff_prior_thr,
+            saved,
+            ckpt_file,
+            anchor_thr=anchor_thr,
+            prior_linker=oof_prior_linker,
         )
         applied = bool(params["applied"]) if "applied" in params else not bool(rid)
         _retrain_save_model_stage(
@@ -435,4 +471,5 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         _finish_job(ctx, store, backup=True, applied=applied)
         ckpt_file.unlink(missing_ok=True)
     finally:
+        cleanup_linker_tables(con, oof_prior_linker)
         _cleanup_linker_cursor(con, linker, labels_tbl, temp_views=temp_views)

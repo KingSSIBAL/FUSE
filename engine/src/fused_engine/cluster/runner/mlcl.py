@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import uuid
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -11,6 +13,7 @@ import pyarrow as pa
 from sqlalchemy import select, text
 
 from fused_engine import sqlutil as su
+from fused_engine.cluster.correlation.constraints import _apply_constraints
 from fused_engine.cluster.incremental import _strip_src_pfx
 from fused_engine.storage.models import LabelSet, ReviewRound
 
@@ -177,11 +180,11 @@ def _apply_human_mlcl_constraints(
     has_ms: bool,
     use_sbl: bool,
     eff_cfg: Mapping[str, Any] | None,
-) -> None:
+) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
     cl_pairs, ml_pairs = _resolve_human_mlcl_pairs(ctx, eff_canon, has_ms=has_ms, use_sbl=use_sbl, eff_cfg=eff_cfg)
     del_pairs = cl_pairs + ml_pairs
     if not del_pairs:
-        return
+        return cl_pairs, ml_pairs
     raw_con = getattr(con, "_raw", getattr(con, "_cursor", con))
     tok = uuid.uuid4().hex[:8]
     del_tbl, ml_tbl = f"_fused_mlcl_del_{tok}", f"_fused_mlcl_ml_{tok}"
@@ -215,10 +218,13 @@ def _apply_human_mlcl_constraints(
                 str(r[0]).lower(): str(r[1]) for r in con.execute("DESCRIBE _fused_clustering_edges").fetchall()
             }
             lt, rt = edge_types.get("unique_id_l", "VARCHAR"), edge_types.get("unique_id_r", "VARCHAR")
-            max_row = con.execute("SELECT COALESCE(MAX(match_weight), 0.0) FROM _fused_clustering_edges").fetchone()
+            max_row = con.execute(
+                "SELECT COALESCE(MAX(TRY_CAST(match_weight AS DOUBLE)) FILTER (WHERE match_weight IS NOT NULL AND isfinite(TRY_CAST(match_weight AS DOUBLE))), 0.0) FROM _fused_clustering_edges"
+            ).fetchone()
             max_w = float(max_row[0] or 0.0) if max_row else 0.0
-            tau = float(threshold_match_weight)
-            ml_w = max(tau, 2.0 * max_w - tau, 0.0) + 1e5
+            tau = float(threshold_match_weight) if math.isfinite(float(threshold_match_weight)) else 0.0
+            raw_ml_w = max(tau, 2.0 * max_w - tau, 0.0) + 1e5
+            ml_w = min(raw_ml_w, 1e100) if math.isfinite(raw_ml_w) else 1e5
             con.execute(
                 "INSERT INTO _fused_clustering_edges (unique_id_l, unique_id_r, match_weight, match_probability) "  # noqa: S608
                 f"WITH an AS ({all_nodes_sql}) SELECT TRY_CAST(al.unique_id AS {lt}), TRY_CAST(ar.unique_id AS {rt}), {ml_w}::DOUBLE, 1.0::DOUBLE "
@@ -231,3 +237,97 @@ def _apply_human_mlcl_constraints(
         if ml_pairs and all_nodes_sql:
             with contextlib.suppress(Exception):
                 raw_con.unregister(ml_tbl)
+    return cl_pairs, ml_pairs
+
+
+def _find_violating_cc_clusters(
+    con: duckdb.DuckDBPyConnection, raw_con: Any, cl_pairs: Sequence[tuple[str, str]]
+) -> list[str]:
+    tok = uuid.uuid4().hex[:8]
+    cl_tbl = f"_fused_cc_cl_{tok}"
+    raw_con.register(
+        cl_tbl,
+        pa.table(
+            {
+                "u": pa.array([u for u, _ in cl_pairs], type=pa.string()),
+                "v": pa.array([v for _, v in cl_pairs], type=pa.string()),
+            }
+        ),
+    )
+    try:
+        rows = con.execute(
+            f'SELECT DISTINCT CAST(n1.cluster_id AS VARCHAR) FROM "{cl_tbl}" c '  # noqa: S608
+            "JOIN _fused_cc_nodes n1 ON CAST(n1.node_id AS VARCHAR) = c.u "
+            "JOIN _fused_cc_nodes n2 ON CAST(n2.node_id AS VARCHAR) = c.v "
+            "WHERE CAST(n1.cluster_id AS VARCHAR) = CAST(n2.cluster_id AS VARCHAR)"
+        ).fetchall()
+        return [str(r[0]) for r in rows]
+    finally:
+        with contextlib.suppress(Exception):
+            raw_con.unregister(cl_tbl)
+
+
+def _repair_cc_cannot_links(
+    con: duckdb.DuckDBPyConnection,
+    cl_pairs: Sequence[tuple[str, str]],
+    ml_pairs: Sequence[tuple[str, str]],
+    *,
+    threshold_match_weight: float | None = None,
+) -> None:
+    if not cl_pairs:
+        return
+    raw_con = getattr(con, "_raw", getattr(con, "_cursor", con))
+    bad_cids = _find_violating_cc_clusters(con, raw_con, cl_pairs)
+    if not bad_cids:
+        return
+    tau = (
+        float(threshold_match_weight)
+        if (threshold_match_weight is not None and math.isfinite(float(threshold_match_weight)))
+        else 0.0
+    )
+    members_by_cid: dict[str, list[str]] = defaultdict(list)
+    for cid_r, nid_r in con.execute(
+        "SELECT CAST(cluster_id AS VARCHAR), CAST(node_id AS VARCHAR) FROM _fused_cc_nodes "
+        "WHERE CAST(cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))",
+        [bad_cids],
+    ).fetchall():
+        members_by_cid[str(cid_r)].append(str(nid_r))
+    edges_by_cid: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+    for cid_r, ul, ur, w in con.execute(
+        "SELECT CAST(nl.cluster_id AS VARCHAR), CAST(e.unique_id_l AS VARCHAR), CAST(e.unique_id_r AS VARCHAR), "
+        "TRY_CAST(e.match_weight AS DOUBLE) FROM _fused_clustering_edges e "
+        "JOIN _fused_cc_nodes nl ON CAST(nl.node_id AS VARCHAR) = CAST(e.unique_id_l AS VARCHAR) "
+        "JOIN _fused_cc_nodes nr ON CAST(nr.node_id AS VARCHAR) = CAST(e.unique_id_r AS VARCHAR) "
+        "WHERE CAST(nl.cluster_id AS VARCHAR) = CAST(nr.cluster_id AS VARCHAR) "
+        "AND CAST(nl.cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[])) "
+        "AND e.match_weight IS NOT NULL AND isfinite(TRY_CAST(e.match_weight AS DOUBLE))",
+        [bad_cids],
+    ).fetchall():
+        edges_by_cid[str(cid_r)].append((str(ul), str(ur), max(float(w) - tau, 0.0) + 1.0))
+    new_nids: list[str] = []
+    new_cids: list[str] = []
+    for cid_s, members in members_by_cid.items():
+        mset = set(members)
+        cl_in = {(u, v) for u, v in cl_pairs if u in mset and v in mset and u != v}
+        ml_in = {(u, v) for u, v in ml_pairs if u in mset and v in mset and u != v} - cl_in
+        for grp in _apply_constraints([sorted(mset)], ml_in, cl_in, edges_by_cid.get(cid_s, [])):
+            for m in grp:
+                new_nids.append(m)
+                new_cids.append(grp[0])
+    col_types = {str(r[0]).lower(): str(r[1]) for r in con.execute("DESCRIBE _fused_cc_nodes").fetchall()}
+    nt, ct = col_types.get("node_id", "VARCHAR"), col_types.get("cluster_id", "VARCHAR")
+    rep_tbl = f"_fused_cc_rep_{uuid.uuid4().hex[:8]}"
+    raw_con.register(
+        rep_tbl,
+        pa.table({"node_id": pa.array(new_nids, type=pa.string()), "cluster_id": pa.array(new_cids, type=pa.string())}),
+    )
+    try:
+        con.execute(
+            "DELETE FROM _fused_cc_nodes WHERE CAST(cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))", [bad_cids]
+        )
+        con.execute(
+            f'INSERT INTO _fused_cc_nodes (node_id, cluster_id) SELECT TRY_CAST(node_id AS {nt}), TRY_CAST(cluster_id AS {ct}) FROM "{rep_tbl}"'  # noqa: S608
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            raw_con.unregister(rep_tbl)

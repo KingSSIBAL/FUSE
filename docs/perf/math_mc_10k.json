@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
-  "generated_at_utc": "2026-12-07T21:52:32.139911+00:00",
+  "generated_at_utc": "2026-12-08T19:20:53.681018+00:00",
   "seed_base": 20260700,
   "replications": 10000,
   "workers": 12,
-  "elapsed_seconds": 330.005,
+  "elapsed_seconds": 318.622,
   "all_passed": true,
   "suites": {
     "1_stratified_ht_ci": {
       "passed": true,
       "replications": 10000,
       "dense_3band": {
-        "f1_cov95": 0.9627,
+        "f1_cov95": 0.9709,
         "precision_cov95": 0.9816,
-        "recall_cov95": 0.9807,
+        "recall_cov95": 0.9815,
         "f1_bias": 0.000406,
         "f1_mc_se": 0.000434,
         "precision_bias": -0.000548,
@@ -23,7 +23,7 @@
       },
       "rare_band0_zero_hit": {
         "f1_cov95": 0.9979,
-        "recall_cov95": 0.9971,
+        "recall_cov95": 0.9972,
         "zero_hit_band0_rate": 0.949,
         "f1_bias": 0.00639,
         "f1_mc_se": 0.000728,
@@ -31,7 +31,7 @@
         "recall_mc_se": 0.001066
       },
       "zero_fp_precision_boundary": {
-        "precision_cov95": 0.9974,
+        "precision_cov95": 0.9886,
         "zero_fp_rate": 0.0725,
         "precision_bias": 0.00087,
         "precision_mc_se": 0.001301
@@ -41,7 +41,7 @@
         "bias": -1.14e-08,
         "mc_se": 1.58e-08
       },
-      "elapsed_seconds": 25.445
+      "elapsed_seconds": 30.414
     },
     "2_oasis_active_inference": {
       "passed": true,
@@ -87,7 +87,7 @@
           "variance_reduction_ratio": 1.5145
         }
       },
-      "elapsed_seconds": 5.767
+      "elapsed_seconds": 5.837
     },
     "3_ltt_3zone_fwer": {
       "passed": true,
@@ -102,16 +102,16 @@
         },
         "hetero_boundary_20": {
           "passed": true,
-          "empirical_fwer": 0.0047,
+          "empirical_fwer": 0.0,
           "nominal_delta": 0.05,
-          "mc_se": 0.00068,
+          "mc_se": 0.0,
           "upper_bound": 0.05654
         },
         "unweighted_boundary": {
           "passed": true,
-          "empirical_fwer": 0.0004,
+          "empirical_fwer": 0.0,
           "nominal_delta": 0.05,
-          "mc_se": 0.0002,
+          "mc_se": 0.0,
           "upper_bound": 0.05654
         },
         "clean_power": {
@@ -120,7 +120,7 @@
           "mc_se": 0.0
         }
       },
-      "elapsed_seconds": 12.729
+      "elapsed_seconds": 22.57
     },
     "4_sequential_ec2st_drift": {
       "passed": true,
@@ -144,7 +144,7 @@
           "passed": true,
           "false_alarm_rate": 0.0,
           "fa_upper_bound": 0.05654,
-          "mean_wealth": 0.99364,
+          "mean_wealth": 0.99361,
           "wealth_mc_se": 0.01082
         },
         "h1_telemetry_shift_power": {
@@ -153,7 +153,7 @@
           "mc_se": 0.0
         }
       },
-      "elapsed_seconds": 237.548
+      "elapsed_seconds": 212.698
     },
     "5_posterior_mi_barnard_rubin": {
       "passed": true,
@@ -174,26 +174,26 @@
         "p_0.2": {
           "passed": true,
           "true_p": 0.2,
-          "emp_p": 0.1958,
-          "bias": -0.0042,
+          "emp_p": 0.198,
+          "bias": -0.002,
           "mc_se": 0.004
         },
         "p_0.5": {
           "passed": true,
           "true_p": 0.5,
-          "emp_p": 0.5039,
-          "bias": 0.0039,
+          "emp_p": 0.4954,
+          "bias": -0.0046,
           "mc_se": 0.005
         },
         "p_0.8": {
           "passed": true,
           "true_p": 0.8,
-          "emp_p": 0.8041,
-          "bias": 0.0041,
+          "emp_p": 0.7999,
+          "bias": -0.0001,
           "mc_se": 0.004
         }
       },
-      "elapsed_seconds": 25.687
+      "elapsed_seconds": 30.412
     },
     "6_org_simhash_s2br": {
       "passed": true,
@@ -256,17 +256,17 @@
         "max_bit_prob_dev": 0.0115,
         "max_pairwise_abs_corr": 0.03874
       },
-      "elapsed_seconds": 5.395
+      "elapsed_seconds": 3.878
     },
     "7_cleanlab_dirichlet_shrinkage": {
       "passed": true,
       "replications": 10000,
       "cleanlab_symmetric_15pct": {
         "passed": true,
-        "mean_recall": 0.93473,
-        "recall_mc_se": 0.00079,
-        "mean_false_flag_rate": 0.0,
-        "false_flag_mc_se": 0.0
+        "mean_recall": 0.94958,
+        "recall_mc_se": 0.00072,
+        "mean_false_flag_rate": 0.00666,
+        "false_flag_mc_se": 6e-05
       },
       "dirichlet_m_shrinkage": {
         "n_pos_10": {
@@ -294,7 +294,7 @@
           "mse_reduction_pct": 28.26
         }
       },
-      "elapsed_seconds": 16.851
+      "elapsed_seconds": 12.319
     }
   }
 }

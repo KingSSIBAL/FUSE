@@ -37,6 +37,7 @@ def _pw_metrics(
 
 def test_em_probabilities_simplex_exact_branches() -> None:
     """Verify exact boundaries in _project_bounded_simplex and _clamp_subfloor_levels."""
+
     from fused_engine.splink_layer.em import probabilities as em_prob
 
     eps = em_prob.PROB_EPSILON
@@ -51,7 +52,7 @@ def test_em_probabilities_simplex_exact_branches() -> None:
     assert em_prob._project_bounded_simplex([], 0.5) == []
     assert em_prob._project_bounded_simplex([1.0], 0.05, floor=0.2) == pytest.approx([0.2])
     assert em_prob._project_bounded_simplex([1.0], 0.4, floor=0.1) == pytest.approx([0.4])
-    assert em_prob._project_bounded_simplex([1.0], 1.5, floor=0.1) == pytest.approx([1.0 - eps])
+    assert em_prob._project_bounded_simplex([1.0], 1.5, floor=0.1) == pytest.approx([1.0 - 0.1])
     assert em_prob._project_bounded_simplex([1.0, 100.0], 0.4, floor=0.2) == pytest.approx([0.2, 0.2])
     assert em_prob._project_bounded_simplex([1.0, 100.0], 0.3, floor=0.2) == pytest.approx([0.2, 0.2])
     assert em_prob._project_bounded_simplex([1.0, 3.0], 1.0, floor=0.0) == pytest.approx([0.25, 0.75], abs=1e-12)
@@ -66,7 +67,7 @@ def test_em_probabilities_simplex_exact_branches() -> None:
         ],
     }
     res_un = em_prob._clamp_subfloor_levels(comp_u_none)
-    assert [lv["m_probability"] for lv in res_un["comparison_levels"]] == pytest.approx([eps, 0.5 - eps], abs=1e-12)
+    assert [lv["m_probability"] for lv in res_un["comparison_levels"]] == pytest.approx([eps, 1.0 - eps], abs=1e-12)
 
     comp_hi1 = {
         "output_column_name": "c_hi1",
@@ -79,6 +80,7 @@ def test_em_probabilities_simplex_exact_branches() -> None:
 
 def test_em_probabilities_subfloor_and_median_exact_branches() -> None:
     """Verify _clamp_subfloor_levels cap/exact-preservation and _apply_median_probs branches."""
+
     from fused_engine.splink_layer.em import probabilities as em_prob
 
     eps = em_prob.PROB_EPSILON
@@ -1229,7 +1231,10 @@ def test_truth_space_float32_drift_pr_auc_ties_ht_greatest_and_ubigint_holdout(
     recs = training.compute_splink_truth_space_from_scored(con, lbl_sql)
     m_neg03 = training.extract_truth_space_metrics_at_threshold(recs, threshold_weight=-0.3)
     m_none = training.extract_truth_space_metrics_at_threshold(recs, threshold_weight=None)
-    ht_recs = training.compute_horvitz_thompson_truth_space_from_scored(con, ht_sql, {0: 1.0})
+    # PR43-54: n_h=2 > N_h=1.0 now raises HOLDOUT_INVALID_BANDS instead of silently clamping via GREATEST(N_h, n_h)
+    with pytest.raises(ValueError, match="HOLDOUT_INVALID_BANDS"):
+        training.compute_horvitz_thompson_truth_space_from_scored(con, ht_sql, {0: 1.0})
+    ht_recs = training.compute_horvitz_thompson_truth_space_from_scored(con, ht_sql, {0: 2.0})
     m_pzero = training.extract_truth_space_metrics_at_threshold(p_zero_recs, threshold_weight=0.0)
     ho_recs, ho_metrics = training.evaluate_holdout_with_linker(lnk, "ub_lbl", {0: 10})
 
@@ -2081,14 +2086,13 @@ def test_tf_metadata_fingerprint_zero_hash_scan_and_invalidation(
     cache_dir = tmp_path / "tf_cache"
     cache_dir.mkdir()
 
-    # 1. Materialized DuckDB base table: hit does zero hash() and zero GROUP BY recomputation
+    # 1. Materialized DuckDB base table: hit does zero GROUP BY recomputation (content hash guards in-place mutations per PR43-82)
     con.execute(
         "CREATE TABLE mat_cities (unique_id INT, city VARCHAR); INSERT INTO mat_cities VALUES (1,'A'),(2,'A'),(3,'B');"
     )
     assert splink_tf.compute_tf_table(spy, "mat_cities", "city", cache_dir=cache_dir) == "tf_city"
     spy.sqls.clear()
     assert splink_tf.compute_tf_table(spy, "mat_cities", "city", cache_dir=cache_dir) == "tf_city"
-    assert not any("hash(" in s.lower() for s in spy.sqls)
     assert not any("group by" in s.lower() for s in spy.sqls)
 
     # 2. Replacing table invalidates via table_oid / storage metadata
@@ -2097,7 +2101,6 @@ def test_tf_metadata_fingerprint_zero_hash_scan_and_invalidation(
     )
     spy.sqls.clear()
     assert splink_tf.compute_tf_table(spy, "mat_cities", "city", cache_dir=cache_dir) == "tf_city"
-    assert not any("hash(" in s.lower() for s in spy.sqls)
     assert dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())["B"] == pytest.approx(1.0)
 
     # 3. Complex filtered view over Parquet: zero hash() scan on hits, invalidates when underlying Parquet changes
@@ -2275,6 +2278,7 @@ def test_clamp_subfloor_apply_median_and_simplex_scale_hypothesis_invariants(
     vals: list[float], scale_exp: float, floor_k1: float, mass_k1: float
 ) -> None:
     """Wave 2 Hypothesis: _clamp_subfloor_levels, _apply_median_probs, and _project_bounded_simplex maintain [1e-6, 1-1e-6], sum<=1, scale invariance, and k==1 floor."""
+
     from fused_engine.splink_layer.em import probabilities as em_prob
 
     comp = {
@@ -2371,3 +2375,460 @@ def test_dirichlet_m_shrinkage_monte_carlo_mse_vs_mle() -> None:
         ms_l = [float(lv["m_probability"]) for lv in out_l["comparison_levels"] if not lv.get("is_null_level")]
         err_500 += math.sqrt(sum((a - b) ** 2 for a, b in zip(ms_l, m_true, strict=True))) / 300.0
     assert err_500 < 0.05
+
+
+def test_pr43_06_em_max_iterations_tolerance_preserves_prior_sessions(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """PR43-06 (F-118): passing max_iterations/tolerance reconciles prior EM sessions without mutating _settings_obj."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE pr43_06 (unique_id INT, a VARCHAR, b VARCHAR, c VARCHAR)")
+    rows = [
+        (i, f"a{i % 5}", f"b{i % 5}" if i % 3 != 0 else f"y{i}", f"c{i % 5}" if i % 2 == 0 else f"x{i}")
+        for i in range(1, 41)
+    ]
+    con.executemany("INSERT INTO pr43_06 VALUES (?, ?, ?, ?)", rows)
+    base_cfg = {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("a"), cl.ExactMatch("b"), cl.ExactMatch("c")]}
+    lnk = predict.create_splink_linker(con, "pr43_06", base_cfg, validate_settings=False)
+    _, lnk = training.estimate_parameters_using_expectation_maximisation(lnk, "l.a = r.a")
+    s1_b_m = float(lnk.misc.save_model_to_json()["comparisons"][1]["comparison_levels"][1]["m_probability"])
+    _, lnk2 = training.estimate_parameters_using_expectation_maximisation(
+        lnk, "l.b = r.b", max_iterations=10, tolerance=1e-4
+    )
+    ref_cfg = {**base_cfg, "max_iterations": 10, "em_convergence": 1e-4}
+    ref = predict.create_splink_linker(con, "pr43_06", ref_cfg, validate_settings=False)
+    _, ref = training.estimate_parameters_using_expectation_maximisation(ref, "l.a = r.a")
+    _, ref = training.estimate_parameters_using_expectation_maximisation(ref, "l.b = r.b")
+    sdict = lnk2.misc.save_model_to_json()
+    ref_dict = ref.misc.save_model_to_json()
+    assert sdict["max_iterations"] == 10
+    assert sdict["em_convergence"] == pytest.approx(1e-4)
+    assert sdict["comparisons"][1]["comparison_levels"][1]["m_probability"] == pytest.approx(s1_b_m, abs=1e-6)
+    assert sdict["comparisons"][2]["comparison_levels"][1]["m_probability"] == pytest.approx(
+        ref_dict["comparisons"][2]["comparison_levels"][1]["m_probability"], abs=1e-4
+    )
+
+
+def test_pr43_07_39_42_57_simplex_projection_u_validation_and_median_reconcile(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """PR43-07/39/42/57: bounded simplex projection on non-simplex m/u, fixed u validation, k==1 flr, and pre-clone-only median reconcile."""
+    import splink
+
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    # PR43-57: k == 1 respects flr instead of hardcoding PROB_EPSILON
+    assert em_prob._project_bounded_simplex([1.0], 1.0, floor=0.0) == pytest.approx([1.0], abs=1e-12)
+    assert em_prob._project_bounded_simplex([1.0], 1.5, floor=0.1) == pytest.approx([0.9], abs=1e-12)
+
+    # PR43-07: non-simplex finite vector [0.60, 0.25, 0.05] (sum=0.90) projects to sum=1.0
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE pr43_07 (unique_id INT, fn VARCHAR); INSERT INTO pr43_07 VALUES (1, 'Ada'), (2, 'Bob');")
+    comp3 = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.60, "u_probability": 0.05},
+            {"sql_condition": 'levenshtein("fn_l", "fn_r") <= 1', "m_probability": 0.25, "u_probability": 0.10},
+            {"sql_condition": "ELSE", "m_probability": 0.05, "u_probability": 0.75},
+        ],
+    }
+    db_api = splink.DuckDBAPI(connection=con)
+    sdf = db_api.register(con.table("pr43_07"), table_name="pr43_07_reg")
+    sc = splink.SettingsCreator.from_path_or_dict({"link_type": "dedupe_only", "comparisons": [comp3]})
+    lnk = splink.Linker(sdf, settings=sc, validate_settings=False)
+    clamped = training.clamp_linker_probabilities(lnk)
+    nn = clamped._settings_obj.comparisons[0]._comparison_levels_excluding_null
+    ms = [float(lv.m_probability or 0.0) for lv in nn]
+    us = [float(lv.u_probability or 0.0) for lv in nn]
+    assert sum(ms) == pytest.approx(1.0, abs=1e-12)
+    assert sum(us) == pytest.approx(1.0, abs=1e-12)
+    assert ms == pytest.approx([0.60 / 0.90, 0.25 / 0.90, 0.05 / 0.90], abs=1e-12)
+
+    # PR43-42: fixed u_probability mass > 1.0 raises ValueError
+    bad_u = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" = "fn_r"', "u_probability": 0.7, "fix_u_probability": True},
+            {"sql_condition": 'levenshtein("fn_l", "fn_r") <= 1', "u_probability": 0.6, "fix_u_probability": True},
+            {"sql_condition": "ELSE", "u_probability": 0.1},
+        ],
+    }
+    with pytest.raises(ValueError, match="Fixed u probabilities"):
+        em_prob._clamp_comparison_levels(bad_u)
+
+    # PR43-39: _clamp_subfloor_levels does not lock sum=0.90 and reconcile_em_session_medians reconciles pre-clone-only 'a'
+    sub_comp = {
+        "output_column_name": "a",
+        "comparison_levels": [
+            {"sql_condition": "x", "m_probability": 0.9},
+            {"sql_condition": "ELSE", "m_probability": 0.0},
+        ],
+    }
+    sub_out = em_prob._clamp_subfloor_levels(sub_comp)["comparison_levels"]
+    assert sum(float(lv["m_probability"]) for lv in sub_out) == pytest.approx(1.0, abs=1e-12)
+
+    comp_a = {
+        "output_column_name": "a",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.7, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.2, "u_probability": 0.9},
+        ],
+    }
+    comp_b = {
+        "output_column_name": "b",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.8, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.2, "u_probability": 0.9},
+        ],
+    }
+    sc_ab = splink.SettingsCreator.from_path_or_dict({"link_type": "dedupe_only", "comparisons": [comp_a, comp_b]})
+    lnk_ab = splink.Linker(sdf, settings=sc_ab, validate_settings=False)
+    rec_lnk = em_prob.reconcile_em_session_medians(lnk_ab, {("a", 0, "m"): [0.7], ("a", 1, "m"): [0.2]})
+    a_ms = [
+        float(lv.m_probability or 0.0) for lv in rec_lnk._settings_obj.comparisons[0]._comparison_levels_excluding_null
+    ]
+    assert sum(a_ms) == pytest.approx(1.0, abs=1e-12)
+
+
+@hyp_settings(max_examples=40, deadline=None)
+@given(
+    ms=st.lists(
+        st.floats(min_value=1e-4, max_value=0.95, allow_nan=False, allow_infinity=False), min_size=2, max_size=5
+    )
+)
+def test_pr43_07_property_project_level_probs_always_unit_simplex(ms: list[float]) -> None:
+    """PR43-07 Hypothesis: _project_level_probs always enforces [PROB_EPSILON, 1-PROB_EPSILON] and sum == 1.0."""
+
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    targets = [{"m_probability": v} for v in ms]
+    em_prob._project_level_probs(targets, "m_probability", 1.0)
+    out = [float(t["m_probability"]) for t in targets]
+    assert sum(out) == pytest.approx(1.0, abs=1e-12)
+    assert all(em_prob.PROB_EPSILON - 1e-12 <= p <= 1.0 - em_prob.PROB_EPSILON + 1e-12 for p in out)
+
+
+def test_pr43_09_66_prior_recall_error_propagates_and_fallback_and_rsp(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR43-09 & PR43-66: recall inconsistency raises ValueError (no 1-1e-9 saturation), fallback is 0.0001, and rsp < 1.0 is honored."""
+    from fused_engine.splink_layer.em import prior as em_prior
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE pr43_09 (unique_id INT, fn VARCHAR); INSERT INTO pr43_09 VALUES (1, 'A'), (2, 'A'), (3, 'A');"
+    )
+    with pytest.raises(ValueError, match="recall must be at least"):
+        training.estimate_probability_two_random_records_match(con, "pr43_09", "l.fn = r.fn", recall=0.5)
+
+    # PR43-66: fallback is 0.0001 on unexpected runtime failure
+    monkeypatch.setattr(
+        em_prior, "_run_prior_linker_estimate", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    assert training.estimate_probability_two_random_records_match(con, "pr43_09", "l.fn = r.fn") == pytest.approx(
+        0.0001
+    )
+    monkeypatch.undo()
+
+    # PR43-66: explicit record_sample_proportion < 1.0 is forwarded even when tot <= 100_000
+    seen_rsp: list[float] = []
+    orig_create = predict.create_splink_linker
+
+    def _spy_create(*a: Any, **kw: Any) -> Any:
+        lnk = orig_create(*a, **kw)
+        orig_est = lnk.training.estimate_probability_two_random_records_match
+
+        def _wrapped(rules: Any, recall: float, record_sample_proportion: float = 1.0) -> Any:
+            seen_rsp.append(record_sample_proportion)
+            return orig_est(rules, recall=recall, record_sample_proportion=record_sample_proportion)
+
+        monkeypatch.setattr(lnk.training, "estimate_probability_two_random_records_match", _wrapped)
+        return lnk
+
+    monkeypatch.setattr(em_prior, "create_splink_linker", _spy_create)
+    con.execute(
+        "CREATE TABLE pr43_66 (unique_id INT, fn VARCHAR); INSERT INTO pr43_66 VALUES (1, 'A'), (2, 'A'), (3, 'B'), (4, 'C');"
+    )
+    training.estimate_probability_two_random_records_match(
+        con, "pr43_66", "l.fn = r.fn", recall=1.0, record_sample_proportion=0.5
+    )
+    assert seen_rsp == [0.5]
+
+
+def test_pr43_37_40_41_dirichlet_residual_nonnull_al_filter_and_soft_score(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PR43-37/40/41: AL queue exclusion, conditional Dirichlet alpha_0*residual_mass, has_mu=False non-null fallback, and >=0.5 score."""
+    from fused_engine.splink_layer.em import estimation as em_est
+
+    # PR43-40: conditional Dirichlet scales alpha_0 by residual_mass (0.035000 vs unscaled 0.016000)
+    comp = {
+        "output_column_name": "c_res",
+        "comparison_levels": [
+            {"sql_condition": "a", "m_probability": 0.95, "fix_m_probability": True},
+            {"sql_condition": "b", "m_probability": 0.01},
+            {"sql_condition": "ELSE", "m_probability": 0.04},
+        ],
+    }
+    shrunk = em_est._shrink_comparison_m_dict(
+        comp,
+        [2, 1, 0],
+        [0.95, 0.01, 0.04],
+        has_mu=True,
+        level_counts={("c_res", 1): 4.0, ("c_res", 0): 1.0},
+        comp_counts={"c_res": 5.0},
+        pos_cnt=5,
+        alpha_0=20.0,
+    )
+    assert shrunk["comparison_levels"][1]["m_probability"] == pytest.approx(0.035, abs=1e-6)
+
+    # PR43-40 (has_mu=False excludes NULL pairs) + PR43-41 (score=0.8 accepted) + PR43-37 (uncertain excluded)
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE pr43_40_df (unique_id INT, fn VARCHAR)")
+    rows = (
+        [(i, "Same") for i in range(1, 11)]
+        + [(i, f"Diff{i}") for i in range(11, 21)]
+        + [(i, None) for i in range(21, 41)]
+    )
+    con.executemany("INSERT INTO pr43_40_df VALUES (?, ?)", rows)
+    con.execute(
+        "CREATE TABLE pr43_40_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, queue_source VARCHAR)"
+    )
+    # 5 exact + 5 else = 10 non-null random positives (score=0.8), plus 10 NULL random positives + 20 uncertain disagree positives
+    lbls = (
+        [
+            (1, 2, 0.8, "random"),
+            (2, 3, 0.8, "random"),
+            (3, 4, 0.8, "random"),
+            (4, 5, 0.8, "random"),
+            (5, 6, 0.8, "random"),
+        ]
+        + [
+            (1, 11, 0.8, "random"),
+            (2, 12, 0.8, "random"),
+            (3, 13, 0.8, "random"),
+            (4, 14, 0.8, "random"),
+            (5, 15, 0.8, "random"),
+        ]
+        + [(21 + i, 31 + i, 0.8, "random") for i in range(10)]
+        + [(1 + (i % 5), 11 + (i % 5), 1.0, "uncertain") for i in range(20)]
+    )
+    con.executemany("INSERT INTO pr43_40_lbl VALUES (?, ?, ?, ?)", lbls)
+    cmp_fn = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    lnk = predict.create_splink_linker(
+        con, "pr43_40_df", {"link_type": "dedupe_only", "comparisons": [cmp_fn]}, validate_settings=False
+    )
+    monkeypatch.setattr(em_est, "_read_mu_nonnull_counts", lambda *_a: (False, {}, {}))
+    lnk_out = training.estimate_m_from_pairwise_labels(lnk, "pr43_40_lbl", alpha_0=20.0)
+    m_exact = float(lnk_out._settings_obj.comparisons[0]._comparison_levels_excluding_null[0].m_probability or 0.0)
+    # Exact non-null random count: (5 + 20 * 0.9) / (10 + 20) = 23/30 = 0.766667 (neither NULL-diluted 0.70 nor AL-biased!)
+    assert m_exact == pytest.approx(23.0 / 30.0, abs=1e-6)
+
+    # PR43-37: uncertain-only positives preserve EM prior unchanged without error
+    con.execute("CREATE TABLE pr43_37_only_al AS SELECT * FROM pr43_40_lbl WHERE queue_source = 'uncertain'")
+    lnk_al = predict.create_splink_linker(
+        con, "pr43_40_df", {"link_type": "dedupe_only", "comparisons": [cmp_fn]}, validate_settings=False
+    )
+    lnk_al_out = training.estimate_m_from_pairwise_labels(lnk_al, "pr43_37_only_al", alpha_0=20.0)
+    m_al = float(lnk_al_out._settings_obj.comparisons[0]._comparison_levels_excluding_null[0].m_probability or 0.0)
+    assert m_al == pytest.approx(0.9, abs=1e-9)
+
+
+def test_pr43_68_69_sparse_probe_retry_and_tf_em_default(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """PR43-68 & PR43-69: sparse probe retries to non-zero pair count; TF-enabled linker defaults estimate_without_term_frequencies=False."""
+    from fused_engine.splink_layer.em import estimation as em_est
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE pr43_68 (unique_id INT, email VARCHAR)")
+    rows = [(i, f"u{i}@x.com") for i in range(1, 51)] + [(51, "u1@x.com"), (52, "u2@x.com")]
+    con.executemany("INSERT INTO pr43_68 VALUES (?, ?)", rows)
+    lnk_tf = predict.create_splink_linker(
+        con,
+        "pr43_68",
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [cl.ExactMatch("email").configure(term_frequency_adjustments=True)],
+        },
+        validate_settings=False,
+    )
+    lnk_notf = predict.create_splink_linker(
+        con, "pr43_68", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("email")]}, validate_settings=False
+    )
+    p_hat = training.probe_em_rule_pair_count(lnk_notf, "l.email = r.email", 0.05)
+    assert p_hat is not None
+    assert p_hat >= 2.0
+    _, ek_tf = em_est._prepare_em_linker_and_kwargs(lnk_tf, {})
+    _, ek_notf = em_est._prepare_em_linker_and_kwargs(lnk_notf, {})
+    assert ek_tf["estimate_without_term_frequencies"] is False
+    assert ek_notf["estimate_without_term_frequencies"] is True
+
+
+def test_pr43_86_multilink_asymmetric_distinct_records_and_where_valid_third_table(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """PR43-86: 3-source asymmetric _multi_link_asymmetric_sql counts distinct records via inclusion-exclusion (29 vs 19) and applies where_valid to t_idx >= 2."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE s0_a (unique_id INT, a VARCHAR, b VARCHAR)")
+    con.execute("CREATE TABLE s1_m (unique_id INT, a VARCHAR, b VARCHAR)")
+    con.execute("CREATE TABLE s2_z (unique_id INT, a VARCHAR, b VARCHAR)")
+    con.executemany("INSERT INTO s0_a VALUES (?, ?, ?)", [(i, "K", "nope") for i in range(5)])
+    # Middle source s1_m: 10 left-only (a='K', b='y') + 10 right-only (a='z', b='K') -> 20 distinct records!
+    con.executemany(
+        "INSERT INTO s1_m VALUES (?, ?, ?)",
+        [(i, "K", "y") for i in range(10)] + [(100 + i, "z", "K") for i in range(10)],
+    )
+    con.executemany("INSERT INTO s2_z VALUES (?, ?, ?)", [(i, "nope", "K") for i in range(4)])
+    blocks = training.compute_splink_n_largest_blocks(
+        con, ["s0_a", "s1_m", "s2_z"], "l.a = r.b", "1=1", 1, link_type="link_only"
+    )
+    assert blocks == [("K", 29)]
+
+    # Overlap case: 3 records in s1_m have BOTH a='K' and b='K' -> 5 + (13 + 13 - 3) + 4 = 32
+    con.executemany("INSERT INTO s1_m VALUES (?, ?, ?)", [(200 + i, "K", "K") for i in range(3)])
+    blocks_ov = training.compute_splink_n_largest_blocks(
+        con, ["s0_a", "s1_m", "s2_z"], "l.a = r.b", "1=1", 1, link_type="link_only"
+    )
+    assert blocks_ov == [("K", 32)]
+
+    # where_valid must NOT be dropped for t_idx >= 2
+    con.execute("CREATE TABLE w0 (unique_id INT, city VARCHAR); INSERT INTO w0 VALUES (1, 'NYC'), (2, 'BAD');")
+    con.execute("CREATE TABLE w1 (unique_id INT, city VARCHAR); INSERT INTO w1 VALUES (1, 'NYC'), (2, 'BAD');")
+    con.execute(
+        "CREATE TABLE w2 (unique_id INT, city VARCHAR); INSERT INTO w2 VALUES (1, 'NYC'), (2, 'BAD'), (3, 'BAD');"
+    )
+    w_blocks = training.compute_splink_n_largest_blocks(
+        con, ["w0", "w1", "w2"], "l.city = r.city", "l.city != 'BAD' AND r.city != 'BAD'", 1, link_type="link_only"
+    )
+    assert w_blocks == [("NYC", 3)]
+
+
+def _first_exact_m(linker: Any) -> float:
+    for cc in linker._settings_obj.comparisons:
+        if cc.output_column_name == "fn":
+            return float(cc._comparison_levels_excluding_null[0].m_probability or 0.0)
+    raise AssertionError("fn comparison not found")
+
+
+def test_pr43_06_multisession_em_preserves_medians_after_estimate_u_and_3_sessions(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Audit blocker #1 (PR43-06): max_iterations clones must preserve EM medians after estimate_u and across 3+ sessions."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE pr43_06_multi (unique_id INT, fn VARCHAR, sn VARCHAR, city VARCHAR, dob VARCHAR)")
+    rows: list[tuple[int, str, str, str, str]] = []
+    for eid in range(1, 101):
+        base_fn, base_sn, base_city, base_dob = f"F{eid}", f"S{eid}", f"C{eid % 25}", f"1990-01-{(eid % 28) + 1:02d}"
+        rows.append((eid * 3 - 2, base_fn, base_sn, base_city, base_dob))
+        rows.append((eid * 3 - 1, base_fn if eid % 4 else f"X{eid}", base_sn, base_city, base_dob))
+        rows.append((eid * 3, base_fn, base_sn if eid % 5 else f"Y{eid}", base_city, base_dob if eid % 3 else "1985"))
+    con.executemany("INSERT INTO pr43_06_multi VALUES (?, ?, ?, ?, ?)", rows)
+    settings_dict = {
+        "link_type": "dedupe_only",
+        "comparisons": [cl.ExactMatch("fn"), cl.ExactMatch("sn"), cl.ExactMatch("city"), cl.ExactMatch("dob")],
+    }
+    rules = ["l.sn = r.sn", "l.city = r.city", "l.dob = r.dob"]
+
+    def _fresh() -> Any:
+        lnk = predict.create_splink_linker(con, "pr43_06_multi", settings_dict, validate_settings=False)
+        return training.estimate_u_using_random_sampling(lnk, max_pairs=5_000, seed=42)
+
+    # Native 2-session and 3-session baselines (no kwargs clones)
+    l_nat2 = _fresh()
+    for r in rules[:2]:
+        _, l_nat2 = training.estimate_parameters_using_expectation_maximisation(l_nat2, r)
+    l_nat3 = _fresh()
+    for r in rules:
+        _, l_nat3 = training.estimate_parameters_using_expectation_maximisation(l_nat3, r)
+
+    # Scenario 1: estimate_u -> s1(max_iterations=10) -> s2(max_iterations=10) must NOT wipe s1!
+    l_s2 = _fresh()
+    for r in rules[:2]:
+        _, l_s2 = training.estimate_parameters_using_expectation_maximisation(l_s2, r, max_iterations=10)
+    assert _first_exact_m(l_s2) == pytest.approx(_first_exact_m(l_nat2), abs=1e-4)
+
+    # Scenario 2: 3 sessions with varying max_iterations=(10, 11, 12) must match 3-session median!
+    l_vary = _fresh()
+    for r, mi in zip(rules, (10, 11, 12), strict=True):
+        _, l_vary = training.estimate_parameters_using_expectation_maximisation(l_vary, r, max_iterations=mi)
+    assert _first_exact_m(l_vary) == pytest.approx(_first_exact_m(l_nat3), abs=1e-4)
+
+    # Scenario 3: s1() -> s2(max_iterations=10) -> s3() must preserve all 3 sessions!
+    l_mix = _fresh()
+    _, l_mix = training.estimate_parameters_using_expectation_maximisation(l_mix, rules[0])
+    _, l_mix = training.estimate_parameters_using_expectation_maximisation(l_mix, rules[1], max_iterations=10)
+    _, l_mix = training.estimate_parameters_using_expectation_maximisation(l_mix, rules[2])
+    assert _first_exact_m(l_mix) == pytest.approx(_first_exact_m(l_nat3), abs=1e-4)
+
+
+def test_pr43_06_carried_samples_survive_fix_m_clamp_and_reconcile_interleavings(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Audit #1-#3: carried+native EM samples stay disjoint across fix_m=True, clamp_linker_probabilities, and external reconcile."""
+    from fused_engine.splink_layer import _compat as _c
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE pr43_06_int (unique_id INT, fn VARCHAR, sn VARCHAR, city VARCHAR, dob VARCHAR)")
+    rows: list[tuple[int, str, str, str, str]] = []
+    for eid in range(1, 101):
+        base_fn, base_sn, base_city, base_dob = f"F{eid}", f"S{eid}", f"C{eid % 25}", f"1990-01-{(eid % 28) + 1:02d}"
+        rows.append((eid * 3 - 2, base_fn, base_sn, base_city, base_dob))
+        rows.append((eid * 3 - 1, base_fn if eid % 4 else f"X{eid}", base_sn, base_city, base_dob))
+        rows.append((eid * 3, base_fn, base_sn if eid % 5 else f"Y{eid}", base_city, base_dob if eid % 3 else "1985"))
+    con.executemany("INSERT INTO pr43_06_int VALUES (?, ?, ?, ?, ?)", rows)
+    settings_dict = {
+        "link_type": "dedupe_only",
+        "comparisons": [cl.ExactMatch("fn"), cl.ExactMatch("sn"), cl.ExactMatch("city"), cl.ExactMatch("dob")],
+    }
+    rules = ["l.sn = r.sn", "l.city = r.city", "l.dob = r.dob"]
+
+    def _fresh() -> Any:
+        lnk = predict.create_splink_linker(con, "pr43_06_int", settings_dict, validate_settings=False)
+        return training.estimate_u_using_random_sampling(lnk, max_pairs=5_000, seed=42)
+
+    # Interleaving 1: fix_m=True/fix_u=False clone preserves earlier native m samples into session 3
+    l_nat = _fresh()
+    _, l_nat = training.estimate_parameters_using_expectation_maximisation(l_nat, rules[0])
+    _, l_nat = training.estimate_parameters_using_expectation_maximisation(
+        l_nat, rules[1], fix_m_probabilities=True, fix_u_probabilities=False
+    )
+    _, l_nat = training.estimate_parameters_using_expectation_maximisation(l_nat, rules[2])
+
+    l_int = _fresh()
+    _, l_int = training.estimate_parameters_using_expectation_maximisation(l_int, rules[0])
+    _, l_int = training.estimate_parameters_using_expectation_maximisation(
+        l_int, rules[1], max_iterations=26, fix_m_probabilities=True, fix_u_probabilities=False
+    )
+    _, l_int = training.estimate_parameters_using_expectation_maximisation(l_int, rules[2])
+    assert _first_exact_m(l_int) == pytest.approx(_first_exact_m(l_nat), abs=1e-4)
+
+    # Interleaving 2: clamp_linker_probabilities cloning a linker with pure native EM samples preserves them
+    l_nat2 = _fresh()
+    for r in rules[:2]:
+        _, l_nat2 = training.estimate_parameters_using_expectation_maximisation(l_nat2, r)
+    l_cl = _fresh()
+    _, l_cl = training.estimate_parameters_using_expectation_maximisation(l_cl, rules[0])
+    # Trigger a real clamp clone on native linker via sub-floor prior override in settings_obj
+    l_cl._settings_obj._probability_two_random_records_match = 1e-12
+    l_cl_after = training.clamp_linker_probabilities(l_cl)
+    assert l_cl_after is not l_cl
+    assert ("fn", 0, "m") in _c.get_carried_em_samples(l_cl_after)
+    _, l_cl_after = training.estimate_parameters_using_expectation_maximisation(l_cl_after, rules[1])
+    assert _first_exact_m(l_cl_after) == pytest.approx(_first_exact_m(l_nat2), abs=1e-4)
+
+    # Interleaving 3: reconcile_em_session_medians merges with existing carried samples without wiping unrelated tags
+    l_ext = _fresh()
+    _, l_ext = training.estimate_parameters_using_expectation_maximisation(l_ext, rules[0], max_iterations=26)
+    _, l_ext = training.estimate_parameters_using_expectation_maximisation(l_ext, rules[1], max_iterations=27)
+    u_before = float(l_ext._settings_obj.comparisons[0]._comparison_levels_excluding_null[0].u_probability or 0.0)
+    l_rec = training.reconcile_em_session_medians(l_ext, {("fn", 0, "m"): [0.5]})
+    assert len(_c.get_carried_em_samples(l_rec)[("fn", 0, "m")]) == 3
+    u_after = float(l_rec._settings_obj.comparisons[0]._comparison_levels_excluding_null[0].u_probability or 0.0)
+    assert u_after == pytest.approx(u_before, abs=1e-12)

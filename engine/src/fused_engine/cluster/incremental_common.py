@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 import uuid
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -33,6 +34,29 @@ _META_RECORD_COLS: frozenset[str] = frozenset(
         "__raw_rec_id",
     }
 )
+
+
+def _finite_match_weight(raw: object) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    if not isinstance(raw, (int, float, str)):
+        return None
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return val if math.isfinite(val) else None
+
+
+def _match_weight_to_prob(mw: float) -> float:
+    if not math.isfinite(mw):
+        raise ValueError("match_weight must be finite")
+    if mw >= 0.0:
+        return 1.0 / (1.0 + math.pow(2.0, -mw)) if mw < 1075.0 else 1.0
+    if mw <= -1024.0:
+        return 0.0
+    t = math.pow(2.0, mw)
+    return t / (1.0 + t)
 
 
 def _strip_src_pfx(name: str) -> str:

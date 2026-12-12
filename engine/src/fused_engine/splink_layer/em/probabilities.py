@@ -27,54 +27,63 @@ def _clamp(val: float) -> float:
     return max(PROB_EPSILON, min(1.0 - PROB_EPSILON, float(val)))
 
 
+def _is_fixed_prob(lv: Any, fix_key: str) -> bool:
+    return bool(lv.get(fix_key, False)) if isinstance(lv, Mapping) else bool(getattr(lv, f"_{fix_key}", False))
+
+
 def _is_fixed_m(lv: Any) -> bool:
-    return (
-        bool(lv.get("fix_m_probability", False))
-        if isinstance(lv, Mapping)
-        else bool(getattr(lv, "_fix_m_probability", False))
-    )
+    return _is_fixed_prob(lv, "fix_m_probability")
+
+
+def _raw_level_prob(lv: Any, key: str) -> Any:
+    if isinstance(lv, Mapping):
+        return lv.get(key)
+    raw = getattr(lv, f"_{key}", None)
+    if raw is not None:
+        return raw
+    if isinstance(d := getattr(lv, "_comparison_level_dict", None), Mapping) and key in d:
+        return d[key]
+    idx = 0 if key == "m_probability" else 1
+    return _c.safe_level_probabilities(lv, raw=False)[idx]
 
 
 def _raw_level_m(lv: Any) -> Any:
-    if isinstance(lv, Mapping):
-        return lv.get("m_probability")
-    raw = getattr(lv, "_m_probability", None)
-    if raw is not None:
-        return raw
-    if isinstance(d := getattr(lv, "_comparison_level_dict", None), Mapping) and "m_probability" in d:
-        return d["m_probability"]
-    return _c.safe_level_probabilities(lv, raw=False)[0]
+    return _raw_level_prob(lv, "m_probability")
 
 
-def _parse_fixed_values(fixed_lvs: Sequence[Any], total_levels: int, cname: str) -> list[tuple[Any, float]]:
+def _parse_fixed_values(
+    fixed_lvs: Sequence[Any], total_levels: int, cname: str, *, key: str = "m_probability", tag: str = "m"
+) -> list[tuple[Any, float]]:
     hi = (1.0 - PROB_EPSILON) if total_levels >= 2 else (1.0 + 1e-9)
     out: list[tuple[Any, float]] = []
     for lv in fixed_lvs:
-        val = _raw_level_m(lv)
+        val = _raw_level_prob(lv, key)
         if not _is_finite_num(val) or not (PROB_EPSILON <= float(val) <= hi):
             raise ValueError(
-                f"Fixed m probabilities for comparison '{cname}' must be finite numbers in [{PROB_EPSILON}, {1.0 - PROB_EPSILON}]."
+                f"Fixed {tag} probabilities for comparison '{cname}' must be finite numbers in [{PROB_EPSILON}, {1.0 - PROB_EPSILON}]."
             )
         out.append((lv, float(val)))
     return out
 
 
-def _validate_fixed_levels(nn: Sequence[Any], cname: str) -> tuple[list[tuple[Any, float]], list[Any], float]:
-    fixed_lvs = [lv for lv in nn if _is_fixed_m(lv)]
-    unfixed = [lv for lv in nn if not _is_fixed_m(lv)]
+def _validate_fixed_levels(
+    nn: Sequence[Any], cname: str, *, key: str = "m_probability", fix_key: str = "fix_m_probability", tag: str = "m"
+) -> tuple[list[tuple[Any, float]], list[Any], float]:
+    fixed_lvs = [lv for lv in nn if _is_fixed_prob(lv, fix_key)]
+    unfixed = [lv for lv in nn if not _is_fixed_prob(lv, fix_key)]
     if not fixed_lvs:
         return [], unfixed, 0.0
-    fixed = _parse_fixed_values(fixed_lvs, len(nn), cname)
+    fixed = _parse_fixed_values(fixed_lvs, len(nn), cname, key=key, tag=tag)
     mass = sum(p for _, p in fixed)
     if mass > 1.0 + 1e-9:
-        raise ValueError(f"Fixed m probabilities for comparison '{cname}' sum to {mass:.6f}, exceeding 1.0.")
+        raise ValueError(f"Fixed {tag} probabilities for comparison '{cname}' sum to {mass:.6f}, exceeding 1.0.")
     if not unfixed and abs(mass - 1.0) > 1e-9:
         raise ValueError(
-            f"Fixed m probabilities for comparison '{cname}' cover all levels and must sum to 1.0 (got {mass:.6f})."
+            f"Fixed {tag} probabilities for comparison '{cname}' cover all levels and must sum to 1.0 (got {mass:.6f})."
         )
     if unfixed and mass > 1.0 - len(unfixed) * PROB_EPSILON + 1e-12:
         raise ValueError(
-            f"Fixed m probabilities for comparison '{cname}' leave insufficient residual mass for {len(unfixed)} unfixed level(s)."
+            f"Fixed {tag} probabilities for comparison '{cname}' leave insufficient residual mass for {len(unfixed)} unfixed level(s)."
         )
     return fixed, unfixed, mass
 
@@ -108,7 +117,7 @@ def _project_bounded_simplex(weights: Sequence[float], total_mass: float, floor:
     if k == 0:
         return []
     if k == 1:
-        return [max(flr, min(1.0 - PROB_EPSILON, tm))]
+        return [max(flr, min(1.0 - flr, tm))]
     if tm <= k * flr:
         return [flr] * k
     w = [max(0.0, float(x)) if _is_finite_num(x) else 0.0 for x in weights]
@@ -122,17 +131,16 @@ def _any_prob_out_of_bounds(fvals: Sequence[float]) -> bool:
     return any(f < PROB_EPSILON or f > 1.0 - PROB_EPSILON for f in fvals)
 
 
-def _needs_simplex_project(fvals: Sequence[float], total_mass: float, *, all_finite: bool, force_simplex: bool) -> bool:
+def _needs_simplex_project(fvals: Sequence[float], total_mass: float, *, all_finite: bool) -> bool:
     if not all_finite or _any_prob_out_of_bounds(fvals):
         return True
-    if abs(sum(fvals) - total_mass) <= 1e-12:
-        return False
-    return force_simplex or any(f <= PROB_EPSILON or f >= 1.0 - PROB_EPSILON for f in fvals)
+    return abs(sum(fvals) - total_mass) > 1e-12
 
 
 def _project_level_probs(
     targets: Sequence[dict[str, Any]], key: str, total_mass: float, *, force_simplex: bool = False
 ) -> None:
+    del force_simplex
     if not targets:
         return
     raw = [lv.get(key) for lv in targets]
@@ -140,11 +148,7 @@ def _project_level_probs(
     if not fvals:
         return
     all_finite = len(fvals) == len(raw)
-    if not _needs_simplex_project(fvals, total_mass, all_finite=all_finite, force_simplex=force_simplex):
-        return
-    if not force_simplex and all_finite and abs(sum(fvals) - total_mass) > 1e-3:
-        for lv, f in zip(targets, fvals, strict=True):
-            lv[key] = _clamp(f)
+    if not _needs_simplex_project(fvals, total_mass, all_finite=all_finite):
         return
     vals = [float(v) if _is_finite_num(v) else 0.0 for v in raw]
     for lv, prob in zip(
@@ -153,18 +157,15 @@ def _project_level_probs(
         lv[key] = prob
 
 
-def _clamp_u_levels(nn: list[dict[str, Any]]) -> None:
-    fixed_u = [lv for lv in nn if bool(lv.get("fix_u_probability", False))]
-    if not fixed_u:
+def _clamp_u_levels(nn: list[dict[str, Any]], cname: str = "") -> None:
+    if not any(_is_fixed_prob(lv, "fix_u_probability") for lv in nn):
         _project_level_probs(nn, "u_probability", 1.0)
         return
-    fixed_mass = 0.0
-    for lv in fixed_u:
-        if _is_finite_num(u := lv.get("u_probability")):
-            clamped = _clamp(float(u))
-            lv["u_probability"] = clamped
-            fixed_mass += clamped
-    unfixed_u = [lv for lv in nn if not bool(lv.get("fix_u_probability", False))]
+    fixed, unfixed_u, fixed_mass = _validate_fixed_levels(
+        nn, cname, key="u_probability", fix_key="fix_u_probability", tag="u"
+    )
+    for lv, val in fixed:
+        lv["u_probability"] = val
     _project_level_probs(
         unfixed_u, "u_probability", max(len(unfixed_u) * PROB_EPSILON, 1.0 - fixed_mass), force_simplex=True
     )
@@ -176,9 +177,10 @@ def _clamp_comparison_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
         return cd
     levels = [dict(lv) if isinstance(lv, Mapping) else lv for lv in raw_levels]
     nn = [lv for lv in levels if isinstance(lv, dict) and not lv.get("is_null_level")]
-    _clamp_u_levels(nn)
+    cname = str(cd.get("output_column_name") or "")
+    _clamp_u_levels(nn, cname)
     if any(_is_fixed_m(lv) for lv in nn):
-        _, unfixed, fixed_mass = _validate_fixed_levels(nn, str(cd.get("output_column_name") or ""))
+        _, unfixed, fixed_mass = _validate_fixed_levels(nn, cname)
         _project_level_probs(
             unfixed, "m_probability", max(len(unfixed) * PROB_EPSILON, 1.0 - fixed_mass), force_simplex=True
         )
@@ -199,7 +201,14 @@ def clamp_linker_probabilities(linker: Linker) -> Linker:
         patched = [_clamp_comparison_levels(c) if isinstance(c, Mapping) else c for c in comps]
         if patched != comps:
             overrides["comparisons"] = patched
-    return cast("Linker", _c.clone_linker_with_settings(linker, **overrides)) if overrides else linker
+    if not overrides:
+        return linker
+    out = cast("Linker", _c.clone_linker_with_settings(linker, **overrides))
+    if out is not linker:
+        all_s = _merge_sample_map(_c.get_carried_em_samples(linker), _c.trained_prob_snapshots(linker, PROB_EPSILON)[0])
+        if all_s:
+            _c.set_carried_em_samples(out, all_s)
+    return out
 
 
 def _clamp_subfloor_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
@@ -215,8 +224,9 @@ def _clamp_subfloor_levels(comp: Mapping[str, Any]) -> dict[str, Any]:
         vals = [float(lv[key]) for lv in num]
         fixed_mass = sum(float(lv[key]) for lv in nn if lv.get(fix_key) and _is_finite_num(lv.get(key)))
         cap = max(len(num) * PROB_EPSILON, 1.0 - fixed_mass)
+        all_num = all(_is_finite_num(lv.get(key)) for lv in nn)
         if any(v < PROB_EPSILON or v > 1.0 - PROB_EPSILON for v in vals) or sum(vals) > cap + 1e-12:
-            target_mass = min(sum(vals), cap)
+            target_mass = cap if all_num else min(sum(vals), cap)
             for lv, prob in zip(num, _project_bounded_simplex(vals, target_mass), strict=True):
                 lv[key] = prob
     cd["comparison_levels"] = levels
@@ -233,7 +243,8 @@ def stabilize_em_subfloor(linker: Linker) -> tuple[Linker, dict[tuple[str, int, 
     ]
     if patched == comps:
         return linker, {}, False
-    return cast("Linker", _c.clone_linker_with_settings(linker, comparisons=patched)), samples, True
+    all_samples = _merge_sample_map(_c.get_carried_em_samples(linker), samples)
+    return cast("Linker", _c.clone_linker_with_settings(linker, comparisons=patched)), all_samples, True
 
 
 def _merge_sample_map(
@@ -283,14 +294,29 @@ def _apply_median_probs(
     return cd
 
 
+def _reconcile_target_samples(
+    prior_samples: Mapping[tuple[str, int, str], list[float]], merged: Mapping[tuple[str, int, str], list[float]]
+) -> dict[tuple[str, int, str], list[float]]:
+    active_pairs = {(k[0], k[2]) for k in prior_samples}
+    return {k: list(vs) for k, vs in merged.items() if (k[0], k[2]) in active_pairs}
+
+
 def reconcile_em_session_medians(linker: Linker, prior_samples: Mapping[tuple[str, int, str], list[float]]) -> Linker:
     """Reconcile cross-session median EM estimates when a recovery clone reset native Splink session history."""
     if not prior_samples:
         return linker
     cur_samples, _ = _c.trained_prob_snapshots(linker, PROB_EPSILON)
-    shared = {k[0] for k in prior_samples if k in cur_samples}
-    if not shared or not isinstance(comps := _c.linker_settings_dict(linker).get("comparisons"), list):
+    target_comps = {k[0] for k in prior_samples}
+    if not target_comps or not isinstance(comps := _c.linker_settings_dict(linker).get("comparisons"), list):
         return linker
-    merged = _merge_sample_map(prior_samples, cur_samples)
-    patched = [_apply_median_probs(c, merged, shared) if isinstance(c, Mapping) else c for c in comps]
-    return cast("Linker", _c.clone_linker_with_settings(linker, comparisons=patched)) if patched != comps else linker
+    all_prior = _merge_sample_map(_c.get_carried_em_samples(linker), prior_samples)
+    merged = _merge_sample_map(all_prior, cur_samples)
+    rec_samples = _reconcile_target_samples(prior_samples, merged)
+    patched = [_apply_median_probs(c, rec_samples, target_comps) if isinstance(c, Mapping) else c for c in comps]
+    if patched == comps:
+        _c.set_carried_em_samples(linker, all_prior)
+        return linker
+    safe_patched = [_clamp_subfloor_levels(c) if isinstance(c, Mapping) else c for c in patched]
+    out = cast("Linker", _c.clone_linker_with_settings(linker, comparisons=safe_patched))
+    _c.set_carried_em_samples(out, all_prior if out is linker else merged)
+    return out

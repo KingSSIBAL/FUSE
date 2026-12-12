@@ -11,7 +11,10 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import shutil
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -33,6 +36,48 @@ from formal_checks.pillar4_oracles import run_pillar4  # noqa: E402
 
 ROOT_DIR = _TOOLS_DIR.parent
 DEFAULT_OUTPUT = ROOT_DIR / "docs" / "perf" / "math_formal_cert.json"
+VERIFIED_MATH_SOURCES: tuple[str, ...] = (
+    "engine/src/fused_engine/api/routers/dashboard_stats/__init__.py",
+    "engine/src/fused_engine/api/routers/dashboard_stats/survey_ci.py",
+    "engine/src/fused_engine/cluster/correlation/constraints.py",
+    "engine/src/fused_engine/cluster/correlation/topology.py",
+    "engine/src/fused_engine/cluster/incremental_drift.py",
+    "engine/src/fused_engine/cluster/metrics/accuracy.py",
+    "engine/src/fused_engine/export/imputation.py",
+    "engine/src/fused_engine/review/calibration.py",
+    "engine/src/fused_engine/review/oasis.py",
+    "engine/src/fused_engine/splink_layer/cluster/sbl.py",
+    "engine/src/fused_engine/splink_layer/cluster/sbl_prep.py",
+    "engine/src/fused_engine/splink_layer/em/estimation.py",
+    "engine/src/fused_engine/splink_layer/em/probabilities.py",
+    "engine/src/fused_engine/splink_layer/evaluation/truth_space.py",
+)
+
+
+def _sha256_lf(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _collect_source_hashes() -> dict[str, str]:
+    return {rel: _sha256_lf(ROOT_DIR / rel) for rel in VERIFIED_MATH_SOURCES}
+
+
+def _git_commit_for_sources() -> str:
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return "unknown"
+    for cmd in (
+        [git_bin, "-C", str(ROOT_DIR), "log", "-n", "1", "--format=%H", "--", *VERIFIED_MATH_SOURCES],
+        [git_bin, "-C", str(ROOT_DIR), "rev-parse", "HEAD"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)  # noqa: S603
+        except (OSError, subprocess.SubprocessError):
+            continue
+        sha = proc.stdout.strip()
+        if proc.returncode == 0 and len(sha) == 40:
+            return sha
+    return "unknown"
 
 
 def _oracle_versions() -> dict[str, str]:
@@ -81,6 +126,8 @@ def run_all_pillars(output_path: Path = DEFAULT_OUTPUT) -> dict[str, Any]:
 
     cert: dict[str, Any] = {
         "schema_version": 1,
+        "git_commit": _git_commit_for_sources(),
+        "source_sha256": _collect_source_hashes(),
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "oracle_versions": _oracle_versions(),
         "elapsed_seconds": round(time.perf_counter() - t_start, 3),
@@ -98,6 +145,11 @@ def run_all_pillars(output_path: Path = DEFAULT_OUTPUT) -> dict[str, Any]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run FUSE 4-pillar formal math verification suite.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="Output JSON certificate path.")
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Confirm offline deterministic execution (no network calls are ever performed).",
+    )
     args = parser.parse_args(argv)
     cert = run_all_pillars(args.output)
     return 0 if bool(cert["all_passed"]) else 1

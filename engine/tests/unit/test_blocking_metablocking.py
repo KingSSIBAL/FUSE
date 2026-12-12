@@ -512,3 +512,87 @@ def test_null_safe_eq_routes_to_exact_passthrough() -> None:
         assert passthrough == ["l.zip IS NOT DISTINCT FROM r.zip"]
     finally:
         con.close()
+
+
+def test_pr43_04_arcs_rcnp_tie_breaking_avoids_low_id_sink_single_and_multisource() -> None:
+    """PR43-04: Equal-weight blocks must not collapse ARCS RCNP onto lowest-ID {1..k} sink."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE s50 AS SELECT i AS unique_id, 'B' AS bk FROM range(1, 51) t(i)")
+        res_s = prune_candidate_pairs_metablocking(con, "s50", ["bk"], mode="arcs_rcnp", k=5, max_block_size=400)
+        pairs_s = _fetch_pairs(con, res_s.output_table)
+        covered_s = {x for p in pairs_s for x in p}
+        assert len(pairs_s) > 15
+        assert any(u >= 7 or v >= 7 for u, v in pairs_s)
+        assert len(covered_s) >= 45
+
+        con.execute(
+            "CREATE TABLE m50 AS "
+            "SELECT 'a' AS src, i AS unique_id, 'B' AS bk FROM range(1, 51) t(i) "
+            "UNION ALL "
+            "SELECT 'b' AS src, i AS unique_id, 'B' AS bk FROM range(1, 51) t(i)"
+        )
+        res_m = prune_candidate_pairs_metablocking(
+            con,
+            "m50",
+            ["bk"],
+            source_dataset_col="src",
+            link_type="link_only",
+            mode="arcs_rcnp",
+            k=5,
+            max_block_size=400,
+        )
+        pairs_m = _fetch_ms_pairs(con, res_m.output_table)
+        covered_a = {ul for sl, ul, _, _ in pairs_m if sl == "a"}
+        covered_b = {ur for _, _, sr, ur in pairs_m if sr == "b"}
+        assert len(pairs_m) > 25
+        assert any(ul > 5 or ur > 5 for _, ul, _, ur in pairs_m)
+        assert len(covered_a) >= 45
+        assert len(covered_b) >= 45
+
+        # Verify double-hashing breaks DuckDB hash(src, uid) XOR-linearity across matching cross-source UIDs
+        for s_left, s_right in (("A", "B"), ("src_1", "src_2")):
+            con.execute(
+                f"CREATE OR REPLACE TABLE m50_same AS "
+                f"SELECT '{s_left}' AS src, i AS unique_id, 'B' AS bk FROM range(1, 51) t(i) "
+                f"UNION ALL "
+                f"SELECT '{s_right}' AS src, i AS unique_id, 'B' AS bk FROM range(1, 51) t(i)"
+            )
+            res_same = prune_candidate_pairs_metablocking(
+                con,
+                "m50_same",
+                ["bk"],
+                source_dataset_col="src",
+                link_type="link_only",
+                mode="arcs_rcnp",
+                k=5,
+                max_block_size=400,
+            )
+            same_pairs = _fetch_ms_pairs(con, res_same.output_table)
+            same_uid_cnt = sum(1 for _, ul, _, ur in same_pairs if ul == ur)
+            assert 0 < same_uid_cnt < 50
+    finally:
+        con.close()
+
+
+def test_pr43_59_metablocking_uncapped_block_size_and_adaptive_papadakis_k() -> None:
+    """PR43-59: max_block_size=None retains >400-row blocks and k='auto' computes adaptive Papadakis k."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE big401 AS "
+            "SELECT i AS unique_id, 'MEGA' AS b1, CAST(i % 200 AS VARCHAR) AS b2, CAST(i % 100 AS VARCHAR) AS b3 "
+            "FROM range(1, 402) t(i)"
+        )
+        res_default = prune_candidate_pairs_metablocking(con, "big401", ["b1"], mode="arcs_rcnp", k=5)
+        assert res_default.pair_count == 0
+
+        res_uncapped = prune_candidate_pairs_metablocking(
+            con, "big401", ["b1", "b2", "b3"], mode="arcs_rcnp", k="auto", max_block_size=None
+        )
+        _assert_spillable_no_star(res_uncapped.sql)
+        assert res_uncapped.pair_count > 0
+        pairs = _fetch_pairs(con, res_uncapped.output_table)
+        assert all(u < v for u, v in pairs)
+    finally:
+        con.close()

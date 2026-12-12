@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
@@ -208,12 +209,27 @@ def scored_pair_info(
     return p_cols, scored_src, f"CAST({ql} AS VARCHAR)", f"CAST({qr} AS VARCHAR)"
 
 
+def _validate_threshold_sql(threshold_sql: str) -> str:
+    tok = threshold_sql.strip()
+    if tok == "?":
+        return tok
+    try:
+        val = float(tok)
+    except ValueError as exc:
+        raise ValueError(f"threshold_sql must be '?' or a finite numeric literal, got {threshold_sql!r}.") from exc
+    if not math.isfinite(val):
+        raise ValueError(f"threshold_sql must be finite, got {threshold_sql!r}.")
+    return repr(val)
+
+
 def intra_cluster_weights_cte_sql(sp_info: tuple[list[str], str, str, str], threshold_sql: str) -> str:
     _, sp_ref, sp_l, sp_r = sp_info
+    th_sql = _validate_threshold_sql(threshold_sql)
+    mw_expr = "TRY_CAST(s.match_weight AS DOUBLE)"
     return (
-        f"intra_edges AS (SELECT m1.cluster_id, LEAST({sp_l}, {sp_r}) AS u_a, GREATEST({sp_l}, {sp_r}) AS u_b, MAX(COALESCE(s.match_weight, 0.0))::DOUBLE AS edge_weight "  # noqa: S608
+        f"intra_edges AS (SELECT m1.cluster_id, LEAST({sp_l}, {sp_r}) AS u_a, GREATEST({sp_l}, {sp_r}) AS u_b, MAX({mw_expr})::DOUBLE AS edge_weight "  # noqa: S608
         f"FROM {sp_ref} s JOIN members m1 ON {sp_l} = m1.uid JOIN members m2 ON {sp_r} = m2.uid AND m1.cluster_id = m2.cluster_id "
-        f"WHERE COALESCE(s.match_weight, 0.0) >= {threshold_sql} AND {sp_l} != {sp_r} GROUP BY 1, 2, 3), "
+        f"WHERE s.match_weight IS NOT NULL AND isfinite({mw_expr}) AND {mw_expr} >= {th_sql} AND {sp_l} != {sp_r} GROUP BY 1, 2, 3), "
         f"edge_counts AS (SELECT cluster_id, COUNT(*)::DOUBLE AS edge_cnt, ROUND(MIN(edge_weight), 4)::DOUBLE AS min_weight, ROUND(MAX(edge_weight), 4)::DOUBLE AS max_weight, ROUND(AVG(edge_weight), 4)::DOUBLE AS mean_weight FROM intra_edges GROUP BY cluster_id)"
     )
 
@@ -276,7 +292,10 @@ def _create_weighted_clusters_export_view(con: Any, store: Any, tbl: str, raw_mv
     )
     sizes_cte = f"cluster_sizes AS (SELECT CAST(cluster_id AS VARCHAR) AS cluster_id, COUNT(*)::INT AS size FROM {q_tbl} GROUP BY cluster_id)"  # noqa: S608
     members_cte = f"members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cluster_id, {m_uid} AS uid FROM {q_tbl} c JOIN cluster_sizes cs ON CAST(c.cluster_id AS VARCHAR) = cs.cluster_id WHERE cs.size > 1)"  # noqa: S608
-    weights_cte = intra_cluster_weights_cte_sql(sp_info, repr(float(threshold)))
+    thresh_val = float(threshold)
+    if not math.isfinite(thresh_val):
+        raise ValueError(f"Export cluster weight threshold must be finite, got {threshold!r}.")
+    weights_cte = intra_cluster_weights_cte_sql(sp_info, repr(thresh_val))
     con.execute(
         f"CREATE OR REPLACE VIEW {q_view} AS WITH {sizes_cte}, {members_cte}, {weights_cte} "  # noqa: S608
         f"SELECT {proj_cols}, ec.min_weight, ec.max_weight, ec.mean_weight FROM {q_tbl} c LEFT JOIN edge_counts ec ON CAST(c.cluster_id AS VARCHAR) = ec.cluster_id"

@@ -2,6 +2,18 @@
 
 All notable changes to **FUSE** are documented in this file.
 
+## [0.8.0] - 2026-12-13
+
+### Highlights
+- **Comprehensive Math, Formal-Verification & Hypothesis Remediation (`PR #43`, `140/140` findings closed):**
+  - Closed all 140 mathematical, statistical, graph-algorithm, and Hypothesis property-test findings across pre-Splink normalization/blocking/profiling, Splink 5 EM/retraining/scoring/TF caching, clustering/SBL/incremental/drift, evaluation/calibration/OASIS/survey CIs, and export/MI/FD survivorship.
+  - Resolved T5 adversarial audit blockers: preserved disjoint carried + native EM samples across `fix_m`, bounded-simplex probability clamping, and multi-session EM median reconciliation; fixed Wendell–Schmee ceiling handling in zero-hit survey CIs; and hardened asymmetric Beta-calibration reliability bin accounting.
+- **Refreshed Formal Proof & Monte Carlo Certificates:**
+  - Re-verified `docs/perf/math_mc_10k.json` (`7/7` Monte Carlo suites passing at `R = 10,000`) and `docs/perf/math_formal_cert.json` (`21/21` checks passing across Z3 SMT, exact finite-universe enumeration/minimax FWER, SymPy algebraic/KKT proofs, and independent `mpmath`/`scipy`/`networkx` oracles).
+- **Documentation, Site Parity & Salvaged Unit Test Coverage:**
+  - Synchronized `docs/` (`ARCHITECTURE.md`, user manual, methodology docs) and `site/` with the remediated algorithms (posterior Gibbs multiple imputation, `fd_mpd` heuristic survivorship, OASIS sampling options, LTT/Wendell–Schmee/Satterthwaite intervals) and refreshed certificates.
+  - Added targeted M2 (Splink/training/evaluation/TF) and M5 (export MI/FD survivorship) regression unit tests, raising Python branch coverage to `95.11%`.
+
 ## [0.7.0] - 2026-12-08
 
 ### Highlights

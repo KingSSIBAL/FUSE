@@ -10,7 +10,7 @@ from typing import Any
 
 from sqlglot import exp
 
-SAFE_IDENTIFIER_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+SAFE_IDENTIFIER_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 TRUTH_COL_CANDIDATES: tuple[str, ...] = ("__fuse_truth_cluster", "cluster", "ground_truth", "rec_id", "__raw_rec_id")
 _SRC_PFX_RE = re.compile(r"^(?:norm_)?(?:src_)?", re.IGNORECASE)
 _LINK_TYPE_MAP: dict[str, str] = {
@@ -89,6 +89,24 @@ def qualify_uid_sql(col_expr: str, src_expr: str) -> str:
     rest = f"substr({u_str}, strpos({u_str}, ':') + 1)"
     c_pfx = canon_src_sql(pfx)
     return f"CASE WHEN {src_expr} IS NULL OR TRIM(CAST({src_expr} AS VARCHAR)) = '' THEN {u_str} WHEN strpos({u_str}, ':') > 0 AND TRIM({pfx}) != '' AND {c_pfx} = {c_src} THEN ({c_src} || ':' || {rest}) ELSE ({c_src} || ':' || {u_str}) END"
+
+
+def injective_uid_sql(col_expr: str, src_expr: str, *, lower_src: bool = True) -> str:
+    """Collision-free length-prefixed SQL composite key for `(source, uid)` pairs."""
+    u_str = f"CAST({col_expr} AS VARCHAR)"
+    s_raw = f"TRIM(CAST({src_expr} AS VARCHAR))"
+    s_val = f"LOWER({s_raw})" if lower_src else s_raw
+    s_part = f"CASE WHEN {src_expr} IS NULL THEN 'N:' ELSE 'S' || CAST(length({s_val}) AS VARCHAR) || ':' || {s_val} || ':' END"
+    return f"CASE WHEN {col_expr} IS NULL THEN NULL ELSE ({s_part} || {u_str}) END"
+
+
+def injective_pair_key_sql(u_expr: str, v_expr: str) -> str:
+    """Collision-free unordered length-prefixed SQL pair key for two VARCHAR expressions."""
+    u_s = f"COALESCE(CAST({u_expr} AS VARCHAR), '')"
+    v_s = f"COALESCE(CAST({v_expr} AS VARCHAR), '')"
+    lo = f"LEAST({u_s}, {v_s})"
+    hi = f"GREATEST({u_s}, {v_s})"
+    return f"(CAST(length({lo}) AS VARCHAR) || ':' || {lo} || ':' || {hi})"
 
 
 def canonical_link_type(mode: Any, default: str = "dedupe_only") -> str:

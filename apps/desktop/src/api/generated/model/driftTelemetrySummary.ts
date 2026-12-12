@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.6.0
+ * OpenAPI spec version: 0.8.0
  */
 import type { DriftFeatureScore } from './driftFeatureScore.ts';
 
@@ -23,6 +23,7 @@ export interface DriftTelemetrySummary {
      */
   accuracy?: number;
   alarmed?: boolean;
+  pool_exhausted?: boolean;
   online_em_m_hat?: number | null;
   online_em_accepted?: boolean | null;
   prior_shift_bits?: number;

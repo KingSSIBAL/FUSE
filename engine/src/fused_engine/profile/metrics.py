@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
@@ -23,10 +24,10 @@ if TYPE_CHECKING:
 
     from fused_engine.schemas.common import JobContext
 
-_CTRL_PAT, _CYR_GRK_PAT = (
-    "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f\ufffd\ufeff]",
-    "[\u0400-\u04ff\u0500-\u052f\u0370-\u03ff]",
-)
+_CTRL_PAT = "[\\x00-\\x08\\x0b\\x0c\\x0e-\\x1f\\x7f\ufffd\ufeff]"
+_NON_LATIN_CONFUSABLE_SCRIPTS = "[\\p{Cyrillic}\\p{Greek}\\p{Armenian}]"
+# UTS #39 whole-script Cyrillic characters visually confusable with Latin letters.
+_CYR_WHOLE_SCRIPT_CONFUSABLE = "\u0410\u0412\u0415\u041a\u041c\u041d\u041e\u0420\u0421\u0422\u0425\u0406\u0408\u0405\u0430\u0435\u043e\u0440\u0441\u0443\u0445\u0456\u0458\u0455\u04cf"
 _EP0 = datetime(1970, 1, 1, tzinfo=UTC)
 _JUNK_SAMPLE_THRESHOLD = 500_000
 DEFAULT_JUNK_PLACEHOLDERS: frozenset[str] = frozenset(
@@ -64,9 +65,14 @@ DEFAULT_JUNK_PLACEHOLDERS: frozenset[str] = frozenset(
 
 def _junk_filter_sql(ce: str, ph_sql: str) -> str:
     vs = f"CAST({ce} AS VARCHAR)"
-    cm, mm = (
-        f"REGEXP_MATCHES({vs}, '{_CTRL_PAT}')",
-        f"REGEXP_MATCHES({vs}, '[A-Za-z]') AND REGEXP_MATCHES({vs}, '{_CYR_GRK_PAT}')",
+    cm = f"REGEXP_MATCHES({vs}, '{_CTRL_PAT}')"
+    # UTS #39 confusables: Extended Latin + Cyrillic/Greek/Armenian, cross-script Cyrillic/Greek/Armenian,
+    # or whole-script Cyrillic strings composed solely of Latin-homoglyph letters (PR43-61).
+    mm = (
+        f"((REGEXP_MATCHES({vs}, '\\p{{Latin}}') AND REGEXP_MATCHES({vs}, '{_NON_LATIN_CONFUSABLE_SCRIPTS}'))"
+        f" OR (REGEXP_MATCHES({vs}, '\\p{{Cyrillic}}') AND REGEXP_MATCHES({vs}, '[\\p{{Greek}}\\p{{Armenian}}]'))"
+        f" OR (REGEXP_MATCHES({vs}, '\\p{{Greek}}') AND REGEXP_MATCHES({vs}, '\\p{{Armenian}}'))"
+        f" OR (REGEXP_MATCHES({vs}, '^[{_CYR_WHOLE_SCRIPT_CONFUSABLE}0-9\\s\\p{{P}}]+$') AND REGEXP_MATCHES({vs}, '[{_CYR_WHOLE_SCRIPT_CONFUSABLE}]')))"
     )
     conds = (
         f"{vs} != TRIM({vs})",
@@ -94,7 +100,7 @@ def _col_metric_exprs(ce: str, total_rows: int | None, dtype: str = "VARCHAR") -
         if total_rows is not None and total_rows > _JUNK_SAMPLE_THRESHOLD
         else f"count(DISTINCT {ce})"
     )
-    nan_flt = f" FILTER (WHERE NOT isnan({ce}))" if is_float_type(dtype) else ""
+    nan_flt = f" FILTER (WHERE isfinite({ce}))" if is_float_type(dtype) else ""
     return f"count(*) - count({ce}), {df}, cast(min({ce}){nan_flt} as varchar), cast(max({ce}){nan_flt} as varchar), round(avg(length(cast({ce} as varchar))), 4)"
 
 
@@ -371,10 +377,50 @@ def compute_top_frequencies(
     return [FrequencyItem(value=str(r[0]), count=int(r[1]), percentage=float(r[2] or 0.0)) for r in try_rows(con, q)]
 
 
-def _hbound(v: float, is_num: bool, fmt: str) -> float | str:
+def _round_hist_num(v: float, span: float) -> float:
+    if v == 0.0:
+        return 0.0
+    ref = span if span > 0.0 else abs(v)
+    if ref >= 1e-3:
+        return round(v, 6)
+    if ref > 0.0:
+        digits = -math.floor(math.log10(ref)) + 4
+        if digits <= 15:
+            return round(v, digits)
+    return float(v)
+
+
+def _hbound(v: float, is_num: bool, fmt: str, span: float = 1.0) -> float | str:
     return (
-        round(v, 6) if is_num else (_EP0 + timedelta(seconds=max(-62135596800.0, min(253402214400.0, v)))).strftime(fmt)
+        _round_hist_num(v, span)
+        if is_num
+        else (_EP0 + timedelta(seconds=max(-62135596800.0, min(253402214400.0, v)))).strftime(fmt)
     )
+
+
+def _hist_bucket_bounds(
+    mn_f: float, mx_f: float, num_bins: int, is_num: bool, fmt: str
+) -> list[tuple[float | str, float | str]]:
+    half_span = mx_f * 0.5 - mn_f * 0.5
+    use_half = half_span > 0.0
+    span = (half_span * 2.0 if math.isfinite(half_span * 2.0) else half_span) if use_half else (mx_f - mn_f)
+    half_step = half_span / num_bins
+    out: list[tuple[float | str, float | str]] = []
+    for i in range(num_bins):
+        if use_half:
+            lo = mn_f + i * half_step + i * half_step
+            hi = mx_f if i == num_bins - 1 else (mn_f + (i + 1) * half_step + (i + 1) * half_step)
+        else:
+            lo = mn_f + span * (i / num_bins)
+            hi = mx_f if i == num_bins - 1 else (mn_f + span * ((i + 1) / num_bins))
+        out.append((_hbound(lo, is_num, fmt, span), _hbound(hi, is_num, fmt, span)))
+    return out
+
+
+def _validate_num_bins(num_bins: object) -> int:
+    if isinstance(num_bins, bool) or not isinstance(num_bins, int) or num_bins < 1:
+        raise ValueError(f"num_bins must be an integer >= 1, got {num_bins!r}")
+    return num_bins
 
 
 def compute_histogram_buckets(
@@ -389,6 +435,8 @@ def compute_histogram_buckets(
     sample_rows: int | None = None,
 ) -> list[HistogramBucket]:
     try_rows = _pkg_attr("_try_rows", _try_rows)
+    valid_bins = _validate_num_bins(num_bins)
+    num_bins = valid_bins
     if not (is_num := is_numeric_type(dtype)) and not is_temporal_type(dtype):
         return []
     ce, te = su.escape_identifier(column_name), _table_ref(table_name)
@@ -402,35 +450,51 @@ def compute_histogram_buckets(
             if tot > 100_000
             else ("", 1.0)
         )
-    nf = f"AND NOT isnan({ce}) AND NOT isinf({ce})" if is_num and is_float_type(dtype) else ""
+    # Exclude NaN/±inf floats AND ±infinity DATE/TIMESTAMP values (PR43-32, PR43-124).
+    nf = f"AND isfinite({ce})" if (is_num and is_float_type(dtype)) or is_temporal_type(dtype) else ""
     ve = f"{ce}::DOUBLE" if is_num else f"epoch({ce})::DOUBLE"
     tve, tnf = ve.replace(ce, f"t.{ce}"), nf.replace(ce, f"t.{ce}")
+    bin_expr = (
+        f"CASE WHEN s.mx = s.mn THEN 0 "
+        f"WHEN (s.mx * 0.5 - s.mn * 0.5) > 0 THEN "
+        f"greatest(0, least(cast(floor(({tve} * 0.5 - s.mn * 0.5) / (s.mx * 0.5 - s.mn * 0.5) * {num_bins}) as integer), {num_bins - 1})) "
+        f"ELSE greatest(0, least(cast(floor(({tve} - s.mn) / (s.mx - s.mn) * {num_bins}) as integer), {num_bins - 1})) END"
+    )
+    # Divide bucket percentages by total sample rows sd_tot (matching compute_top_frequencies denominator, PR43-32).
     q = (
         f"WITH sd AS MATERIALIZED (SELECT {ce} FROM {te} {smp}), "  # noqa: S608
-        f"s AS (SELECT min({ve}) AS mn, max({ve}) AS mx, min({ce})::VARCHAR AS mns, max({ce})::VARCHAR AS mxs, count({ce}) AS tc FROM sd WHERE {ce} IS NOT NULL {nf}), "
-        f"b AS (SELECT s.mn, s.mx, s.mns, s.mxs, s.tc, CASE WHEN s.mx = s.mn THEN 0 ELSE greatest(0, least(cast(floor(({tve} * 0.5 - s.mn * 0.5) / (s.mx * 0.5 - s.mn * 0.5) * {num_bins}) as integer), {num_bins - 1})) END AS bi "
-        f"FROM sd t CROSS JOIN s WHERE t.{ce} IS NOT NULL {tnf} AND s.tc > 0) SELECT bi, mn, mx, mns, mxs, tc, round(count(*) * {sf}), round(count(*) * 100.0 / tc, 4) FROM b GROUP BY 1, 2, 3, 4, 5, 6 ORDER BY 1"
+        f"s AS (SELECT count(*) AS sd_tot, min({ve}) FILTER (WHERE {ce} IS NOT NULL {nf}) AS mn, "
+        f"max({ve}) FILTER (WHERE {ce} IS NOT NULL {nf}) AS mx, "
+        f"min({ce}) FILTER (WHERE {ce} IS NOT NULL {nf})::VARCHAR AS mns, "
+        f"max({ce}) FILTER (WHERE {ce} IS NOT NULL {nf})::VARCHAR AS mxs, "
+        f"count({ce}) FILTER (WHERE {ce} IS NOT NULL {nf}) AS tc FROM sd), "
+        f"b AS (SELECT s.mn, s.mx, s.mns, s.mxs, s.tc, s.sd_tot, {bin_expr} AS bi "
+        f"FROM sd t CROSS JOIN s WHERE t.{ce} IS NOT NULL {tnf} AND s.tc > 0) "
+        f"SELECT bi, mn, mx, mns, mxs, tc, round(count(*) * {sf}), round(count(*) * 100.0 / greatest(sd_tot, 1), 4), sd_tot "
+        f"FROM b GROUP BY 1, 2, 3, 4, 5, 6, 9 ORDER BY 1"
     )
     if not (rows := try_rows(con, q)) or rows[0][1] is None or rows[0][2] is None or rows[0][5] == 0:
         return []
     mn_f, mx_f, mns, mxs, tc = float(rows[0][1]), float(rows[0][2]), str(rows[0][3]), str(rows[0][4]), int(rows[0][5])
+    sd_tot = max(1, int(rows[0][8]))
     if mn_f == mx_f:
         return [
             HistogramBucket(
                 bucket_index=0,
-                bucket_min=round(mn_f, 6) if is_num else mns,
-                bucket_max=round(mx_f, 6) if is_num else mxs,
+                bucket_min=_round_hist_num(mn_f, 0.0) if is_num else mns,
+                bucket_max=_round_hist_num(mx_f, 0.0) if is_num else mxs,
                 count=round(tc * sf),
-                percentage=100.0,
+                percentage=round(tc * 100.0 / sd_tot, 4),
             )
         ]
-    by_idx, half_step = {int(r[0]): (int(r[6]), float(r[7])) for r in rows}, (mx_f * 0.5 - mn_f * 0.5) / num_bins
+    by_idx = {int(r[0]): (int(r[6]), float(r[7])) for r in rows}
     fmt = "%Y-%m-%d" if ("DATE" in dtype.upper() and "TIMESTAMP" not in dtype.upper()) else "%Y-%m-%d %H:%M:%S"
+    bounds = _hist_bucket_bounds(mn_f, mx_f, num_bins, is_num, fmt)
     return [
         HistogramBucket(
             bucket_index=i,
-            bucket_min=_hbound(mn_f + i * half_step + i * half_step, is_num, fmt),
-            bucket_max=_hbound(mn_f + (i + 1) * half_step + (i + 1) * half_step, is_num, fmt),
+            bucket_min=bounds[i][0],
+            bucket_max=bounds[i][1],
             count=by_idx.get(i, (0, 0.0))[0],
             percentage=by_idx.get(i, (0, 0.0))[1],
         )
