@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import decimal
 import uuid
 from pathlib import Path
@@ -13,7 +14,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 _JS_SAFE_MAX = (1 << 53) - 1
-_PASSTHROUGH_TYPES = (str, float, bool, type(None))
+_SAFE_LEAF_TYPES = (str, float, bool, type(None), uuid.UUID, Path, datetime.date, datetime.time)
 _PRIMITIVE_ENCODERS: tuple[tuple[type | tuple[type, ...], Any], ...] = (
     ((uuid.UUID, Path), str),
     (decimal.Decimal, lambda d: None if d.is_nan() else float(d)),
@@ -36,8 +37,20 @@ def custom_orjson_default(obj: Any) -> Any:
     raise TypeError(f"Object of type {type(obj).__name__} is not JSON serializable")
 
 
+def _needs_prepare(val: Any) -> bool:
+    if isinstance(val, _SAFE_LEAF_TYPES):
+        return False
+    if isinstance(val, int):
+        return abs(val) > _JS_SAFE_MAX
+    if isinstance(val, dict):
+        return any(_needs_prepare(k) or _needs_prepare(v) for k, v in val.items())
+    if isinstance(val, (list, tuple)):
+        return any(_needs_prepare(it) for it in val)
+    return True
+
+
 def _prepare_scalar(val: Any) -> Any:
-    if isinstance(val, _PASSTHROUGH_TYPES):
+    if isinstance(val, _SAFE_LEAF_TYPES):
         return val
     if isinstance(val, int):
         return str(val) if abs(val) > _JS_SAFE_MAX else val
@@ -64,9 +77,10 @@ class CustomORJSONResponse(JSONResponse):
     media_type = "application/json"
 
     def render(self, content: Any) -> bytes:
+        payload = _prepare_json(content) if _needs_prepare(content) else content
         try:
             return pydantic_core.to_json(
-                _prepare_json(content), inf_nan_mode="null", fallback=lambda o: _prepare_json(custom_orjson_default(o))
+                payload, inf_nan_mode="null", fallback=lambda o: _prepare_json(custom_orjson_default(o))
             )
         except pydantic_core.PydanticSerializationError as exc:
             msg = str(exc)
