@@ -1,12 +1,9 @@
 //! Integration tests for shell configuration, `tauri-specta` bindings, icons,
 //! panic hooks, `WebView2` env resolution, and Python probe fail-fast policy.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{require_python_interpreter, unique_temp_dir, EnvVarGuard, TestResult, ENV_LOCK};
+use crate::common::{
+    require_python_interpreter, unique_temp_dir, EnvVarGuard, TestResult, ENV_LOCK,
+};
 use fuse_desktop_lib::diagnostics::scrub_sensitive_text;
 #[cfg(feature = "ts-export")]
 use fuse_desktop_lib::export_ts_bindings;

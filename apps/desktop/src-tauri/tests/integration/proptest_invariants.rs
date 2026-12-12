@@ -3,13 +3,9 @@
 //! 2. Native Rust diagnostics & boot-log PII/token scrubbing (`0` canary leaks) + `ENGINE_LOG_TAIL_BYTES` bounds.
 //! 3. `build_diagnostics_bundle` hostile output path rejection (empty, dirs, non-`.zip`, reserved/whitespace stems, `..`, UNC).
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{
-    read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, MockHttpServer, ENV_LOCK,
+use crate::common::{
+    read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, MockHttpServer,
+    TestResult, ENV_LOCK,
 };
 use fuse_desktop_lib::diagnostics::{
     read_log_tail, scrub_json_log_line, scrub_sensitive_text, ENGINE_LOG_TAIL_BYTES,
@@ -233,7 +229,7 @@ impl HostilePathKind {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(256))]
+    #![proptest_config(ProptestConfig::default())]
 
     #[test]
     fn prop_parse_handshake_arbitrary_unicode_never_panics(
@@ -508,7 +504,7 @@ proptest! {
 }
 
 #[test]
-fn test_diagnostics_bundle_native_redacts_canaries_end_to_end() -> common::TestResult {
+fn test_diagnostics_bundle_native_redacts_canaries_end_to_end() -> TestResult {
     let _env_lock = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

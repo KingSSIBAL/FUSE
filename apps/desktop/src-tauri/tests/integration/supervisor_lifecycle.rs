@@ -1,12 +1,7 @@
 //! Integration tests for sidecar supervisor lifecycle: token generation, handshake parsing,
 //! stderr capping, Windows Job Object teardown, non-UTF-8 pipes, and environment propagation.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{
+use crate::common::{
     require_python_interpreter, require_real_sidecar_python, unique_temp_dir,
     write_platform_script, write_python_wrapper, EnvVarGuard, MockHttpServer, TestResult, ENV_LOCK,
 };

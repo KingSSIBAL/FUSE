@@ -1,12 +1,7 @@
 //! Integration tests for the background health watchdog: transient misses,
 //! exponential backoff, circuit breaker, and live-hang grace window.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::TestResult;
+use crate::common::TestResult;
 use fuse_desktop_lib::supervisor::GRACEFUL_SHUTDOWN_WAIT;
 use fuse_desktop_lib::{
     run_health_watchdog_with_liveness, WatchdogExitReason, WATCHDOG_LIVE_HANG_TIMEOUT,
