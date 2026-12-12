@@ -77,6 +77,29 @@ def test_formal_math_certificate_exists_and_all_pillars_pass() -> None:
     assert p2_checks["2_3c_bipartite_sbl_bruteforce"]["distinct_tie_selection_verified"] is True
 
 
+def _check_git_commit_ancestry(git_commit: str) -> None:
+    git_bin = shutil.which("git")
+    if git_bin is None or not (ROOT_DIR / ".git").exists():
+        return
+    # Shallow CI clones (fetch-depth: 1) and post-squash-merge checkouts lack pre-squash commit objects;
+    # the cryptographic source_sha256 digests above already enforce byte-for-byte freshness.
+    present = subprocess.run(
+        [git_bin, "-C", str(ROOT_DIR), "cat-file", "-e", f"{git_commit}^{{commit}}"],
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    if present.returncode != 0:
+        return
+    proc = subprocess.run(
+        [git_bin, "-C", str(ROOT_DIR), "merge-base", "--is-ancestor", git_commit, "HEAD"],
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
+    assert proc.returncode == 0, f"Certified git_commit {git_commit} is not an ancestor of HEAD"
+
+
 def test_formal_math_certificate_provenance_and_source_freshness() -> None:
     assert CERT_PATH.is_file(), f"Missing formal math certificate at {CERT_PATH}"
     cert = json.loads(CERT_PATH.read_text(encoding="utf-8"))
@@ -96,15 +119,12 @@ def test_formal_math_certificate_provenance_and_source_freshness() -> None:
             f"Stale formal math certificate: {rel} changed ({actual_sha[:12]} != {expected_sha[:12]}). "
             "Re-run tools/verify_math_formal.py."
         )
-    git_bin = shutil.which("git")
-    if git_bin is not None and (ROOT_DIR / ".git").exists():
-        proc = subprocess.run(
-            [git_bin, "-C", str(ROOT_DIR), "merge-base", "--is-ancestor", git_commit, "HEAD"],
-            capture_output=True,
-            check=False,
-            timeout=5,
-        )
-        assert proc.returncode == 0, f"Certified git_commit {git_commit} is not an ancestor of HEAD"
+    _check_git_commit_ancestry(git_commit)
+
+
+def test_git_commit_ancestry_guard_handles_absent_object_in_shallow_clone() -> None:
+    # A missing commit object (as in fetch-depth: 1 shallow clones or post-squash main) must not fail the ancestry guard.
+    _check_git_commit_ancestry("0" * 40)
 
 
 def test_formal_math_tool_has_no_prohibited_static_imports() -> None:
