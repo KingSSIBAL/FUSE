@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import ast
+import hashlib
 import json
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parents[3]
@@ -18,6 +22,26 @@ REQUIRED_PILLARS = frozenset(
         "pillar_4_independent_library_oracles",
     }
 )
+REQUIRED_VERIFIED_SOURCES = frozenset(
+    {
+        "engine/src/fused_engine/api/routers/dashboard_stats/__init__.py",
+        "engine/src/fused_engine/api/routers/dashboard_stats/survey_ci.py",
+        "engine/src/fused_engine/cluster/correlation/constraints.py",
+        "engine/src/fused_engine/cluster/correlation/topology.py",
+        "engine/src/fused_engine/cluster/incremental_drift.py",
+        "engine/src/fused_engine/cluster/metrics/accuracy.py",
+        "engine/src/fused_engine/export/imputation.py",
+        "engine/src/fused_engine/review/calibration.py",
+        "engine/src/fused_engine/review/oasis.py",
+        "engine/src/fused_engine/splink_layer/cluster/sbl.py",
+        "engine/src/fused_engine/splink_layer/cluster/sbl_prep.py",
+        "engine/src/fused_engine/splink_layer/em/estimation.py",
+        "engine/src/fused_engine/splink_layer/em/probabilities.py",
+        "engine/src/fused_engine/splink_layer/evaluation/truth_space.py",
+    }
+)
+_SHA_HEX_RE = re.compile(r"^[0-9a-f]{40}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def _iter_imported_roots(tree: ast.AST) -> set[str]:
@@ -46,6 +70,41 @@ def test_formal_math_certificate_exists_and_all_pillars_pass() -> None:
         assert pillar["checks_passed"] == pillar["checks_total"]
         for check_name, check in pillar["checks"].items():
             assert check["passed"] is True, f"{pname}.{check_name} failed"
+    p2_checks = pillars["pillar_2_exact_enumeration_minimax"]["checks"]
+    ltt = p2_checks["2_3a_ltt_fwer_minimax_adversary"]
+    assert ltt["certify_3zone_multi_tau95_cells"] > 0
+    assert ltt["certify_3zone_multi_grid_exact_fwer"] > ltt["certify_3zone_single_grid_exact_fwer"]
+    assert p2_checks["2_3c_bipartite_sbl_bruteforce"]["distinct_tie_selection_verified"] is True
+
+
+def test_formal_math_certificate_provenance_and_source_freshness() -> None:
+    assert CERT_PATH.is_file(), f"Missing formal math certificate at {CERT_PATH}"
+    cert = json.loads(CERT_PATH.read_text(encoding="utf-8"))
+    git_commit = cert.get("git_commit")
+    assert isinstance(git_commit, str)
+    assert _SHA_HEX_RE.fullmatch(git_commit), f"Invalid git_commit: {git_commit!r}"
+    source_hashes = cert.get("source_sha256")
+    assert isinstance(source_hashes, dict)
+    assert set(source_hashes) >= REQUIRED_VERIFIED_SOURCES
+    for rel, expected_sha in source_hashes.items():
+        assert isinstance(expected_sha, str)
+        assert _SHA256_HEX_RE.fullmatch(expected_sha)
+        src_path = ROOT_DIR / rel
+        assert src_path.is_file(), f"Certified source file missing: {rel}"
+        actual_sha = hashlib.sha256(src_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        assert actual_sha == expected_sha, (
+            f"Stale formal math certificate: {rel} changed ({actual_sha[:12]} != {expected_sha[:12]}). "
+            "Re-run tools/verify_math_formal.py."
+        )
+    git_bin = shutil.which("git")
+    if git_bin is not None and (ROOT_DIR / ".git").exists():
+        proc = subprocess.run(
+            [git_bin, "-C", str(ROOT_DIR), "merge-base", "--is-ancestor", git_commit, "HEAD"],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+        assert proc.returncode == 0, f"Certified git_commit {git_commit} is not an ancestor of HEAD"
 
 
 def test_formal_math_tool_has_no_prohibited_static_imports() -> None:

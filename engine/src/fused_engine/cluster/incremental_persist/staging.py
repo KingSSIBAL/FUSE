@@ -14,6 +14,7 @@ import pyarrow as pa
 from fused_engine import sqlutil as su
 from fused_engine.cluster.incremental_common import (
     _clusters_uid_sql,
+    _finite_match_weight,
     _lower_pfx,
     _normalize_uid_col_sql,
     _register_arrow_temp_table,
@@ -308,6 +309,8 @@ def _dedup_overlay_rows(
 ) -> list[tuple[str, str, str, str, str, str, float, float]]:
     dedup: dict[tuple[str, str], tuple[str, str, str, str, str, str, float, float]] = {}
     for r in rows:
+        if _finite_match_weight(r[6]) is None:
+            continue
         kl = _lower_pfx(r[2], is_ms=eff_ms, source_canon_map=src_canon_map) if use_cmp else r[2]
         kr = _lower_pfx(r[5], is_ms=eff_ms, source_canon_map=src_canon_map) if use_cmp else r[5]
         k = (kl, kr) if kl <= kr else (kr, kl)

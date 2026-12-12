@@ -9,7 +9,7 @@ from typing import TYPE_CHECKING, Any
 import pyarrow as pa
 
 from fused_engine.normalize.compiler import is_array_step, normalize_step_type, validate_step
-from fused_engine.sqlutil import escape_identifier
+from fused_engine.sqlutil import canonical_link_type, escape_identifier
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -111,6 +111,7 @@ def plan_rare_token_idf_sql(
     params: Mapping[str, Any] | None = None,
     *,
     df_corpus_from_sql: str | None = None,
+    link_type: str | None = None,
 ) -> tuple[str, str, str, str]:
     """Compile spillable DuckDB SQL for B1 rare-token IDF extraction.
 
@@ -148,12 +149,14 @@ def plan_rare_token_idf_sql(
             f"),\n"
         )
     else:
+        # Without pooled corpus DF in link_only mode, 1:1 cross-source tokens have local df=1 (PR43-60).
+        eff_min_df = 1 if (link_type is not None and canonical_link_type(link_type) == "link_only") else min_df
         df_ctes = (
             f"__tok_df AS (\n"  # noqa: S608
             f"    SELECT tok, COUNT(*) AS df\n"
             f"    FROM __row_toks\n"
             f"    GROUP BY tok\n"
-            f"    HAVING COUNT(*) BETWEEN {min_df} AND {max_df}\n"
+            f"    HAVING COUNT(*) BETWEEN {eff_min_df} AND {max_df}\n"
             f"),\n"
         )
     ddl_sql = (
@@ -196,7 +199,11 @@ def plan_rare_token_idf_sql(
 
 
 def preview_rare_token_idf(
-    con: Any, sample_values: Sequence[str | None], params: Mapping[str, Any] | None = None
+    con: Any,
+    sample_values: Sequence[str | None],
+    params: Mapping[str, Any] | None = None,
+    *,
+    link_type: str | None = None,
 ) -> list[list[str] | None]:
     """Evaluate B1 rare-token IDF over ``sample_values`` in DuckDB preserving row order and counts."""
     validate_rare_token_idf_params(params)
@@ -213,7 +220,7 @@ def preview_rare_token_idf(
         }
     )
     ddl_sql, join_sql, val_expr, drop_sql = plan_rare_token_idf_sql(
-        rt_name, f'{in_ident} AS "src"', '"src"."__row"', '"src"."__val"', params
+        rt_name, f'{in_ident} AS "src"', '"src"."__row"', '"src"."__val"', params, link_type=link_type
     )
     con.register(in_name, tbl)
     try:

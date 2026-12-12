@@ -108,13 +108,15 @@ def count_splink_comparisons_from_blocking_rules(
             )
 
 
-def _rewrite_col_for_table(col: exp.Column, t_cols: set[str], t_idx: int, multi: bool) -> bool:
+def _rewrite_col_for_table(col: exp.Column, t_cols: set[str], allowed_sides: frozenset[str]) -> bool:
     tbl = (col.table or "").lower()
     name = col.name.lower()
-    if multi and ((tbl in ("l", "left") and t_idx != 0) or (tbl in ("r", "right") and t_idx != 1)):
+    if tbl in ("l", "left") and "l" not in allowed_sides:
+        return False
+    if tbl in ("r", "right") and "r" not in allowed_sides:
         return False
     if not tbl and name not in t_cols and name.endswith(("_l", "_r")):
-        if multi and ((name.endswith("_l") and t_idx != 0) or (name.endswith("_r") and t_idx != 1)):
+        if (name.endswith("_l") and "l" not in allowed_sides) or (name.endswith("_r") and "r" not in allowed_sides):
             return False
         name = name[:-2]
         col.set("this", exp.to_identifier(col.name[:-2]))
@@ -122,9 +124,25 @@ def _rewrite_col_for_table(col: exp.Column, t_cols: set[str], t_idx: int, multi:
     return name in t_cols
 
 
-def _format_table_where(where_sql: str, t_cols: set[str], t_idx: int, multi: bool) -> str:
+def _format_table_where(
+    where_sql: str,
+    t_cols: set[str],
+    t_idx: int = 0,
+    multi: bool = False,
+    *,
+    allowed_sides: frozenset[str] | None = None,
+) -> str:
     if not where_sql or not where_sql.strip():
         return "1=1"
+    sides = (
+        allowed_sides
+        if allowed_sides is not None
+        else (
+            frozenset({"l"} if t_idx == 0 else ({"r"} if t_idx == 1 else {"l", "r"}))
+            if multi
+            else frozenset({"l", "r"})
+        )
+    )
     try:
         parsed = sqlglot.parse_one(where_sql, read="duckdb")
     except Exception:
@@ -133,9 +151,23 @@ def _format_table_where(where_sql: str, t_cols: set[str], t_idx: int, multi: boo
     kept: list[str] = []
     for c in conjs:
         c_copy = c.copy()
-        if all(_rewrite_col_for_table(col, t_cols, t_idx, multi) for col in c_copy.find_all(exp.Column)):
-            kept.append(c_copy.sql("duckdb"))
+        if all(_rewrite_col_for_table(col, t_cols, sides) for col in c_copy.find_all(exp.Column)):
+            sql_piece = c_copy.sql("duckdb")
+            if sql_piece not in kept:
+                kept.append(sql_piece)
     return " AND ".join(kept) if kept else "1=1"
+
+
+def _combine_side_wheres(where_sql: str, t_cols: set[str], allowed_sides: frozenset[str]) -> str:
+    if len(allowed_sides) <= 1:
+        return _format_table_where(where_sql, t_cols, allowed_sides=allowed_sides)
+    wl = _format_table_where(where_sql, t_cols, allowed_sides=frozenset({"l"}))
+    wr = _format_table_where(where_sql, t_cols, allowed_sides=frozenset({"r"}))
+    if wl == wr:
+        return wl
+    if wl == "1=1" or wr == "1=1":
+        return "1=1"
+    return f"(({wl}) OR ({wr}))"
 
 
 def _exploded_query_sql(q: str, arr_cols: Sequence[str], all_cols: Sequence[str]) -> str:
@@ -150,7 +182,7 @@ def _exploded_query_sql(q: str, arr_cols: Sequence[str], all_cols: Sequence[str]
 
 
 def _multi_link_asymmetric_sql(
-    ordered: Sequence[tuple[str, str]],
+    ordered: Sequence[tuple[str, str, str, str]],
     ejc: Sequence[tuple[str, str]],
     arr_cols: Sequence[str],
     all_cols: Sequence[str],
@@ -161,32 +193,56 @@ def _multi_link_asymmetric_sql(
     not_null = " AND ".join(f"key_{k} IS NOT NULL" for k in range(n_k))
     l_ctes: list[str] = []
     r_ctes: list[str] = []
-    for idx, (_, q) in enumerate(ordered):
-        base_q = _exploded_query_sql(q, arr_cols, all_cols)
+    both_ctes: list[str] = []
+    for idx, (_, ql, qr, qb) in enumerate(ordered):
         if idx < len(ordered) - 1:
+            l_base = _exploded_query_sql(ql, arr_cols, all_cols)
             l_proj = ", ".join(f"({le}) AS key_{k}" for k, (le, _) in enumerate(ejc))
             l_ctes.append(
-                f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_l FROM (SELECT {l_proj} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}"  # noqa: S608
+                f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_l FROM (SELECT {l_proj} FROM {l_base}) WHERE {not_null} GROUP BY {key_names}"  # noqa: S608
             )
         if idx > 0:
+            r_base = _exploded_query_sql(qr, arr_cols, all_cols)
             r_proj = ", ".join(f"({re_}) AS key_{k}" for k, (_, re_) in enumerate(ejc))
             r_ctes.append(
-                f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_r FROM (SELECT {r_proj} FROM {base_q}) WHERE {not_null} GROUP BY {key_names}"  # noqa: S608
+                f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_r FROM (SELECT {r_proj} FROM {r_base}) WHERE {not_null} GROUP BY {key_names}"  # noqa: S608
+            )
+        if 0 < idx < len(ordered) - 1:
+            b_base = _exploded_query_sql(qb, arr_cols, all_cols)
+            b_proj = ", ".join(f"({le}) AS key_{k}, ({re_}) AS rkey_{k}" for k, (le, re_) in enumerate(ejc))
+            eq_both = " AND ".join(f"key_{k} = rkey_{k}" for k in range(n_k))
+            both_ctes.append(
+                f"SELECT {idx} AS src_idx, {key_names}, COUNT(*)::HUGEINT AS c_b FROM (SELECT {b_proj} FROM {b_base}) WHERE {not_null} AND {eq_both} GROUP BY {key_names}"  # noqa: S608
             )
     l_keys = ", ".join(f"l.key_{k} AS key_{k}" for k in range(n_k))
     c_keys = ", ".join(f"c.key_{k} AS key_{k}" for k in range(n_k))
+    s_keys = ", ".join(f"s.key_{k} AS key_{k}" for k in range(n_k))
     join_lr = " AND ".join(f"l.key_{k} = r.key_{k}" for k in range(n_k))
     join_cr = " AND ".join(f"c.key_{k} = r.key_{k}" for k in range(n_k))
+    join_sb = " AND ".join(f"s.key_{k} = b.key_{k}" for k in range(n_k))
+    both_sql = (
+        " UNION ALL ".join(both_ctes)
+        if both_ctes
+        else f"SELECT -1 AS src_idx, {', '.join(f'NULL AS key_{k}' for k in range(n_k))}, 0::HUGEINT AS c_b WHERE 1=0"
+    )
     return (
         f"WITH l_side AS ({' UNION ALL '.join(l_ctes)}), "  # noqa: S608
         f"r_side AS ({' UNION ALL '.join(r_ctes)}), "
+        f"b_side AS ({both_sql}), "
         f"pairs AS (SELECT {l_keys}, l.src_idx AS li, r.src_idx AS ri, l.c_l, r.c_r, (l.c_l * r.c_r) AS n_cmp FROM l_side l JOIN r_side r ON {join_lr} AND l.src_idx < r.src_idx), "
         f"cmp_agg AS (SELECT {key_names}, SUM(n_cmp) AS tot_cmp FROM pairs GROUP BY {key_names}), "
+        f"src_l AS (SELECT {key_names}, li AS si, MAX(c_l) AS c_l FROM pairs GROUP BY {key_names}, li), "
+        f"src_r AS (SELECT {key_names}, ri AS si, MAX(c_r) AS c_r FROM pairs GROUP BY {key_names}, ri), "
         f"part_src AS ("
-        f"SELECT {key_names}, li AS si, MAX(c_l) AS c FROM pairs GROUP BY {key_names}, li "
-        f"UNION ALL SELECT {key_names}, ri AS si, MAX(c_r) AS c FROM pairs GROUP BY {key_names}, ri"
-        f"), "
-        f"rec_agg AS (SELECT {key_names}, CAST(SUM(c) AS BIGINT) AS total_c FROM (SELECT {key_names}, si, MAX(c) AS c FROM part_src GROUP BY {key_names}, si) GROUP BY {key_names}) "
+        f"SELECT {key_names}, si, MAX(c_l) AS c_l, MAX(c_r) AS c_r FROM ("
+        f"SELECT {key_names}, si, c_l, 0::HUGEINT AS c_r FROM src_l "
+        f"UNION ALL SELECT {key_names}, si, 0::HUGEINT AS c_l, c_r FROM src_r"
+        f") GROUP BY {key_names}, si), "
+        f"src_tot AS ("
+        f"SELECT {s_keys}, s.si, "
+        f"CASE WHEN s.c_l > 0 AND s.c_r > 0 THEN s.c_l + s.c_r - COALESCE(b.c_b, 0::HUGEINT) ELSE s.c_l + s.c_r END AS c "
+        f"FROM part_src s LEFT JOIN b_side b ON {join_sb} AND s.si = b.src_idx), "
+        f"rec_agg AS (SELECT {key_names}, CAST(SUM(c) AS BIGINT) AS total_c FROM src_tot GROUP BY {key_names}) "
         f"SELECT {c_keys}, r.total_c FROM cmp_agg c JOIN rec_agg r ON {join_cr} ORDER BY c.tot_cmp DESC, r.total_c DESC LIMIT {int(n_largest)}"
     )
 
@@ -194,8 +250,9 @@ def _multi_link_asymmetric_sql(
 def _n_largest_blocks_multi_link(
     raw: Any,
     tbls: Sequence[str],
-    queries: Sequence[str],
-    all_cols: Sequence[str],
+    t_desc: Mapping[str, list[tuple[str, str]]],
+    union_cols: Mapping[str, tuple[str, str]],
+    where_valid: str,
     engine_sql: str,
     n_largest: int,
     arrays_to_explode: Any,
@@ -207,14 +264,34 @@ def _n_largest_blocks_multi_link(
         return []
     inferred_arr = getattr(br, "array_columns_to_explode", None) or getattr(brc, "arrays_to_explode", None)
     arr_cols = validate_arrays_to_explode(arrays_to_explode if arrays_to_explode is not None else inferred_arr) or []
+    all_cols = [cname for cname, _ in union_cols.values()]
     if any(le.strip() != re_.strip() for le, re_ in ejc):
-        ordered = sorted(zip(tbls, queries, strict=True), key=lambda x: x[0])
+        ordered: list[tuple[str, str, str, str]] = []
+        for t in sorted(tbls):
+            t_cols = {cname.lower() for cname, _ in t_desc[t]}
+            proj = ", ".join(union_proj_exprs(union_cols, t_desc[t]))
+            wl = _format_table_where(where_valid, t_cols, allowed_sides=frozenset({"l"}))
+            wr = _format_table_where(where_valid, t_cols, allowed_sides=frozenset({"r"}))
+            wb = wl if wl == wr else f"({wl}) AND ({wr})"
+            qt = escape_identifier(t)
+            ordered.append(
+                (
+                    t,
+                    f"SELECT {proj} FROM {qt} WHERE {wl}",  # noqa: S608
+                    f"SELECT {proj} FROM {qt} WHERE {wr}",  # noqa: S608
+                    f"SELECT {proj} FROM {qt} WHERE {wb}",  # noqa: S608
+                )
+            )
         agg_sql = _multi_link_asymmetric_sql(ordered, ejc, arr_cols, all_cols, n_largest)
     else:
         key_names = ", ".join(f"key_{k}" for k in range(len(ejc)))
         not_null = " AND ".join(f"key_{k} IS NOT NULL" for k in range(len(ejc)))
         src_ctes: list[str] = []
-        for idx, q in enumerate(queries):
+        for idx, t in enumerate(tbls):
+            t_cols = {cname.lower() for cname, _ in t_desc[t]}
+            w_t = _combine_side_wheres(where_valid, t_cols, frozenset({"l", "r"}))
+            proj = ", ".join(union_proj_exprs(union_cols, t_desc[t]))
+            q = f"SELECT {proj} FROM {escape_identifier(t)} WHERE {w_t}"  # noqa: S608
             base_q = _exploded_query_sql(q, arr_cols, all_cols)
             key_exprs = ", ".join(f"({le}) AS key_{k}" for k, (le, _) in enumerate(ejc))
             src_ctes.append(
@@ -244,19 +321,18 @@ def compute_splink_n_largest_blocks(
     tbls = [table_name] if isinstance(table_name, str) else list(table_name)
     t_desc = {t: describe_cols_types(raw, t) for t in tbls}
     union_cols = widened_union_cols(raw, tbls, t_desc)
-    multi = len(tbls) > 1
+    if lt in ("link", "link_only") and len(tbls) >= 3:
+        return _n_largest_blocks_multi_link(
+            raw, tbls, t_desc, union_cols, where_valid, engine_sql, n_largest, kw.get("arrays_to_explode")
+        )
+    two_link = lt in ("link", "link_only") and len(tbls) == 2
     queries: list[str] = []
     for i, t in enumerate(tbls):
         t_cols = {cname.lower() for cname, _ in t_desc[t]}
-        w_t = _format_table_where(where_valid, t_cols, i, multi)
+        allowed = frozenset({"l"} if i == 0 else {"r"}) if two_link else frozenset({"l", "r"})
+        w_t = _combine_side_wheres(where_valid, t_cols, allowed)
         proj = union_proj_exprs(union_cols, t_desc[t])
         queries.append(f"SELECT {', '.join(proj)} FROM {escape_identifier(t)} WHERE {w_t}")  # noqa: S608
-    if lt in ("link", "link_only") and len(tbls) >= 3:
-        all_cols = [cname for cname, _ in union_cols.values()]
-        return _n_largest_blocks_multi_link(
-            raw, tbls, queries, all_cols, engine_sql, n_largest, kw.get("arrays_to_explode")
-        )
-    two_link = lt in ("link", "link_only") and len(tbls) == 2
     tok = uuid.uuid4().hex[:8]
     sdfs = (
         [

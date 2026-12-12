@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
+import unicodedata
 import uuid
 from collections.abc import Mapping
 from contextlib import suppress
@@ -33,26 +33,71 @@ DEFAULT_ORG_HAMMING_THRESHOLDS: tuple[int, ...] = (16, 28, 38)
 _ORG_SIMHASH_NAMES: frozenset[str] = frozenset({ORG_SIMHASH_STEP, *ORG_SIMHASH_ALIASES})
 _SCALE_52 = float(1 << 52)
 _TWO_PI = 2.0 * math.pi
-_NON_ALNUM_RE = re.compile(r"[^0-9a-z]+")
+_GENERIC_TOKEN_WEIGHT: float = 0.25
+_ORG_GENERIC_TOKENS: frozenset[str] = frozenset(
+    {
+        "ag",
+        "and",
+        "as",
+        "associates",
+        "bv",
+        "co",
+        "company",
+        "corp",
+        "corporation",
+        "enterprise",
+        "enterprises",
+        "global",
+        "gmbh",
+        "group",
+        "holding",
+        "holdings",
+        "inc",
+        "incorporated",
+        "industries",
+        "international",
+        "intl",
+        "kk",
+        "limited",
+        "llc",
+        "llp",
+        "lp",
+        "ltd",
+        "nv",
+        "of",
+        "oy",
+        "partners",
+        "plc",
+        "pty",
+        "sa",
+        "sarl",
+        "services",
+        "solutions",
+        "spa",
+        "systems",
+        "technologies",
+        "the",
+    }
+)
+_GENERIC_TOKENS_SQL = ", ".join(sql_str(tok) for tok in sorted(_ORG_GENERIC_TOKENS))
 
 # Matches explicit branch/unit/store designators followed by a numeric id while avoiding
 # bare street numbers, years, or ordinals (e.g., "123 MAIN ST", "2024 HOLDINGS", "1ST AVE").
+# Uses zero-width \b so regexp_extract_all captures multiple branch tokens ("BRANCH 1 UNIT 2").
 _BRANCH_NUMBER_REGEX = (
-    r"(?:^|[^a-z0-9])"
-    r"(?:(?:branch|store|unit|site|plant|depot|outlet|br\.)(?:[\s.\-/#]*(?:no\.?[\s.\-/#]*)?)"
+    r"(?:(?:^|[^a-z0-9])#[\s\-]*"
+    r"|\b(?:(?:branch|store|unit|site|plant|depot|outlet|br\.)(?:[\s.\-/#]*(?:no\.?[\s.\-/#]*)?)"
     r"|br(?:[\s\-/#]+(?:no\.?[\s.\-/#]*)?)"
-    r"|no\.[\s\-]*"
-    r"|#[\s\-]*)"
-    r"([0-9]+)"
-    r"(?:$|[^a-z0-9])"
+    r"|no\.[\s\-]*))"
+    r"([0-9]+)\b"
 )
 
 _DEFAULT_3_TIER_PRIORS: tuple[tuple[float, float], ...] = (
-    (0.005, 0.05),  # branch conflict
     (0.55, 0.001),  # exact match
     (0.25, 0.005),  # Hamming <= 16
     (0.12, 0.02),  # Hamming <= 28
     (0.05, 0.03),  # Hamming <= 38
+    (0.005, 0.05),  # branch conflict
     (0.025, 0.894),  # ELSE
 )
 
@@ -109,20 +154,45 @@ def validate_org_simhash_macro(macro: MacroDefinition) -> int:
     return seed
 
 
+def _normalize_org_text(text: str) -> str:
+    """Fold accents and case matching DuckDB `lower(strip_accents(x))` with Unicode L/N token boundaries."""
+    stripped = "".join(ch for ch in unicodedata.normalize("NFD", text) if unicodedata.category(ch) != "Mn")
+    folded = unicodedata.normalize("NFC", stripped).lower()
+    out: list[str] = []
+    in_tok = False
+    for ch in folded:
+        if unicodedata.category(ch)[0] in ("L", "N"):
+            out.append(ch)
+            in_tok = True
+        elif in_tok:
+            out.append(" ")
+            in_tok = False
+    return "".join(out).strip()
+
+
+def extract_org_feature_weights(text: str) -> dict[str, float]:
+    """Extract deterministic length-normalized and suffix-downweighted word + 3-gram feature weights."""
+    norm = _normalize_org_text(text)
+    if not norm:
+        return {}
+    weights: dict[str, float] = {}
+    for word in dict.fromkeys(w for w in norm.split(" ") if w):
+        bw = _GENERIC_TOKEN_WEIGHT if word in _ORG_GENERIC_TOKENS else 1.0
+        if len(word) < 3:
+            bw *= 0.5
+        wkey = f"w:{word}"
+        weights[wkey] = weights.get(wkey, 0.0) + bw
+        if len(word) >= 3:
+            gw = bw / math.sqrt(len(word) - 2)
+            for gram in dict.fromkeys(word[i : i + 3] for i in range(len(word) - 2)):
+                gkey = f"g:{gram}"
+                weights[gkey] = weights.get(gkey, 0.0) + gw
+    return weights
+
+
 def extract_org_features(text: str) -> tuple[str, ...]:
     """Extract deterministic, word-order-invariant unique word tokens and per-word character 3-grams."""
-    norm = _NON_ALNUM_RE.sub(" ", text.lower()).strip()
-    if not norm:
-        return ()
-    feats: set[str] = set()
-    for word in norm.split(" "):
-        if not word:
-            continue
-        feats.add(f"w:{word}")
-        if len(word) >= 3:
-            for i in range(len(word) - 2):
-                feats.add(f"g:{word[i : i + 3]}")
-    return tuple(sorted(feats))
+    return tuple(sorted(extract_org_feature_weights(text)))
 
 
 def _box_muller_quad(seed: int, qidx: int, feat: str) -> tuple[float, float, float, float]:
@@ -149,7 +219,11 @@ def _normalize_feature_items(features: Mapping[str, float] | Sequence[str]) -> l
                 raise ValueError(f"Feature weight for {k!r} must be finite, got {v!r}")
             if fw != 0.0:
                 out.append((str(k), fw))
-        return out
+        if not out:
+            return []
+        # Rescale by max |w| so SimHash remains strictly scale-invariant even near 1e308 (PR43-97).
+        max_abs = max(abs(w) for _, w in out)
+        return [(k, w / max_abs) for k, w in out]
     return [(str(f), 1.0) for f in dict.fromkeys(features)]
 
 
@@ -187,7 +261,7 @@ def simhash_128_from_text(text: str | None, *, seed: int = DEFAULT_ORG_SIMHASH_S
     """Compute deterministic 128-bit S2_br SimHash `(lo, hi)` for a raw organization name string."""
     if text is None:
         return None
-    feats = extract_org_features(text)
+    feats = extract_org_feature_weights(text)
     if not feats:
         return None
     return simhash_128_from_features(feats, seed=seed)
@@ -210,7 +284,7 @@ def simhash_128_pyarrow_array(values: Sequence[str | None], *, seed: int = DEFAU
             continue
         key = str(val)
         if key not in cache:
-            feats = extract_org_features(key)
+            feats = extract_org_feature_weights(key)
             if not feats:
                 cache[key] = None
             else:
@@ -235,38 +309,55 @@ def compile_org_simhash_sql(
     valid_seed = validate_org_simhash_params({"seed": seed})
     rv = escape_identifier(raw_col)
     ov = escape_identifier(out_col)
+    # Isolate internal raw key alias so raw_col='__lo' / '__hi' never collides with CTE columns (PR43-97).
+    ik_name = "__s2br_in"
+    while ik_name.lower() in {raw_col.lower(), out_col.lower()}:
+        ik_name += "_"
+    ik = escape_identifier(ik_name)
     seed_lit = sql_str(f"{valid_seed}:")
     return (
-        f'WITH "__src_vals" AS (\n    {distinct_source_sql}\n),\n'  # noqa: S608
+        f'WITH "__src_vals" AS (\n'  # noqa: S608
+        f'    SELECT {rv} AS {ik} FROM (\n    {distinct_source_sql}\n    ) AS "__s2br_sub"\n'
+        f"),\n"
         f'"__norm" AS (\n'
-        f"    SELECT {rv},\n"
-        f"           trim(regexp_replace(lower(CAST({rv} AS VARCHAR)), '[^0-9a-z]+', ' ', 'g')) AS \"__s\"\n"
+        f"    SELECT {ik},\n"
+        f"           trim(regexp_replace(lower(strip_accents(CAST({ik} AS VARCHAR))), '[^\\p{{L}}\\p{{N}}]+', ' ', 'g')) AS \"__s2br_s\"\n"
         f'    FROM "__src_vals"\n'
-        f"    WHERE {rv} IS NOT NULL\n"
+        f"    WHERE {ik} IS NOT NULL\n"
         f"),\n"
         f'"__words" AS (\n'
-        f'    SELECT DISTINCT {rv}, unnest(str_split("__s", \' \')) AS "__w"\n'
-        f'    FROM "__norm"\n'
-        f'    WHERE length("__s") > 0\n'
+        f'    SELECT DISTINCT {ik}, "__s2br_w",\n'
+        f'           (CASE WHEN "__s2br_w" IN ({_GENERIC_TOKENS_SQL}) THEN {_GENERIC_TOKEN_WEIGHT} ELSE 1.0 END)\n'
+        f'           * (CASE WHEN length("__s2br_w") < 3 THEN 0.5 ELSE 1.0 END) AS "__s2br_bw"\n'
+        f'    FROM (SELECT {ik}, unnest(str_split("__s2br_s", \' \')) AS "__s2br_w" FROM "__norm" WHERE length("__s2br_s") > 0) AS "__ws"\n'
+        f'    WHERE length("__s2br_w") > 0\n'
+        f"),\n"
+        f'"__word_grams" AS (\n'
+        f'    SELECT DISTINCT {ik}, "__s2br_w", \'g:\' || substr("__s2br_w", "__pos", 3) AS "__s2br_feat",\n'
+        f'           "__s2br_bw" / sqrt(CAST(length("__s2br_w") - 2 AS DOUBLE)) AS "__s2br_fw"\n'
+        f'    FROM "__words", generate_series(1, GREATEST(0, length("__s2br_w") - 2)) AS "__t"("__pos")\n'
+        f'    WHERE length("__s2br_w") >= 3\n'
         f"),\n"
         f'"__feats" AS (\n'
-        f'    SELECT {rv}, \'w:\' || "__w" AS "__feat" FROM "__words" WHERE length("__w") > 0\n'
-        f"    UNION\n"
-        f'    SELECT {rv}, \'g:\' || substr("__w", "__pos", 3) AS "__feat"\n'
-        f'    FROM "__words", generate_series(1, GREATEST(0, length("__w") - 2)) AS "__t"("__pos")\n'
-        f'    WHERE length("__w") >= 3\n'
+        f'    SELECT {ik}, "__s2br_feat", SUM("__s2br_fw") AS "__s2br_fw"\n'
+        f"    FROM (\n"
+        f'        SELECT {ik}, \'w:\' || "__s2br_w" AS "__s2br_feat", "__s2br_bw" AS "__s2br_fw" FROM "__words"\n'
+        f"        UNION ALL\n"
+        f'        SELECT {ik}, "__s2br_feat", "__s2br_fw" FROM "__word_grams"\n'
+        f'    ) AS "__all_f"\n'
+        f'    GROUP BY {ik}, "__s2br_feat"\n'
         f"),\n"
         f'"__uniq_feats" AS (\n'
-        f'    SELECT DISTINCT "__feat" FROM "__feats"\n'
+        f'    SELECT DISTINCT "__s2br_feat" FROM "__feats"\n'
         f"),\n"
         f'"__feat_hashes" AS (\n'
-        f'    SELECT uf."__feat", q."__qidx",\n'
-        f'           sha256({seed_lit} || CAST(q."__qidx" AS VARCHAR) || \':\' || uf."__feat") AS "__h"\n'
+        f'    SELECT uf."__s2br_feat", q."__qidx",\n'
+        f'           sha256({seed_lit} || CAST(q."__qidx" AS VARCHAR) || \':\' || uf."__s2br_feat") AS "__h"\n'
         f'    FROM "__uniq_feats" AS uf\n'
         f'    CROSS JOIN generate_series(0, 31) AS q("__qidx")\n'
         f"),\n"
         f'"__feat_gauss" AS (\n'
-        f'    SELECT "__feat", "__qidx",\n'
+        f'    SELECT "__s2br_feat", "__qidx",\n'
         f'           sqrt(-2.0 * ln((CAST(CAST(\'0x\' || substr("__h", 1, 13) AS UBIGINT) AS DOUBLE) + 0.5) / 4503599627370496.0)) AS "__r0",\n'
         f'           2.0 * pi() * ((CAST(CAST(\'0x\' || substr("__h", 14, 13) AS UBIGINT) AS DOUBLE) + 0.5) / 4503599627370496.0) AS "__t0",\n'
         f'           sqrt(-2.0 * ln((CAST(CAST(\'0x\' || substr("__h", 27, 13) AS UBIGINT) AS DOUBLE) + 0.5) / 4503599627370496.0)) AS "__r1",\n'
@@ -274,21 +365,21 @@ def compile_org_simhash_sql(
         f'    FROM "__feat_hashes"\n'
         f"),\n"
         f'"__feat_proj" AS (\n'
-        f'    SELECT "__feat", "__qidx",\n'
+        f'    SELECT "__s2br_feat", "__qidx",\n'
         f'           "__r0" * cos("__t0") AS "__g0", "__r0" * sin("__t0") AS "__g1",\n'
         f'           "__r1" * cos("__t1") AS "__g2", "__r1" * sin("__t1") AS "__g3"\n'
         f'    FROM "__feat_gauss"\n'
         f"),\n"
         f'"__acc" AS (\n'
-        f'    SELECT f.{rv}, fp."__qidx",\n'
-        f'           SUM(fp."__g0") AS "__s0", SUM(fp."__g1") AS "__s1",\n'
-        f'           SUM(fp."__g2") AS "__s2", SUM(fp."__g3") AS "__s3"\n'
+        f'    SELECT f.{ik}, fp."__qidx",\n'
+        f'           SUM(f."__s2br_fw" * fp."__g0") AS "__s0", SUM(f."__s2br_fw" * fp."__g1") AS "__s1",\n'
+        f'           SUM(f."__s2br_fw" * fp."__g2") AS "__s2", SUM(f."__s2br_fw" * fp."__g3") AS "__s3"\n'
         f'    FROM "__feats" AS f\n'
-        f'    JOIN "__feat_proj" AS fp ON fp."__feat" = f."__feat"\n'
-        f'    GROUP BY f.{rv}, fp."__qidx"\n'
+        f'    JOIN "__feat_proj" AS fp ON fp."__s2br_feat" = f."__s2br_feat"\n'
+        f'    GROUP BY f.{ik}, fp."__qidx"\n'
         f"),\n"
         f'"__packed" AS (\n'
-        f"    SELECT {rv},\n"
+        f"    SELECT {ik},\n"
         f"           CAST(COALESCE(bit_or(\n"
         f'               CASE WHEN "__qidx" < 16 THEN\n'
         f'                   (CASE WHEN "__s0" >= 0.0 THEN (CAST(1 AS UBIGINT) << CAST("__qidx" * 4 AS UBIGINT)) ELSE CAST(0 AS UBIGINT) END)\n'
@@ -296,7 +387,7 @@ def compile_org_simhash_sql(
         f'                   | (CASE WHEN "__s2" >= 0.0 THEN (CAST(1 AS UBIGINT) << CAST("__qidx" * 4 + 2 AS UBIGINT)) ELSE CAST(0 AS UBIGINT) END)\n'
         f'                   | (CASE WHEN "__s3" >= 0.0 THEN (CAST(1 AS UBIGINT) << CAST("__qidx" * 4 + 3 AS UBIGINT)) ELSE CAST(0 AS UBIGINT) END)\n'
         f"               ELSE CAST(0 AS UBIGINT) END\n"
-        f'           ), CAST(0 AS UBIGINT)) AS UBIGINT) AS "__lo",\n'
+        f'           ), CAST(0 AS UBIGINT)) AS UBIGINT) AS "__s2br_lo",\n'
         f"           CAST(COALESCE(bit_or(\n"
         f'               CASE WHEN "__qidx" >= 16 THEN\n'
         f'                   (CASE WHEN "__s0" >= 0.0 THEN (CAST(1 AS UBIGINT) << CAST(("__qidx" - 16) * 4 AS UBIGINT)) ELSE CAST(0 AS UBIGINT) END)\n'
@@ -304,16 +395,16 @@ def compile_org_simhash_sql(
         f'                   | (CASE WHEN "__s2" >= 0.0 THEN (CAST(1 AS UBIGINT) << CAST(("__qidx" - 16) * 4 + 2 AS UBIGINT)) ELSE CAST(0 AS UBIGINT) END)\n'
         f'                   | (CASE WHEN "__s3" >= 0.0 THEN (CAST(1 AS UBIGINT) << CAST(("__qidx" - 16) * 4 + 3 AS UBIGINT)) ELSE CAST(0 AS UBIGINT) END)\n'
         f"               ELSE CAST(0 AS UBIGINT) END\n"
-        f'           ), CAST(0 AS UBIGINT)) AS UBIGINT) AS "__hi"\n'
+        f'           ), CAST(0 AS UBIGINT)) AS UBIGINT) AS "__s2br_hi"\n'
         f'    FROM "__acc"\n'
-        f"    GROUP BY {rv}\n"
+        f"    GROUP BY {ik}\n"
         f")\n"
-        f"SELECT v.{rv},\n"
-        f'       CASE WHEN v.{rv} IS NULL OR p."__lo" IS NULL THEN CAST(NULL AS STRUCT(lo UBIGINT, hi UBIGINT))\n'
-        f"       ELSE {{'lo': CAST(p.\"__lo\" AS UBIGINT), 'hi': CAST(p.\"__hi\" AS UBIGINT)}}\n"
+        f"SELECT v.{ik} AS {rv},\n"
+        f'       CASE WHEN v.{ik} IS NULL OR p."__s2br_lo" IS NULL THEN CAST(NULL AS STRUCT(lo UBIGINT, hi UBIGINT))\n'
+        f"       ELSE {{'lo': CAST(p.\"__s2br_lo\" AS UBIGINT), 'hi': CAST(p.\"__s2br_hi\" AS UBIGINT)}}\n"
         f"       END AS {ov}\n"
         f'FROM "__src_vals" AS v\n'
-        f'LEFT JOIN "__packed" AS p ON p.{rv} = v.{rv}'
+        f'LEFT JOIN "__packed" AS p ON p.{ik} = v.{ik}'
     )
 
 
@@ -406,10 +497,10 @@ def simhash_agreement_sql(sig_col: str) -> str:
 
 
 def branch_number_extract_sql(col_expr: str) -> str:
-    """Return pure DuckDB SQL extracting a normalized (leading-zero-stripped) branch/unit number, or `''`."""
+    """Return pure DuckDB SQL extracting all normalized (leading-zero-stripped) branch/unit numbers, or `''`."""
     pat_lit = sql_str(_BRANCH_NUMBER_REGEX)
-    extracted = f"regexp_extract(lower(CAST({col_expr} AS VARCHAR)), {pat_lit}, 1)"
-    return f"regexp_replace({extracted}, '^0+([0-9]+)$', '\\1')"
+    extracted = f"array_to_string(regexp_extract_all(lower(CAST({col_expr} AS VARCHAR)), {pat_lit}, 1), ',')"
+    return f"regexp_replace({extracted}, '(^|,)0+([0-9]+)', '\\1\\2', 'g')"
 
 
 def branch_conflict_predicate_sql(col: str) -> str:
@@ -420,12 +511,12 @@ def branch_conflict_predicate_sql(col: str) -> str:
     return f"({bl} != '' AND {br} != '' AND {bl} != {br})"
 
 
-def _validate_hamming_thresholds(thresholds: Sequence[int]) -> tuple[int, ...]:
+def _validate_hamming_thresholds(thresholds: Sequence[object]) -> tuple[int, ...]:
     if not thresholds:
         raise ValueError("hamming_thresholds must contain at least one integer in [1, 127]")
     out: list[int] = []
     for t in thresholds:
-        if isinstance(t, bool) or not (1 <= t <= 127):
+        if isinstance(t, bool) or not isinstance(t, int) or not (1 <= t <= 127):
             raise ValueError(f"Invalid Hamming threshold: {t!r}; expected int in [1, 127]")
         out.append(t)
     return tuple(sorted(set(out)))
@@ -443,49 +534,53 @@ def build_org_simhash_branch_comparison(
     name_l, name_r = escape_identifier(f"{col}_l"), escape_identifier(f"{col}_r")
     sig_l, sig_r = escape_identifier(f"{sig}_l"), escape_identifier(f"{sig}_r")
     ham_expr = simhash_hamming_sql(sig)
+    conflict_sql = branch_conflict_predicate_sql(col)
 
     null_sql = (
         f"{name_l} IS NULL OR {name_r} IS NULL "
         f"OR TRIM(CAST({name_l} AS VARCHAR)) = '' OR TRIM(CAST({name_r} AS VARCHAR)) = '' "
         f"OR {sig_l} IS NULL OR {sig_r} IS NULL"
     )
+    # Order levels monotonically from Exact (highest gamma) -> Hamming tiers (guarded by NOT conflict) -> Branch conflict -> ELSE (PR43-30).
     levels: list[ComparisonLevel] = [
         ComparisonLevel(sql_condition=null_sql, label="Null", label_for_charts="Null", is_null_level=True),
-        ComparisonLevel(
-            sql_condition=branch_conflict_predicate_sql(col),
-            label="Branch number conflict",
-            label_for_charts="Branch number conflict",
-            m_probability=_DEFAULT_3_TIER_PRIORS[0][0] if use_priors else None,
-            u_probability=_DEFAULT_3_TIER_PRIORS[0][1] if use_priors else None,
-        ),
         ComparisonLevel(
             sql_condition=f"{name_l} = {name_r}",
             label=f"Exact match on {col}",
             label_for_charts=f"Exact match on {col}",
             tf_adjustment=True,
             tf_adjustment_column=col,
-            m_probability=_DEFAULT_3_TIER_PRIORS[1][0] if use_priors else None,
-            u_probability=_DEFAULT_3_TIER_PRIORS[1][1] if use_priors else None,
+            m_probability=_DEFAULT_3_TIER_PRIORS[0][0] if use_priors else None,
+            u_probability=_DEFAULT_3_TIER_PRIORS[0][1] if use_priors else None,
         ),
     ]
     for idx, threshold in enumerate(tiers):
-        prior = _DEFAULT_3_TIER_PRIORS[idx + 2] if use_priors else (None, None)
+        prior = _DEFAULT_3_TIER_PRIORS[idx + 1] if use_priors else (None, None)
         levels.append(
             ComparisonLevel(
-                sql_condition=f"{ham_expr} <= {threshold}",
+                sql_condition=f"NOT {conflict_sql} AND ({ham_expr} <= {threshold})",
                 label=f"S2_br Hamming <= {threshold}",
                 label_for_charts=f"S2_br Hamming <= {threshold}",
                 m_probability=prior[0],
                 u_probability=prior[1],
             )
         )
-    levels.append(
-        ComparisonLevel(
-            sql_condition="ELSE",
-            label="All other comparisons",
-            label_for_charts="All other comparisons",
-            m_probability=_DEFAULT_3_TIER_PRIORS[5][0] if use_priors else None,
-            u_probability=_DEFAULT_3_TIER_PRIORS[5][1] if use_priors else None,
+    levels.extend(
+        (
+            ComparisonLevel(
+                sql_condition=conflict_sql,
+                label="Branch number conflict",
+                label_for_charts="Branch number conflict",
+                m_probability=_DEFAULT_3_TIER_PRIORS[4][0] if use_priors else None,
+                u_probability=_DEFAULT_3_TIER_PRIORS[4][1] if use_priors else None,
+            ),
+            ComparisonLevel(
+                sql_condition="ELSE",
+                label="All other comparisons",
+                label_for_charts="All other comparisons",
+                m_probability=_DEFAULT_3_TIER_PRIORS[5][0] if use_priors else None,
+                u_probability=_DEFAULT_3_TIER_PRIORS[5][1] if use_priors else None,
+            ),
         )
     )
     return ComparisonConfig(

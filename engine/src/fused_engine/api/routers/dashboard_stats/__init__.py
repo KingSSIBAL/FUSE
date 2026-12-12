@@ -13,6 +13,9 @@ from fused_engine.api.routers.dashboard_stats.survey_ci import (
     _ht_weighted_totals,
     _is_finite_real,
     _tally_ht_band_confusion,
+    ht_linearized_f1_var_and_df,
+    ht_linearized_precision_var_and_df,
+    ht_linearized_recall_var_and_df,
 )
 from fused_engine.api.routers.dashboard_stats.survey_ci import _korn_graubard_ci95 as _korn_graubard_ci95
 from fused_engine.api.routers.dashboard_stats.survey_ci import (
@@ -29,6 +32,7 @@ from fused_engine.api.routers.dashboard_stats.survey_ci import (
     ht_linearized_recall_variance as ht_linearized_recall_variance,
 )
 from fused_engine.api.routers.dashboard_stats.survey_ci import safe_float as safe_float
+from fused_engine.api.routers.dashboard_stats.survey_ci import wendell_schmee_joint_upper as wendell_schmee_joint_upper
 from fused_engine.schemas.review_outputs import ConfidenceInterval95
 from fused_engine.sqlutil import match_weight_to_probability
 from fused_engine.storage.models import version_variants
@@ -42,37 +46,42 @@ _UNSUPERVISED_KINDS = frozenset({"em", "u", "prior"})
 COMPARE_METRIC_KEYS: tuple[str, ...] = ("f1", "precision", "recall", "f0_5", "f2", "b3_f1", "pr_auc", "mcc")
 
 
-def _ht_zero_hit_fn_upper_95(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> float:
-    total = 0.0
+def _zero_hit_fn_strata(
+    pops: Mapping[int, float], counts: Mapping[int, list[int]]
+) -> tuple[list[tuple[float, int]], list[float]]:
+    strata: list[tuple[float, int]] = []
+    caps: list[float] = []
     for b, (n_h, tp_h, fp_h, fn_h) in counts.items():
         n_pop = pops.get(b, 0.0)
         tn_h = n_h - tp_h - fp_h - fn_h
         if n_pop > n_h and tn_h > 0 and fn_h == 0 and n_h > 0:
-            total += _wendell_schmee_zero_hit_upper_95(n_pop, n_h)
-    return total
+            strata.append((n_pop, n_h))
+            caps.append((max(n_pop, float(n_h)) / n_h) * tn_h)
+    return strata, caps
 
 
-def _ht_zero_hit_fp_upper_95(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> float:
-    total = 0.0
-    for b, c in counts.items():
-        if pops.get(b, 0.0) > c[0] and c[1] > 0 and c[2] == 0:
-            total += _wendell_schmee_zero_hit_upper_95(pops[b], c[0])
-    return total
-
-
-def _ht_zero_hit_fp_split(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> tuple[float, float]:
-    d_tp = 0.0
-    d_tn = 0.0
+def _zero_hit_fp_strata(
+    pops: Mapping[int, float], counts: Mapping[int, list[int]]
+) -> tuple[list[tuple[float, int]], list[float]]:
+    strata: list[tuple[float, int]] = []
+    caps: list[float] = []
     for b, c in counts.items():
         n_pop = pops.get(b, 0.0)
         n_h = c[0]
-        if n_pop > n_h and c[1] > 0 and c[2] == 0:
-            d_h = _wendell_schmee_zero_hit_upper_95(n_pop, n_h)
-            tp_hat_h = (max(n_pop, float(n_h)) / n_h) * c[1]
-            take_tp = min(d_h, tp_hat_h)
-            d_tp += take_tp
-            d_tn += d_h - take_tp
-    return d_tp, d_tn
+        if n_pop > n_h and c[1] > 0 and c[2] == 0 and n_h > 0:
+            strata.append((n_pop, n_h))
+            caps.append((max(n_pop, float(n_h)) / n_h) * c[1])
+    return strata, caps
+
+
+def _ht_zero_hit_fn_upper(pops: Mapping[int, float], counts: Mapping[int, list[int]], *, alpha: float = 0.025) -> float:
+    strata, caps = _zero_hit_fn_strata(pops, counts)
+    return wendell_schmee_joint_upper(strata, alpha=alpha, caps=caps)
+
+
+def _ht_zero_hit_fp_upper(pops: Mapping[int, float], counts: Mapping[int, list[int]], *, alpha: float = 0.025) -> float:
+    strata, caps = _zero_hit_fp_strata(pops, counts)
+    return wendell_schmee_joint_upper(strata, alpha=alpha, caps=caps)
 
 
 def _incomplete_strata_df(pops: Mapping[int, float], counts: Mapping[int, list[int]]) -> int:
@@ -108,6 +117,8 @@ def _combine_kg_and_ws_bounds(
 def compute_ht_f1_ci95_bounds(
     scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float
 ) -> tuple[float | None, tuple[float, float, float] | None]:
+    if not _is_finite_real(threshold_w) or any(not _is_finite_real(v) for v in band_populations):
+        return None, None
     pops = {i: float(v) for i, v in enumerate(band_populations)}
     conf_counts = _tally_ht_band_confusion(scored_rows, threshold_w)
     counts = {b: [c[0], c[1], c[2] + c[3]] for b, c in conf_counts.items()}
@@ -122,15 +133,20 @@ def compute_ht_f1_ci95_bounds(
         v = round(max(0.0, min(1.0, f1_hat)), 4)
         return 0.0, (v, v, 0.0)
     n_tot = sum(c[0] for c in counts.values())
-    var_f1 = (
-        ht_linearized_f1_variance(pops, counts, tp_hat, err_hat, denom) if (tp_hat > 0.0 and err_hat > 0.0) else 0.0
+    var_f1, satt_df = (
+        ht_linearized_f1_var_and_df(pops, counts, tp_hat, err_hat, denom)
+        if (tp_hat > 0.0 and err_hat > 0.0)
+        else (0.0, float(_incomplete_strata_df(pops, counts)))
     )
-    kg_bounds = _korn_graubard_ci95(f1_hat, var_f1, n_tot, len(counts), df=_incomplete_strata_df(pops, counts))
-    e_zero_fn = _ht_zero_hit_fn_upper_95(pops, conf_counts)
-    d_tp, d_tn = _ht_zero_hit_fp_split(pops, conf_counts)
-    has_ws = (e_zero_fn + d_tp + d_tn) > 0.0
-    ws_denom = denom - d_tp + d_tn + e_zero_fn
-    ws_lo = (max(0.0, 2.0 * (tp_hat - d_tp)) / ws_denom) if (has_ws and ws_denom > 0.0) else (0.0 if has_ws else None)
+    kg_bounds = _korn_graubard_ci95(f1_hat, var_f1, n_tot, len(counts), df=satt_df)
+    fn_strata, fn_caps = _zero_hit_fn_strata(pops, conf_counts)
+    fp_strata, fp_caps = _zero_hit_fp_strata(pops, conf_counts)
+    alpha_ws = 0.0125 if (fn_strata and fp_strata) else 0.025
+    e_zero_fn = wendell_schmee_joint_upper(fn_strata, alpha=alpha_ws, caps=fn_caps)
+    d_fp = wendell_schmee_joint_upper(fp_strata, alpha=alpha_ws, caps=fp_caps)
+    has_ws = (e_zero_fn + d_fp) > 0.0
+    ws_denom = denom - d_fp + e_zero_fn
+    ws_lo = (max(0.0, 2.0 * (tp_hat - d_fp)) / ws_denom) if (has_ws and ws_denom > 0.0) else (0.0 if has_ws else None)
     has_inc_err = _has_incomplete_count(pops, counts, 2)
     return _combine_kg_and_ws_bounds(f1_hat, tp_hat, kg_bounds, ws_lo, has_inc_err)
 
@@ -146,11 +162,14 @@ def _compute_precision_ci95(
         v = round(max(0.0, min(1.0, p_hat)), 4)
         return (v, v, 0.0)
     n_tot = sum(c[0] for c in counts.values())
-    var_p = ht_linearized_precision_variance(pops, counts, tp_hat, fp_hat) if (tp_hat > 0.0 and fp_hat > 0.0) else 0.0
-    kg_bounds = _korn_graubard_ci95(p_hat, var_p, n_tot, len(counts), df=_incomplete_strata_df(pops, counts))
-    d_tp, d_tn = _ht_zero_hit_fp_split(pops, counts)
-    has_ws = (d_tp + d_tn) > 0.0
-    ws_lo = (max(0.0, tp_hat - d_tp) / (denom_p + d_tn)) if has_ws else None
+    var_p, satt_df = (
+        ht_linearized_precision_var_and_df(pops, counts, tp_hat, fp_hat)
+        if (tp_hat > 0.0 and fp_hat > 0.0)
+        else (0.0, float(_incomplete_strata_df(pops, counts)))
+    )
+    kg_bounds = _korn_graubard_ci95(p_hat, var_p, n_tot, len(counts), df=satt_df)
+    d_fp = _ht_zero_hit_fp_upper(pops, counts, alpha=0.025)
+    ws_lo = (max(0.0, tp_hat - d_fp) / denom_p) if d_fp > 0.0 else None
     has_inc_fp = _has_incomplete_count(pops, counts, 2)
     return _combine_kg_and_ws_bounds(p_hat, tp_hat, kg_bounds, ws_lo, has_inc_fp)[1]
 
@@ -166,9 +185,13 @@ def _compute_recall_ci95(
         v = round(max(0.0, min(1.0, r_hat)), 4)
         return (v, v, 0.0)
     n_tot = sum(c[0] for c in counts.values())
-    var_r = ht_linearized_recall_variance(pops, counts, tp_hat, fn_hat) if (tp_hat > 0.0 and fn_hat > 0.0) else 0.0
-    kg_bounds = _korn_graubard_ci95(r_hat, var_r, n_tot, len(counts), df=_incomplete_strata_df(pops, counts))
-    e_zero = _ht_zero_hit_fn_upper_95(pops, counts)
+    var_r, satt_df = (
+        ht_linearized_recall_var_and_df(pops, counts, tp_hat, fn_hat)
+        if (tp_hat > 0.0 and fn_hat > 0.0)
+        else (0.0, float(_incomplete_strata_df(pops, counts)))
+    )
+    kg_bounds = _korn_graubard_ci95(r_hat, var_r, n_tot, len(counts), df=satt_df)
+    e_zero = _ht_zero_hit_fn_upper(pops, counts, alpha=0.025)
     ws_lo = (tp_hat / (denom_r + e_zero)) if e_zero > 0.0 else None
     has_inc_fn = _has_incomplete_count(pops, counts, 3)
     return _combine_kg_and_ws_bounds(r_hat, tp_hat, kg_bounds, ws_lo, has_inc_fn)[1]
@@ -177,6 +200,8 @@ def _compute_recall_ci95(
 def compute_ht_precision_recall_ci95(
     scored_rows: Sequence[Mapping[str, Any]], band_populations: Sequence[float], threshold_w: float
 ) -> tuple[tuple[float, float, float] | None, tuple[float, float, float] | None]:
+    if not _is_finite_real(threshold_w) or any(not _is_finite_real(v) for v in band_populations):
+        return None, None
     pops = {i: float(v) for i, v in enumerate(band_populations)}
     counts = _tally_ht_band_confusion(scored_rows, threshold_w)
     if not _has_valid_ht_strata(pops, counts):
@@ -192,11 +217,19 @@ def _tally_unsure_by_band(
     threshold_w: float,
     missing_unsure_by_band: Mapping[int, int] | None = None,
 ) -> dict[int, list[int]]:
+    if not _is_finite_real(threshold_w):
+        return {}
+    tw = float(threshold_w)
     uns: dict[int, list[int]] = {}
     for r in unsure_rows:
-        cell = uns.setdefault(int(r.get("band_id", 0)), [0, 0])
         mw = r.get("match_weight")
-        if mw is not None and bool(r.get("found_by_blocking_rules", True)) and float(mw) >= threshold_w:
+        if mw is not None and not _is_finite_real(mw):
+            continue
+        raw_b = r.get("band_id", 0)
+        if isinstance(raw_b, bool):
+            continue
+        cell = uns.setdefault(int(raw_b), [0, 0])
+        if mw is not None and bool(r.get("found_by_blocking_rules", True)) and float(mw) >= tw:
             cell[0] += 1
         else:
             cell[1] += 1
@@ -243,6 +276,8 @@ def compute_ht_manski_f1_bounds(
     *,
     missing_unsure_by_band: Mapping[int, int] | None = None,
 ) -> tuple[float | None, float | None]:
+    if not _is_finite_real(threshold_w) or any(not _is_finite_real(v) for v in band_populations):
+        return None, None
     uns_counts = _tally_unsure_by_band(unsure_rows, threshold_w, missing_unsure_by_band)
     if sum(u1 + u0 for u1, u0 in uns_counts.values()) <= 0:
         return None, None

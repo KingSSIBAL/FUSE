@@ -177,7 +177,7 @@ def test_org_simhash_branch_regex_and_comparison_thresholds(ephemeral_duckdb_con
     assert any("<= 1" in lv.sql_condition for lv in t_bounds.comparison_levels)
     assert any("<= 127" in lv.sql_condition for lv in t_bounds.comparison_levels)
     t_dedup = build_org_simhash_branch_comparison("company_name", hamming_thresholds=(30, 10, 30))
-    assert [lv.label for lv in t_dedup.comparison_levels[3:5]] == ["S2_br Hamming <= 10", "S2_br Hamming <= 30"]
+    assert [lv.label for lv in t_dedup.comparison_levels[2:4]] == ["S2_br Hamming <= 10", "S2_br Hamming <= 30"]
     t_four = build_org_simhash_branch_comparison("company_name", hamming_thresholds=(10, 20, 30, 40))
     assert len(t_four.comparison_levels) == 8
     assert t_four.comparison_levels[1].m_probability is None
@@ -186,11 +186,11 @@ def test_org_simhash_branch_regex_and_comparison_thresholds(ephemeral_duckdb_con
             build_org_simhash_branch_comparison("company_name", hamming_thresholds=bad_t)
     default_cmp = build_org_simhash_branch_comparison("company_name")
     assert [(lv.m_probability, lv.u_probability) for lv in default_cmp.comparison_levels[1:]] == [
-        (0.005, 0.05),
         (0.55, 0.001),
         (0.25, 0.005),
         (0.12, 0.02),
         (0.05, 0.03),
+        (0.005, 0.05),
         (0.025, 0.894),
     ]
 
@@ -375,8 +375,8 @@ def test_real_splink5_linker_with_org_simhash_and_branch_gate(ephemeral_duckdb_c
     cmp_cfg = build_org_simhash_branch_comparison("company_name")
     assert cmp_cfg.output_column_name == "company_name"
     assert cmp_cfg.comparison_levels[0].is_null_level is True
-    assert cmp_cfg.comparison_levels[1].label == "Branch number conflict"
-    assert cmp_cfg.comparison_levels[2].tf_adjustment is True
+    assert cmp_cfg.comparison_levels[1].tf_adjustment is True
+    assert cmp_cfg.comparison_levels[-2].label == "Branch number conflict"
     assert cmp_cfg.comparison_levels[-1].sql_condition == "ELSE"
 
     sd = compile_settings_dict(
@@ -397,15 +397,15 @@ def test_real_splink5_linker_with_org_simhash_and_branch_gate(ephemeral_duckdb_c
         for row in preds.fetchall()
     }
 
-    # Gamma indices for 6 non-null levels: 5=Branch conflict, 4=Exact, 3=Ham<=16, 2=Ham<=28, 1=Ham<=38, 0=ELSE (-1=Null).
-    assert by_pair[(1, 2)][0] == 3  # Reordered multi-token org -> S2_br Hamming == 0 <= 16
-    assert by_pair[(10, 11)][0] == 4  # Identical company_name -> Exact match level
+    # Gamma indices for 6 non-null levels: 5=Exact, 4=Ham<=16, 3=Ham<=28, 2=Ham<=38, 1=Branch conflict, 0=ELSE (-1=Null).
+    assert by_pair[(1, 2)][0] == 4  # Reordered multi-token org -> S2_br Hamming == 0 <= 16
+    assert by_pair[(10, 11)][0] == 5  # Identical company_name -> Exact match level (highest gamma)
     assert by_pair[(1, 12)][0] == -1  # Whitespace-only company_name -> Null level
     assert by_pair[(1, 13)][0] == -1  # NULL company_name -> Null level
-    assert by_pair[(3, 4)][0] == 5  # ACME BRANCH 1 vs ACME BRANCH 2 -> Branch conflict!
-    assert by_pair[(7, 8)][0] == 5  # ACME UNIT 3 vs ACME UNIT 5 -> Branch conflict!
-    assert by_pair[(5, 6)][0] == 3  # STORE #01 vs STORE #1 -> same branch '1', NOT conflict!
-    assert by_pair[(3, 9)][0] != 5  # ACME BRANCH 1 vs ACME CORP (one side omits branch) -> NOT conflict!
+    assert by_pair[(3, 4)][0] == 1  # ACME BRANCH 1 vs ACME BRANCH 2 -> Branch conflict!
+    assert by_pair[(7, 8)][0] == 1  # ACME UNIT 3 vs ACME UNIT 5 -> Branch conflict!
+    assert by_pair[(5, 6)][0] == 4  # STORE #01 vs STORE #1 -> same branch '1', NOT conflict!
+    assert by_pair[(3, 9)][0] != 1  # ACME BRANCH 1 vs ACME CORP (one side omits branch) -> NOT conflict!
     assert by_pair[(1, 10)][0] == 0  # Unrelated orgs -> ELSE
     # Branch conflict match weight must be strictly below S2_br match weight!
     assert by_pair[(3, 4)][1] < by_pair[(1, 2)][1]
@@ -542,9 +542,7 @@ def test_prop_org_simhash_algebraic_invariants() -> None:
 
     @given(
         raw=st.text(
-            alphabet=st.sampled_from([" ", "\t", "-", "_", "/", ".", ",", "株", "式", "\u041e", "?", "!"]),
-            min_size=0,
-            max_size=12,
+            alphabet=st.sampled_from([" ", "\t", "-", "_", "/", ".", ",", "?", "!", ";", ":"]), min_size=0, max_size=12
         )
     )
     @settings(max_examples=40, deadline=None)
@@ -694,8 +692,8 @@ def test_simhash_determinism_and_pythonhashseed_independence() -> None:
     assert s1 != s_other_seed
     assert simhash_128_from_text(None) is None
     assert simhash_128_from_text("   ---   ") is None
-    assert simhash_128_from_text("株式会社ソニー") is None
-    assert simhash_128_from_text("\u041e\u041e\u041e \u0420\u043e\u043c\u0430\u0448\u043a\u0430") is None
+    assert simhash_128_from_text("株式会社ソニー") is not None
+    assert simhash_128_from_text("\u041e\u041e\u041e \u0420\u043e\u043c\u0430\u0448\u043a\u0430") is not None
     assert simhash_128_from_features({}) == (0, 0)
     assert simhash_128_from_features({"w:acme": 0.0}) == (0, 0)
     for bad_w in (float("nan"), float("inf"), float("-inf"), True):
@@ -713,3 +711,92 @@ def test_simhash_determinism_and_pythonhashseed_independence() -> None:
         proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=True, env=env)
         outputs.append(proc.stdout.strip())
     assert outputs[0] == outputs[1] == repr(s1)
+
+
+def test_pr43_22_turkish_dotted_i_python_pyarrow_duckdb_parity(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """PR43-22: Python, PyArrow, and DuckDB SQL SimHash must match bit-for-bit on Turkish U+0130 'İ'."""
+    samples = ["Şirketi İstanbul", "İSTANBUL HOLDİNG", "I\u0307stanbul", "PEÑA CAFÉ", "株式会社ソニー", "삼성전자"]
+    ephemeral_duckdb_con.register("tr_orgs", pa.table({"raw_name": pa.array(samples, type=pa.string())}))
+    sql = compile_org_simhash_sql('SELECT DISTINCT "raw_name" AS "__raw_val" FROM "tr_orgs"', seed=42)
+    sql_map = {
+        r: (None if s is None else (int(s["lo"]), int(s["hi"])))
+        for r, s in ephemeral_duckdb_con.execute(sql).fetchall()
+    }
+    pa_arr = simhash_128_pyarrow_array(samples, seed=42)
+    for idx, val in enumerate(samples):
+        py_sig = simhash_128_from_text(val, seed=42)
+        assert py_sig is not None
+        assert sql_map[val] == py_sig
+        pa_val = pa_arr[idx].as_py()
+        assert pa_val is not None
+        assert (int(pa_val["lo"]), int(pa_val["hi"])) == py_sig
+
+
+def test_pr43_28_accented_latin_folding_and_non_latin_org_signatures() -> None:
+    """PR43-28: Accented Latin folds to ASCII equivalent (Hamming 0) and non-Latin orgs yield valid non-NULL signatures."""
+    s_acc = simhash_128_from_text("PEÑA CAFÉ", seed=42)
+    s_plain = simhash_128_from_text("PENA CAFE", seed=42)
+    assert s_acc is not None
+    assert s_plain is not None
+    assert simhash_128_hamming(s_acc, s_plain) == 0
+
+    s_jp = simhash_128_from_text("株式会社ソニー", seed=42)
+    s_cyr = simhash_128_from_text("\u041e\u041e\u041e \u0420\u043e\u043c\u0430\u0448\u043a\u0430", seed=42)
+    assert s_jp is not None
+    assert s_cyr is not None
+    assert simhash_128_hamming(s_jp, s_cyr) > 28
+
+
+def test_pr43_29_generic_suffix_and_length_weighting_separates_unrelated_orgs() -> None:
+    """PR43-29: Length-normalized & corporate-suffix downweighted features separate unrelated orgs sharing suffixes."""
+    s_ibm = simhash_128_from_text("IBM INCORPORATED", seed=42)
+    s_xyz = simhash_128_from_text("XYZ INCORPORATED", seed=42)
+    assert s_ibm is not None
+    assert s_xyz is not None
+    assert simhash_128_hamming(s_ibm, s_xyz) > 38
+
+    s_abc = simhash_128_from_text("ABC ENTERPRISES", seed=42)
+    s_def = simhash_128_from_text("DEF ENTERPRISES", seed=42)
+    assert s_abc is not None
+    assert s_def is not None
+    assert simhash_128_hamming(s_abc, s_def) > 38
+
+
+def test_pr43_30_branch_gamma_order_multi_branch_extract_and_float_threshold_rejection(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """PR43-30: Exact match outranks Branch conflict in gamma order, multi-branch tokens detect UNIT 2 vs UNIT 3, and float thresholds fail."""
+    with pytest.raises(ValueError, match="Hamming threshold"):
+        build_org_simhash_branch_comparison("company_name", hamming_thresholds=(16.5,))  # type: ignore[arg-type]
+
+    pred = branch_conflict_predicate_sql("company_name")
+    got = ephemeral_duckdb_con.execute(
+        f"SELECT ({pred}) FROM (SELECT 'ACME BRANCH 1 UNIT 2' AS company_name_l, 'ACME BRANCH 1 UNIT 3' AS company_name_r)"
+    ).fetchone()
+    assert got == (True,)
+
+    cmp_cfg = build_org_simhash_branch_comparison("company_name")
+    labels = [lv.label for lv in cmp_cfg.comparison_levels]
+    assert labels.index("Exact match on company_name") < labels.index("Branch number conflict")
+    assert labels.index("Branch number conflict") < labels.index("All other comparisons")
+
+
+def test_pr43_97_extreme_weight_scale_invariance_and_raw_col_lo_no_alias_collision(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """PR43-97: Feature weights at 1e308 preserve scale invariance (Hamming 0) and raw_col='__lo' never collides with CTE aliases."""
+    base = {"w:acme": 1.0, "w:corp": 0.5, "g:acm": 0.75}
+    huge = {k: v * 1e308 for k, v in base.items()}
+    sig_base = simhash_128_from_features(base, seed=42)
+    sig_huge = simhash_128_from_features(huge, seed=42)
+    assert simhash_128_hamming(sig_base, sig_huge) == 0
+
+    ephemeral_duckdb_con.execute(
+        "CREATE TABLE tbl_lo (\"__lo\" VARCHAR); INSERT INTO tbl_lo VALUES ('ACME CORP'), (NULL);"
+    )
+    sql = compile_org_simhash_sql('SELECT DISTINCT "__lo" FROM "tbl_lo"', seed=42, raw_col="__lo", out_col="__hi")
+    rows = dict(ephemeral_duckdb_con.execute(sql).fetchall())
+    py_sig = simhash_128_from_text("ACME CORP", seed=42)
+    assert py_sig is not None
+    assert rows["ACME CORP"] == {"lo": py_sig[0], "hi": py_sig[1]}
+    assert rows[None] is None

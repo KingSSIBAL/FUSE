@@ -320,7 +320,7 @@ def compute_splink_graph_metrics(
     )
     cent, dens, bridges = dict[Any, float](), dict(hb_dens), list[tuple[Any, Any]]()
     try:
-        if cstats is not None and _has_rows(con, cs) and _has_rows(con, edges_table):
+        if cstats is not None and _has_rows(con, cs):
             cs, es = _adapt_gm_subtables(con, cs, es, drop_tbls)
             _run_batched_splink_gm(
                 con,

@@ -171,6 +171,10 @@ $RECYCLE.BIN/
 # ------------------------------------------------------------------------------
 .agent/
 .agents/
+.opencode/
+/opencode.json
+/opencode.jsonc
+/AGENTS.md
 .impeccable/
 .system_generated/
 brag-output/

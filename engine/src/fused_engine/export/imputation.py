@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
+import random
 import uuid
 from contextlib import suppress
 from typing import TYPE_CHECKING, Any
+
+import pyarrow as pa
 
 from fused_engine import sqlutil as su
 from fused_engine.cluster.incremental import _clusters_uid_sql, _configured_source_canon_map
@@ -123,19 +127,25 @@ def _validate_rubin_inputs(
     return m
 
 
-def _compute_rubin_df(
-    m: int, b_var: float, between_component: float, t_var: float, df_com: float | None
-) -> float | None:
+_SAFE_SQ_LIMIT: float = 6.7e153
+_HARD_LINK_PROB: float = 1.0 - 1e-12
+_GIBBS_SWEEPS: int = 25
+
+
+def _safe_finite(val: float) -> float | None:
+    return val if math.isfinite(val) else None
+
+
+def _compute_rubin_df(m: int, has_between: bool, lam: float, df_com: float | None) -> float | None:
     df_old: float | None = None
-    if b_var > 0.0:
-        with suppress(OverflowError):
-            cand = (m - 1) * (t_var / between_component) ** 2
+    if has_between and (lam_sq := lam * lam) > 0.0:
+        with suppress(OverflowError, ZeroDivisionError):
+            cand = (m - 1) / lam_sq
             if math.isfinite(cand):
                 df_old = cand
     if df_com is None:
         return df_old
-    gamma_m = min(1.0, max(0.0, between_component / t_var)) if t_var > 0.0 else 0.0
-    nu_obs = ((df_com + 1.0) / (df_com + 3.0)) * df_com * (1.0 - gamma_m)
+    nu_obs = ((df_com + 1.0) / (df_com + 3.0)) * df_com * (1.0 - lam)
     if nu_obs <= 0.0:
         return min(df_old, df_com) if df_old is not None else df_com
     if df_old is None:
@@ -143,44 +153,59 @@ def _compute_rubin_df(
     return 1.0 / (1.0 / df_old + 1.0 / nu_obs)
 
 
+def _rubin_between_stats(estimates: Sequence[float], q_bar: float, m: int) -> tuple[float, float, float]:
+    half_diffs = [0.5 * q - 0.5 * q_bar for q in estimates]
+    h_max = max(abs(d) for d in half_diffs)
+    if h_max == 0.0:
+        return 0.0, 0.0, 0.0
+    scaled_ss = math.fsum((d / h_max) ** 2 for d in half_diffs)
+    sd_half = h_max * math.sqrt(scaled_ss / (m - 1))
+    b_var = 4.0 * sd_half * sd_half if sd_half <= _SAFE_SQ_LIMIT else float("inf")
+    if b_var == 0.0:
+        return 0.0, 0.0, 0.0
+    return sd_half, b_var, (1.0 + 1.0 / m) * b_var
+
+
 def pool_rubin_rules(
     estimates: Sequence[float], within_variances: Sequence[float], df_com: float | None = None
 ) -> dict[str, float | None]:
     """Pool M multiply-imputed estimates and within-imputation variances via Rubin (1987) / Barnard-Rubin (1999)."""
     m = _validate_rubin_inputs(estimates, within_variances, df_com)
-    q_bar = sum(estimates) / m
-    u_bar = sum(within_variances) / m
-    b_var = sum((q - q_bar) ** 2 for q in estimates) / (m - 1)
-    between_component = (1.0 + 1.0 / m) * b_var
-    t_var = u_bar + between_component
-    se = math.sqrt(t_var)
-    df = _compute_rubin_df(m, b_var, between_component, t_var, df_com)
-    r_m: float | None
-    if b_var == 0.0:
-        r_m = 0.0
-    elif u_bar > 0.0:
-        cand_r = between_component / u_bar
-        r_m = cand_r if math.isfinite(cand_r) else None
+    q_bar = math.fsum(q / m for q in estimates)
+    u_bar = math.fsum(u / m for u in within_variances)
+    sd_half, b_var_raw, bet_raw = _rubin_between_stats(estimates, q_bar, m)
+    u_sd_half = 0.5 * math.sqrt(u_bar)
+    bet_sd_half = sd_half * math.sqrt(1.0 + 1.0 / m)
+    denom_half = math.hypot(u_sd_half, bet_sd_half)
+    lam = 0.0 if denom_half == 0.0 else min(1.0, max(0.0, (bet_sd_half / denom_half) ** 2))
+    df = _compute_rubin_df(m, sd_half > 0.0, lam, df_com)
+    if sd_half == 0.0:
+        r_m: float | None = 0.0
+    elif u_sd_half > 0.0:
+        ratio = bet_sd_half / u_sd_half
+        r_m = _safe_finite(ratio * ratio) if ratio <= _SAFE_SQ_LIMIT else None
     else:
         r_m = None
-    if t_var <= 0.0:
-        fmi = 0.0
-    else:
-        lam = min(1.0, max(0.0, between_component / t_var))
-        fmi = lam if df is None else min(1.0, max(0.0, lam + (2.0 * (1.0 - lam)) / (df + 3.0)))
-    t_crit = _student_t_975(df)
-    half_w = t_crit * se
+    fmi = (
+        0.0
+        if denom_half == 0.0
+        else (lam if df is None else min(1.0, max(0.0, lam + (2.0 * (1.0 - lam)) / (df + 3.0))))
+    )
+    se_raw = 2.0 * denom_half
+    half_w = _student_t_975(df) * se_raw
+    ci_lo = _safe_finite(q_bar - half_w) if math.isfinite(half_w) else None
+    ci_hi = _safe_finite(q_bar + half_w) if math.isfinite(half_w) else None
     return {
         "q_bar": q_bar,
         "u_bar": u_bar,
-        "b_var": b_var,
-        "t_var": t_var,
-        "se": se,
+        "b_var": _safe_finite(b_var_raw),
+        "t_var": _safe_finite(u_bar + bet_raw),
+        "se": _safe_finite(se_raw),
         "df": df,
         "r_m": r_m,
         "fmi": fmi,
-        "ci_95_low": q_bar - half_w,
-        "ci_95_high": q_bar + half_w,
+        "ci_95_low": ci_lo,
+        "ci_95_high": ci_hi,
     }
 
 
@@ -224,22 +249,11 @@ def _materialize_mi_edges_temp(
     return edges_tbl
 
 
-def _run_mi_components_sql(
-    cur: Any, edges_tbl: str | None, seed_val: int, comp_tbl: str, esym_tbl: str, hook_tbl: str
-) -> None:
-    q_comp, q_esym, q_hook = (
-        su.escape_identifier(comp_tbl),
+def _hook_connected_components_sql(cur: Any, esym_tbl: str, comp_tbl: str, hook_tbl: str) -> None:
+    q_esym, q_comp, q_hook = (
         su.escape_identifier(esym_tbl),
+        su.escape_identifier(comp_tbl),
         su.escape_identifier(hook_tbl),
-    )
-    if edges_tbl is None:
-        cur.execute(f"CREATE OR REPLACE TEMP TABLE {q_comp} (node VARCHAR, root VARCHAR)")
-        return
-    q_edges = su.escape_identifier(edges_tbl)
-    cur.execute(
-        f"CREATE OR REPLACE TEMP TABLE {q_esym} AS "  # noqa: S608
-        f"WITH sampled AS (SELECT u, v FROM {q_edges} WHERE ((hash({int(seed_val)}::BIGINT, u, v) >> 11)::DOUBLE / 9007199254740992.0) < prob) "
-        f"SELECT DISTINCT u, v FROM (SELECT u, v FROM sampled UNION ALL SELECT v, u FROM sampled)"
     )
     cur.execute(f"CREATE OR REPLACE TEMP TABLE {q_comp} AS SELECT DISTINCT u AS node, u AS root FROM {q_esym}")  # noqa: S608
     if cur.execute(f"SELECT 1 FROM {q_comp} LIMIT 1").fetchone() is None:  # noqa: S608
@@ -263,6 +277,195 @@ def _run_mi_components_sql(
         )
 
 
+def _union_hard_link_groups(edges: Sequence[tuple[str, str, float]]) -> list[list[str]]:
+    nodes = sorted({n for u, v, _ in edges for n in (u, v)})
+    parent = {n: n for n in nodes}
+
+    def _find(x: str) -> str:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for u, v, p in edges:
+        if p >= _HARD_LINK_PROB and (ru := _find(u)) != (rv := _find(v)):
+            lo, hi = (ru, rv) if ru < rv else (rv, ru)
+            parent[hi] = lo
+    groups: dict[str, list[str]] = {}
+    for n in nodes:
+        groups.setdefault(_find(n), []).append(n)
+    return [groups[k] for k in sorted(groups)]
+
+
+def _contract_hard_links(
+    edges: Sequence[tuple[str, str, float]],
+) -> tuple[list[list[str]], list[dict[int, float]], list[dict[int, int]]]:
+    super_nodes = _union_hard_link_groups(edges)
+    idx_of = {n: i for i, grp in enumerate(super_nodes) for n in grp}
+    m_sn = len(super_nodes)
+    adj_w: list[dict[int, float]] = [{} for _ in range(m_sn)]
+    adj_cnt: list[dict[int, int]] = [{} for _ in range(m_sn)]
+    for u, v, p in edges:
+        iu, iv = idx_of[u], idx_of[v]
+        if iu == iv or p >= _HARD_LINK_PROB:
+            continue
+        p_cl = min(1.0 - 1e-12, max(1e-12, p))
+        w = math.log(p_cl / (1.0 - p_cl))
+        adj_w[iu][iv] = adj_w[iu].get(iv, 0.0) + w
+        adj_w[iv][iu] = adj_w[iv].get(iu, 0.0) + w
+        adj_cnt[iu][iv] = adj_cnt[iu].get(iv, 0) + 1
+        adj_cnt[iv][iu] = adj_cnt[iv].get(iu, 0) + 1
+    return super_nodes, adj_w, adj_cnt
+
+
+def _gibbs_choose_cluster(
+    u: int,
+    sn_sz: Sequence[int],
+    adj_w: Sequence[Mapping[int, float]],
+    adj_cnt: Sequence[Mapping[int, int]],
+    cid: Sequence[int],
+    cluster_sz: Mapping[int, int],
+    w0: float,
+    rng: random.Random,
+) -> tuple[str, Any]:
+    cand_w: dict[int, float] = {}
+    cand_c: dict[int, int] = {}
+    for v, w in adj_w[u].items():
+        cv = cid[v]
+        cand_w[cv] = cand_w.get(cv, 0.0) + w
+        cand_c[cv] = cand_c.get(cv, 0) + adj_cnt[u][v]
+    cands: list[tuple[str, Any]] = []
+    logits: list[float] = []
+    su_n = sn_sz[u]
+    for c, sc in cand_w.items():
+        csz = cluster_sz[c]
+        unobs = max(0, su_n * csz - cand_c[c])
+        cands.append(("c", c))
+        logits.append(sc + unobs * w0 + math.log(csz))
+    non_nb: dict[int, list[int]] = {}
+    for c, csz in cluster_sz.items():
+        if c not in cand_w:
+            non_nb.setdefault(csz, []).append(c)
+    for csz, clist in non_nb.items():
+        cands.append(("sz", clist))
+        logits.append(su_n * csz * w0 + math.log(csz) + math.log(len(clist)))
+    cands.append(("new", -1))
+    logits.append(0.0)
+    m_log = max(logits)
+    ws = [math.exp(x - m_log) for x in logits]
+    r = rng.random() * sum(ws)
+    acc = 0.0
+    for cand, wt in zip(cands, ws, strict=True):
+        acc += wt
+        if r <= acc:
+            return cand
+    return cands[-1]
+
+
+def _gibbs_sample_component_partition(
+    edges: Sequence[tuple[str, str, float]], seed_val: int, comp_root: str
+) -> list[tuple[str, str]]:
+    """Sample a valid transitive partition from the Ewens(alpha=1) + Pairwise Log-Odds Potts posterior."""
+    super_nodes, adj_w, adj_cnt = _contract_hard_links(edges)
+    m_sn = len(super_nodes)
+    sn_sz = [len(grp) for grp in super_nodes]
+    total_v = sum(sn_sz)
+    if m_sn <= 1:
+        grp = super_nodes[0]
+        return [(n, grp[0]) for n in grp] if len(grp) > 1 else []
+    digest = hashlib.blake2b(f"{int(seed_val)}:{comp_root}".encode(), digest_size=8).digest()
+    rng = random.Random(int.from_bytes(digest, "big"))
+    w0 = -math.log(float(max(total_v * total_v, 10)))
+    cid = list(range(m_sn))
+    cluster_sz: dict[int, int] = {i: sn_sz[i] for i in range(m_sn)}
+    next_cid = m_sn
+    order = list(range(m_sn))
+    for _ in range(_GIBBS_SWEEPS):
+        rng.shuffle(order)
+        for u in order:
+            old = cid[u]
+            rem = cluster_sz[old] - sn_sz[u]
+            if rem <= 0:
+                del cluster_sz[old]
+            else:
+                cluster_sz[old] = rem
+            tag, val = _gibbs_choose_cluster(u, sn_sz, adj_w, adj_cnt, cid, cluster_sz, w0, rng)
+            if tag == "new":
+                chosen = next_cid
+                next_cid += 1
+                cluster_sz[chosen] = sn_sz[u]
+            else:
+                chosen = rng.choice(val) if tag == "sz" else int(val)
+                cluster_sz[chosen] += sn_sz[u]
+            cid[u] = chosen
+    by_c: dict[int, list[str]] = {}
+    for i, c in enumerate(cid):
+        by_c.setdefault(c, []).extend(super_nodes[i])
+    return [(n, min(members)) for members in by_c.values() if len(members) > 1 for n in members]
+
+
+def _run_mi_components_sql(
+    cur: Any, edges_tbl: str | None, seed_val: int, comp_tbl: str, esym_tbl: str, hook_tbl: str
+) -> None:
+    q_comp, q_esym = su.escape_identifier(comp_tbl), su.escape_identifier(esym_tbl)
+    if edges_tbl is None:
+        cur.execute(f"CREATE OR REPLACE TEMP TABLE {q_comp} (node VARCHAR, root VARCHAR)")
+        return
+    q_edges = su.escape_identifier(edges_tbl)
+    cur.execute(
+        f"CREATE OR REPLACE TEMP TABLE {q_esym} AS "  # noqa: S608
+        f"SELECT DISTINCT u, v FROM (SELECT u, v FROM {q_edges} UNION ALL SELECT v, u FROM {q_edges})"
+    )
+    _hook_connected_components_sql(cur, esym_tbl, comp_tbl, hook_tbl)
+    if cur.execute(f"SELECT 1 FROM {q_comp} LIMIT 1").fetchone() is None:  # noqa: S608
+        return
+    # Classify components: size-2 pairs (exact double-hashed SQL Bernoulli), deterministic p==1 components, and stochastic >=3 components
+    stoch_rows = cur.execute(
+        f"WITH c_sz AS (SELECT root, COUNT(*)::BIGINT AS sz FROM {q_comp} GROUP BY root), "  # noqa: S608
+        f"c_st AS (SELECT c.root, MIN(e.prob)::DOUBLE AS min_p FROM {q_edges} e JOIN {q_comp} c ON e.u = c.node GROUP BY c.root) "
+        f"SELECT c.root, e.u, e.v, e.prob FROM {q_edges} e "
+        f"JOIN {q_comp} c ON e.u = c.node "
+        f"JOIN c_sz s ON c.root = s.root "
+        f"JOIN c_st st ON c.root = st.root "
+        f"WHERE s.sz >= 3 AND st.min_p < {_HARD_LINK_PROB!r} "
+        f"ORDER BY c.root, e.u, e.v"
+    ).fetchall()
+    # Resolve size-2 pairs in pure SQL with double-hash (eliminates DuckDB hash(s,u,v) XOR-linearity) + keep deterministic >=3 components
+    cur.execute(
+        f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(hook_tbl)} AS "  # noqa: S608
+        f"WITH c_sz AS (SELECT root, COUNT(*)::BIGINT AS sz FROM {q_comp} GROUP BY root), "
+        f"c_st AS (SELECT c.root, MIN(e.prob)::DOUBLE AS min_p FROM {q_edges} e JOIN {q_comp} c ON e.u = c.node GROUP BY c.root), "
+        f"det_ge3 AS (SELECT c.node, c.root FROM {q_comp} c JOIN c_sz s ON c.root = s.root JOIN c_st st ON c.root = st.root WHERE s.sz >= 3 AND st.min_p >= {_HARD_LINK_PROB!r}), "
+        f"pair_hit AS ("
+        f"SELECT e.u, e.v FROM {q_edges} e JOIN {q_comp} c ON e.u = c.node JOIN c_sz s ON c.root = s.root "
+        f"WHERE s.sz = 2 AND ((hash(hash({int(seed_val)}::BIGINT, e.u, e.v)) >> 11)::DOUBLE / 9007199254740992.0) < e.prob"
+        f") "
+        f"SELECT node, root FROM det_ge3 "
+        f"UNION ALL SELECT u AS node, u AS root FROM pair_hit "
+        f"UNION ALL SELECT v AS node, u AS root FROM pair_hit"
+    )
+    cur.execute(f"CREATE OR REPLACE TEMP TABLE {q_comp} AS SELECT node, root FROM {su.escape_identifier(hook_tbl)}")  # noqa: S608
+    if not stoch_rows:
+        return
+    by_comp: dict[str, list[tuple[str, str, float]]] = {}
+    for comp_root, u, v, prob in stoch_rows:
+        by_comp.setdefault(str(comp_root), []).append((str(u), str(v), float(prob)))
+    out_nodes: list[str] = []
+    out_roots: list[str] = []
+    for comp_root in sorted(by_comp):
+        for n, r in _gibbs_sample_component_partition(by_comp[comp_root], seed_val, comp_root):
+            out_nodes.append(n)
+            out_roots.append(r)
+    if out_nodes:
+        av = f"_fuse_mi_gb_{uuid.uuid4().hex[:8]}"
+        cur.register(av, pa.Table.from_pydict({"node": out_nodes, "root": out_roots}))
+        try:
+            cur.execute(f"INSERT INTO {q_comp} SELECT node, root FROM {su.escape_identifier(av)}")  # noqa: S608
+        finally:
+            with suppress(Exception):
+                cur.unregister(av)
+
+
 def _mi_imputation_estimands_sql(cur: Any, comp_tbl: str, total_nodes: int) -> tuple[float, float, float, float, int]:
     if total_nodes == 0:
         return 0.0, 0.0, 0.0, 0.0, 0
@@ -277,10 +480,11 @@ def _mi_imputation_estimands_sql(cur: Any, comp_tbl: str, total_nodes: int) -> t
     ss_act = float((row or [total_nodes, 0.0, total_nodes])[1] or 0.0)
     n_single = int((row or [total_nodes, 0.0, total_nodes])[2] or 0)
     dup_rate = (total_nodes - k) / total_nodes
-    dup_var = dup_rate * (1.0 - dup_rate) / total_nodes
     mean_sz = total_nodes / k
     ss_total = ss_act + n_single * (1.0 - mean_sz) ** 2
     size_var = ss_total / (k * (k - 1)) if k > 1 else 0.0
+    # Entity-level Delta-method variance of duplicate_rate = 1 - 1 / mean_sz: Var(g(S_bar)) = Var(S_bar) / S_bar^4
+    dup_var = size_var / (mean_sz**4) if (k > 1 and mean_sz > 0.0) else 0.0
     return dup_rate, dup_var, mean_sz, size_var, k
 
 
@@ -288,7 +492,7 @@ def _write_rubin_pooled_sidecar(dest: Path, pooled_summary: Mapping[str, Any]) -
     sidecar = dest.with_name(f"{dest.name}.rubin_pooled.json")
     tmp = sidecar.with_name(f".{sidecar.name}.{uuid.uuid4().hex[:8]}.tmp")
     try:
-        tmp.write_text(json.dumps(dict(pooled_summary), indent=2), encoding="utf-8")
+        tmp.write_text(json.dumps(dict(pooled_summary), indent=2, allow_nan=False), encoding="utf-8")
         su.replace_atomic(tmp, sidecar)
         return sidecar
     except Exception:
@@ -359,10 +563,9 @@ def _run_posterior_mi_loop(
         for t in (comp_tbl, esym_tbl, hook_tbl):
             with suppress(Exception):
                 su.drop_rel(cur, t)
-    dup_df_com = float(total_nodes - 1) if total_nodes > 1 else None
     mean_k = sum(k_counts) / len(k_counts) if k_counts else 0.0
     sz_df_com = float(mean_k - 1.0) if mean_k > 1.0 else None
-    dup_pooled = pool_rubin_rules(dup_est, dup_var, df_com=dup_df_com)
+    dup_pooled = pool_rubin_rules(dup_est, dup_var, df_com=sz_df_com)
     if dup_pooled["ci_95_low"] is not None:
         dup_pooled["ci_95_low"] = max(0.0, dup_pooled["ci_95_low"])
     if dup_pooled["ci_95_high"] is not None:

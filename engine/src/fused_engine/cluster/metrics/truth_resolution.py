@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 
 from fused_engine import sqlutil as su
 from fused_engine.cluster.incremental import _configured_source_canon_map, _strip_src_pfx
+from fused_engine.sqlutil.identifiers import injective_uid_sql
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -128,8 +129,19 @@ def _clusters_fully_source_prefixed(
 
 
 def summarize_cluster_sizes(con: Any, tbl_name: str = "clusters") -> dict[str, Any]:
+    t_ident = su.escape_identifier(tbl_name)
+    cols_map: dict[str, str] = {}
+    with contextlib.suppress(Exception):
+        cols_map = {c.lower(): c for c in su.describe_cols(con, tbl_name)}
+    uid_col = cols_map.get("unique_id") or cols_map.get("id") or "unique_id"
+    q_uid = su.escape_identifier(uid_col)
+    if "source_dataset" in cols_map:
+        q_src = su.escape_identifier(cols_map["source_dataset"])
+        key_expr = injective_uid_sql(q_uid, q_src)
+    else:
+        key_expr = q_uid
     h_rows = con.execute(
-        f"WITH sizes AS (SELECT cluster_id, COUNT(DISTINCT unique_id) AS sz FROM {su.escape_identifier(tbl_name)} GROUP BY cluster_id) SELECT sz, COUNT(*)::INT FROM sizes GROUP BY sz ORDER BY sz"  # noqa: S608
+        f"WITH sizes AS (SELECT cluster_id, COUNT(DISTINCT {key_expr}) AS sz FROM {t_ident} GROUP BY cluster_id) SELECT sz, COUNT(*)::INT FROM sizes GROUP BY sz ORDER BY sz"  # noqa: S608
     ).fetchall()
     tot = sum(int(c) for _, c in h_rows)
     sng = sum(int(c) for s, c in h_rows if int(s) == 1)

@@ -38,16 +38,30 @@ def fbeta(p: float, r: float, beta: float) -> float:
     return round((1.0 + b2) * p * r / denom, 6) if denom > 0.0 else 0.0
 
 
+def _parse_ht_row(r: Mapping[str, Any]) -> tuple[int, float, float] | None:
+    sc, mw = r.get("clerical_match_score"), r.get("match_weight")
+    if not _is_finite_real(sc) or not _is_finite_real(mw):
+        return None
+    sc_f = float(sc)
+    raw_b = r.get("band_id", 0)
+    if sc_f < 0.0 or sc_f > 1.0 or isinstance(raw_b, bool):
+        return None
+    return int(raw_b), sc_f, float(mw)
+
+
 def _tally_ht_band_confusion(scored_rows: Sequence[Mapping[str, Any]], threshold_w: float) -> dict[int, list[int]]:
+    if not _is_finite_real(threshold_w):
+        return {}
+    tw = float(threshold_w)
     counts: dict[int, list[int]] = {}
     for r in scored_rows:
-        sc, mw = r.get("clerical_match_score"), r.get("match_weight")
-        if sc is None or mw is None or float(sc) < 0.0:
+        if (parsed := _parse_ht_row(r)) is None:
             continue
-        cell = counts.setdefault(int(r.get("band_id", 0)), [0, 0, 0, 0])
+        band_id, sc_f, mw_f = parsed
+        cell = counts.setdefault(band_id, [0, 0, 0, 0])
         cell[0] += 1
-        y_pos = float(sc) >= 0.5
-        p_pos = bool(r.get("found_by_blocking_rules", True)) and float(mw) >= threshold_w
+        y_pos = sc_f >= 0.5
+        p_pos = bool(r.get("found_by_blocking_rules", True)) and mw_f >= tw
         if y_pos and p_pos:
             cell[1] += 1
         elif p_pos:
@@ -104,26 +118,58 @@ def _ht_confusion_totals(
     return tp_hat, fp_hat, fn_hat, incomplete
 
 
-def _ht_two_group_variance(
+def _ht_two_group_var_and_df(
     pops: Mapping[int, float], counts_2g: Mapping[int, tuple[int, int, int]], g1: float, g2: float
-) -> float:
+) -> tuple[float, float]:
     var = 0.0
+    sum_v2_df = 0.0
+    fallback_df = 0
     for b, (n_h, c1, c2) in counts_2g.items():
         n_pop = max(pops[b], float(n_h))
         if n_pop > n_h and n_h > 1:
+            fallback_df += n_h - 1
             mean_z = (c1 * g1 + c2 * g2) / n_h
             c0 = n_h - c1 - c2
             s2_z = (c1 * (g1 - mean_z) ** 2 + c2 * (g2 - mean_z) ** 2 + c0 * (mean_z * mean_z)) / (n_h - 1)
-            var += (n_pop * n_pop) * (1.0 - (n_h / n_pop)) * (s2_z / n_h)
-    return var
+            v_h = (n_pop * n_pop) * (1.0 - (n_h / n_pop)) * (s2_z / n_h)
+            if v_h > 0.0:
+                var += v_h
+                sum_v2_df += (v_h * v_h) / (n_h - 1)
+    satt_df = (var * var) / sum_v2_df if sum_v2_df > 0.0 else float(max(1, fallback_df))
+    return var, max(1.0, satt_df)
+
+
+def _ht_two_group_variance(
+    pops: Mapping[int, float], counts_2g: Mapping[int, tuple[int, int, int]], g1: float, g2: float
+) -> float:
+    return _ht_two_group_var_and_df(pops, counts_2g, g1, g2)[0]
+
+
+def ht_linearized_f1_var_and_df(
+    pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, err_hat: float, denom: float
+) -> tuple[float, float]:
+    if not all(map(_is_finite_real, (tp_hat, err_hat, denom))) or denom <= 0.0:
+        return 0.0, 1.0
+    denom_sq = denom * denom
+    return _ht_two_group_var_and_df(
+        pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, (2.0 * err_hat) / denom_sq, (-2.0 * tp_hat) / denom_sq
+    )
 
 
 def ht_linearized_f1_variance(
     pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, err_hat: float, denom: float
 ) -> float:
+    return ht_linearized_f1_var_and_df(pops, counts, tp_hat, err_hat, denom)[0]
+
+
+def ht_linearized_precision_var_and_df(
+    pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fp_hat: float
+) -> tuple[float, float]:
+    if not all(map(_is_finite_real, (tp_hat, fp_hat))) or (denom := tp_hat + fp_hat) <= 0.0:
+        return 0.0, 1.0
     denom_sq = denom * denom
-    return _ht_two_group_variance(
-        pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, (2.0 * err_hat) / denom_sq, (-2.0 * tp_hat) / denom_sq
+    return _ht_two_group_var_and_df(
+        pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, fp_hat / denom_sq, -tp_hat / denom_sq
     )
 
 
@@ -131,12 +177,17 @@ def ht_linearized_precision_variance(
     pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fp_hat: float
 ) -> float:
     """Woodruff linearized stratified SRS variance for Precision over (n_h, tp_h, fp_h[, fn_h]) stratum tallies."""
-    denom = tp_hat + fp_hat
-    if denom <= 0.0:
-        return 0.0
+    return ht_linearized_precision_var_and_df(pops, counts, tp_hat, fp_hat)[0]
+
+
+def ht_linearized_recall_var_and_df(
+    pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fn_hat: float
+) -> tuple[float, float]:
+    if not all(map(_is_finite_real, (tp_hat, fn_hat))) or (denom := tp_hat + fn_hat) <= 0.0:
+        return 0.0, 1.0
     denom_sq = denom * denom
-    return _ht_two_group_variance(
-        pops, {b: (c[0], c[1], c[2]) for b, c in counts.items()}, fp_hat / denom_sq, -tp_hat / denom_sq
+    return _ht_two_group_var_and_df(
+        pops, {b: (c[0], c[1], c[3]) for b, c in counts.items()}, fn_hat / denom_sq, -tp_hat / denom_sq
     )
 
 
@@ -144,13 +195,7 @@ def ht_linearized_recall_variance(
     pops: Mapping[int, float], counts: Mapping[int, Sequence[int]], tp_hat: float, fn_hat: float
 ) -> float:
     """Woodruff linearized stratified SRS variance for Recall over (n_h, tp_h, fp_h, fn_h) stratum tallies."""
-    denom = tp_hat + fn_hat
-    if denom <= 0.0:
-        return 0.0
-    denom_sq = denom * denom
-    return _ht_two_group_variance(
-        pops, {b: (c[0], c[1], c[3]) for b, c in counts.items()}, fn_hat / denom_sq, -tp_hat / denom_sq
-    )
+    return ht_linearized_recall_var_and_df(pops, counts, tp_hat, fn_hat)[0]
 
 
 def _cf_clamp(val: float) -> float:
@@ -271,15 +316,15 @@ def _beta_ppf(q: float, a: float, b: float) -> float:
     return 0.5 * (lo + hi)
 
 
-def _student_t_975(df: int) -> float:
-    if df <= 0:
+def _student_t_975(df: float) -> float:
+    if df <= 0.0:
         return _Z_975
     x = _beta_ppf(0.05, 0.5 * df, 0.5)
     return _Z_975 if x <= 0.0 else math.sqrt(df * ((1.0 / x) - 1.0))
 
 
 def _korn_graubard_ci95(
-    est: float, var_val: float, n_tot: int, n_strata: int, *, df: int | None = None
+    est: float, var_val: float, n_tot: int, n_strata: int, *, df: float | None = None
 ) -> tuple[float, float] | None:
     """Kish-FPC Korn-Graubard (1998) exact Beta CI for stratified survey proportions/ratios."""
     if not all(map(_is_finite_real, (est, var_val))) or var_val <= 0.0 or n_tot <= 0:
@@ -288,9 +333,10 @@ def _korn_graubard_ci95(
     if p <= 0.0 or p >= 1.0:
         return None
     n_eff = min(1e12, (p * (1.0 - p)) / float(var_val))
-    eff_df = max(1, df if df is not None else (n_tot - n_strata))
+    eff_df = max(1.0, float(df) if df is not None else float(n_tot - n_strata))
     t_crit = _student_t_975(eff_df)
-    n_adj = max(1e-6, min(1e12, n_eff * ((_Z_975 / t_crit) ** 2)))
+    t_num = _student_t_975(float(n_tot - 1)) if n_tot > 1 else _Z_975
+    n_adj = max(1e-6, min(1e12, n_eff * min(1.0, (t_num / t_crit) ** 2)))
     x_eff = min(n_adj - 1e-12, max(1e-12, p * n_adj))
     lo = _beta_ppf(0.025, x_eff, n_adj - x_eff + 1.0)
     hi = _beta_ppf(0.975, x_eff + 1.0, n_adj - x_eff)
@@ -332,9 +378,10 @@ def _hypergeom_log_p0(n_int: int, d_int: int, n_h: int) -> float:
     )
 
 
-def _ws_hypergeom_upper_95(n_int: int, n_h: int) -> float:
-    log_alpha = math.log(0.05)
-    lo, hi = 0, n_int - n_h
+def _ws_hypergeom_upper_95(n_int: int, n_h: int, *, alpha: float = 0.05, cap: int | None = None) -> float:
+    log_alpha = math.log(alpha)
+    hi = n_int - n_h if cap is None else min(n_int - n_h, max(0, cap))
+    lo = 0
     while lo < hi:
         mid = (lo + hi + 1) // 2
         if _hypergeom_log_p0(n_int, mid, n_h) >= log_alpha:
@@ -344,11 +391,85 @@ def _ws_hypergeom_upper_95(n_int: int, n_h: int) -> float:
     return float(lo)
 
 
-def _wendell_schmee_zero_hit_upper_95(n_pop: float, n_h: int) -> float:
-    """Exact Wendell-Schmee (1996) finite-population hypergeometric 95% upper bound on unseen errors."""
-    if not all(map(_is_finite_real, (n_pop, n_h))) or n_h <= 0 or n_pop <= n_h:
+def _wendell_schmee_zero_hit_upper_95(n_pop: float, n_h: int, *, alpha: float = 0.05) -> float:
+    """Exact Wendell-Schmee (1996) finite-population hypergeometric upper bound on unseen errors."""
+    if not all(map(_is_finite_real, (n_pop, n_h, alpha))) or n_h <= 0 or n_pop <= n_h or not (0.0 < alpha < 1.0):
         return 0.0
     n_int = round(n_pop)
     if abs(n_pop - n_int) > 1e-6 or n_int <= n_h:
-        return min(n_pop - n_h, math.log(0.05) / math.log1p(-n_h / n_pop))
-    return _ws_hypergeom_upper_95(n_int, n_h)
+        return min(n_pop - n_h, math.log(alpha) / math.log1p(-n_h / n_pop))
+    return _ws_hypergeom_upper_95(n_int, n_h, alpha=alpha)
+
+
+def _ws_joint_continuous(items: Sequence[tuple[float, int, float]], budget: float) -> float:
+    ranked = sorted(items, key=lambda it: -math.log1p(-it[1] / it[0]))
+    rem = budget
+    total = 0.0
+    for n_pop, n_h, cap in ranked:
+        if rem <= 0.0:
+            break
+        rate = -math.log1p(-n_h / n_pop)
+        take = min(cap, rem / rate) if rate > 0.0 else 0.0
+        total += take
+        rem -= take * rate
+    return total
+
+
+def _ws_joint_integer_greedy(items: Sequence[tuple[int, int, int]], ds: list[int], budget: float) -> float:
+    used = sum(-_hypergeom_log_p0(n_i, d_i, nh_i) for (n_i, nh_i, _), d_i in zip(items, ds, strict=True))
+    while True:
+        best_idx, best_cost = -1, math.inf
+        for idx, ((n_i, nh_i, cap_i), d_i) in enumerate(zip(items, ds, strict=True)):
+            if d_i >= cap_i or d_i + nh_i >= n_i:
+                continue
+            cost = -math.log1p(-nh_i / (n_i - d_i))
+            if cost < best_cost:
+                best_cost, best_idx = cost, idx
+        if best_idx < 0 or used + best_cost > budget + 1e-12:
+            break
+        ds[best_idx] += 1
+        used += best_cost
+    return float(sum(ds))
+
+
+def _ws_joint_integer(items: Sequence[tuple[int, int, int]], alpha: float) -> float:
+    if len(items) == 1:
+        n_i, nh_i, cap_i = items[0]
+        return _ws_hypergeom_upper_95(n_i, nh_i, alpha=alpha, cap=cap_i)
+    budget = -math.log(alpha)
+    lo_u, hi_u = 0.0, 1.0
+    for _ in range(60):
+        mid = 0.5 * (lo_u + hi_u)
+        cost = 0.0
+        for n_i, nh_i, cap_i in items:
+            d_i = max(0, min(cap_i, math.ceil(n_i - (nh_i / mid)))) if mid > 0.0 else 0
+            cost += -_hypergeom_log_p0(n_i, d_i, nh_i)
+        if cost <= budget:
+            lo_u = mid
+        else:
+            hi_u = mid
+    ds = [max(0, min(cap_i, math.ceil(n_i - (nh_i / lo_u)))) if lo_u > 0.0 else 0 for n_i, nh_i, cap_i in items]
+    return _ws_joint_integer_greedy(items, ds, budget)
+
+
+def wendell_schmee_joint_upper(
+    strata: Sequence[tuple[float, int]], *, alpha: float = 0.025, caps: Sequence[float] | None = None
+) -> float:
+    """Exact joint multi-stratum Wendell-Schmee hypergeometric upper bound on total unseen errors."""
+    if not _is_finite_real(alpha) or not (0.0 < alpha < 1.0):
+        return 0.0
+    valid: list[tuple[float, int, float]] = []
+    for idx, (n_pop, n_h) in enumerate(strata):
+        if not all(map(_is_finite_real, (n_pop, n_h))) or n_h <= 0 or n_pop <= n_h:
+            continue
+        raw_cap = n_pop - n_h if caps is None else float(caps[idx])
+        cap = min(n_pop - n_h, raw_cap) if _is_finite_real(raw_cap) else 0.0
+        if cap > 0.0:
+            valid.append((float(n_pop), int(n_h), cap))
+    if not valid:
+        return 0.0
+    if any(abs(n_p - round(n_p)) > 1e-6 or round(n_p) <= n_h for n_p, n_h, _ in valid):
+        return _ws_joint_continuous(valid, -math.log(alpha))
+    int_items = [(round(n_p), n_h, min(round(n_p) - n_h, math.floor(cap + 1e-9))) for n_p, n_h, cap in valid]
+    int_items = [(n_i, n_h, c_i) for n_i, n_h, c_i in int_items if c_i > 0]
+    return _ws_joint_integer(int_items, float(alpha)) if int_items else 0.0

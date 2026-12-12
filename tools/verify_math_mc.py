@@ -410,9 +410,9 @@ def _draw_ltt_case(rng: random.Random, case: str) -> tuple[list[float], list[int
             0 if rng.random() < 0.05 else 1 for _ in range(150)
         ]
         return ps, ys, None, None
-    ps = [0.05] * 140 + [0.95] * 140
-    ys = [0] * 140 + [1] * 140
-    ws = [1.0 if rng.random() < 0.5 else 2.0 for _ in range(280)]
+    ps = [0.05] * 260 + [0.95] * 260
+    ys = [0] * 260 + [1] * 260
+    ws = [1.0 if rng.random() < 0.5 else 2.0 for _ in range(520)]
     return ps, ys, ws, 2.0
 
 

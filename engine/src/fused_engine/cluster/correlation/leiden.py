@@ -80,15 +80,33 @@ def _node_key_sql(uid_col: str, src_col: str | None) -> str:
     return f"(LOWER(TRIM(CAST({src_col} AS VARCHAR))) || ':' || CAST({uid_col} AS VARCHAR))"
 
 
+def _canon_constraint_key(key: str, *, has_src: bool) -> str:
+    if has_src and ":" in key:
+        pfx, rest = key.split(":", 1)
+        return f"{pfx.strip().lower()}:{rest}"
+    return key
+
+
+def _canon_constraint_pairs(pairs: Sequence[tuple[str, str]] | None, *, has_src: bool) -> list[tuple[str, str]] | None:
+    if pairs is None:
+        return None
+    if not has_src:
+        return [(str(u), str(v)) for u, v in pairs]
+    return [
+        (_canon_constraint_key(str(u), has_src=True), _canon_constraint_key(str(v), has_src=True)) for u, v in pairs
+    ]
+
+
 def _build_dedup_edges(con: duckdb.DuckDBPyConnection, et_q: str, *, has_src: bool) -> None:
     ul = _node_key_sql("e.unique_id_l", "e.source_dataset_l" if has_src else None)
     ur = _node_key_sql("e.unique_id_r", "e.source_dataset_r" if has_src else None)
     con.execute(
         f"CREATE OR REPLACE TEMP TABLE _fused_corr_edges AS "  # noqa: S608
         f"SELECT LEAST({ul}, {ur}) AS u, GREATEST({ul}, {ur}) AS v, "
-        f"MAX(CASE WHEN e.match_weight IS NOT NULL AND isfinite(e.match_weight) THEN e.match_weight ELSE 0.0 END)::DOUBLE AS w "
+        f"MAX(TRY_CAST(e.match_weight AS DOUBLE))::DOUBLE AS w "
         f"FROM {et_q} e JOIN _fused_corr_nodes nl ON {ul} = nl.node_key JOIN _fused_corr_nodes nr ON {ur} = nr.node_key "
         f"WHERE {ul} IS NOT NULL AND {ur} IS NOT NULL AND {ul} != {ur} "
+        f"AND e.match_weight IS NOT NULL AND isfinite(TRY_CAST(e.match_weight AS DOUBLE)) "
         f"GROUP BY 1, 2"
     )
 
@@ -213,7 +231,7 @@ def _prepare_component_tables(
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE _fused_corr_elig_edges AS "  # noqa: S608
             f"SELECT n1.cc_rn, e.u, e.v, (e.w - {float(threshold_match_weight)}::DOUBLE)::DOUBLE AS w FROM _fused_corr_edges e "
-            f"JOIN _fused_corr_elig_nodes n1 ON e.u = n1.node_key AND n1.n_nodes <= {int(max_component_nodes)} "
+            f"JOIN _fused_corr_elig_nodes n1 ON e.u = n1.node_key "
             f"JOIN _fused_corr_elig_nodes n2 ON e.v = n2.node_key AND n1.cc_rn = n2.cc_rn"
         )
     return max_rn, sql_fallbacks
@@ -358,8 +376,8 @@ def _validate_params(
 ) -> None:
     if isinstance(threshold_match_weight, bool) or not math.isfinite(threshold_match_weight):
         raise ValueError(f"threshold_match_weight must be finite, got {threshold_match_weight!r}")
-    if isinstance(resolution, bool) or not math.isfinite(resolution) or resolution < 0.0:
-        raise ValueError(f"resolution must be finite and >= 0.0, got {resolution!r}")
+    if isinstance(resolution, bool) or not math.isfinite(resolution) or resolution <= 0.0:
+        raise ValueError(f"resolution must be finite and > 0.0, got {resolution!r}")
     if isinstance(n_iterations, bool) or n_iterations < 1:
         raise ValueError(f"n_iterations must be >= 1, got {n_iterations!r}")
     if (
@@ -396,9 +414,11 @@ def cluster_correlation_leiden(
         con.execute(
             f"CREATE OR REPLACE TEMP VIEW _fused_corr_nodes AS SELECT DISTINCT {node_key} AS node_key FROM {nt_q} WHERE unique_id IS NOT NULL"  # noqa: S608
         )
-        valid_c_nodes = _valid_constraint_nodes(con, cannot_link_pairs, must_link_pairs)
-        cl_pairs = _normalize_constraints(cannot_link_pairs, valid_c_nodes)
-        ml_pairs = _normalize_constraints(must_link_pairs, valid_c_nodes) - cl_pairs
+        canon_cl = _canon_constraint_pairs(cannot_link_pairs, has_src=has_src)
+        canon_ml = _canon_constraint_pairs(must_link_pairs, has_src=has_src)
+        valid_c_nodes = _valid_constraint_nodes(con, canon_cl, canon_ml)
+        cl_pairs = _normalize_constraints(canon_cl, valid_c_nodes)
+        ml_pairs = _normalize_constraints(canon_ml, valid_c_nodes) - cl_pairs
         _build_dedup_edges(con, et_q, has_src=has_src)
         if not _build_positive_edges_sql(con, threshold_match_weight, ml_pairs, cl_pairs):
             _materialize_output(con, nt_q=nt_q, output_table=output_table, has_src=has_src, has_active=False)

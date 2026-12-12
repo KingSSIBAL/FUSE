@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING, Any
 import fused_engine.splink_layer.training as _st
 from fused_engine import blocking as bc
 from fused_engine import sqlutil as su
+from fused_engine.splink_layer.em import build_oof_scored_labels_table
 
 from .model_registry import _done, _tr_pkg, is_finite_num, sanitize_float
 
@@ -162,7 +163,7 @@ def _select_retrain_threshold_metrics(
     if has_enough and sanitize_float(best.get("f1", 0.0)) > 0.0:
         raw_thr = sanitize_float(best.get("truth_threshold", parent_thr))
         if anchor_thr is not None:
-            w_shr = min(1.0, (pos_cnt + neg_cnt) / 50.0)
+            w_shr = min(1.0, min(pos_cnt, neg_cnt) / 25.0)
             cand = round(anchor_thr + w_shr * (raw_thr - anchor_thr), 1)
         else:
             cand = round(raw_thr, 1)
@@ -177,6 +178,24 @@ def _select_retrain_threshold_metrics(
     return metrics, thr_w
 
 
+def _evaluate_retrain_recs(
+    linker: Any, prior_linker: Any, labels_tbl: str, pos_cnt: int, neg_cnt: int
+) -> list[dict[str, Any]]:
+    is_real_eval = (
+        getattr(_st.evaluate_thresholds_from_labels, "__module__", "") == "fused_engine.splink_layer.evaluation.holdout"
+    )
+    if prior_linker is not None and is_real_eval and pos_cnt >= 2 and neg_cnt >= 2:
+        oof = build_oof_scored_labels_table(prior_linker, labels_tbl, n_folds=min(5, pos_cnt))
+        if oof is not None:
+            con_oof, oof_tbl = oof
+            try:
+                sql = f"SELECT clerical_match_score, match_weight, found_by_blocking_rules FROM {su.escape_identifier(oof_tbl)}"  # noqa: S608
+                return _st.compute_splink_truth_space_from_scored(con_oof, sql, match_weight_round_to_nearest=0.1)
+            finally:
+                su.drop_rel(con_oof, oof_tbl)
+    return _st.evaluate_thresholds_from_labels(linker, labels_table_name=labels_tbl, match_weight_round_to_nearest=0.1)
+
+
 def _retrain_evaluate_thresholds_stage(
     ctx: JobContext,
     linker: Any,
@@ -189,12 +208,13 @@ def _retrain_evaluate_thresholds_stage(
     ckpt_file: Path,
     *,
     anchor_thr: float | None = None,
+    prior_linker: Any = None,
 ) -> tuple[dict[str, float], float]:
     metrics: dict[str, float] = saved.get("metrics_dict", {"f1": 0.0, "precision": 0.0, "recall": 0.0})
     thr_w = round(float(saved.get("threshold_weight", parent_thr)), 1)
     if not _tr_pkg()._begin(ctx, "evaluate_thresholds", 85, saved, "thresholds_evaluated"):
         return metrics, thr_w
-    recs = _st.evaluate_thresholds_from_labels(linker, labels_table_name=labels_tbl, match_weight_round_to_nearest=0.1)
+    recs = _evaluate_retrain_recs(linker, prior_linker, labels_tbl, pos_cnt, neg_cnt)
     if recs:
         metrics, thr_w = _select_retrain_threshold_metrics(
             recs, pos_cnt, neg_cnt, parent_thr, thr_w, saved, anchor_thr=anchor_thr

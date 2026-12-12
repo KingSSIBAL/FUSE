@@ -364,11 +364,15 @@ def test_telemetry_boundary_4000_cap_default_args_and_em_fallback() -> None:
         ["source_dataset_l", "unique_id_l", "unique_id_r", "match_weight"], "0.5", 7
     )
 
-    m_fb, ok_fb = telem_mod._resolve_online_em_update({"online_em_m_hat": True}, [[1.0, 0.7]], [[0.0, 0.5]], 0)
+    m_fb, ok_fb = telem_mod._resolve_online_em_update(
+        {"online_em_m_hat": True}, [[1.0, 0.7], [-1.0, 0.3]], [[1.0, 0.5], [-1.0, 0.5]], 0
+    )
     assert m_fb == pytest.approx(0.5 + (2.0**-0.6) * 0.2)
     assert ok_fb is True
-    assert telem_mod._resolve_online_em_update({"online_em_m_hat": True}, [[1.0, 0.9]], [[0.0, 0.5]], 0) == (0.5, False)
-    m_obs, ok_obs = telem_mod._resolve_online_em_update({}, [[1.0, 0.8]], [], 0)
+    assert telem_mod._resolve_online_em_update(
+        {"online_em_m_hat": True}, [[1.0, 0.9], [-1.0, 0.1]], [[1.0, 0.5], [-1.0, 0.5]], 0
+    ) == (0.5, False)
+    m_obs, ok_obs = telem_mod._resolve_online_em_update({}, [[1.0, 0.8], [-1.0, 0.2]], [], 0)
     assert m_obs == pytest.approx(0.8)
     assert ok_obs is True
     assert telem_mod._resolve_online_em_update({}, [[0.0, 0.0]], [], 0) == (0.0, False)
@@ -1084,20 +1088,34 @@ def test_property_hungarian_bijection_and_permutation_invariance(
         min_size=2,
         max_size=10,
     ),
+    split_reference=st.booleans(),
     m_hat=st.floats(0.0, 1.0, allow_nan=False, allow_infinity=False),
     obs_rate=st.floats(0.0, 1.0, allow_nan=False, allow_infinity=False),
     step=st.integers(min_value=0, max_value=50),
 )
 @settings(max_examples=40, deadline=None)
 def test_property_ec2st_and_online_em_invariants(
-    ref_vals: list[tuple[float, float]], batch_vals: list[tuple[float, float]], m_hat: float, obs_rate: float, step: int
+    ref_vals: list[tuple[float, float]],
+    batch_vals: list[tuple[float, float]],
+    split_reference: bool,
+    m_hat: float,
+    obs_rate: float,
+    step: int,
 ) -> None:
-    """Property (W3-S3-06): E-C2ST keeps finite wealth > 0 across updates; online EM stays strictly in [1e-6, 1 - 1e-6]."""
-    mon = SequentialEC2STMonitor([list(r) for r in ref_vals], seed=17)
+    """Property (W3-S3-06): E-C2ST keeps finite wealth > 0 for both split_reference modes; online EM stays in [1e-6, 1 - 1e-6]."""
+    ref_list = [list(r) for r in ref_vals]
     b_list = [list(r) for r in batch_vals]
+    mon = SequentialEC2STMonitor(ref_list, seed=17, split_reference=split_reference)
     s1 = mon.update(b_list)
-    s2 = mon.update(b_list)
-    for s in (s1, s2):
+    if split_reference:
+        steps_out = [s1, mon.update(b_list)]
+    else:
+        assert mon.pool_exhausted is True
+        s2_exhausted = mon.update(b_list)
+        assert s2_exhausted.e_value == 1.0
+        fresh = [ref_list[i % len(ref_list)] for i in range(len(b_list))]
+        steps_out = [s1, s2_exhausted, mon.update(b_list, fresh_reference_vectors=fresh)]
+    for s in steps_out:
         assert math.isfinite(s.e_value)
         assert s.e_value > 0.0
         assert math.isfinite(s.wealth)
@@ -1592,3 +1610,237 @@ def test_drift_telemetry_immutable_baseline_snapshot_inmem() -> None:
             assert all(float(r[0]) == 0.0 for r in snap_m)
         finally:
             con.close()
+
+
+def test_pr43_10_vertex_disjoint_drift_supermartingale_null_validity() -> None:
+    """PR43-10: Vertex-disjoint edge matching restores i.i.d. supermartingale validity under correlated graph edges."""
+    import duckdb
+    import pyarrow as pa
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        es: list[float] = []
+        alarms = 0
+        trials = 120
+        for t in range(trials):
+            rng = random.Random(3000 + t)
+            for tbl, n_nodes in (("sp_ref", 80), ("ov_b1", 30), ("ov_b2", 30)):
+                z = [rng.gauss(0.0, 1.0) for _ in range(n_nodes)]
+                uid_l: list[str] = []
+                uid_r: list[str] = []
+                mw: list[float] = []
+                mp: list[float] = []
+                for i in range(n_nodes):
+                    for j in range(i + 1, min(n_nodes, i + 7)):
+                        w = z[i] + z[j] + rng.gauss(0.0, 0.5)
+                        uid_l.append(f"u{i}")
+                        uid_r.append(f"u{j}")
+                        mw.append(w)
+                        mp.append(1.0 / (1.0 + math.pow(2.0, -w)))
+                arrow_tbl = pa.table(
+                    {
+                        "unique_id_l": pa.array(uid_l, type=pa.string()),
+                        "unique_id_r": pa.array(uid_r, type=pa.string()),
+                        "match_weight": pa.array(mw, type=pa.float64()),
+                        "match_probability": pa.array(mp, type=pa.float64()),
+                    }
+                )
+                con.register(tbl, arrow_tbl)
+            ref_v = telem_mod._fetch_edge_drift_vectors(con, "sp_ref", seed=t)
+            b1_v = telem_mod._fetch_edge_drift_vectors(con, "ov_b1", seed=t)
+            b2_v = telem_mod._fetch_edge_drift_vectors(con, "ov_b2", seed=t)
+            assert len(ref_v) <= 40
+            mon = SequentialEC2STMonitor(ref_v, alpha=0.05, seed=t)
+            mon.update(b1_v)
+            s2 = mon.update(b2_v)
+            es.append(s2.e_value)
+            alarms += int(s2.alarmed)
+        assert sum(es) / trials <= 1.25
+        assert alarms / trials <= 0.088
+    finally:
+        con.close()
+
+
+def test_pr43_11_aligned_truncation_support_null_h0() -> None:
+    """PR43-11: Identical H0 N(0,3) distributions with aligned min_match_weight yield alarmed=False and E[E_t] <= 1."""
+    import duckdb
+    import pyarrow as pa
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    con = duckdb.connect(":memory:")
+    try:
+        es: list[float] = []
+        alarms = 0
+        trials = 40
+        for t in range(trials):
+            rng = random.Random(7000 + t)
+            ref_ws = [(i, w) for i in range(600) if (w := rng.gauss(0.0, 3.0)) >= -8.0]
+            ov_ws = [(i, w) for i in range(400) if (w := rng.gauss(0.0, 3.0)) >= 0.0]
+            con.register(
+                "sp_h0",
+                pa.table(
+                    {
+                        "source_dataset_l": pa.array(["d"] * len(ref_ws), type=pa.string()),
+                        "unique_id_l": pa.array([f"r{i}" for i, _ in ref_ws], type=pa.string()),
+                        "source_dataset_r": pa.array(["d"] * len(ref_ws), type=pa.string()),
+                        "unique_id_r": pa.array([f"s{i}" for i, _ in ref_ws], type=pa.string()),
+                        "match_weight": pa.array([w for _, w in ref_ws], type=pa.float64()),
+                        "match_probability": pa.array(
+                            [1.0 / (1.0 + math.pow(2.0, -w)) for _, w in ref_ws], type=pa.float64()
+                        ),
+                    }
+                ),
+            )
+            con.register(
+                "_fused_inc_edges_overlay",
+                pa.table(
+                    {
+                        "source_dataset_l": pa.array(["d"] * len(ov_ws), type=pa.string()),
+                        "unique_id_l": pa.array([f"n{i}" for i, _ in ov_ws], type=pa.string()),
+                        "qual_uid_l": pa.array([f"n{i}" for i, _ in ov_ws], type=pa.string()),
+                        "source_dataset_r": pa.array(["d"] * len(ov_ws), type=pa.string()),
+                        "unique_id_r": pa.array([f"m{i}" for i, _ in ov_ws], type=pa.string()),
+                        "qual_uid_r": pa.array([f"m{i}" for i, _ in ov_ws], type=pa.string()),
+                        "match_weight": pa.array([w for _, w in ov_ws], type=pa.float64()),
+                        "match_probability": pa.array(
+                            [1.0 / (1.0 + math.pow(2.0, -w)) for _, w in ov_ws], type=pa.float64()
+                        ),
+                    }
+                ),
+            )
+            with ProjectStore(":memory:") as store:
+                store.initialize_layout(f"H0_{t}")
+                with store.uow() as sess:
+                    sess.add(
+                        ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={})
+                    )
+                dt, _ = telem_mod._compute_drift_telemetry(
+                    con, store, "sp_h0", "v0001", seed=t, min_match_weight=0.0, threshold_weight=0.0
+                )
+                assert dt is not None
+                es.append(float(dt["e_value"]))
+                alarms += int(bool(dt["alarmed"]))
+        assert sum(es) / trials <= 1.35
+        assert alarms / trials <= 0.10
+    finally:
+        con.close()
+
+
+@given(scale_exp=st.integers(min_value=120, max_value=250), sign=st.sampled_from((-1.0, 1.0)))
+@settings(max_examples=20, deadline=None)
+def test_pr43_23_extreme_zero_std_features_stay_finite(scale_exp: int, sign: float) -> None:
+    """PR43-23: Extreme 1e160+ features with std==0 reference never raise ValueError: z must be finite."""
+    huge = sign * (10.0**scale_exp)
+    mon = SequentialEC2STMonitor([[0.0, 0.0]] * 12, seed=7)
+    s1 = mon.update([[huge, 0.0]] * 4)
+    s2 = mon.update([[huge, 0.0]] * 4)
+    for s in (s1, s2):
+        assert math.isfinite(s.e_value)
+        assert math.isfinite(s.wealth)
+    assert math.isfinite(mon.log_wealth)
+    mon_huge_ref = SequentialEC2STMonitor([[huge, 0.0]] * 12, seed=7)
+    s3 = mon_huge_ref.update([[0.0, 0.0]] * 4)
+    assert math.isfinite(s3.wealth)
+
+
+def test_pr43_118_logistic_l2_lipschitz_stability_large_reg() -> None:
+    """PR43-118: High l2_reg (4.0, 1e12) converges stably without sign inversion or ValueError."""
+    rng = random.Random(42)
+    ref = [[rng.gauss(0.0, 1.0), rng.gauss(0.0, 1.0)] for _ in range(400)]
+    mon_reg4 = SequentialEC2STMonitor(ref, l2_reg=4.0, alpha=0.05, seed=7)
+    for _ in range(4):
+        mon_reg4.update([[rng.gauss(3.5, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)])
+    assert mon_reg4.theta[0] > 0.0
+    assert mon_reg4.alarmed is True
+
+    mon_huge_reg = SequentialEC2STMonitor(ref, l2_reg=1e12, alpha=0.05, seed=7)
+    s1 = mon_huge_reg.update([[rng.gauss(3.5, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)])
+    s2 = mon_huge_reg.update([[rng.gauss(3.5, 1.0), rng.gauss(0.0, 1.0)] for _ in range(40)])
+    assert math.isfinite(s1.wealth)
+    assert math.isfinite(s2.wealth)
+    assert mon_huge_reg.theta[0] >= 0.0
+
+
+def test_pr43_43_online_em_estep_robbins_monro_and_abrupt_drift() -> None:
+    """PR43-43: True E-step agreement prob, Robbins-Monro eta_floor=0.0, and abrupt drift adaptation."""
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+
+    # (a) True E-step P(w >= 0 | M) vs biased sum(p^2)/sum(p)
+    vecs = [[2.0, 0.6], [2.0, 0.6], [-2.0, 0.2]]
+    assert telem_mod._posterior_weighted_match_prob(vecs) == pytest.approx(1.2 / 1.4)
+
+    # (b) Default eta_floor=0.0 satisfies Robbins-Monro vanishing step size
+    m_late, ok_late = update_online_em_m_gated(0.80, 0.90, step=10_000)
+    assert ok_late is True
+    assert m_late - 0.80 < 0.001
+
+    # (c) Sustained abrupt drift (0.90 -> 0.50) rejects transient glitches then adapts (not 0/100 lockout)
+    m_hat = 0.90
+    streak = 0
+    accepted_count = 0
+    for step in range(20):
+        m_hat, ok = update_online_em_m_gated(m_hat, 0.50, step, consecutive_shocks=streak)
+        if ok:
+            accepted_count += 1
+            streak = 0
+        else:
+            streak += 1
+    assert accepted_count >= 15
+    assert m_hat < 0.65
+
+
+def test_pr43_48_pool_exhausted_schema_and_no_self_train() -> None:
+    """PR43-48: Telemetry & DriftTelemetrySummary surface pool_exhausted; empty ref_vecs never self-trains on batch."""
+    import duckdb
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.schemas.clusters_outputs import DriftTelemetrySummary
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    prev_s = {"fitted": True, "theta": [1.5, -0.5], "bias": 0.25, "means": [0.0, 0.5], "scales": [1.0, 1.0]}
+    mon, step_res = telem_mod._run_drift_ec2st(
+        [], [[10.0, 0.99], [11.0, 0.99]], prev_state=prev_s, eval_ref_vecs=[[-10.0, 0.01], [-11.0, 0.01]]
+    )
+    assert mon.theta == pytest.approx([1.5, -0.5])
+    assert mon.bias == pytest.approx(0.25)
+    assert step_res.e_value > 1.0
+
+    con = duckdb.connect(":memory:")
+    try:
+        with ProjectStore(":memory:") as store:
+            store.initialize_layout("PoolExh")
+            with store.uow() as sess:
+                sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json={}))
+            con.execute(
+                "CREATE TABLE scored_pairs AS SELECT 'd' AS source_dataset_l, ('r' || i)::VARCHAR AS unique_id_l, "
+                "'d' AS source_dataset_r, ('s' || i)::VARCHAR AS unique_id_r, 0.0::DOUBLE AS match_weight, 0.5::DOUBLE AS match_probability FROM range(6) t(i); "
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 'd' AS source_dataset_l, ('n' || i)::VARCHAR AS unique_id_l, ('n' || i)::VARCHAR AS qual_uid_l, "
+                "'d' AS source_dataset_r, ('m' || i)::VARCHAR AS unique_id_r, ('m' || i)::VARCHAR AS qual_uid_r, 10.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability FROM range(6) t(i);"
+            )
+            dt, _ = telem_mod._compute_drift_telemetry(con, store, "scored_pairs", "v0001", seed=42)
+            assert dt is not None
+            assert dt["pool_exhausted"] is True
+            summary = DriftTelemetrySummary.model_validate(
+                {k: v for k, v in dt.items() if k in DriftTelemetrySummary.model_fields}
+            )
+            assert summary.pool_exhausted is True
+    finally:
+        con.close()
+
+
+def test_pr43_75_prior_shift_bits_link_only_and_non_tiny_lambda() -> None:
+    """PR43-75: Exact Fellegi-Sunter prior shift bits for 2-source link_only and non-tiny prior match prob."""
+    # 2-source link_only: (100, 100) -> (100, 200) halves prior lambda => exactly -1.0000 bits (not -0.5850)
+    assert compute_prior_shift_bits(100, 100, link_only=True, n_base_other=100, n_curr_other=200) == pytest.approx(
+        -1.0, abs=1e-6
+    )
+    # Non-tiny lambda=0.20 doubling N 100 -> 200 => lambda 0.20 -> 0.10 => log2(4/9) = -1.169925 bits
+    assert compute_prior_shift_bits(100, 200, prior_match_prob=0.20) == pytest.approx(math.log2(4.0 / 9.0), abs=1e-6)
+    with pytest.raises(ValueError, match="prior_match_prob"):
+        compute_prior_shift_bits(100, 200, prior_match_prob=1.0)

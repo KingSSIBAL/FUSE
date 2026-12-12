@@ -552,3 +552,56 @@ def test_f097_independent_multisource_reservoir_seeds_unbiased_on_aligned_tables
         assert 1_500 <= mean_est <= 7_500, f"Expected unbiased mean near 4000, got {mean_est} from {ests}"
     finally:
         con.close()
+
+
+def test_pr43_26_multisource_3table_link_only_sampled_count_unbiased() -> None:
+    """PR43-26: 3-table link_only with skewed table sizes (5, 5000, 5000) must use per-stratum Horvitz-Thompson weights."""
+    import duckdb
+
+    from fused_engine.blocking import count_comparisons
+
+    con = duckdb.connect(":memory:")
+    try:
+        # True pairs: ONLY (a, b) share key 'HIT' -> exact = 5 * 5000 = 25,000; c has disjoint keys.
+        con.execute("CREATE TABLE t_a AS SELECT i AS unique_id, 'HIT' AS k1, 'X' AS k2 FROM range(1, 6) t(i)")
+        con.execute("CREATE TABLE t_b AS SELECT i AS unique_id, 'HIT' AS k1, 'Y' AS k2 FROM range(1, 5001) t(i)")
+        con.execute("CREATE TABLE t_c AS SELECT i AS unique_id, 'MISS' AS k1, 'Z' AS k2 FROM range(1, 5001) t(i)")
+        res = count_comparisons(
+            con,
+            {"a": "t_a", "b": "t_b", "c": "t_c"},
+            ["l.k1 = r.k1", "l.k2 = r.k2"],
+            link_type="link_only",
+            record_sample_proportion=0.05,
+            seed=42,
+        )
+        # Buggy global pop_pairs/smp_pairs yielded ~99,405 (~4x bias); exact HT must equal 25,000.
+        assert res[0].pair_count == 25_000
+        assert res[1].cumulative_pair_count == 25_000
+    finally:
+        con.close()
+
+
+def test_pr43_36_tiny_sample_proportion_floors_sample_size_for_valid_pairs() -> None:
+    """PR43-36: N=2000 with eff_prop=0.0001 must sample >=2 rows in dedupe_only instead of ns=1 -> 0 pairs."""
+    import duckdb
+
+    from fused_engine.blocking import count_comparisons
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE t2k AS SELECT i AS unique_id, 'SAME' AS k1, 'SAME' AS k2 FROM range(1, 2001) t(i)")
+        res_multi = count_comparisons(
+            con,
+            "t2k",
+            ["l.k1 = r.k1", "l.k2 = r.k2"],
+            link_type="dedupe_only",
+            record_sample_proportion=0.0001,
+            seed=42,
+        )
+        assert res_multi[0].pair_count == 1_999_000
+        res_single = count_comparisons(
+            con, "t2k", ["l.k1 = r.k1"], link_type="dedupe_only", record_sample_proportion=0.0001, seed=42
+        )
+        assert res_single[0].pair_count == 1_999_000
+    finally:
+        con.close()

@@ -23,6 +23,7 @@ export interface DriftTelemetrySummary {
      */
   accuracy?: number;
   alarmed?: boolean;
+  pool_exhausted?: boolean;
   online_em_m_hat?: number | null;
   online_em_accepted?: boolean | null;
   prior_shift_bits?: number;

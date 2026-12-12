@@ -1150,3 +1150,143 @@ def test_extract_model_columns_word_boundaries_and_linear_time() -> None:
     assert cols == ["name_cmp", "first_name", "_x", "city", "col_2", "foo_l", "postcode"]
     assert "foo" not in cols
     assert not any(c.startswith(("tf_", "gamma_", "bf_")) for c in cols)
+
+
+def test_pr43_101_score_pairs_wide_dedupe_only_multitable_pools_all_tf_sources(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """PR43-101: direct score_pairs_wide with 2+ tables, dedupe_only, and project_cfg=None pools TF across ALL tables."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tf_t1 (unique_id INT, city VARCHAR); INSERT INTO tf_t1 VALUES (1, 'Rare'), (2, 'Rare');")
+    con.execute("CREATE TABLE tf_t2 (unique_id INT, city VARCHAR)")
+    con.executemany("INSERT INTO tf_t2 VALUES (?, ?)", [(i, "Common" if i > 1 else "Rare") for i in range(1, 21)])
+    cmp_city = {
+        "output_column_name": "city",
+        "comparison_levels": [
+            {"sql_condition": '"city_l" IS NULL OR "city_r" IS NULL', "is_null_level": True},
+            {
+                "sql_condition": '"city_l" = "city_r"',
+                "m_probability": 0.9,
+                "u_probability": 0.1,
+                "tf_adjustment_column": "city",
+            },
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    pair = (
+        {"unique_id": 1, "city": "Rare", "source_dataset": "tf_t1"},
+        {"unique_id": 2, "city": "Rare", "source_dataset": "tf_t1"},
+    )
+    tbls = {"tf_t1": "tf_t1", "tf_t2": "tf_t2"}
+    res_dedupe = slt_scoring.score_pairs_wide(
+        con, {"link_type": "dedupe_only", "comparisons": [cmp_city]}, tmp_path / "d_tf", [pair], input_tables=tbls
+    )
+    res_multi = slt_scoring.score_pairs_wide(
+        con, {"link_type": "link_and_dedupe", "comparisons": [cmp_city]}, tmp_path / "m_tf", [pair], input_tables=tbls
+    )
+    # Pooled TF for 'Rare' is 3/22 (not 2/2=1.0 from tf_t1 alone) -> matches link_and_dedupe bit-for-bit
+    assert res_dedupe[0]["match_weight"] == pytest.approx(res_multi[0]["match_weight"], abs=1e-9)
+    assert res_dedupe[0]["tf_city_l"] == pytest.approx(3.0 / 22.0, abs=1e-9)
+
+
+def test_build_wide_inputs_three_tables_and_source_dataset_precedence(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify _build_wide_inputs handles 1 vs 3 tables, default uid_col, and cfg vs project_cfg source_dataset precedence."""
+    from fused_engine.splink_layer.slt_scoring import typing_batch
+
+    # Arrange
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE bw_a (unique_id INT, fn VARCHAR, cfg_src VARCHAR, proj_src VARCHAR); "
+        "INSERT INTO bw_a VALUES (1, 'Alice', 'ca', 'pa'); "
+        "CREATE TABLE bw_b (unique_id INT, fn VARCHAR, cfg_src VARCHAR, proj_src VARCHAR); "
+        "INSERT INTO bw_b VALUES (2, 'Alice', 'cb', 'pb'); "
+        "CREATE TABLE bw_c (unique_id INT, fn VARCHAR, cfg_src VARCHAR, proj_src VARCHAR); "
+        "INSERT INTO bw_c VALUES (3, 'Alice', 'cc', 'pc'); "
+        "CREATE TABLE bw_d (pk_d VARCHAR, fn VARCHAR); "
+        "INSERT INTO bw_d VALUES ('d1', 'Alice');"
+    )
+    tv1: list[str] = []
+    tv2: list[str] = []
+    tv3: list[str] = []
+    tv4: list[str] = []
+    tv5: list[str] = []
+    tbls3 = {"bw_a": "bw_a", "bw_b": "bw_b", "bw_c": "bw_c"}
+    tbls2 = {"bw_a": "bw_a", "bw_b": "bw_b"}
+    cmp_fn = _cmp("fn", m=0.9, u=0.1)
+
+    try:
+        # Act: 1-table link_only stays dedupe_only without widening; 3-table link_and_dedupe widens all 3
+        it1, lt1, tf1 = typing_batch._build_wide_inputs(con, {"link_type": "link_only"}, {"bw_a": "bw_a"}, None, tv1)
+        it3, lt3, tf3 = typing_batch._build_wide_inputs(
+            con, {"link_type": "link_and_dedupe", "source_dataset_column_name": "cfg_src"}, tbls3, None, tv2
+        )
+        # project_cfg without source_dataset_column_name inherits cfg's; project_cfg with it overrides cfg's
+        it_inh, _, _ = typing_batch._build_wide_inputs(
+            con,
+            {"link_type": "link_only", "source_dataset_column_name": "cfg_src"},
+            tbls2,
+            {"link_mode": "link_only"},
+            tv3,
+        )
+        it_ovr, _, _ = typing_batch._build_wide_inputs(
+            con,
+            {"link_type": "link_only", "source_dataset_column_name": "cfg_src"},
+            tbls2,
+            {"source_dataset_column_name": "proj_src"},
+            tv4,
+        )
+        it_uid, _, _ = typing_batch._build_wide_inputs(
+            con,
+            {"link_type": "link_only"},
+            {"bw_a": "bw_a", "bw_d": "bw_d"},
+            {
+                "link_mode": "link_only",
+                "sources": [{"name": "bw_a", "unique_id_col": "unique_id"}, {"name": "bw_d", "unique_id_col": "pk_d"}],
+            },
+            tv5,
+        )
+        wide3 = slt_scoring.score_pairs_wide(
+            con,
+            {"link_type": "link_and_dedupe", "comparisons": [cmp_fn]},
+            tmp_path / "bw3",
+            [
+                (
+                    {"unique_id": 1, "fn": "Alice", "source_dataset": "bw_a"},
+                    {"unique_id": 3, "fn": "Alice", "source_dataset": "bw_c"},
+                )
+            ],
+            input_tables=tbls3,
+        )
+
+        # Assert
+        assert it1 == {"bw_a": "bw_a"}
+        assert lt1 == "dedupe_only"
+        assert tf1 == ["bw_a"]
+        assert tv1 == []
+
+        assert set(it3) == {"bw_a", "bw_b", "bw_c"}
+        assert lt3 == "link_and_dedupe"
+        assert len(tf3) == 3
+        cols_cfg_none = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {it3['bw_a']}").fetchall()}
+        assert "cfg_src" not in cols_cfg_none
+        assert "proj_src" in cols_cfg_none
+
+        cols_inh = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {it_inh['bw_a']}").fetchall()}
+        assert "cfg_src" not in cols_inh
+        assert "proj_src" in cols_inh
+
+        cols_ovr = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {it_ovr['bw_a']}").fetchall()}
+        assert "proj_src" not in cols_ovr
+        assert "cfg_src" in cols_ovr
+
+        cols_uid = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {it_uid['bw_d']}").fetchall()}
+        assert "unique_id" in cols_uid
+        assert "none" not in cols_uid
+
+        assert wide3[0]["source_dataset_l"] == "bw_a"
+        assert wide3[0]["source_dataset_r"] == "bw_c"
+        assert wide3[0]["gamma_fn"] == 1
+    finally:
+        slt_scoring.drop_temp_views(con, [*tv1, *tv2, *tv3, *tv4, *tv5])

@@ -566,15 +566,22 @@ def test_sentinel_hoisted_comparisons_emit_suffix_null_level_without_lr_aliases(
         assert not any((col.table or "").lower() in ("l", "r") for col in ast.find_all(exp.Column))
 
 
+_LINKER_PROB_STRAT = st.one_of(
+    st.floats(min_value=1e-12, max_value=1.0 - 1e-12, allow_nan=False, allow_infinity=False),
+    st.sampled_from([1e-12, 1e-10, 1e-8, 1e-6, 0.5, 1.0 - 1e-6, 1.0 - 1e-8, 1.0 - 1e-10, 1.0 - 1e-12]),
+)
+
+
 @given(
     m_val=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
     u_val=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
     prior_val=st.floats(min_value=-10.0, max_value=10.0, allow_nan=False, allow_infinity=False),
 )
 @example(m_val=0.0, u_val=1.0, prior_val=0.0)
+@example(m_val=-10.0, u_val=10.0, prior_val=-1.0)
 @_PROP_SETTINGS
 def test_probability_clamping_strict_bounds(m_val: float, u_val: float, prior_val: float) -> None:
-    """Both settings-dict and Linker probability clamping enforce [1e-6, 1-1e-6] and [1e-9, 1-1e-9]."""
+    """Settings-dict probability clamping enforces [1e-6, 1-1e-6] and [1e-9, 1-1e-9] on wide inputs."""
     settings_dict: dict[str, Any] = {
         "probability_two_random_records_match": prior_val,
         "comparisons": [
@@ -588,9 +595,6 @@ def test_probability_clamping_strict_bounds(m_val: float, u_val: float, prior_va
             }
         ],
     }
-    import splink
-    import splink.comparison_library as cl
-
     clamped_dict = _clamp_settings_probabilities(settings_dict)
     exp_m = max(1e-6, min(1.0 - 1e-6, m_val))
     exp_u = max(1e-6, min(1.0 - 1e-6, u_val))
@@ -600,29 +604,61 @@ def test_probability_clamping_strict_bounds(m_val: float, u_val: float, prior_va
         assert lvl["m_probability"] == exp_m
         assert lvl["u_probability"] == exp_u
 
-    if 1e-12 <= prior_val <= 1.0 - 1e-12 and 1e-12 <= m_val <= 1.0 - 1e-12 and 1e-12 <= u_val <= 1.0 - 1e-12:
-        con = duckdb.connect(":memory:")
-        try:
-            con.execute(
-                "CREATE TABLE prop_clamp_t (unique_id INT, name VARCHAR); INSERT INTO prop_clamp_t VALUES (1, 'Ada'), (2, 'Bob');"
-            )
-            comp = cl.ExactMatch("name").get_comparison("duckdb").as_dict()  # type: ignore[no-untyped-call]
-            for lv in comp["comparison_levels"][1:]:
-                lv["m_probability"] = m_val
-                lv["u_probability"] = u_val
-            db_api = splink.DuckDBAPI(connection=con)
-            sdf = db_api.register(con.table("prop_clamp_t"), table_name="prop_clamp_reg")
-            sc = splink.SettingsCreator.from_path_or_dict(
-                {"link_type": "dedupe_only", "probability_two_random_records_match": prior_val, "comparisons": [comp]}
-            )
-            lnk = clamp_linker_probabilities(splink.Linker(sdf, settings=sc, validate_settings=False))
-            out_d = lnk.misc.save_model_to_json()
-            assert out_d["probability_two_random_records_match"] == pytest.approx(exp_prior)
-            for lv in out_d["comparisons"][0]["comparison_levels"][1:]:
-                assert lv["m_probability"] == pytest.approx(exp_m)
-                assert lv["u_probability"] == pytest.approx(exp_u)
-        finally:
-            con.close()
+
+@given(
+    m1=_LINKER_PROB_STRAT,
+    m2=_LINKER_PROB_STRAT,
+    u1=_LINKER_PROB_STRAT,
+    u2=_LINKER_PROB_STRAT,
+    prior_val=_LINKER_PROB_STRAT,
+)
+@example(m1=1e-12, m2=1e-12, u1=1.0 - 1e-12, u2=1.0 - 1e-12, prior_val=1e-12)
+@example(m1=1e-12, m2=1.0 - 1e-12, u1=0.9, u2=0.9, prior_val=1.0 - 1e-12)
+@example(m1=0.2, m2=0.2, u1=0.8, u2=0.8, prior_val=0.01)
+@_PROP_SETTINGS
+def test_clamp_linker_probabilities_bounded_simplex(
+    m1: float, m2: float, u1: float, u2: float, prior_val: float
+) -> None:
+    """Linker clamping projects non-null m/u vectors onto the [1e-6, 1-1e-6] unit simplex on every draw."""
+    import splink
+    import splink.comparison_library as cl
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE prop_clamp_t (unique_id INT, name VARCHAR); INSERT INTO prop_clamp_t VALUES (1, 'Ada'), (2, 'Bob');"
+        )
+        comp = cl.ExactMatch("name").get_comparison("duckdb").as_dict()  # type: ignore[no-untyped-call]
+        comp["comparison_levels"][1]["m_probability"] = m1
+        comp["comparison_levels"][2]["m_probability"] = m2
+        comp["comparison_levels"][1]["u_probability"] = u1
+        comp["comparison_levels"][2]["u_probability"] = u2
+        db_api = splink.DuckDBAPI(connection=con)
+        sdf = db_api.register(con.table("prop_clamp_t"), table_name="prop_clamp_reg")
+        sc = splink.SettingsCreator.from_path_or_dict(
+            {"link_type": "dedupe_only", "probability_two_random_records_match": prior_val, "comparisons": [comp]}
+        )
+        lnk = clamp_linker_probabilities(splink.Linker(sdf, settings=sc, validate_settings=False))
+        out_d = lnk.misc.save_model_to_json()
+        exp_prior = max(1e-9, min(1.0 - 1e-9, prior_val))
+        assert out_d["probability_two_random_records_match"] == pytest.approx(exp_prior)
+        assert 1e-9 <= out_d["probability_two_random_records_match"] <= 1.0 - 1e-9
+        nn = out_d["comparisons"][0]["comparison_levels"][1:]
+        ms = [float(lv["m_probability"]) for lv in nn]
+        us = [float(lv["u_probability"]) for lv in nn]
+        assert all(1e-6 <= p <= 1.0 - 1e-6 for p in (*ms, *us))
+        assert sum(ms) == pytest.approx(1.0, abs=1e-9)
+        assert sum(us) == pytest.approx(1.0, abs=1e-9)
+        if m1 > m2:
+            assert ms[0] >= ms[1]
+        elif m2 > m1:
+            assert ms[1] >= ms[0]
+        if u1 > u2:
+            assert us[0] >= us[1]
+        elif u2 > u1:
+            assert us[1] >= us[0]
+    finally:
+        con.close()
 
 
 # ---------------------------------------------------------------------------

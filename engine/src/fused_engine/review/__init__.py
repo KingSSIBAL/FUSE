@@ -12,6 +12,7 @@ from .calibration import _solve_linear_system as _solve_linear_system
 from .calibration import apply_beta_calibration as apply_beta_calibration
 from .calibration import certify_ltt_3zone_thresholds as certify_ltt_3zone_thresholds
 from .calibration import detect_noisy_labels_confident_learning as detect_noisy_labels_confident_learning
+from .calibration import fit_asymmetric_beta_calibration as fit_asymmetric_beta_calibration
 from .calibration import fit_noise_aware_beta_calibration as fit_noise_aware_beta_calibration
 from .holdout import HOLDOUT_PAIR_SEP as HOLDOUT_PAIR_SEP
 from .holdout import _band0_rel_sql as _band0_rel_sql
@@ -27,6 +28,7 @@ from .oasis import compute_oasis_f1_propensities_duckdb as compute_oasis_f1_prop
 from .oasis import estimate_active_inference_metrics as estimate_active_inference_metrics
 from .oasis import estimate_active_inference_metrics_chunked as estimate_active_inference_metrics_chunked
 from .oasis import estimate_active_inference_metrics_duckdb as estimate_active_inference_metrics_duckdb
+from .oasis import update_oasis_f1_propensities as update_oasis_f1_propensities
 from .sampling import _source_meta as _source_meta
 from .sampling import apportion_batch_quotas as apportion_batch_quotas
 from .sampling import materialize_round_candidates as materialize_round_candidates
@@ -47,9 +49,11 @@ __all__ = [
     "estimate_active_inference_metrics",
     "estimate_active_inference_metrics_chunked",
     "estimate_active_inference_metrics_duckdb",
+    "fit_asymmetric_beta_calibration",
     "fit_noise_aware_beta_calibration",
     "materialize_holdout_candidates",
     "materialize_round_candidates",
     "sample_holdout_bands",
     "sample_review_batch_cte",
+    "update_oasis_f1_propensities",
 ]

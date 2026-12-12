@@ -193,7 +193,7 @@ def _verify_positive_only_m_estimation(
         assert mp == pytest.approx(mm, abs=1e-12)
         assert up == pytest.approx(um, abs=1e-12)
 
-    with pytest.raises(ValueError, match=r"0 clerical_match_score = 1\.0 rows"):
+    with pytest.raises(ValueError, match=r"0 clerical_match_score >= 0\.5 rows"):
         estimate_m_from_pairwise_labels(lnk_pos, "_cal_neg_only")
 
 

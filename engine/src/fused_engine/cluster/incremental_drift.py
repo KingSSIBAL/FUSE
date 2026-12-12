@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from typing import Any
 
 _PROB_EPS: float = 1e-6
+_MAX_STD_FEAT: float = 1e6
 
 
 def _cluster_overlaps(members: AbstractSet[str], member_to_old: Mapping[str, list[int]]) -> dict[int, int]:
@@ -156,13 +157,30 @@ def _ref_moments(vectors: Sequence[Sequence[float]]) -> tuple[list[float], list[
     n = len(vectors)
     d = len(vectors[0])
     cleaned = [_clean_vector(row, d, "reference_vectors") for row in vectors]
-    means = [sum(row[j] for row in cleaned) / n for j in range(d)]
+    means = [math.fsum(row[j] / n for row in cleaned) for j in range(d)]
     scales: list[float] = []
     for j in range(d):
-        var = sum((row[j] - means[j]) ** 2 for row in cleaned) / n
-        std = math.sqrt(var)
-        scales.append(std if std > _PROB_EPS else 1.0)
+        m_j = means[j]
+        max_dev = max((abs(row[j] - m_j) for row in cleaned), default=0.0)
+        if not math.isfinite(max_dev):
+            max_dev = max(abs(row[j]) for row in cleaned) or 1.0
+        if max_dev <= _PROB_EPS:
+            scales.append(1.0)
+            continue
+        scaled_sq = math.fsum(((row[j] / max_dev) - (m_j / max_dev)) ** 2 for row in cleaned)
+        std = max_dev * math.sqrt(scaled_sq / n)
+        scales.append(std if math.isfinite(std) and std > _PROB_EPS else 1.0)
     return means, scales
+
+
+def _standardize_component(val: float, mean: float, scale: float) -> float:
+    diff = val - mean
+    if not math.isfinite(diff):
+        return _MAX_STD_FEAT if val >= mean else -_MAX_STD_FEAT
+    z = diff / scale
+    if not math.isfinite(z) or abs(z) > _MAX_STD_FEAT:
+        return math.copysign(_MAX_STD_FEAT, z if z != 0.0 else diff)
+    return z
 
 
 def _logistic_step(
@@ -188,8 +206,12 @@ def _fit_logistic_l2(
     samples = [(v, 1.0) for v in x_pos] + [(v, 0.0) for v in x_neg]
     theta = [0.0] * len(samples[0][0])
     bias = 0.0
+    mean_sq = math.fsum(math.fsum(x * x for x in v) for v, _ in samples) / len(samples)
+    # Upper bound on Hessian max eigenvalue guarantees monotone L2-logistic GD convergence for all l2_reg >= 0.
+    lip = 0.25 * (mean_sq + 1.0) + l2_reg
+    eff_lr = min(lr, 1.0 / lip) if math.isfinite(lip) and lip > 0.0 else (0.0 if lip > 0.0 else lr)
     for _ in range(epochs):
-        theta, bias = _logistic_step(samples, theta, bias, l2_reg, lr)
+        theta, bias = _logistic_step(samples, theta, bias, l2_reg, eff_lr)
     return theta, bias
 
 
@@ -309,7 +331,7 @@ class SequentialEC2STMonitor:
 
     def _standardize(self, vec: Sequence[float]) -> list[float]:
         clean = _clean_vector(vec, self._dim, "vector")
-        return [(clean[j] - self._means[j]) / self._scales[j] for j in range(self._dim)]
+        return [_standardize_component(clean[j], self._means[j], self._scales[j]) for j in range(self._dim)]
 
     def _sample_ref_slice(self, pool: Sequence[list[float]], n: int) -> list[list[float]]:
         if n <= len(pool):
@@ -468,8 +490,10 @@ def update_online_em_m_gated(
     step: int,
     *,
     shock_threshold: float = 0.25,
-    eta_floor: float = 0.10,
+    eta_floor: float = 0.0,
     alpha_decay: float = 0.6,
+    consecutive_shocks: int = 0,
+    shock_patience: int = 3,
 ) -> tuple[float, bool]:
     """Cappe-Moulines gated stochastic approximation update for m-probabilities."""
     m_f = _finite_float(m_hat, "m_hat")
@@ -478,19 +502,45 @@ def update_online_em_m_gated(
     shock_f = _finite_float(shock_threshold, "shock_threshold")
     floor_f = _finite_float(eta_floor, "eta_floor")
     decay_f = _finite_float(alpha_decay, "alpha_decay")
-    if shock_f < 0.0 or not (0.0 <= floor_f <= 1.0) or decay_f < 0.0:
-        raise ValueError("shock_threshold >= 0, eta_floor in [0, 1], and alpha_decay >= 0 are required")
-    if abs(obs_f - m_f) >= shock_f:
+    streak_i = _non_bool_int(consecutive_shocks, "consecutive_shocks")
+    patience_i = _non_bool_int(shock_patience, "shock_patience")
+    if shock_f < 0.0 or not (0.0 <= floor_f <= 1.0) or decay_f < 0.0 or streak_i < 0 or patience_i < 1:
+        raise ValueError(
+            "shock_threshold >= 0, eta_floor in [0, 1], alpha_decay >= 0, consecutive_shocks >= 0, and shock_patience >= 1 are required"
+        )
+    if abs(obs_f - m_f) >= shock_f and (streak_i + 1) < patience_i:
         return _clamp_prob(m_f), False
     eta = min(1.0, max((max(step_i, 0) + 2) ** (-decay_f), floor_f))
     m_new = (1.0 - eta) * m_f + eta * obs_f
     return _clamp_prob(m_new), True
 
 
-def compute_prior_shift_bits(n_base: int, n_curr: int) -> float:
-    """Compute Fellegi-Sunter prior shift in bits: log2(n_base / n_curr) when both > 0."""
+def compute_prior_shift_bits(
+    n_base: int,
+    n_curr: int,
+    *,
+    prior_match_prob: float | None = None,
+    link_only: bool = False,
+    n_base_other: int | None = None,
+    n_curr_other: int | None = None,
+) -> float:
+    """Compute Fellegi-Sunter prior log-odds shift in bits for dedupe or 2-source link_only."""
     b_i = _non_bool_int(n_base, "n_base")
     c_i = _non_bool_int(n_curr, "n_curr")
     if b_i <= 0 or c_i <= 0:
         return 0.0
-    return math.log2(b_i / c_i)
+    if link_only and n_base_other is not None and n_curr_other is not None:
+        bo_i = _non_bool_int(n_base_other, "n_base_other")
+        co_i = _non_bool_int(n_curr_other, "n_curr_other")
+        if bo_i <= 0 or co_i <= 0:
+            return 0.0
+        ratio = max(b_i, bo_i) / max(c_i, co_i)
+    else:
+        ratio = b_i / c_i
+    if prior_match_prob is None:
+        return math.log2(ratio)
+    p0 = _finite_float(prior_match_prob, "prior_match_prob")
+    if not (0.0 < p0 < 1.0):
+        raise ValueError("prior_match_prob must lie in (0, 1)")
+    p1 = _clamp_prob(p0 * ratio)
+    return math.log2((p1 * (1.0 - p0)) / (p0 * (1.0 - p1)))

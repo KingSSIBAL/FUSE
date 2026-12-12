@@ -15,6 +15,7 @@ from fused_engine.cluster.incremental_common import (
     _configured_uid_cols,
     _detect_multisource,
     _effective_source_canon_map,
+    _extract_uid,
     _qualify_uid,
     _should_mount_active_clusters,
     _table_exists,
@@ -26,6 +27,7 @@ from fused_engine.cluster.incremental_persist import (
     persist_incremental_results,
 )
 from fused_engine.cluster.incremental_scoring import _find_missing_link_edges, _load_incremental_model_settings
+from fused_engine.cluster.incremental_scoring.splink_score import _BATCH_SCORE_DEFAULT_TMW
 from fused_engine.cluster.incremental_subgraph import (
     _make_cid_exists_checker,
     _next_available_cid,
@@ -125,6 +127,56 @@ def _resolve_non_subgraph_cid_collisions(
     return used_cids
 
 
+def _load_early_mlcl_for_batch(
+    store: ProjectStore | None,
+    recs: Sequence[dict[str, Any]],
+    uid_cols: Sequence[str],
+    src_uid_map: Mapping[str, str],
+    src_canon_map: Mapping[str, str],
+    *,
+    is_ms: bool,
+    use_sbl: bool,
+    threshold_weight: float,
+    cfg: Mapping[str, Any] | None,
+) -> tuple[
+    tuple[list[tuple[str, str]], list[tuple[str, str]]], set[tuple[str, str]], dict[str, list[dict[str, Any]]], set[str]
+]:
+    if store is None:
+        return ([], []), set(), {}, set()
+    from fused_engine.cluster.runner import resolve_store_mlcl_pairs
+
+    cl_pairs, ml_pairs = resolve_store_mlcl_pairs(
+        store, dict(src_canon_map), has_ms=is_ms, use_sbl=use_sbl, eff_cfg=cfg
+    )
+    cl_keys: set[tuple[str, str]] = set()
+    for u, v in cl_pairs:
+        ku = _uid_cmp_key(u, is_ms=is_ms, src_canon_map=src_canon_map)
+        kv = _uid_cmp_key(v, is_ms=is_ms, src_canon_map=src_canon_map)
+        cl_keys.add((ku, kv) if ku <= kv else (kv, ku))
+    if not ml_pairs:
+        return (cl_pairs, ml_pairs), cl_keys, {}, set()
+    batch_cmp = {
+        _uid_cmp_key(str(ru), is_ms=is_ms, src_canon_map=src_canon_map)
+        for rec in recs
+        if (ru := _extract_uid(rec, uid_cols, source_uid_map=src_uid_map, source_canon_map=src_canon_map)) is not None
+    }
+    ml_w = max(float(threshold_weight), 0.0) + 1e5
+    ml_links_by_uid: dict[str, list[dict[str, Any]]] = {}
+    ml_targets: set[str] = set()
+    for u, v in ml_pairs:
+        ku = _uid_cmp_key(u, is_ms=is_ms, src_canon_map=src_canon_map)
+        kv = _uid_cmp_key(v, is_ms=is_ms, src_canon_map=src_canon_map)
+        if ku == kv or ((ku, kv) if ku <= kv else (kv, ku)) in cl_keys:
+            continue
+        if ku in batch_cmp:
+            ml_links_by_uid.setdefault(ku, []).append({"target_uid": v, "match_weight": ml_w})
+            ml_targets.add(v)
+        if kv in batch_cmp:
+            ml_links_by_uid.setdefault(kv, []).append({"target_uid": u, "match_weight": ml_w})
+            ml_targets.add(u)
+    return (cl_pairs, ml_pairs), cl_keys, ml_links_by_uid, ml_targets
+
+
 def _refresh_bridges_after_rescore(
     bridges: list[dict[str, Any]],
     recs: Sequence[dict[str, Any]],
@@ -140,6 +192,8 @@ def _refresh_bridges_after_rescore(
     threshold_weight: float,
     pending_bridge_uids: AbstractSet[str],
     in_job_new_cids: AbstractSet[str],
+    cl_keys: AbstractSet[tuple[str, str]] = frozenset(),
+    ml_links_by_uid: Mapping[str, Sequence[dict[str, Any]]] | None = None,
 ) -> None:
     if not bridges:
         return
@@ -156,6 +210,8 @@ def _refresh_bridges_after_rescore(
         threshold_weight=threshold_weight,
         bridge_uids=pending_bridge_uids,
         in_job_new_cids=in_job_new_cids,
+        cl_keys=cl_keys,
+        ml_links_by_uid=ml_links_by_uid,
     )
     comp_by_idx = _find_batch_bridge_components(staged, src_canon_map, is_ms=is_ms, new_cids_by_idx=new_cids_by_idx)
     by_uid_mw = {
@@ -250,6 +306,17 @@ def match_incremental_subgraph(
     )
     rescored_prior_cids = set(rescored_prior_cl.values())
     rescored_cmp_uids = {_uid_cmp_key(q_u, is_ms=is_ms, src_canon_map=src_canon_map) for q_u, _ in rescored_uids}
+    preloaded_mlcl, cl_keys, ml_links_by_uid, ml_targets = _load_early_mlcl_for_batch(
+        store,
+        recs,
+        uid_cols,
+        src_uid_map,
+        src_canon_map,
+        is_ms=is_ms,
+        use_sbl=use_sbl,
+        threshold_weight=threshold_weight,
+        cfg=cfg,
+    )
     existing_cl = _fetch_existing_clusters_for_targets(
         con,
         clusters_table,
@@ -260,6 +327,7 @@ def match_incremental_subgraph(
         uid_cols=uid_cols,
         source_uid_map=src_uid_map,
         pending_bridge_uids=pending_bridge_uids,
+        extra_targets=ml_targets,
     )
     if rescored_cmp_uids:
         existing_cl = {
@@ -282,6 +350,8 @@ def match_incremental_subgraph(
         pending_bridge_uids=pending_bridge_uids,
         in_job_new_cids=in_job_new_cids,
         rescored_prior_uids=set(rescored_prior_cl),
+        cl_keys=cl_keys,
+        ml_links_by_uid=ml_links_by_uid,
     )
     reserved_non_sg = _resolve_non_subgraph_cid_collisions(
         con, clusters_table, assigned, touched_cids | rescored_prior_cids, is_ms=is_ms, source_canon_map=src_canon_map
@@ -329,6 +399,7 @@ def match_incremental_subgraph(
             method=resolved_method,
             model_version=model_version,
             neg_links_by_uid=neg_links,
+            preloaded_mlcl=preloaded_mlcl,
         )
         assigned.extend(sg_ass)
         touched_cids.update(sg_t)
@@ -346,10 +417,13 @@ def match_incremental_subgraph(
             threshold_weight=threshold_weight,
             pending_bridge_uids=pending_bridge_uids,
             in_job_new_cids=in_job_new_cids,
+            cl_keys=cl_keys,
+            ml_links_by_uid=ml_links_by_uid,
         )
     update_active = _should_mount_active_clusters(store, clusters_table, model_version)
     telemetry_out: dict[str, Any] = {}
     if persist:
+        drift_min_w = _BATCH_SCORE_DEFAULT_TMW if scored_rows else None
         _inc_attr("persist_incremental_results", persist_incremental_results)(
             con,
             store,
@@ -363,6 +437,8 @@ def match_incremental_subgraph(
             force_clusters_persist=True,
             telemetry_out=telemetry_out,
             seed=su.resolve_project_seed(cfg),
+            min_match_weight=drift_min_w,
+            threshold_weight=float(threshold_weight),
         )
     else:
         _stage_unpersisted_incremental(

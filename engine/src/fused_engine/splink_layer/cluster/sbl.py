@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import uuid
 from typing import TYPE_CHECKING, Any
 
@@ -24,7 +25,8 @@ from fused_engine.splink_layer.cluster.sbl_prep import (
     _resolve_sbl_sources,
     _sanitize_sbl_sources,
 )
-from fused_engine.sqlutil import escape_identifier, iter_rows, qualify_uid_sql, sql_str
+from fused_engine.sqlutil import escape_identifier, iter_rows, sql_str
+from fused_engine.sqlutil.identifiers import injective_uid_sql
 
 if TYPE_CHECKING:
     from fused_engine.splink_layer.cluster.common import _Con
@@ -36,9 +38,33 @@ def _order_bipartite_side(nodes: set[str], min_tb: dict[str, int], ties: str) ->
     return sorted(nodes, reverse=(ties == "highest_weight"))
 
 
+def _filter_global_tie_pairs(
+    types: list[int],
+    el_pairs: list[tuple[int, int]],
+    weights: list[float],
+    best_pairs: list[tuple[int, int]],
+    ig_mod: Any,
+) -> list[tuple[int, int]]:
+    ew = dict(zip(el_pairs, weights, strict=True))
+    opt_sum = sum(ew[p] for p in best_pairs)
+    tol = 1e-9 * max(1.0, opt_sum)
+    kept: list[tuple[int, int]] = []
+    for pair in best_pairs:
+        alt_edges = [p for p in el_pairs if p != pair]
+        alt_w = [ew[p] for p in alt_edges]
+        alt_g = ig_mod.Graph.Bipartite(types, alt_edges)
+        alt_m = alt_g.maximum_bipartite_matching(weights=alt_w)
+        alt_sum = sum(ew[(int(e.source), int(e.target))] for e in alt_m.edges())
+        if alt_sum < opt_sum - tol:
+            kept.append(pair)
+    return kept
+
+
 def _solve_bipartite_comp(
-    cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any
+    cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any, *, drop_ties: bool = False
 ) -> list[tuple[str, str]]:
+    if not cedges:
+        return []
     if len(cedges) == 1:
         u0, v0, _, _ = cedges[0]
         return [(all_nodes[u0], all_nodes[v0])]
@@ -58,9 +84,15 @@ def _solve_bipartite_comp(
     lm = {u: i for i, u in enumerate(u_nodes)}
     rm = {v: nl + i for i, v in enumerate(v_nodes)}
     local_nodes = u_nodes + v_nodes
-    sub = ig_mod.Graph.Bipartite([0] * nl + [1] * len(v_nodes), [(lm[u], rm[v]) for u, v, _, _ in cedges])
-    matching = sub.maximum_bipartite_matching(weights=[w for _, _, w, _ in cedges])
-    return [(all_nodes[local_nodes[int(e.source)]], all_nodes[local_nodes[int(e.target)]]) for e in matching.edges()]
+    types = [0] * nl + [1] * len(v_nodes)
+    el_pairs = [(lm[u], rm[v]) for u, v, _, _ in cedges]
+    weights = [w for _, _, w, _ in cedges]
+    sub = ig_mod.Graph.Bipartite(types, el_pairs)
+    matching = sub.maximum_bipartite_matching(weights=weights)
+    best_pairs = [(int(e.source), int(e.target)) for e in matching.edges()]
+    if drop_ties and len(cedges) > len(best_pairs):
+        best_pairs = _filter_global_tie_pairs(types, el_pairs, weights, best_pairs, ig_mod)
+    return [(all_nodes[local_nodes[s]], all_nodes[local_nodes[t]]) for s, t in best_pairs]
 
 
 def _match_bipartite_component(
@@ -69,7 +101,9 @@ def _match_bipartite_component(
     l_set: set[str] = set()
     r_set: set[str] = set()
     min_tb: dict[str, int] = {}
-    for u, v, _, tb in rows:
+    for u, v, w, tb in rows:
+        if not math.isfinite(w):
+            continue
         l_set.add(u)
         r_set.add(v)
         min_tb[u] = min(min_tb[u], tb) if u in min_tb else tb
@@ -80,9 +114,13 @@ def _match_bipartite_component(
     l_idx = {u: i for i, u in enumerate(l_nodes)}
     r_idx = {v: len(l_nodes) + i for i, v in enumerate(r_nodes)}
     # Shift by threshold so every above-threshold edge has strictly positive excess weight without distorting multi-edge vs single-edge trade-offs.
-    raw_edges = ((l_idx[u], r_idx[v], max(w - tau, 0.0) + 1e-6, tb) for u, v, w, tb in rows)
+    raw_edges = [
+        (l_idx[u], r_idx[v], min(max(w - tau, 0.0) + 1e-6, 1e150), tb)
+        for u, v, w, tb in rows
+        if math.isfinite(w) and math.isfinite(w - tau)
+    ]
     cedges = sorted(raw_edges, key=(lambda e: (e[3], e[0], e[1])) if ties == "random" else (lambda e: (e[0], e[1])))
-    return _solve_bipartite_comp(cedges, all_nodes, ig_mod)
+    return _solve_bipartite_comp(cedges, all_nodes, ig_mod, drop_ties=(ties == "drop"))
 
 
 def _propagate_bipartite_components_sql(con: _Con) -> int:
@@ -203,24 +241,19 @@ def _cluster_sbl_bipartite_exact(
     ties: str,
     threshold_match_weight: float | None,
 ) -> None:
-    drop_qual = (
-        " QUALIFY COUNT(*) OVER (PARTITION BY l_id, w) = 1 AND COUNT(*) OVER (PARTITION BY r_id, w) = 1"
-        if ties == "drop"
-        else ""
-    )
     s0_lit = sql_str(s0)
     thr_sql = (
-        f" AND CAST(e.w AS DOUBLE) >= {float(threshold_match_weight)}" if threshold_match_weight is not None else ""
+        f" AND isfinite(CAST(e.w AS DOUBLE)) AND CAST(e.w AS DOUBLE) >= {float(threshold_match_weight)}"
+        if threshold_match_weight is not None
+        else " AND isfinite(CAST(e.w AS DOUBLE))"
     )
     con.execute(
         "CREATE OR REPLACE TEMP TABLE _fused_sbl_xe AS "  # noqa: S608
-        "WITH xe AS ("
         f"SELECT CASE WHEN nl.source_dataset = {s0_lit} THEN CAST(e.u AS VARCHAR) ELSE CAST(e.v AS VARCHAR) END AS l_id, "
         f"CASE WHEN nl.source_dataset = {s0_lit} THEN CAST(e.v AS VARCHAR) ELSE CAST(e.u AS VARCHAR) END AS r_id, "
         "CAST(e.w AS DOUBLE) AS w, CAST(e.tb AS UBIGINT) AS tb "
         "FROM _fused_sbl_valid e JOIN _fused_sbl_nodes nl ON e.u = nl.unique_id JOIN _fused_sbl_nodes nr ON e.v = nr.unique_id "
         f"WHERE nl.source_dataset != nr.source_dataset{thr_sql}"
-        f") SELECT l_id, r_id, w, tb FROM xe{drop_qual}"
     )
     stats = con.execute("SELECT COUNT(*), MIN(w) FROM _fused_sbl_xe").fetchone()
     if not stats or int(stats[0]) == 0:
@@ -292,6 +325,12 @@ def cluster_single_best_links_standalone(
     ties = "lowest_id" if raw_ties is None else str(raw_ties)
     if ties not in _VALID_TIES:
         raise ValueError(f"Unsupported ties_method {ties!r}; expected one of {sorted(_VALID_TIES)}")
+    raw_thr = kw.get("threshold_match_weight")
+    thr_val: float | None = None
+    if raw_thr is not None:
+        if isinstance(raw_thr, bool) or not math.isfinite(float(raw_thr)):
+            raise ValueError(f"threshold_match_weight must be finite, got {raw_thr!r}")
+        thr_val = float(raw_thr)
     raw = getattr(con, "_raw", con)
     out_q, nt_q, et_q = (
         escape_identifier(output_table_name),
@@ -301,10 +340,12 @@ def cluster_single_best_links_standalone(
     nc = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {nt_q}").fetchall()}
     ec = {str(r[0]).lower() for r in con.execute(f"DESCRIBE {et_q}").fetchall()}
     hs = "source_dataset" in nc and "source_dataset_l" in ec and "source_dataset_r" in ec
-    n_uid = qualify_uid_sql("unique_id", "source_dataset") if hs else "unique_id"
-    e_ul = qualify_uid_sql("unique_id_l", "source_dataset_l") if hs else "unique_id_l"
-    e_ur = qualify_uid_sql("unique_id_r", "source_dataset_r") if hs else "unique_id_r"
-    cnt = con.execute(f"SELECT COUNT(*) FROM {et_q} WHERE {e_ul} != {e_ur}").fetchone()  # noqa: S608
+    n_uid = injective_uid_sql("unique_id", "source_dataset") if hs else "unique_id"
+    e_ul = injective_uid_sql("unique_id_l", "source_dataset_l") if hs else "unique_id_l"
+    e_ur = injective_uid_sql("unique_id_r", "source_dataset_r") if hs else "unique_id_r"
+    cnt = con.execute(
+        f"SELECT COUNT(*) FROM {et_q} WHERE {e_ul} IS NOT NULL AND {e_ur} IS NOT NULL AND {e_ul} != {e_ur}"  # noqa: S608
+    ).fetchone()
     if not cnt or int(cnt[0]) == 0:
         con.execute(
             f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}"  # noqa: S608
@@ -337,17 +378,15 @@ def cluster_single_best_links_standalone(
             seed=int(seed),
             src_sql=src_sql,
             build_edges=bool(src_sql) and not is_two_src,
+            threshold_match_weight=thr_val,
         )
-        uj = qualify_uid_sql("u.unique_id", "u.source_dataset") if hs else "u.unique_id"
+        uj = injective_uid_sql("u.unique_id", "u.source_dataset") if hs else "u.unique_id"
         cs_u = _cols_sql(con, nt_q, "u")
         if not src_sql:
             _cluster_sbl_single_source(con, raw, out_q, nt_q, uj, cs_u, edge_ord_sql)
             return
         if is_two_src:
-            raw_thr = kw.get("threshold_match_weight")
-            _cluster_sbl_bipartite_exact(
-                con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs[0], ties, None if raw_thr is None else float(raw_thr)
-            )
+            _cluster_sbl_bipartite_exact(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs[0], ties, thr_val)
             return
         _cluster_sbl_multisource_splink(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs, ties)
     finally:

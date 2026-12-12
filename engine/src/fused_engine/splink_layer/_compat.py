@@ -9,6 +9,7 @@ import logging
 import math
 import threading
 import uuid
+import weakref
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, cast
 
@@ -320,6 +321,29 @@ def _collect_level_snapshots(
             samples.setdefault((cname, idx, tag), []).extend(vals)
     raw_m, raw_u = safe_level_probabilities(lv, raw=True)
     return (raw_m is not None and raw_m < eps) or (raw_u is not None and raw_u < eps)
+
+
+_CARRIED_EM_SAMPLES: weakref.WeakKeyDictionary[Any, dict[tuple[str, int, str], list[float]]] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def get_carried_em_samples(linker: Any) -> dict[tuple[str, int, str], list[float]]:
+    """Return carried pre-clone EM probability samples for `linker` without mutating Splink internals."""
+    try:
+        raw = _CARRIED_EM_SAMPLES.get(linker)
+    except TypeError:
+        return {}
+    return {k: list(vs) for k, vs in raw.items()} if raw else {}
+
+
+def set_carried_em_samples(linker: Any, samples: Mapping[tuple[str, int, str], list[float]]) -> None:
+    """Attach (or clear when empty) carried pre-clone EM probability samples disjoint from native snapshots."""
+    with contextlib.suppress(TypeError):
+        if not samples:
+            _CARRIED_EM_SAMPLES.pop(linker, None)
+        else:
+            _CARRIED_EM_SAMPLES[linker] = {k: list(vs) for k, vs in samples.items()}
 
 
 def trained_prob_snapshots(linker: Any, eps: float = 1e-6) -> tuple[dict[tuple[str, int, str], list[float]], set[str]]:

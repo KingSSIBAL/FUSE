@@ -43,10 +43,20 @@ if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
 
 
+_BATCH_SCORE_DEFAULT_TMW: float = -8.0
+
+
 def _create_inc_tf_temp_table(
-    con: duckdb.DuckDBPyConnection, ex_views: Mapping[str, str], col: str, tf_view: str, tmp_tf: str
+    con: duckdb.DuckDBPyConnection,
+    ex_views: Mapping[str, str],
+    col: str,
+    tf_view: str,
+    tmp_tf: str,
+    *,
+    extra_views: Sequence[str] = (),
 ) -> bool:
-    sources = [v for v in ex_views.values() if col.lower() in {c.lower() for c in su.describe_cols(con, v)}]
+    all_views = [*ex_views.values(), *extra_views]
+    sources = [v for v in all_views if col.lower() in {c.lower() for c in su.describe_cols(con, v)}]
     if not sources:
         return False
     qc = su.escape_identifier(col)
@@ -56,27 +66,44 @@ def _create_inc_tf_temp_table(
     return True
 
 
+def _view_has_novel_tf_values(con: duckdb.DuckDBPyConnection, new_view: str | None, tf_tbl: str, col: str) -> bool:
+    if not new_view or not _table_exists(con, new_view) or not _table_exists(con, tf_tbl):
+        return False
+    if col.lower() not in {c.lower() for c in su.describe_cols(con, new_view)}:
+        return False
+    qc = su.escape_identifier(col)
+    row = con.execute(
+        f"SELECT 1 FROM {su.escape_identifier(new_view)} nv "  # noqa: S608
+        f"WHERE nv.{qc} IS NOT NULL AND NOT EXISTS ("
+        f"SELECT 1 FROM {su.escape_identifier(tf_tbl)} tf WHERE tf.{qc} = nv.{qc}) LIMIT 1"
+    ).fetchone()
+    return row is not None
+
+
 def _ensure_incremental_tf_lookups(
     con: duckdb.DuckDBPyConnection,
     linker: Any,
     ex_views: Mapping[str, str],
     tf_sdfs: list[Any],
     temp_tf_tbls: list[str],
+    *,
+    new_view: str | None = None,
 ) -> None:
     from fused_engine.cluster import incremental as _inc_mod
 
     create_tf_fn = getattr(_inc_mod, "_create_inc_tf_temp_table", _create_inc_tf_temp_table)
+    extra = (new_view,) if new_view else ()
     for raw_col in _c.linker_tf_column_names(linker):
         col = su.unquote_identifier(raw_col)
         if not su.SAFE_IDENTIFIER_REGEX.match(col):
             continue
         tf_view = f"tf_{col}"
         tmp_tf = f"_fused_inc_tf_{col}"
-        if _table_exists(con, tf_view):
+        if _table_exists(con, tf_view) and not _view_has_novel_tf_values(con, new_view, tf_view, col):
             tf_sdfs.append(_c.register_linker_tf_lookup(linker, con, tf_view, col))
-        elif _table_exists(con, tmp_tf):
+        elif _table_exists(con, tmp_tf) and not _view_has_novel_tf_values(con, new_view, tmp_tf, col):
             tf_sdfs.append(_c.register_linker_tf_lookup(linker, con, tmp_tf, col))
-        elif ex_views and create_tf_fn(con, ex_views, col, tf_view, tmp_tf):
+        elif (ex_views or extra) and create_tf_fn(con, ex_views, col, tf_view, tmp_tf, extra_views=extra):
             temp_tf_tbls.append(tmp_tf)
             tf_sdfs.append(_c.register_linker_tf_lookup(linker, con, tmp_tf, col))
 
@@ -176,11 +203,12 @@ def _score_unscored_with_splink(
         linker = create_splink_linker(
             con, ex_views or {"delta": new_view}, settings, temp_dir=temp_dir, validate_settings=False
         )
-        _ensure_incremental_tf_lookups(con, linker, ex_views, tf_sdfs, temp_tf_tbls)
+        _ensure_incremental_tf_lookups(con, linker, ex_views, tf_sdfs, temp_tf_tbls, new_view=new_view)
         new_sdf = linker._db_api.register(
             con.table(new_view), table_name=f"__splink__inc_new_{tok}", dataset_display_name="delta"
         )
-        score_thr: float | None = None if keep_subthreshold else float(threshold_weight)
+        # Match batch predict.py default truncation floor (-8.0) so drift distributions share identical support.
+        score_thr: float | None = None if keep_subthreshold else min(float(threshold_weight), _BATCH_SCORE_DEFAULT_TMW)
         within_sdf, between_sdf = _run_splink_predict_calls(linker, ex_views, new_sdf, len(unscored), score_thr)
         if evaluated_raw_out is not None:
             evaluated_raw_out.update(q_to_raw.values())

@@ -661,3 +661,34 @@ def test_prop_rare_token_idf_corpus_df_ordering_and_permutation_invariants() -> 
         _check()
     finally:
         con.close()
+
+
+def test_pr43_60_rare_token_link_only_without_corpus_retains_singleton_cross_source_tokens() -> None:
+    """PR43-60: Direct plan/preview with link_type='link_only' and no df_corpus_from_sql retains 1:1 cross-source tokens."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            'CREATE TABLE "src_lo_a" ("__row" BIGINT, "org" VARCHAR); '
+            "INSERT INTO \"src_lo_a\" VALUES (1, 'Xylophone Holdings'), (2, 'Quantum Holdings');"
+        )
+        ddl, jn, val_e, drp = plan_rare_token_idf_sql(
+            "__rt_lo",
+            '"src_lo_a" AS "src"',
+            '"src"."__row"',
+            '"src"."org"',
+            {"min_df": 2, "max_df": 200, "top_k": 2},
+            link_type="link_only",
+        )
+        con.execute(ddl)
+        out = dict(con.execute(f'SELECT "src"."__row", {val_e} FROM "src_lo_a" AS "src" {jn}').fetchall())
+        con.execute(drp)
+        assert "xylophone" in out[1]
+        assert "quantum" in out[2]
+
+        prev = preview_rare_token_idf(con, ["Xylophone Holdings", "Quantum Holdings"], link_type="link_only")
+        assert prev[0] is not None
+        assert "xylophone" in prev[0]
+        assert prev[1] is not None
+        assert "quantum" in prev[1]
+    finally:
+        con.close()

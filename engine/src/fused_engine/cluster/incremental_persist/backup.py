@@ -266,6 +266,28 @@ def _record_persist_tombstones_and_telemetry(
             telemetry_out["drift_telemetry"] = drift_telemetry
 
 
+def _count_two_source_sizes(con: duckdb.DuckDBPyConnection, table_name: str) -> tuple[int, int] | None:
+    if not _table_exists(con, table_name):
+        return None
+    cols = {c.lower() for c in su.describe_cols(con, table_name)}
+    q_tbl = su.escape_identifier(table_name)
+    if "source_dataset" in cols:
+        rows = con.execute(
+            f"SELECT LOWER(TRIM(CAST(source_dataset AS VARCHAR))) AS s, COUNT(*) FROM {q_tbl} "  # noqa: S608
+            "WHERE source_dataset IS NOT NULL AND TRIM(CAST(source_dataset AS VARCHAR)) != '' GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    elif "unique_id" in cols:
+        rows = con.execute(
+            f"SELECT LOWER(TRIM(split_part(CAST(unique_id AS VARCHAR), ':', 1))) AS s, COUNT(*) FROM {q_tbl} "  # noqa: S608
+            "WHERE strpos(CAST(unique_id AS VARCHAR), ':') > 0 GROUP BY 1 ORDER BY 1"
+        ).fetchall()
+    else:
+        return None
+    if len(rows) != 2:
+        return None
+    return int(rows[0][1]), int(rows[1][1])
+
+
 def persist_incremental_results(
     con: duckdb.DuckDBPyConnection,
     store: ProjectStore,
@@ -281,6 +303,8 @@ def persist_incremental_results(
     force_clusters_persist: bool = False,
     telemetry_out: dict[str, Any] | None = None,
     seed: int | None = None,
+    min_match_weight: float | None = None,
+    threshold_weight: float = 0.0,
 ) -> None:
     from fused_engine.cluster import incremental as _inc_mod
 
@@ -297,9 +321,10 @@ def persist_incremental_results(
             con, "_fused_inc_rescored_uids"
         )
         should_persist_cl = force_clusters_persist or bool(assignments) or _table_exists(con, "_fused_inc_overlay")
-        n_base_records = _count_relation_rows(
-            con, "_fused_inc_base" if _table_exists(con, "_fused_inc_base") else clusters_table
-        )
+        base_rel = "_fused_inc_base" if _table_exists(con, "_fused_inc_base") else clusters_table
+        n_base_records = _count_relation_rows(con, base_rel)
+        is_lo_cfg = is_ms and su.normalize_link_mode((cfg or {}).get("link_mode"), default="") in ("link", "link_only")
+        base_pair_sz = _count_two_source_sizes(con, base_rel) if is_lo_cfg else None
         backup = _PersistBackupState()
         if should_persist_cl:
             _snapshot_inmem_clusters_before_persist(con, store, clusters_table, model_version, backup)
@@ -319,17 +344,29 @@ def persist_incremental_results(
             n_curr_records = (
                 _count_relation_rows(con, clusters_table) if _table_exists(con, clusters_table) else n_base_records
             )
+            curr_pair_sz = (
+                _count_two_source_sizes(con, clusters_table)
+                if (is_lo_cfg and _table_exists(con, clusters_table))
+                else base_pair_sz
+            )
             eff_seed = su.resolve_project_seed(cfg, seed)
+            eff_nb, eff_nbo = (base_pair_sz[0], base_pair_sz[1]) if base_pair_sz else (n_base_records, None)
+            eff_nc, eff_nco = (curr_pair_sz[0], curr_pair_sz[1]) if curr_pair_sz else (n_curr_records, None)
             drift_telemetry, prev_drift = (
                 _compute_drift_telemetry(
                     con,
                     store,
                     existing_edges_table,
                     model_version,
-                    n_base_records=n_base_records,
-                    n_curr_records=n_curr_records,
+                    n_base_records=eff_nb,
+                    n_curr_records=eff_nc,
                     seed=eff_seed,
                     backup=backup,
+                    min_match_weight=min_match_weight,
+                    threshold_weight=threshold_weight,
+                    link_only=bool(is_lo_cfg and base_pair_sz and curr_pair_sz),
+                    n_base_other=eff_nbo,
+                    n_curr_other=eff_nco,
                 )
                 if has_edge_changes
                 else (None, None)

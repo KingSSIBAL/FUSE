@@ -186,8 +186,8 @@ def test_bipartite_sbl_ties_threshold_none_and_fallback_keys_fast(monkeypatch: p
         m_low = {
             (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_low").fetchall()
         }
-        assert m_low[("a", "1")] == m_low[("b", "1")] == "a:1"
-        assert m_low[("b", "2")] == "b:2"
+        assert m_low[("a", "1")] == m_low[("b", "1")] == "S1:a:1"
+        assert m_low[("b", "2")] == "S1:b:2"
 
         splink_cluster.cluster_single_best_links_standalone(
             con, "t2_n", "t2_tie", "o_hw", ties_method="".join(["highest_", "weight"])
@@ -195,7 +195,7 @@ def test_bipartite_sbl_ties_threshold_none_and_fallback_keys_fast(monkeypatch: p
         m_hw = {
             (s, u): c for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_hw").fetchall()
         }
-        assert m_hw[("a", "1")] == m_hw[("b", "2")] == "a:1"
+        assert m_hw[("a", "1")] == m_hw[("b", "2")] == "S1:a:1"
 
         splink_cluster.cluster_single_best_links_standalone(
             con, "t2_n", "t2_tie", "o_drp", ties_method="".join(["dr", "op"])
@@ -245,30 +245,23 @@ def test_bipartite_sbl_ties_threshold_none_and_fallback_keys_fast(monkeypatch: p
                 (s, u): c
                 for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM o_fb_low").fetchall()
             }
-            assert m_fl[("a", "1")] == m_fl[("b", "1")] == "a:1"
-            assert m_fl[("a", "2")] == m_fl[("b", "2")] == "a:2"
+            assert m_fl[("a", "1")] == m_fl[("b", "1")] == "S1:a:1"
+            assert m_fl[("a", "2")] == m_fl[("b", "2")] == "S1:a:2"
 
-            splink_cluster.cluster_single_best_links_standalone(
-                con, "t2_n", "t2_star", "o_fb_r1", ties_method="".join(["ran", "dom"]), seed=1
-            )
-            splink_cluster.cluster_single_best_links_standalone(
-                con, "t2_n", "t2_star", "o_fb_r7", ties_method="".join(["ran", "dom"]), seed=7
-            )
-            r1 = [
-                u
-                for _, s, u in con.execute(
-                    "SELECT cluster_id, source_dataset, unique_id FROM o_fb_r1 WHERE cluster_id = 'a:1'"
-                ).fetchall()
-                if s == "b"
-            ]
-            r7 = [
-                u
-                for _, s, u in con.execute(
-                    "SELECT cluster_id, source_dataset, unique_id FROM o_fb_r7 WHERE cluster_id = 'a:1'"
-                ).fetchall()
-                if s == "b"
-            ]
-            assert r1 != r7
+            picks: set[str] = set()
+            for sd in (1, 2, 3, 4, 5, 6, 7):
+                out_t = f"o_fb_r{sd}"
+                splink_cluster.cluster_single_best_links_standalone(
+                    con, "t2_n", "t2_star", out_t, ties_method="".join(["ran", "dom"]), seed=sd
+                )
+                picks.update(
+                    str(u)
+                    for _, s, u in con.execute(
+                        f"SELECT cluster_id, source_dataset, unique_id FROM {out_t} WHERE cluster_id = 'S1:a:1'"
+                    ).fetchall()
+                    if s == "b"
+                )
+            assert len(picks) >= 2
     finally:
         con.close()
 

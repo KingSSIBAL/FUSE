@@ -1600,7 +1600,12 @@ async def test_exported_clusters_weights_bridge_within_isolation_and_clean_col_f
                         "m_probability": 0.95,
                         "u_probability": 0.005,
                     },
-                    {"sql_condition": "ELSE", "label_for_charts": "Else", "m_probability": 0.1, "u_probability": 0.9},
+                    {
+                        "sql_condition": "ELSE",
+                        "label_for_charts": "Else",
+                        "m_probability": 0.05,
+                        "u_probability": 0.995,
+                    },
                 ],
             },
             {
@@ -1617,7 +1622,12 @@ async def test_exported_clusters_weights_bridge_within_isolation_and_clean_col_f
                         "m_probability": 0.95,
                         "u_probability": 0.005,
                     },
-                    {"sql_condition": "ELSE", "label_for_charts": "Else", "m_probability": 0.1, "u_probability": 0.9},
+                    {
+                        "sql_condition": "ELSE",
+                        "label_for_charts": "Else",
+                        "m_probability": 0.05,
+                        "u_probability": 0.995,
+                    },
                 ],
             },
             {
@@ -1634,7 +1644,12 @@ async def test_exported_clusters_weights_bridge_within_isolation_and_clean_col_f
                         "m_probability": 0.95,
                         "u_probability": 0.005,
                     },
-                    {"sql_condition": "ELSE", "label_for_charts": "Else", "m_probability": 0.1, "u_probability": 0.9},
+                    {
+                        "sql_condition": "ELSE",
+                        "label_for_charts": "Else",
+                        "m_probability": 0.05,
+                        "u_probability": 0.995,
+                    },
                 ],
             },
         ],

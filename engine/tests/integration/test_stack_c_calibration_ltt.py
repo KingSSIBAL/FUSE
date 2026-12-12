@@ -105,7 +105,7 @@ async def test_stack_c_noise_beta_and_ltt_end_to_end(tmp_path: Path, monkeypatch
     monkeypatch.setenv("FUSED_TOKEN", _TOKEN)
     app = create_app()
     with ProjectStore.open_project(tmp_path / "stack_c_proj") as store:
-        ls_id = _seed_stack_c_project(store, n_per_class=150, plant_mislabels=2)
+        ls_id = _seed_stack_c_project(store, n_per_class=420, plant_mislabels=2)
         set_active_store(store)
         try:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
@@ -115,7 +115,7 @@ async def test_stack_c_noise_beta_and_ltt_end_to_end(tmp_path: Path, monkeypatch
                 assert noise_resp.status_code == 200
                 noise_body = noise_resp.json()
                 assert noise_body["model_version"] == "v1"
-                assert noise_body["total_labeled"] == 300
+                assert noise_body["total_labeled"] == 840
                 assert noise_body["suspected_count"] >= 4
                 flagged = {(it["uid_l"], it["uid_r"]) for it in noise_body["items"] if it["suspected_mislabel"]}
                 assert ("1000", "2000") in flagged
@@ -129,7 +129,7 @@ async def test_stack_c_noise_beta_and_ltt_end_to_end(tmp_path: Path, monkeypatch
                 assert beta_resp.status_code == 200
                 beta_body = beta_resp.json()
                 assert beta_body["persisted"] is True
-                assert beta_body["sample_count"] < 300
+                assert beta_body["sample_count"] < 840
                 assert 0.0 <= beta_body["ece_after"] <= 1.0
                 assert len(beta_body["reliability_bins"]) >= 2
 
@@ -187,12 +187,12 @@ async def test_stack_c_ltt_weighted_max_weight_and_seed_api(tmp_path: Path, monk
     monkeypatch.setenv("FUSED_TOKEN", _TOKEN)
     app = create_app()
     with ProjectStore.open_project(tmp_path / "stack_c_mw_proj") as store:
-        ls_id = _seed_stack_c_project(store, n_per_class=150, plant_mislabels=0)
+        ls_id = _seed_stack_c_project(store, n_per_class=260, plant_mislabels=0)
         store.write_config({**store.read_config(), "seed": 123})
         set_active_store(store)
         try:
             async with AsyncClient(transport=ASGITransport(app=app), base_url="http://127.0.0.1") as client:
-                non_unif_w = [1.0 if i % 2 == 0 else 2.0 for i in range(300)]
+                non_unif_w = [1.0 if i % 2 == 0 else 2.0 for i in range(520)]
                 missing_mw = await client.post(
                     "/api/v1/review/ltt-thresholds",
                     json={"label_set_id": ls_id, "weights": non_unif_w, "use_beta_calibration": False},

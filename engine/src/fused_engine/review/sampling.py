@@ -57,10 +57,15 @@ def _source_meta(
     )
     mw = cols.get("match_weight", "match_weight")
     q_mw = su.escape_identifier(mw)
+    mw_d = f"CAST({q_mw} AS DOUBLE)"
+    mp_fallback = (
+        f"CASE WHEN {mw_d} >= 0.0 THEN 1.0 / (1.0 + pow(2.0, -LEAST(500.0, {mw_d}))) "
+        f"ELSE pow(2.0, GREATEST(-500.0, {mw_d})) / (1.0 + pow(2.0, GREATEST(-500.0, {mw_d}))) END"
+    )
     mp = (
-        f"COALESCE({su.escape_identifier(cols['match_probability'])}, 1.0 / (1.0 + pow(2.0, -{q_mw})))"
+        f"COALESCE({su.escape_identifier(cols['match_probability'])}, {mp_fallback})"
         if "match_probability" in cols
-        else f"1.0 / (1.0 + pow(2.0, -{q_mw}))"
+        else mp_fallback
     )
     return src_sql, cols, uid_l, uid_r, src_l, src_r, mw, mp
 
@@ -198,14 +203,20 @@ def _pair_excl_sql(pair_tbl: str | None, uid_l_expr: str, src_l_expr: str, uid_r
 def apportion_batch_quotas(
     batch_size: int, mix_uncertain: float, mix_random: float, mix_suspicious: float
 ) -> tuple[tuple[int, int, int], tuple[float, float, float]]:
-    w0 = max(0.0, float(mix_uncertain))
-    w1 = max(0.0, float(mix_random))
-    w2 = max(0.0, float(mix_suspicious))
+    bs = su.non_bool_int(batch_size, "batch_size")
+    w0 = max(0.0, su.finite_float(mix_uncertain, "mix_uncertain"))
+    w1 = max(0.0, su.finite_float(mix_random, "mix_random"))
+    w2 = max(0.0, su.finite_float(mix_suspicious, "mix_suspicious"))
+    max_w = max(w0, w1, w2)
+    if max_w > 1e150:
+        w0, w1, w2 = w0 / max_w, w1 / max_w, w2 / max_w
     tot = w0 + w1 + w2
     ws = (w0 / tot, w1 / tot, w2 / tot) if tot > 0.0 else (1.0, 0.0, 0.0)
-    floors = [math.floor(batch_size * ws[0]), math.floor(batch_size * ws[1]), math.floor(batch_size * ws[2])]
-    rem = batch_size - (floors[0] + floors[1] + floors[2])
-    order = sorted((i for i in (0, 1, 2) if ws[i] > 0.0), key=lambda i: (-(batch_size * ws[i] - floors[i]), i))
+    if bs <= 0:
+        return (0, 0, 0), ws
+    floors = [math.floor(bs * ws[0]), math.floor(bs * ws[1]), math.floor(bs * ws[2])]
+    rem = bs - (floors[0] + floors[1] + floors[2])
+    order = sorted((i for i in (0, 1, 2) if ws[i] > 0.0), key=lambda i: (-(bs * ws[i] - floors[i]), i))
     for idx in order[:rem]:
         floors[idx] += 1
     return (floors[0], floors[1], floors[2]), ws
@@ -269,10 +280,11 @@ def _build_review_batch_sql(
         WITH pair_base AS (
             SELECT CAST({q_uid_l} AS VARCHAR) AS uid_l, {src_l} AS src_l,
                    CAST({q_uid_r} AS VARCHAR) AS uid_r, {src_r} AS src_r,
-                   COALESCE(CAST({q_mw} AS DOUBLE), 0.0) AS match_weight,
+                   CAST({q_mw} AS DOUBLE) AS match_weight,
                    CAST({mp} AS DOUBLE) AS match_probability
             FROM {src_sql}
-            WHERE (CAST({q_uid_l} AS VARCHAR) != CAST({q_uid_r} AS VARCHAR) OR {src_l} != {src_r}){pair_sql}
+            WHERE (CAST({q_uid_l} AS VARCHAR) != CAST({q_uid_r} AS VARCHAR) OR {src_l} != {src_r})
+              AND {q_mw} IS NOT NULL AND isfinite(CAST({q_mw} AS DOUBLE)){pair_sql}
         ),
         record_candidates AS (
             SELECT uid_l AS unique_id, src_l AS source_dataset, uid_r AS best_candidate_id,
@@ -334,7 +346,7 @@ def _build_review_batch_sql(
         band_ranked AS (
             SELECT {c_list}, ROW_NUMBER() OVER (
                 PARTITION BY stratum,
-                    CASE WHEN stratum = 'stratified' THEN CAST(FLOOR(match_weight) AS BIGINT) ELSE 0 END
+                    CASE WHEN stratum = 'stratified' THEN CAST(FLOOR(LEAST(1e9, GREATEST(-1e9, match_weight))) AS BIGINT) ELSE 0 END
                 ORDER BY priority_metric ASC, hash(source_dataset, unique_id, {sd}) ASC
             ) AS brn FROM dedup_records
         ),
@@ -376,6 +388,8 @@ def sample_review_batch_cte(
     preferred_uid: str | None = None,
     dedup_pairs: bool = False,
 ) -> list[dict[str, Any]]:
+    th_val = su.finite_float(threshold_weight, "threshold_weight")
+    sd_val = su.non_bool_int(seed, "seed")
     if batch_size <= 0:
         return []
     quotas, weights = apportion_batch_quotas(batch_size, mix_uncertain, mix_random, mix_suspicious)
@@ -405,8 +419,8 @@ def sample_review_batch_cte(
             quotas,
             weights,
             batch_size=batch_size,
-            th=float(threshold_weight),
-            sd=int(seed),
+            th=th_val,
+            sd=sd_val,
             dedup_pairs=dedup_pairs,
         )
         return cast("list[dict[str, Any]]", con.sql(sql).to_arrow_table().to_pylist())
@@ -414,9 +428,10 @@ def sample_review_batch_cte(
 
 def _min_weight_filter_sql(q_mw: str, min_weight: float | None) -> str:
     mw_val = float(min_weight) if min_weight is not None and not math.isnan(min_weight) else -4.0
+    fin = f" AND {q_mw} IS NOT NULL AND isfinite(CAST({q_mw} AS DOUBLE))"
     if math.isinf(mw_val):
-        return "" if mw_val < 0.0 else " AND FALSE"
-    return f" AND CAST({q_mw} AS DOUBLE) >= {mw_val}"
+        return fin if mw_val < 0.0 else " AND FALSE"
+    return f"{fin} AND CAST({q_mw} AS DOUBLE) >= {mw_val}"
 
 
 def materialize_round_candidates(

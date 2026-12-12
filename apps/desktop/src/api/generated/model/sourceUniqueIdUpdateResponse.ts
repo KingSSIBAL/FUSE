@@ -9,5 +9,10 @@
 export interface SourceUniqueIdUpdateResponse {
   status?: 'updated';
   source_name: string;
+  /**
+     * @minLength 1
+     * @maxLength 128
+     * @pattern ^[A-Za-z_][A-Za-z0-9_]{0,127}$
+     */
   unique_id_col: string;
 }

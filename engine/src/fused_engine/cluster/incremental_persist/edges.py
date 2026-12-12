@@ -35,8 +35,50 @@ _FIXED_EDGE_COL_SQL: dict[str, str] = {
 }
 
 
+def _is_int_sql_type(ctype: str) -> bool:
+    return "INT" in ctype.strip().upper()
+
+
 def _edge_id_sql_type(ctype: str, *, allow_int_uid: bool) -> str:
-    return ctype if (allow_int_uid or "INT" not in ctype.strip().upper()) else "VARCHAR"
+    return ctype if (allow_int_uid or not _is_int_sql_type(ctype)) else "VARCHAR"
+
+
+def _overlay_col_fits_sql_type(con: duckdb.DuckDBPyConnection, col_expr: str, target_type: str) -> bool:
+    if not _is_int_sql_type(target_type):
+        return True
+    row = con.execute(
+        f"SELECT 1 FROM _fused_inc_edges_overlay o "  # noqa: S608
+        f"WHERE {col_expr} IS NOT NULL AND ("
+        f"TRY_CAST({col_expr} AS {target_type}) IS NULL "
+        f"OR CAST(TRY_CAST({col_expr} AS {target_type}) AS VARCHAR) != CAST({col_expr} AS VARCHAR)"
+        ") LIMIT 1"
+    ).fetchone()
+    return row is None
+
+
+def _overlay_allows_bigint_uids(
+    con: duckdb.DuckDBPyConnection, *, is_ms: bool = False, has_src: bool = True, target_type: str = "BIGINT"
+) -> bool:
+    ul_c, ur_c = ("o.qual_uid_l", "o.qual_uid_r") if (is_ms and not has_src) else ("o.unique_id_l", "o.unique_id_r")
+    return _overlay_col_fits_sql_type(con, ul_c, target_type) and _overlay_col_fits_sql_type(con, ur_c, target_type)
+
+
+def _overlay_fits_edge_id_types(
+    con: duckdb.DuckDBPyConnection, desc: Sequence[tuple[str, str]], el: str, er: str, *, is_ms: bool, has_src: bool
+) -> bool:
+    uid_l = "o.unique_id_l" if (not is_ms or has_src) else "o.qual_uid_l"
+    uid_r = "o.unique_id_r" if (not is_ms or has_src) else "o.qual_uid_r"
+    left_cols = {el.lower(), "unique_id_l", *(("join_key_l",) if not is_ms else ())}
+    right_cols = {er.lower(), "unique_id_r", *(("join_key_r",) if not is_ms else ())}
+    for cname, ctype in desc:
+        if not _is_int_sql_type(ctype):
+            continue
+        cl = cname.lower()
+        if cl in left_cols and not _overlay_col_fits_sql_type(con, uid_l, ctype):
+            return False
+        if cl in right_cols and not _overlay_col_fits_sql_type(con, uid_r, ctype):
+            return False
+    return True
 
 
 def _edge_overlay_col_expr(
@@ -65,14 +107,6 @@ def _edge_overlay_col_expr(
     if col_l in (uid_r_col.lower(), "unique_id_r"):
         return f"TRY_CAST({uid_r} AS {id_type}) AS {qc}"
     return f"NULL::{ctype} AS {qc}"
-
-
-def _overlay_allows_bigint_uids(con: duckdb.DuckDBPyConnection, *, is_ms: bool = False, has_src: bool = True) -> bool:
-    ul_c, ur_c = ("qual_uid_l", "qual_uid_r") if (is_ms and not has_src) else ("unique_id_l", "unique_id_r")
-    row = con.execute(
-        f"SELECT 1 FROM _fused_inc_edges_overlay WHERE TRY_CAST({ul_c} AS BIGINT) IS NULL OR TRY_CAST({ur_c} AS BIGINT) IS NULL LIMIT 1"  # noqa: S608
-    ).fetchone()
-    return row is None
 
 
 def _widen_physical_edge_id_cols(
@@ -167,7 +201,7 @@ def _append_edges_to_physical_table(
         con.execute(f"DELETE FROM {q_tbl} USING _fused_inc_rescored_uids r WHERE {r_cond}")  # noqa: S608
     if not has_overlay:
         return
-    allow_int = _overlay_allows_bigint_uids(con, is_ms=is_ms, has_src=has_src)
+    allow_int = _overlay_fits_edge_id_types(con, desc, el, er, is_ms=is_ms, has_src=has_src)
     desc = _widen_physical_edge_id_cols(con, q_tbl, desc, el, er, is_ms=is_ms, allow_int=allow_int)
     projs = ", ".join(
         _edge_overlay_col_expr(
@@ -317,7 +351,7 @@ def _write_merged_inc_edges_file(
     el = su.resolve_pair_id_col(col_names, "l") or "unique_id_l"
     er = su.resolve_pair_id_col(col_names, "r") or "unique_id_r"
     has_src = {"source_dataset_l", "source_dataset_r"} <= {c.lower() for c in col_names}
-    allow_int = _overlay_allows_bigint_uids(con, is_ms=is_ms, has_src=has_src) if has_overlay else True
+    allow_int = _overlay_fits_edge_id_types(con, desc, el, er, is_ms=is_ms, has_src=has_src) if has_overlay else True
     projs = ", ".join(
         _edge_overlay_col_expr(
             c, ct, uid_l_col=el, uid_r_col=er, is_ms=is_ms, has_src_cols=has_src, allow_int_uid=allow_int
@@ -326,6 +360,7 @@ def _write_merged_inc_edges_file(
     )
     overlay_sql = f"SELECT {projs} FROM _fused_inc_edges_overlay o"  # noqa: S608
     prev_tmp = "_fused_inc_prev_edges"
+    widen_cols = {el.lower(), er.lower(), "unique_id_l", "unique_id_r", "join_key_l", "join_key_r"}
     try:
         if had_inc:
             q_el, q_er = su.escape_identifier(el), su.escape_identifier(er)
@@ -336,7 +371,17 @@ def _write_merged_inc_edges_file(
             if has_overlay:
                 base_q = f"SELECT {p_cols} FROM ({base_q}) p ANTI JOIN _fused_inc_edges_overlay o ON {_edge_pair_match_cond('p', q_el, q_er, src_canon_map, is_ms=is_ms, has_src=has_src)}"  # noqa: S608
             con.execute(f"CREATE OR REPLACE TEMP TABLE {prev_tmp} AS {base_q}")
-            new_sql = f"SELECT {', '.join(su.escape_identifier(c) for c in col_names)} FROM {prev_tmp}"  # noqa: S608
+            prev_sel = ", ".join(
+                f"CAST({su.escape_identifier(c)} AS VARCHAR) AS {su.escape_identifier(c)}"
+                if (
+                    c.lower() in widen_cols
+                    and _is_int_sql_type(ct)
+                    and (not allow_int or (is_ms and c.lower() in ("join_key_l", "join_key_r")))
+                )
+                else su.escape_identifier(c)
+                for c, ct in desc
+            )
+            new_sql = f"SELECT {prev_sel} FROM {prev_tmp}"  # noqa: S608
             if has_overlay:
                 new_sql = f"{new_sql} UNION ALL BY NAME {overlay_sql}"
         else:

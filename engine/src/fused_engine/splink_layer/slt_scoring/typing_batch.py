@@ -108,6 +108,26 @@ def _resolve_wide_link_type(cfg: _Rec, tbls: Mapping[str, str], project_cfg: Map
     return rlt
 
 
+def _build_wide_inputs(
+    con: _Con, cfg: _Rec, tbls: Mapping[str, str], project_cfg: Mapping[str, Any] | None, temp_views: list[str]
+) -> tuple[dict[str, str], str, list[str]]:
+    rlt = _resolve_wide_link_type(cfg, tbls, project_cfg)
+    fa, ft = next(iter(tbls.items()))
+    multi = len(tbls) >= 2 and rlt in ("link_only", "link_and_dedupe")
+    if len(tbls) >= 2:
+        uid_col = str(cfg.get("unique_id_column_name") or "unique_id")
+        eff_pcfg = (
+            {**(project_cfg or {}), "source_dataset_column_name": sc_col}
+            if (sc_col := cfg.get("source_dataset_column_name"))
+            and not (project_cfg or {}).get("source_dataset_column_name")
+            else project_cfg
+        )
+        widened = prepare_widened_multisource_views(con, tbls, temp_views, cfg=eff_pcfg, uid_col=uid_col)
+        tf_sources = [_resolve_tbl(con, t) for t in widened.values()]
+        return (widened, rlt, tf_sources) if multi else ({fa: widened[fa]}, "dedupe_only", tf_sources)
+    return {fa: ft}, "dedupe_only", [_resolve_tbl(con, ft)]
+
+
 @contextlib.contextmanager
 def _wide_linker(
     con: _Con,
@@ -127,26 +147,9 @@ def _wide_linker(
     mk_linker = _pkg_attr("create_splink_linker", create_splink_linker)
     try:
         if tbls:
-            rlt = _resolve_wide_link_type(cfg, tbls, project_cfg)
-            fa, ft = next(iter(tbls.items()))
-            multi = len(tbls) >= 2 and rlt in ("link_only", "link_and_dedupe")
             with contextlib.suppress(Exception):
-                if multi:
-                    uid_col = str(cfg.get("unique_id_column_name") or "unique_id")
-                    eff_pcfg = (
-                        {**(project_cfg or {}), "source_dataset_column_name": sc_col}
-                        if (sc_col := cfg.get("source_dataset_column_name"))
-                        and not (project_cfg or {}).get("source_dataset_column_name")
-                        else project_cfg
-                    )
-                    it, lt = (
-                        prepare_widened_multisource_views(con, tbls, temp_views, cfg=eff_pcfg, uid_col=uid_col),
-                        rlt,
-                    )
-                else:
-                    it, lt = {fa: ft}, "dedupe_only"
+                it, lt, tf_sources = _build_wide_inputs(con, cfg, tbls, project_cfg, temp_views)
                 lnk = mk_linker(con, it, {**cfg, "link_type": lt, **wf}, td, validate_settings=False)
-                tf_sources = [_resolve_tbl(con, t) for t in it.values()]
         if lnk is None:
             dt = f"_fuse_dummy_wide_{uuid.uuid4().hex[:8]}"
             cols = ", ".join(f"{escape_identifier(k)} VARCHAR" for k in keys) or "dummy_col VARCHAR"

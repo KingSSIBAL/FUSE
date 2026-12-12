@@ -992,7 +992,8 @@ def test_h1_zero_hit_band0_guards_var_zero_and_folds_clopper_pearson_lower_bound
     sym, bounds = compute_ht_f1_ci95_bounds(rows_exhausted, [100_250.0, 0.0, 0.0, 50.0], 0.0)
     assert sym is None
     assert bounds is not None
-    e_zero = 100_000.0 * (1.0 - math.pow(0.05, 1.0 / 250.0))
+    # PR43-15: simultaneous two-sided 95% CI uses alpha/2 = 0.025 in lower-tail Wendell-Schmee bound
+    e_zero = 100_000.0 * (1.0 - math.pow(0.025, 1.0 / 250.0))
     exp_lo = round(80.0 / (90.0 + e_zero), 4)
     exp_hi = round(80.0 / 90.0, 4)
     assert bounds[0] == pytest.approx(exp_lo, abs=1e-4)
@@ -1549,8 +1550,8 @@ def test_recall_band0_clopper_pearson_with_fp_and_all_fp_strata() -> None:
     p_ci, r_ci = compute_ht_precision_recall_ci95(b0_tn_fp + b3_rows, [5000.0, 0.0, 0.0, 400.0], 0.0)
     assert p_ci is not None
     assert r_ci is not None
-    # Exact Wendell-Schmee hypergeometric 95% upper bound for N=5000, n=100 is 146.
-    exp_lo = round(320.0 / (320.0 + 146.0), 4)
+    # PR43-15: Exact Wendell-Schmee hypergeometric lower-tail (alpha/2=0.025) upper bound for N=5000, n=100 is 179.
+    exp_lo = round(320.0 / (320.0 + 179.0), 4)
     assert r_ci[0] == pytest.approx(exp_lo, abs=1e-4)
     assert r_ci[1] == pytest.approx(1.0, abs=1e-4)
 
@@ -2184,18 +2185,27 @@ def test_oasis_holdout_metrics_residuals_and_divergence(t_store: ProjectStore) -
     )
     dec_b1 = [{"band_id": 1, "clerical_match_score": 1.0, "match_weight": 3.0, "found_by_blocking_rules": True}]
     assert compute_oasis_holdout_metrics(con, dec_b1, [40.0, -5.0, 60.0], 0.0, scored_src='"sc_55"')["oasis_tp"] == 1.0
+    # PR43-14: covered band 2 has 0 decided labels -> refuses silent plug-in retention, falls back to pure HT on band 1
     assert compute_oasis_holdout_metrics(con, dec_b1, [40.0, 0.0, 60.0], 0.0, scored_src='"sc_mp_sfx"')[
         "oasis_tp"
-    ] == pytest.approx(54.09090909090908)
+    ] == pytest.approx(1.0)
     m_frac_b = compute_oasis_holdout_metrics(con, dec_b1, [40.0, 0.8, 60.0], 0.0, scored_src='"sc_61"')
-    assert m_frac_b["oasis_tp"] == pytest.approx(55.011111111111056)
+    assert m_frac_b["oasis_tp"] == pytest.approx(1.0)
+    # PR43-14: scored_src p=0.9 mismatches linker p=0.5 on all-negative labels -> falls back to pure HT (0.0 TP)
     dec_300 = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 0.0, "found_by_blocking_rules": True}]
     assert compute_oasis_holdout_metrics(con, dec_300, [300.0], 0.0, scored_src='"sc_300"')[
         "oasis_tp"
-    ] == pytest.approx(120.0)
+    ] == pytest.approx(0.0)
     m_neg1 = compute_oasis_holdout_metrics(
         con,
-        [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": -0.405465, "found_by_blocking_rules": True}],
+        [
+            {
+                "band_id": 0,
+                "clerical_match_score": 0.0,
+                "match_weight": math.log2(0.1 / 0.9),
+                "found_by_blocking_rules": True,
+            }
+        ],
         [2.0],
         0.0,
         scored_src='"sc_neg1"',
@@ -2204,7 +2214,14 @@ def test_oasis_holdout_metrics_residuals_and_divergence(t_store: ProjectStore) -
     assert m_neg1["oasis_total_matches"] == 0.0
     m_neg2 = compute_oasis_holdout_metrics(
         con,
-        [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 0.2, "found_by_blocking_rules": True}],
+        [
+            {
+                "band_id": 0,
+                "clerical_match_score": 1.0,
+                "match_weight": math.log2(0.9 / 0.1),
+                "found_by_blocking_rules": True,
+            }
+        ],
         [2.0],
         0.0,
         scored_src='"sc_neg2"',
@@ -2212,7 +2229,14 @@ def test_oasis_holdout_metrics_residuals_and_divergence(t_store: ProjectStore) -
     assert m_neg2["oasis_fp"] == 0.0
     m_neg3 = compute_oasis_holdout_metrics(
         con,
-        [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 3.0, "found_by_blocking_rules": True}],
+        [
+            {
+                "band_id": 0,
+                "clerical_match_score": 0.0,
+                "match_weight": math.log2(0.6 / 0.4),
+                "found_by_blocking_rules": True,
+            }
+        ],
         [2.0],
         0.0,
         scored_src='"sc_neg3"',
@@ -2228,23 +2252,39 @@ def test_oasis_holdout_metrics_residuals_and_divergence(t_store: ProjectStore) -
     )
     assert m_f1_le1["oasis_f1"] == pytest.approx(1.0)
 
+    # Consistent OASIS sample drawn from sc_div (0.95 & 0.55) vs pure HT
     dec_div = [
-        {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 0.0, "found_by_blocking_rules": True},
-        {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 0.0, "found_by_blocking_rules": True},
+        {
+            "band_id": 0,
+            "clerical_match_score": 0.0,
+            "match_weight": math.log2(0.55 / 0.45),
+            "found_by_blocking_rules": True,
+        },
+        {
+            "band_id": 0,
+            "clerical_match_score": 1.0,
+            "match_weight": math.log2(0.95 / 0.05),
+            "found_by_blocking_rules": True,
+        },
     ]
     m_div_o = compute_oasis_holdout_metrics(con, dec_div, [10.0], 0.0, scored_src='"sc_div"')
     m_div_ht = compute_oasis_holdout_metrics(con, dec_div, [10.0], 0.0, scored_src=None)
-    assert m_div_o["oasis_tp"] == pytest.approx(9.1)
-    assert m_div_o["oasis_fp"] == pytest.approx(0.9)
-    assert m_div_o["oasis_precision"] == pytest.approx(0.91)
+    assert m_div_o["oasis_tp"] == pytest.approx(6.6)
+    assert m_div_o["oasis_fp"] == pytest.approx(3.4)
+    assert m_div_o["oasis_precision"] == pytest.approx(0.66)
     assert m_div_ht["oasis_tp"] == pytest.approx(5.0)
     assert m_div_ht["oasis_fp"] == pytest.approx(5.0)
-    dec_one = [{"band_id": 0, "clerical_match_score": 0.0, "match_weight": 2.0, "found_by_blocking_rules": True}]
+    dec_one = [
+        {
+            "band_id": 0,
+            "clerical_match_score": 0.0,
+            "match_weight": math.log2(0.9 / 0.1),
+            "found_by_blocking_rules": True,
+        }
+    ]
     m_one = compute_oasis_holdout_metrics(con, dec_one, [1.0], 0.0, scored_src='"sc_one"')
-    assert m_one["oasis_tp"] == pytest.approx(0.1)
-    assert m_one["oasis_precision"] == pytest.approx(0.1)
-    assert m_one["oasis_recall"] == pytest.approx(1.0)
-    assert m_one["oasis_f1"] == pytest.approx(2.0 / 11.0)
+    assert m_one["oasis_tp"] == pytest.approx(0.0)
+    assert m_one["oasis_precision"] == pytest.approx(0.0)
     assert compute_oasis_holdout_metrics(con, dec_one, [1.0], 0.0, scored_src='"no_such"')["oasis_tp"] == 0.0
 
 
@@ -2302,7 +2342,7 @@ def test_holdout_eval_pool_exclusion_fallback_and_error_tiebreaks(t_store: Proje
                 "unique_id_l": ["0", "1"],
                 "source_dataset_r": ["s2", "s2"],
                 "unique_id_r": ["0", "1"],
-                "match_weight": [0.0, 0.0],
+                "match_weight": [math.log2(0.95 / 0.05), math.log2(0.95 / 0.05)],
                 "match_probability": [0.95, 0.95],
             }
         ),
@@ -2311,7 +2351,8 @@ def test_holdout_eval_pool_exclusion_fallback_and_error_tiebreaks(t_store: Proje
     _, m_mv1, _, _ = compute_holdout_evaluation(con, t_store, mv_v1_stub, t_store.read_config(), pool_ctx)
     assert m_mv1["oasis_tp"] == 0.0
     _, m_mv_none, _, _ = compute_holdout_evaluation(con, t_store, None, t_store.read_config(), pool_ctx)
-    assert m_mv_none["oasis_tp"] == pytest.approx(0.9)
+    assert m_mv_none["oasis_tp"] == pytest.approx(0.0)
+    assert m_mv_none["oasis_population_size"] == pytest.approx(2.0)
     (v2_sdir / "scored_part_1.parquet").unlink()
 
     # Scored table with 105 FP errors including exact tie-breaks on uid_l, uid_r, src_l, src_r, and uid="0"

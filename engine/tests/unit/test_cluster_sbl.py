@@ -78,8 +78,8 @@ def test_pa1_a5_01_and_pa1_a5_02_bipartite_sbl_partitioning_and_skip_sorted_edge
     # 6-node chain optimal matching: (s_a:20 <-> s_b:21), (s_a:21 <-> s_b:22), (s_a:22 <-> s_b:22? no, 20-20=4, 21-21=4, 22-22=4 = 12 vs 20-21=7 + 21-22=7 = 14!)
     assert cmap[("s_a", "20")] == cmap[("s_b", "21")]
     assert cmap[("s_a", "21")] == cmap[("s_b", "22")]
-    # Unmatched singleton preserved
-    assert cmap[("s_a", "99")] == "s_a:99"
+    # Unmatched singleton preserved (PR43-01 injective S<len>:<src>:<uid> key)
+    assert cmap[("s_a", "99")] == "S3:s_a:99"
 
 
 def test_pa1_a5_08_sbl_null_empty_and_special_char_sources_do_not_collide(

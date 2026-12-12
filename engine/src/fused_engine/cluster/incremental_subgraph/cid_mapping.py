@@ -107,9 +107,10 @@ def _apply_hungarian_pass(
     claimed: set[str],
 ) -> None:
     pending = [(comp, members) for comp, members in comp_items if comp not in comp_to_cid]
-    if not old_clusters or not pending:
+    avail_old = {cid: members for cid, members in old_clusters.items() if cid not in claimed}
+    if not avail_old or not pending:
         return
-    matched_ids = match_cluster_ids_hungarian(old_clusters, [set(members) for _, members in pending])
+    matched_ids = match_cluster_ids_hungarian(avail_old, [set(members) for _, members in pending])
     for (comp, _members), matched_cid in zip(pending, matched_ids, strict=True):
         if matched_cid is not None and matched_cid not in claimed:
             comp_to_cid[comp] = matched_cid

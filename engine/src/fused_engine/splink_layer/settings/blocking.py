@@ -97,18 +97,33 @@ def _pos_single_afn(n: Any) -> Any:
     return None
 
 
+def _afn_direct_args(fn: Any) -> list[Any]:
+    if isinstance(fn, exp.Anonymous):
+        return list(fn.expressions)
+    args: list[Any] = []
+    if isinstance(fn.this, exp.Expression):
+        args.append(fn.this)
+    if isinstance(fn.expression, exp.Expression):
+        args.append(fn.expression)
+    args.extend(e for e in (fn.expressions or ()) if isinstance(e, exp.Expression))
+    return args
+
+
 def _afn_cols_and_eq(fn: Any) -> tuple[list[str], Any]:
-    cols = list(fn.find_all(exp.Column))
-    lc = [c for c in cols if (c.table or "").lower() == "l"]
-    rc = [c for c in cols if (c.table or "").lower() == "r"]
-    names = list(dict.fromkeys(c.name for c in cols if (c.table or "").lower() in ("l", "r")))
-    eq = (
-        exp.EQ(
-            this=exp.Column(this=lc[0].this.copy(), table=exp.to_identifier("l")),
-            expression=exp.Column(this=rc[0].this.copy(), table=exp.to_identifier("r")),
-        )
-        if len(lc) == 1 and len(rc) == 1
-        else None
+    args = _afn_direct_args(fn)
+    if len(args) != 2:
+        return [], None
+    a0, a1 = args[0].unnest(), args[1].unnest()
+    if not (isinstance(a0, exp.Column) and isinstance(a1, exp.Column)):
+        return [], None
+    t0, t1 = (a0.table or "").lower(), (a1.table or "").lower()
+    if {t0, t1} != {"l", "r"}:
+        return [], None
+    lc, rc = (a0, a1) if t0 == "l" else (a1, a0)
+    names = list(dict.fromkeys([lc.name, rc.name]))
+    eq = exp.EQ(
+        this=exp.Column(this=lc.this.copy(), table=exp.to_identifier("l")),
+        expression=exp.Column(this=rc.this.copy(), table=exp.to_identifier("r")),
     )
     return names, eq
 
@@ -151,6 +166,18 @@ def _unrewritten_cols(root: Any, skip_ids: set[int]) -> set[str]:
     return seen
 
 
+def _rewrite_afn_for_exploded(eq: Any, explode_set: set[str], fallback: Any) -> Any:
+    l_in = eq.this.name.lower() in explode_set
+    r_in = eq.expression.name.lower() in explode_set
+    if l_in and r_in:
+        return eq
+    if l_in:
+        return exp.Anonymous(this="list_contains", expressions=[eq.expression.copy(), eq.this.copy()])
+    if r_in:
+        return exp.Anonymous(this="list_contains", expressions=[eq.this.copy(), eq.expression.copy()])
+    return fallback
+
+
 def _rewrite_exploded_array_preds(ast: Any, explode_cols: list[str]) -> Any:
     explode_set = {unquote_identifier(str(c)).lower() for c in explode_cols if c}
     if not explode_set:
@@ -164,9 +191,9 @@ def _rewrite_exploded_array_preds(ast: Any, explode_cols: list[str]) -> Any:
         if isinstance(n, exp.Not):
             return n
         if (fn := _pos_single_afn(n)) is not None:
-            names, eq = _afn_cols_and_eq(fn)
-            if eq is not None and any(nm.lower() in explode_set for nm in names):
-                return eq
+            _, eq = _afn_cols_and_eq(fn)
+            if eq is not None:
+                return _rewrite_afn_for_exploded(eq, explode_set, n)
         return n
 
     return _rw(ast)
@@ -178,9 +205,7 @@ def _infer_explode_arrays(sql_or_ast: Any, dialect: str = "duckdb") -> list[str]
         kept = [
             (n, ns, eq)
             for n, ns, eq in _iter_pos_afn_matches(ast)
-            if eq is not None
-            and len({(c.table or "").lower() for c in n.find_all(exp.Column) if (c.table or "").lower() in ("l", "r")})
-            == 2
+            if eq is not None and len({c.lower() for c in ns}) == 1
         ]
         while kept:
             blocked = _unrewritten_cols(ast, {id(n) for n, _, _ in kept})

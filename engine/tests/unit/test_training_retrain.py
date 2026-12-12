@@ -1401,7 +1401,7 @@ def test_threshold_clamping_rec_selection_and_calibration_anchor_boundaries(t_st
     m_shr, thr_shr = tr_mod._select_retrain_threshold_metrics(
         recs_m, pos_cnt=10, neg_cnt=15, parent_thr=2.0, thr_w=2.0, saved={"baseline_f1": 0.8}, anchor_thr=2.0
     )
-    assert thr_shr == pytest.approx(1.0)
+    assert thr_shr == pytest.approx(1.2)
     assert m_shr["baseline_f1"] == pytest.approx(0.8)
     m_full, thr_full = tr_mod._select_retrain_threshold_metrics(
         recs_m, pos_cnt=30, neg_cnt=30, parent_thr=2.0, thr_w=2.0, saved={"baseline_f1": float("nan")}, anchor_thr=2.0
@@ -1479,8 +1479,8 @@ def test_threshold_clamping_rec_selection_and_calibration_anchor_boundaries(t_st
             ]
         )
         s.commit()
-    assert tr_mod._resolve_parent_threshold_anchor(t_store, "v1") is None
-    assert tr_mod._resolve_parent_threshold_anchor(t_store, "v2") is None
+    assert tr_mod._resolve_parent_threshold_anchor(t_store, "v1") == pytest.approx(2.4)
+    assert tr_mod._resolve_parent_threshold_anchor(t_store, "v2") == pytest.approx(2.4)
     assert tr_mod._resolve_parent_threshold_anchor(t_store, "v3") == pytest.approx(1.5)
     assert tr_mod._resolve_parent_threshold_anchor(t_store, "v4") == pytest.approx(1.5)
 
@@ -1690,9 +1690,9 @@ def test_retrain_parent_baseline_counts_and_link_type_exact(
     con.execute(
         "CREATE TABLE lbl_bf (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_bf VALUES (1,2,1.0),(1,3,0.0),(2,3,0.5);"
     )
-    assert tr_mod._count_registered_labels(con, "lbl_bf", "ls_bf") == (1, 1, 3)
+    assert tr_mod._count_registered_labels(con, "lbl_bf", "ls_bf") == (2, 1, 3)
     con.execute(
-        "CREATE TABLE lbl_bf_empty (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_bf_empty VALUES (1,2,0.5);"
+        "CREATE TABLE lbl_bf_empty (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_bf_empty VALUES (1,2,NULL),(2,3,CAST('nan' AS DOUBLE));"
     )
     with pytest.raises(FuseProblemError) as e_cnt:
         tr_mod._count_registered_labels(con, "lbl_bf_empty", "ls_bf")
@@ -2034,7 +2034,7 @@ def test_p4_retrain_metrics_clamp_and_baseline_exact(
     con.execute(
         "CREATE TABLE lbl_p4r (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO lbl_p4r VALUES (1,2,1.0),(1,3,0.0),(2,3,2.0),(3,4,-1.0);"
     )
-    assert tr_mod._count_registered_labels(con, "lbl_p4r", "ls_p4") == (1, 1, 4)
+    assert tr_mod._count_registered_labels(con, "lbl_p4r", "ls_p4") == (1, 1, 2)
     none_con = SimpleNamespace(execute=lambda _sql: SimpleNamespace(fetchone=lambda: None))
     with pytest.raises(FuseProblemError) as e_none:
         tr_mod._count_registered_labels(none_con, "lbl_p4r", "ls_p4")
@@ -3656,3 +3656,416 @@ def test_retrain_threshold_shrinkage_hypothesis_invariants() -> None:
                 assert float(chosen.get("tp", 0.0)) > 0.0
 
     _prop()
+
+
+def test_pr43_38_minority_shrinkage_default_anchor_and_oof_thresholds(t_store: ProjectStore) -> None:
+    """PR43-38: minority-class shrinkage prevents pos=2/neg=48 jump, default 2.4 EM root anchors shrinkage, and OOF avoids in-sample leakage."""
+    import fused_engine.training.retrain_thresholds as rt_mod
+    from fused_engine.splink_layer.em import build_oof_scored_labels_table
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    # Imbalanced pos=2, neg=48 must give w_shr = 2/25 = 0.08 (not 1.0 -> 12.0)
+    recs = [
+        {
+            "truth_threshold": 2.0,
+            "tp": 2.0,
+            "fp": 20.0,
+            "tn": 28.0,
+            "fn": 0.0,
+            "p": 2.0,
+            "n": 48.0,
+            "f1": 0.16,
+            "accuracy": 0.6,
+        },
+        {
+            "truth_threshold": 12.0,
+            "tp": 2.0,
+            "fp": 0.0,
+            "tn": 48.0,
+            "fn": 0.0,
+            "p": 2.0,
+            "n": 48.0,
+            "f1": 1.0,
+            "accuracy": 1.0,
+        },
+    ]
+    _, thr_imb = rt_mod._select_retrain_threshold_metrics(
+        recs, pos_cnt=2, neg_cnt=48, parent_thr=2.0, thr_w=2.0, saved={}, anchor_thr=2.0
+    )
+    assert thr_imb == pytest.approx(2.8, abs=1e-9)
+
+    # Default 2.4 EM root returns anchor_thr = 2.4 (not None)
+    with t_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", threshold_weight=2.4, label_count=0, settings_json={}))
+        s.commit()
+    assert tr_mod._resolve_parent_threshold_anchor(t_store, "v1") == pytest.approx(2.4)
+
+    # Out-of-fold scoring table covers all labeled pairs without mutating prior_linker
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE oof_src (unique_id INT, fn VARCHAR, sn VARCHAR)")
+    con.executemany(
+        "INSERT INTO oof_src VALUES (?, ?, ?)",
+        [
+            (1, "Ada", "Lovelace"),
+            (2, "Ada", "Lovelace"),
+            (3, "Bob", "Smith"),
+            (4, "Bob", "Smith"),
+            (5, "Cat", "Jones"),
+            (6, "Dan", "Brown"),
+        ],
+    )
+    con.execute(
+        "CREATE TABLE oof_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, queue_source VARCHAR)"
+    )
+    con.executemany(
+        "INSERT INTO oof_lbl VALUES (?, ?, ?, ?)",
+        [(1, 2, 1.0, "random"), (3, 4, 1.0, "random"), (1, 5, 0.0, "random"), (3, 6, 0.0, "random")],
+    )
+    prior_lnk = create_splink_linker(
+        con,
+        "oof_src",
+        {
+            "link_type": "dedupe_only",
+            "blocking_rules_to_generate_predictions": ["l.sn = r.sn"],
+            "comparisons": [_exact("fn"), _exact("sn")],
+        },
+        validate_settings=False,
+    )
+    before_s = prior_lnk.misc.save_model_to_json()
+    oof = build_oof_scored_labels_table(prior_lnk, "oof_lbl", n_folds=2)
+    assert oof is not None
+    con_oof, oof_tbl = oof
+    try:
+        cnt = con_oof.execute(f'SELECT COUNT(*) FROM "{oof_tbl}"').fetchone()
+        assert cnt is not None
+        assert cnt[0] == 4
+        assert prior_lnk.misc.save_model_to_json() == before_s
+    finally:
+        con_oof.execute(f'DROP TABLE IF EXISTS "{oof_tbl}"')
+
+
+def test_pr43_41_87_soft_scores_undecided_reversed_dedup_and_nan_guard(t_store: ProjectStore) -> None:
+    """PR43-41 & PR43-87: undecided None does not drop reversed decided pairs, NaN does not inflate decided_cnt, and soft >=0.5/<0.5 works."""
+    import fused_engine.training.label_prep as lp_mod
+
+    def _norm(u: Any, s: Any) -> tuple[str, str]:
+        return (str(u), str(s or "default"))
+
+    rows: list[dict[str, Any]] = [
+        {
+            "unique_id_l": "1",
+            "source_dataset_l": "a",
+            "unique_id_r": "2",
+            "source_dataset_r": "b",
+            "clerical_match_score": None,
+        },
+        {
+            "unique_id_l": "2",
+            "source_dataset_l": "b",
+            "unique_id_r": "1",
+            "source_dataset_r": "a",
+            "clerical_match_score": 1.0,
+        },
+        {
+            "unique_id_l": "3",
+            "source_dataset_l": "a",
+            "unique_id_r": "4",
+            "source_dataset_r": "b",
+            "clerical_match_score": float("nan"),
+        },
+        {
+            "unique_id_l": "4",
+            "source_dataset_l": "b",
+            "unique_id_r": "3",
+            "source_dataset_r": "a",
+            "clerical_match_score": 0.2,
+        },
+        {
+            "unique_id_l": "5",
+            "source_dataset_l": "a",
+            "unique_id_r": "6",
+            "source_dataset_r": "b",
+            "clerical_match_score": -1.0,
+            "_prio": 1,
+        },
+        {
+            "unique_id_l": "6",
+            "source_dataset_l": "b",
+            "unique_id_r": "5",
+            "source_dataset_r": "a",
+            "clerical_match_score": 1.0,
+            "_prio": 1,
+        },
+        {
+            "unique_id_l": "7",
+            "source_dataset_l": "a",
+            "unique_id_r": "8",
+            "source_dataset_r": "b",
+            "clerical_match_score": 2.0,
+        },
+        {
+            "unique_id_l": "8",
+            "source_dataset_l": "b",
+            "unique_id_r": "7",
+            "source_dataset_r": "a",
+            "clerical_match_score": 0.8,
+        },
+        {
+            "unique_id_l": "9",
+            "source_dataset_l": "a",
+            "unique_id_r": "10",
+            "source_dataset_r": "b",
+            "clerical_match_score": -1.0,
+            "_prio": 0,
+        },
+        {
+            "unique_id_l": "10",
+            "source_dataset_l": "b",
+            "unique_id_r": "9",
+            "source_dataset_r": "a",
+            "clerical_match_score": 1.0,
+            "_prio": 1,
+        },
+    ]
+    deduped = lp_mod._dedup_canonical_label_rows(rows, _norm)
+    assert [(r["unique_id_l"], r["unique_id_r"], r["clerical_match_score"]) for r in deduped] == [
+        ("1", "2", 1.0),
+        ("3", "4", 0.2),
+        ("5", "6", 1.0),
+        ("7", "8", 0.8),
+    ]
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE pr43_87_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE)")
+    con.execute(
+        "INSERT INTO pr43_87_lbl VALUES (1, 2, 0.8), (2, 3, 0.2), (3, 4, CAST('nan' AS DOUBLE)), (4, 5, CAST('inf' AS DOUBLE)), (5, 6, NULL)"
+    )
+    assert tr_mod._count_registered_labels(con, "pr43_87_lbl", "ls_87") == (1, 1, 2)
+
+
+def test_retrain_oof_anchor_none_shrinkage_cap_and_dedup_bounds(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _dedup_canonical_label_rows (-0.5 & prio=0), _resolve_parent_threshold_anchor None guards, _retrain_estimate_m_stage fallback, and min(1.0, ...) shrinkage cap."""
+    import fused_engine.training.label_prep as lp_mod
+    import fused_engine.training.retrain_thresholds as rt_thr
+
+    ded = lp_mod._dedup_canonical_label_rows(
+        [
+            {
+                "unique_id_l": "1",
+                "source_dataset_l": "s",
+                "unique_id_r": "2",
+                "source_dataset_r": "s",
+                "clerical_match_score": 1.5,
+                "_prio": 0,
+            },
+            {
+                "unique_id_l": "1",
+                "source_dataset_l": "s",
+                "unique_id_r": "3",
+                "source_dataset_r": "s",
+                "clerical_match_score": -0.5,
+                "_prio": 0,
+            },
+            {
+                "unique_id_l": "1",
+                "source_dataset_l": "s",
+                "unique_id_r": "4",
+                "source_dataset_r": "s",
+                "clerical_match_score": -1.0,
+                "_prio": 0,
+            },
+            {
+                "unique_id_l": "1",
+                "source_dataset_l": "s",
+                "unique_id_r": "4",
+                "source_dataset_r": "s",
+                "clerical_match_score": 1.0,
+                "_prio": 1,
+            },
+            {
+                "unique_id_l": "1",
+                "source_dataset_l": "s",
+                "unique_id_r": "4",
+                "source_dataset_r": "s",
+                "clerical_match_score": 0.0,
+                "_prio": 0,
+            },
+        ],
+        lambda u, s: (str(u), str(s)),
+    )
+    assert [(r["unique_id_l"], r["unique_id_r"], r["clerical_match_score"]) for r in ded] == [("1", "4", 0.0)]
+
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_m_ret", kind="retrain_round", status="running", params_json={}))
+        s.commit()
+    assert tr_mod._resolve_parent_threshold_anchor(t_store, "v_no_exist") is None
+    with monkeypatch.context() as mp:
+        import fused_engine.training.retrain as rt_mod
+
+        mp.setattr(rt_mod, "_find_em_root", lambda *_a: SimpleNamespace(threshold_weight=None))
+        assert tr_mod._resolve_parent_threshold_anchor(t_store, "v_any") is None
+
+    lnk_fake = SimpleNamespace(_settings_obj=SimpleNamespace(as_dict=lambda: {"link_type": "dedupe_only"}))
+    monkeypatch.setattr(tr_mod, "estimate_m_from_pairwise_labels", lambda *_a, **_kw: None)
+    ctx_m = JobContext("j_m_ret", "retrain_round", {}, t_store, threading.Event())
+    ret_lnk = tr_mod._retrain_estimate_m_stage(
+        ctx_m, lnk_fake, "lbls", 2, True, "v_no_thr", 1.0, {}, tmp_path / "m_ret.json", baseline_fn=None
+    )
+    assert ret_lnk is lnk_fake
+
+    recs_cap = [
+        {"truth_threshold": -1.0, "tp": 2.0, "tn": 1.0, "f1": 0.6, "accuracy": 0.75},
+        {"truth_threshold": 0.0, "tp": 2.0, "tn": 2.0, "f1": 1.0, "accuracy": 1.0},
+        {"truth_threshold": 2.0, "tp": 1.0, "tn": 2.0, "f1": 0.6, "accuracy": 0.75},
+    ]
+    _, thr_capped = rt_thr._select_retrain_threshold_metrics(
+        recs_cap, pos_cnt=30, neg_cnt=30, parent_thr=2.0, thr_w=2.0, saved={}, anchor_thr=2.0
+    )
+    assert thr_capped == pytest.approx(0.0)
+
+
+def _seed_oof_retrain_fixture(con: duckdb.DuckDBPyConnection) -> tuple[dict[str, Any], dict[str, Any]]:
+    con.execute(
+        "CREATE TABLE src_oof (unique_id INT, fn VARCHAR, sn VARCHAR); "
+        "INSERT INTO src_oof VALUES "
+        "(1,'ada','smith'),(2,'ada','smith'),(3,'ada','jones'),(4,'ada','jones'),"
+        "(5,'ada','brown'),(6,'ada','brown'),(7,'ada','clark'),(8,'ada','clark'),"
+        "(9,'bob','smith'),(10,'bob','jones'),(11,'bob','brown'),(12,'bob','clark');"
+    )
+    con.execute(
+        "CREATE TABLE lbl_oof (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO lbl_oof VALUES "
+        "(1,2,1.0),(3,4,1.0),(5,6,1.0),(7,8,1.0),(1,3,1.0),(5,7,1.0),(1,9,0.0),(3,10,0.0);"
+    )
+    comp_fn = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {
+                "sql_condition": '"fn_l" = "fn_r"',
+                "m_probability": 0.7,
+                "u_probability": 0.1,
+                "tf_adjustment_column": "fn",
+            },
+            {"sql_condition": "ELSE", "m_probability": 0.3, "u_probability": 0.9},
+        ],
+    }
+    s_oof = {
+        "link_type": "dedupe_only",
+        "unique_id_column_name": "unique_id",
+        "probability_two_random_records_match": 0.1,
+        "comparisons": [comp_fn, _exact("sn")],
+        "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"', 'l."sn" = r."sn"'],
+    }
+    return comp_fn, s_oof
+
+
+def test_retrain_oof_evaluate_recs_boundaries(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _evaluate_retrain_recs OOF vs fallback boundaries."""
+    import fused_engine.splink_layer.em as em_mod
+    import fused_engine.splink_layer.evaluation.truth_space as ts_mod
+    import fused_engine.training.retrain_thresholds as rt_thr
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    con = t_store.get_duckdb_connection()
+    _, s_oof = _seed_oof_retrain_fixture(con)
+    prior_lnk = create_splink_linker(con, {"oof": "src_oof"}, s_oof, tmp_path / "prior_oof", validate_settings=False)
+
+    oof_calls: list[dict[str, Any]] = []
+    ts_calls: list[dict[str, Any]] = []
+    eval_calls: list[dict[str, Any]] = []
+    orig_oof = em_mod.build_oof_scored_labels_table
+    orig_ts = ts_mod.compute_splink_truth_space_from_scored
+    orig_ev = splink_training.evaluate_thresholds_from_labels
+
+    def _spy_oof(*a: Any, **kw: Any) -> Any:
+        oof_calls.append(dict(kw))
+        return orig_oof(*a, **kw)
+
+    def _spy_ts(*a: Any, **kw: Any) -> Any:
+        ts_calls.append(dict(kw))
+        return orig_ts(*a, **kw)
+
+    def _spy_ev(*a: Any, **kw: Any) -> Any:
+        eval_calls.append(dict(kw))
+        return orig_ev(*a, **kw)
+
+    _spy_ev.__module__ = orig_ev.__module__
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rt_thr, "build_oof_scored_labels_table", _spy_oof)
+        mp.setattr(splink_training, "compute_splink_truth_space_from_scored", _spy_ts)
+        mp.setattr(splink_training, "evaluate_thresholds_from_labels", _spy_ev)
+
+        assert rt_thr._evaluate_retrain_recs(prior_lnk, prior_lnk, "lbl_oof", 2, 2)
+        assert rt_thr._evaluate_retrain_recs(prior_lnk, prior_lnk, "lbl_oof", 6, 2)
+        assert rt_thr._evaluate_retrain_recs(prior_lnk, prior_lnk, "lbl_oof", 1, 2)
+        assert rt_thr._evaluate_retrain_recs(prior_lnk, prior_lnk, "lbl_oof", 2, 1)
+        assert rt_thr._evaluate_retrain_recs(prior_lnk, None, "lbl_oof", 6, 2)
+        assert [c["n_folds"] for c in oof_calls] == [2, 5]
+        assert all(c["match_weight_round_to_nearest"] == pytest.approx(0.1) for c in ts_calls)
+        assert len(eval_calls) == 3
+        assert all(c["match_weight_round_to_nearest"] == pytest.approx(0.1) for c in eval_calls)
+
+
+def test_retrain_oof_end_to_end_prior_linker_and_tf_materialization(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify run_retrain_round_job oof_prior_linker creation and TF materialization."""
+    import fused_engine.splink_layer.em as em_mod
+    import fused_engine.training.retrain_thresholds as rt_thr
+
+    con = t_store.get_duckdb_connection()
+    comp_fn, s_oof = _seed_oof_retrain_fixture(con)
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "oof"}],
+            "link_mode": "dedupe_only",
+            "comparisons": [comp_fn, _exact("sn")],
+            "blocking": ['l."fn" = r."fn"', 'l."sn" = r."sn"'],
+        }
+    )
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v_oof_base", kind="em", applied=True, threshold_weight=0.5, settings_json=s_oof),
+                LabelSet(id="ls_oof_e2e", name="OOFE2E", kind="human"),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                _lbl("loof1", "ls_oof_e2e", "1", "2", 1.0, "oof"),
+                _lbl("loof2", "ls_oof_e2e", "3", "4", 1.0, "oof"),
+                _lbl("loof3", "ls_oof_e2e", "1", "9", 0.0, "oof"),
+                _lbl("loof4", "ls_oof_e2e", "3", "10", 0.0, "oof"),
+            ]
+        )
+        s.commit()
+
+    oof_calls: list[dict[str, Any]] = []
+    tf_mat_calls: list[dict[str, Any]] = []
+    orig_oof = em_mod.build_oof_scored_labels_table
+    orig_mat = tr_mod.materialize_tf_tables
+
+    def _spy_oof(*a: Any, **kw: Any) -> Any:
+        oof_calls.append(dict(kw))
+        return orig_oof(*a, **kw)
+
+    def _spy_mat(*a: Any, **kw: Any) -> Any:
+        tf_mat_calls.append({"cache_dir": kw.get("cache_dir"), "force": kw.get("force")})
+        return orig_mat(*a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(tr_mod, "materialize_tf_tables", _spy_mat)
+        mp.setattr(rt_thr, "build_oof_scored_labels_table", _spy_oof)
+        _run_job(t_store, "j_oof_e2e", "retrain_round", {"label_set_id": "ls_oof_e2e"}, tr_mod.run_retrain_round_job)
+
+    assert len(oof_calls) == 1
+    assert oof_calls[0]["n_folds"] == 2
+    assert any(c["cache_dir"] is not None and c["force"] is False for c in tf_mat_calls)

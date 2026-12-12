@@ -143,14 +143,20 @@ def test_validation_boundaries_and_schema_edge_cases() -> None:
                 }
             ),
         )
-        # resolution=0.0, n_iterations=1, max_component_nodes=1, max_component_edges=1 are valid boundaries
+        # PR43-71: resolution=0.0 removes unobserved-pair repulsion and is rejected
+        with pytest.raises(ValueError, match="resolution"):
+            cluster_correlation_leiden(
+                con, "e_nodes", "e_edges", output_table="t_out_bad", threshold_match_weight=0.0, resolution=0.0, seed=42
+            )
+        # Positive resolution, n_iterations=1, max_component_nodes=1, max_component_edges=1 are valid boundaries;
+        # PR43-49: NaN/Inf weights are excluded rather than coerced to 0.0, so 'c' does not merge into {a, b}.
         cluster_correlation_leiden(
             con,
             "e_nodes",
             "e_edges",
             output_table="t_out",
             threshold_match_weight=0.0,
-            resolution=0.0,
+            resolution=0.25,
             n_iterations=1,
             max_component_nodes=1,
             max_component_edges=1,
@@ -159,10 +165,11 @@ def test_validation_boundaries_and_schema_edge_cases() -> None:
         non_null_rows = con.execute("SELECT unique_id, cluster_id FROM t_out WHERE unique_id IS NOT NULL").fetchall()
         cmap = {str(u): str(c) for u, c in non_null_rows}
         assert set(cmap) == {"a", "b", "c"}
-        assert cmap["a"] == cmap["b"] == cmap["c"]
+        assert cmap["a"] == cmap["b"]
+        assert cmap["c"] != cmap["a"]
         assert con.execute("SELECT cluster_id FROM t_out WHERE unique_id IS NULL").fetchone() == (None,)
 
-        # Negative weight replaced by 0.0 for NaN/Inf stays unmerged at positive threshold 0.1
+        # Non-finite NaN/Inf weights remain excluded at positive threshold 0.1 as well
         cluster_correlation_leiden(
             con, "e_nodes", "e_edges", output_table="t_pos", threshold_match_weight=0.1, resolution=0.25, seed=42
         )

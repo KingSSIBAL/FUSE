@@ -90,6 +90,17 @@ def _prepare_linker_settings(
     }
 
 
+def _materialize_keyed_prior_table(con: duckdb.DuckDBPyConnection, src_tbl: str, tok: str, tag: str) -> str:
+    ktbl = f"_fused_inc_pk_{tag}_{tok}"
+    cols = [c for c in su.describe_cols(con, src_tbl) if c.lower() != "__fuse_prior_uid"]
+    sel = ", ".join(su.escape_identifier(c) for c in cols)
+    con.execute(
+        f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(ktbl)} AS "  # noqa: S608
+        f"SELECT {sel}, CAST(ROW_NUMBER() OVER () AS VARCHAR) AS __fuse_prior_uid FROM {su.escape_identifier(src_tbl)}"
+    )
+    return ktbl
+
+
 def _block_and_score_prior_inc(
     con: duckdb.DuckDBPyConnection,
     eff_lnk: Any,
@@ -104,40 +115,48 @@ def _block_and_score_prior_inc(
     between: bool,
     link_only: bool,
 ) -> Any:
-    base = {k: v for k, v in sdict.items() if k != "source_dataset_column_name"}
+    tok = uuid.uuid4().hex[:8]
+    l_keyed = _materialize_keyed_prior_table(con, l_tbl, tok, "l")
+    r_keyed = _materialize_keyed_prior_table(con, r_tbl, tok, "r") if between else l_keyed
+    keyed_inputs = {"a_ex": l_keyed, "b_delta": r_keyed} if between else {next(iter(inputs), "delta"): l_keyed}
+    base = {k: v for k, v in sdict.items() if k not in ("source_dataset_column_name", "unique_id_column_name")}
     sc_extra = (
-        {"link_type": "link_only", "source_dataset_column_name": "__fuse_inc_src"}
+        {
+            "link_type": "link_only",
+            "source_dataset_column_name": "__fuse_inc_src",
+            "unique_id_column_name": "__fuse_prior_uid",
+        }
         if between
-        else {"link_type": "dedupe_only"}
+        else {"link_type": "dedupe_only", "unique_id_column_name": "__fuse_prior_uid"}
     )
-    lnk = create_splink_linker(con, inputs, {**base, **sc_extra}, validate_settings=False)
+    lnk = create_splink_linker(con, keyed_inputs, {**base, **sc_extra}, validate_settings=False)
     bdf: Any = None
     try:
         bdf = lnk.inference.compute_blocked_pairs_for_predict_chunk((1, 1), (1, 1))
         q_uc, b_q, l_q, r_q = (
             su.escape_identifier(uc),
             su.escape_identifier(bdf.physical_name),
-            su.escape_identifier(l_tbl),
-            su.escape_identifier(r_tbl),
+            su.escape_identifier(l_keyed),
+            su.escape_identifier(r_keyed),
         )
         sl_e = (
             "l.source_dataset"
-            if "source_dataset" in {c.lower() for c in su.describe_cols(con, l_tbl)}
+            if "source_dataset" in {c.lower() for c in su.describe_cols(con, l_keyed)}
             else "NULL::VARCHAR"
         )
         sr_e = (
             "r.source_dataset"
-            if "source_dataset" in {c.lower() for c in su.describe_cols(con, r_tbl)}
+            if "source_dataset" in {c.lower() for c in su.describe_cols(con, r_keyed)}
             else "NULL::VARCHAR"
         )
-        jl = f"concat('a_ex-__-', CAST(l.{q_uc} AS VARCHAR))" if between else f"CAST(l.{q_uc} AS VARCHAR)"
-        jr = f"concat('b_delta-__-', CAST(r.{q_uc} AS VARCHAR))" if between else f"CAST(r.{q_uc} AS VARCHAR)"
+        jl = "concat('a_ex-__-', l.__fuse_prior_uid)" if between else "l.__fuse_prior_uid"
+        jr = "concat('b_delta-__-', r.__fuse_prior_uid)" if between else "r.__fuse_prior_uid"
         where_s = (
             f" WHERE COALESCE(CAST({sl_e} AS VARCHAR), '') != COALESCE(CAST({sr_e} AS VARCHAR), '')"
             if link_only
             else ""
         )
-        pt = f"__splink__inc_pr_{uuid.uuid4().hex[:8]}"
+        pt = f"__splink__inc_pr_{tok}"
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE {su.escape_identifier(pt)} AS "  # noqa: S608
             f"SELECT CAST({mw} AS DOUBLE) AS match_weight, CAST({mp} AS DOUBLE) AS match_probability, "
@@ -151,6 +170,9 @@ def _block_and_score_prior_inc(
     finally:
         _c.drop_sdfs(bdf, *(getattr(lnk, "_input_tables_dict", None) or {}).values(), force=True, evict_linker=lnk)
         _c.drop_created_tables(con, lnk)
+        su.drop_rel(con, l_keyed)
+        if r_keyed != l_keyed:
+            su.drop_rel(con, r_keyed)
 
 
 def _run_prior_only_incremental_predict(

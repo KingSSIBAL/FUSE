@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 MetaBlockingMode = Literal["arcs_rcnp", "cbs_cnp"]
 MetaBlockingLinkType = Literal["dedupe_only", "link_and_dedupe", "link_only"]
+MetaBlockingK = int | Literal["auto"]
 BlockKeySpec = str | tuple[str, ...]
 
 
@@ -35,15 +36,25 @@ class MetaBlockingResult(NamedTuple):
     sql: str
 
 
-def _validate_metablocking_mode_and_sizes(mode: str, k: object, max_block_size: object) -> MetaBlockingMode:
-    if isinstance(k, bool) or not isinstance(k, int) or k < 1:
-        raise ValueError(f"k must be an integer >= 1, got {k!r}")
-    if isinstance(max_block_size, bool) or not isinstance(max_block_size, int) or max_block_size < 2:
-        raise ValueError(f"max_block_size must be an integer >= 2, got {max_block_size!r}")
+def _validate_metablocking_mode_and_sizes(
+    mode: str, k: object, max_block_size: object
+) -> tuple[MetaBlockingMode, MetaBlockingK, int | None]:
+    if k == "auto":
+        valid_k: MetaBlockingK = "auto"
+    elif isinstance(k, bool) or not isinstance(k, int) or k < 1:
+        raise ValueError(f"k must be an integer >= 1 or 'auto', got {k!r}")
+    else:
+        valid_k = k
+    if max_block_size is None:
+        valid_max: int | None = None
+    elif isinstance(max_block_size, bool) or not isinstance(max_block_size, int) or max_block_size < 2:
+        raise ValueError(f"max_block_size must be an integer >= 2 or None, got {max_block_size!r}")
+    else:
+        valid_max = max_block_size
     if mode == "arcs_rcnp":
-        return "arcs_rcnp"
+        return "arcs_rcnp", valid_k, valid_max
     if mode == "cbs_cnp":
-        return "cbs_cnp"
+        return "cbs_cnp", valid_k, valid_max
     raise ValueError(f"Unsupported meta-blocking mode {mode!r}; expected 'arcs_rcnp' or 'cbs_cnp'")
 
 
@@ -123,14 +134,27 @@ def _block_union_sql(q_tbl: str, q_specs: Sequence[tuple[str, ...]], extra_cols:
     return "\n    UNION ALL\n    ".join(clauses)
 
 
+def _mb_size_having_sql(expr: str, max_block_size: int | None) -> str:
+    return f"{expr} BETWEEN 2 AND {max_block_size}" if max_block_size is not None else f"{expr} >= 2"
+
+
+def _mb_adaptive_k_cte(distinct_entity_sql: str) -> str:
+    return (
+        "_mb_k_param AS (\n"  # noqa: S608
+        f"    SELECT GREATEST(1, CAST(FLOOR(CAST(COUNT(*) AS DOUBLE) / GREATEST(1, {distinct_entity_sql}) - 1.0) AS BIGINT)) AS k_eff\n"
+        "    FROM _mb_members\n"
+        "),\n"
+    )
+
+
 def _build_single_source_mb_cte(
     q_tbl: str,
     q_uid: str,
     q_specs: Sequence[tuple[str, ...]],
     *,
     valid_mode: MetaBlockingMode,
-    k: int,
-    max_block_size: int,
+    k: MetaBlockingK,
+    max_block_size: int | None,
 ) -> str:
     block_unions = _block_union_sql(q_tbl, q_specs, f"{q_uid} AS _uid", f"{q_uid} IS NOT NULL")
     weight_expr = (
@@ -138,6 +162,19 @@ def _build_single_source_mb_cte(
         if valid_mode == "arcs_rcnp"
         else "COUNT(*) AS arcs"
     )
+    # Break equal-weight ties by neighbor total ARCS then symmetric Kademlia XOR metric (PR43-04).
+    tie_order = (
+        "arcs DESC, v_w DESC, xor(hash(u), hash(v)) ASC, v ASC" if valid_mode == "arcs_rcnp" else "arcs DESC, v ASC"
+    )
+    k_cte = _mb_adaptive_k_cte("COUNT(DISTINCT _uid)") if k == "auto" else ""
+    scored_cte = (
+        "_mb_scored AS (\n    SELECT u, v, arcs, SUM(arcs) OVER (PARTITION BY v) AS v_w FROM _mb_directed\n),\n"
+        if valid_mode == "arcs_rcnp"
+        else ""
+    )
+    base_from = "_mb_scored" if valid_mode == "arcs_rcnp" else "_mb_directed"
+    k_from = f"{base_from} CROSS JOIN _mb_k_param" if k == "auto" else base_from
+    k_lim = "k_eff" if k == "auto" else str(k)
     pruned_select = (
         "SELECT unique_id_l, unique_id_r FROM _mb_topk GROUP BY unique_id_l, unique_id_r HAVING COUNT(*) = 2"
         if valid_mode == "arcs_rcnp"
@@ -151,13 +188,14 @@ def _build_single_source_mb_cte(
         "    SELECT _b_rule, _b_key, COUNT(*) AS sz\n"
         "    FROM _mb_blocks\n"
         "    GROUP BY _b_rule, _b_key\n"
-        f"    HAVING COUNT(*) BETWEEN 2 AND {max_block_size}\n"
+        f"    HAVING {_mb_size_having_sql('COUNT(*)', max_block_size)}\n"
         "),\n"
         "_mb_members AS (\n"
         "    SELECT b._b_rule, b._b_key, b._uid, v.sz\n"
         "    FROM _mb_blocks AS b\n"
         "    INNER JOIN _mb_valid_blocks AS v ON b._b_rule = v._b_rule AND b._b_key = v._b_key\n"
         "),\n"
+        f"{k_cte}"
         "_mb_pair_weights AS (\n"
         f"    SELECT l._uid AS u, r._uid AS v, {weight_expr}\n"
         "    FROM _mb_members AS l\n"
@@ -169,15 +207,42 @@ def _build_single_source_mb_cte(
         "    UNION ALL\n"
         "    SELECT v AS u, u AS v, arcs FROM _mb_pair_weights\n"
         "),\n"
+        f"{scored_cte}"
         "_mb_topk AS (\n"
         "    SELECT CASE WHEN u < v THEN u ELSE v END AS unique_id_l, CASE WHEN u < v THEN v ELSE u END AS unique_id_r\n"
-        "    FROM _mb_directed\n"
-        f"    QUALIFY ROW_NUMBER() OVER (PARTITION BY u ORDER BY arcs DESC, v ASC) <= {k}\n"
+        f"    FROM {k_from}\n"
+        f"    QUALIFY ROW_NUMBER() OVER (PARTITION BY u ORDER BY {tie_order}) <= {k_lim}\n"
         "),\n"
         "_mb_pruned AS (\n"
         f"    {pruned_select}\n"
         ")\n"
         "SELECT unique_id_l, unique_id_r FROM _mb_pruned"
+    )
+
+
+def _multisource_valid_blocks_cte(valid_lt: MetaBlockingLinkType, grp_cols: str, max_block_size: int | None) -> str:
+    if valid_lt == "link_only":
+        return (
+            "_mb_src_cnts AS (\n"  # noqa: S608
+            "    SELECT _b_rule, _b_key, _src, COUNT(*) AS src_sz\n"
+            "    FROM _mb_blocks\n"
+            "    GROUP BY _b_rule, _b_key, _src\n"
+            "),\n"
+            "_mb_valid_blocks AS (\n"
+            "    SELECT _b_rule, _b_key, SUM(src_sz) AS sz,\n"
+            "           (CAST(SUM(src_sz) AS DOUBLE) * CAST(SUM(src_sz) AS DOUBLE) - SUM(CAST(src_sz AS DOUBLE) * CAST(src_sz AS DOUBLE))) / 2.0 AS pair_card\n"
+            "    FROM _mb_src_cnts\n"
+            "    GROUP BY _b_rule, _b_key\n"
+            f"    HAVING {_mb_size_having_sql('SUM(src_sz)', max_block_size)} AND COUNT(*) >= 2\n"
+            "),\n"
+        )
+    return (
+        "_mb_valid_blocks AS (\n"  # noqa: S608
+        f"    SELECT {grp_cols}, COUNT(*) AS sz, CAST(COUNT(*) AS DOUBLE) * (COUNT(*) - 1) / 2.0 AS pair_card\n"
+        "    FROM _mb_blocks\n"
+        f"    GROUP BY {grp_cols}\n"
+        f"    HAVING {_mb_size_having_sql('COUNT(*)', max_block_size)}\n"
+        "),\n"
     )
 
 
@@ -189,8 +254,8 @@ def _build_multisource_mb_cte(
     *,
     valid_mode: MetaBlockingMode,
     valid_lt: MetaBlockingLinkType,
-    k: int,
-    max_block_size: int,
+    k: MetaBlockingK,
+    max_block_size: int | None,
 ) -> str:
     block_unions = _block_union_sql(
         q_tbl, q_specs, f"{q_src} AS _src, {q_uid} AS _uid", f"{q_src} IS NOT NULL AND {q_uid} IS NOT NULL"
@@ -203,6 +268,27 @@ def _build_multisource_mb_cte(
     )
     ord_sql = _mb_pair_order_pred(valid_lt, "l", "r", "_src", "_uid")
     weight_expr = "SUM(1.0 / l.pair_card) AS arcs" if valid_mode == "arcs_rcnp" else "COUNT(*) AS arcs"
+    # Double-hash endpoints before XOR because DuckDB's multi-arg hash(src, uid) is XOR-linear (cancels equal uids).
+    tie_order = (
+        "arcs DESC, v_w DESC, xor(hash(hash(u_src, u_uid)), hash(hash(v_src, v_uid))) ASC, v_src ASC, v_uid ASC"
+        if valid_mode == "arcs_rcnp"
+        else "arcs DESC, v_src ASC, v_uid ASC"
+    )
+    k_cte = (
+        _mb_adaptive_k_cte("(SELECT COUNT(*) FROM (SELECT DISTINCT _src, _uid FROM _mb_members))")
+        if k == "auto"
+        else ""
+    )
+    scored_cte = (
+        "_mb_scored AS (\n"
+        "    SELECT u_src, u_uid, v_src, v_uid, arcs, SUM(arcs) OVER (PARTITION BY v_src, v_uid) AS v_w FROM _mb_directed\n"
+        "),\n"
+        if valid_mode == "arcs_rcnp"
+        else ""
+    )
+    base_from = "_mb_scored" if valid_mode == "arcs_rcnp" else "_mb_directed"
+    k_from = f"{base_from} CROSS JOIN _mb_k_param" if k == "auto" else base_from
+    k_lim = "k_eff" if k == "auto" else str(k)
     u_lt_v = "u_src < v_src OR (u_src = v_src AND u_uid < v_uid)"
     out_cols = "source_dataset_l, unique_id_l, source_dataset_r, unique_id_r"
     pruned_select = (
@@ -210,30 +296,7 @@ def _build_multisource_mb_cte(
         if valid_mode == "arcs_rcnp"
         else f"SELECT DISTINCT {out_cols} FROM _mb_topk"  # noqa: S608
     )
-    if valid_lt == "link_only":
-        valid_blocks_cte = (
-            "_mb_src_cnts AS (\n"  # noqa: S608
-            "    SELECT _b_rule, _b_key, _src, COUNT(*) AS src_sz\n"
-            "    FROM _mb_blocks\n"
-            "    GROUP BY _b_rule, _b_key, _src\n"
-            "),\n"
-            "_mb_valid_blocks AS (\n"
-            "    SELECT _b_rule, _b_key, SUM(src_sz) AS sz,\n"
-            "           (CAST(SUM(src_sz) AS DOUBLE) * CAST(SUM(src_sz) AS DOUBLE) - SUM(CAST(src_sz AS DOUBLE) * CAST(src_sz AS DOUBLE))) / 2.0 AS pair_card\n"
-            "    FROM _mb_src_cnts\n"
-            "    GROUP BY _b_rule, _b_key\n"
-            f"    HAVING SUM(src_sz) BETWEEN 2 AND {max_block_size} AND COUNT(*) >= 2\n"
-            "),\n"
-        )
-    else:
-        valid_blocks_cte = (
-            "_mb_valid_blocks AS (\n"  # noqa: S608
-            f"    SELECT {grp_cols}, COUNT(*) AS sz, CAST(COUNT(*) AS DOUBLE) * (COUNT(*) - 1) / 2.0 AS pair_card\n"
-            "    FROM _mb_blocks\n"
-            f"    GROUP BY {grp_cols}\n"
-            f"    HAVING COUNT(*) BETWEEN 2 AND {max_block_size}\n"
-            "),\n"
-        )
+    valid_blocks_cte = _multisource_valid_blocks_cte(valid_lt, grp_cols, max_block_size)
     return (
         "WITH _mb_blocks AS (\n"  # noqa: S608
         f"    {block_unions}\n"
@@ -244,6 +307,7 @@ def _build_multisource_mb_cte(
         "    FROM _mb_blocks AS b\n"
         f"    INNER JOIN _mb_valid_blocks AS v ON {join_valid}\n"
         "),\n"
+        f"{k_cte}"
         "_mb_pair_weights AS (\n"
         f"    SELECT l._src AS u_src, l._uid AS u_uid, r._src AS v_src, r._uid AS v_uid, {weight_expr}\n"
         "    FROM _mb_members AS l\n"
@@ -255,13 +319,14 @@ def _build_multisource_mb_cte(
         "    UNION ALL\n"
         "    SELECT v_src AS u_src, v_uid AS u_uid, u_src AS v_src, u_uid AS v_uid, arcs FROM _mb_pair_weights\n"
         "),\n"
+        f"{scored_cte}"
         "_mb_topk AS (\n"
         f"    SELECT CASE WHEN {u_lt_v} THEN u_src ELSE v_src END AS source_dataset_l,\n"
         f"           CASE WHEN {u_lt_v} THEN u_uid ELSE v_uid END AS unique_id_l,\n"
         f"           CASE WHEN {u_lt_v} THEN v_src ELSE u_src END AS source_dataset_r,\n"
         f"           CASE WHEN {u_lt_v} THEN v_uid ELSE u_uid END AS unique_id_r\n"
-        "    FROM _mb_directed\n"
-        f"    QUALIFY ROW_NUMBER() OVER (PARTITION BY u_src, u_uid ORDER BY arcs DESC, v_src ASC, v_uid ASC) <= {k}\n"
+        f"    FROM {k_from}\n"
+        f"    QUALIFY ROW_NUMBER() OVER (PARTITION BY u_src, u_uid ORDER BY {tie_order}) <= {k_lim}\n"
         "),\n"
         "_mb_pruned AS (\n"
         f"    {pruned_select}\n"
@@ -278,12 +343,12 @@ def build_arcs_metablocking_sql(
     source_dataset_col: str | None = None,
     link_type: MetaBlockingLinkType = "dedupe_only",
     mode: MetaBlockingMode = "arcs_rcnp",
-    k: int = 15,
-    max_block_size: int = 400,
+    k: MetaBlockingK = 15,
+    max_block_size: int | None = 400,
     exact_key_rules: Sequence[str] | None = None,
 ) -> str:
     """Build spillable DuckDB SQL for ARCS RCNP or CBS CNP pre-Splink meta-blocking."""
-    valid_mode = _validate_metablocking_mode_and_sizes(mode, k, max_block_size)
+    valid_mode, valid_k, valid_max = _validate_metablocking_mode_and_sizes(mode, k, max_block_size)
     valid_lt, q_src = _validate_metablocking_link_type(link_type, source_dataset_col)
     q_tbl = su.escape_identifier(input_table)
     q_uid = su.escape_identifier(unique_id_col)
@@ -294,10 +359,10 @@ def build_arcs_metablocking_sql(
     if not q_specs:
         return "\nUNION\n".join(exact_selects)
     cte_sql = (
-        _build_single_source_mb_cte(q_tbl, q_uid, q_specs, valid_mode=valid_mode, k=k, max_block_size=max_block_size)
+        _build_single_source_mb_cte(q_tbl, q_uid, q_specs, valid_mode=valid_mode, k=valid_k, max_block_size=valid_max)
         if q_src is None
         else _build_multisource_mb_cte(
-            q_tbl, q_uid, q_src, q_specs, valid_mode=valid_mode, valid_lt=valid_lt, k=k, max_block_size=max_block_size
+            q_tbl, q_uid, q_src, q_specs, valid_mode=valid_mode, valid_lt=valid_lt, k=valid_k, max_block_size=valid_max
         )
     )
     return "\nUNION\n".join([cte_sql, *exact_selects]) if exact_selects else cte_sql
@@ -312,8 +377,8 @@ def prune_candidate_pairs_metablocking(
     source_dataset_col: str | None = None,
     link_type: MetaBlockingLinkType = "dedupe_only",
     mode: MetaBlockingMode = "arcs_rcnp",
-    k: int = 15,
-    max_block_size: int = 400,
+    k: MetaBlockingK = 15,
+    max_block_size: int | None = 400,
     exact_key_rules: Sequence[str] | None = None,
     output_table: str | None = None,
     output_parquet: Path | str | None = None,

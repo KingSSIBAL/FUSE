@@ -190,6 +190,7 @@ class DriftTelemetrySummary(FuseBaseModel):
     alarm_threshold: float = Field(default=20.0, gt=0.0)
     accuracy: float = Field(default=0.5, ge=0.0, le=1.0)
     alarmed: bool = False
+    pool_exhausted: bool = False
     online_em_m_hat: float | None = Field(default=None, ge=0.0, le=1.0)
     online_em_accepted: bool | None = None
     prior_shift_bits: float = 0.0

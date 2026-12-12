@@ -45,12 +45,20 @@ def cluster_active_nodes_standalone(
     e_ns, a_nd = f"_fused_active_edges_{tok}", f"_fused_active_nodes_{tok}"
     eq, aq = escape_identifier(e_ns), escape_identifier(a_nd)
     aet_q, el_q, er_q = map(escape_identifier, (active_edges_table, el, er))
-    con.execute(f"CREATE OR REPLACE TEMP TABLE {eq} AS SELECT {el_q}, {er_q} FROM {aet_q} WHERE {el_q} != {er_q}")  # noqa: S608
-    qn = (
-        f"CREATE OR REPLACE TEMP TABLE {aq} AS SELECT DISTINCT {nid_q} FROM {escape_identifier(str(active_nodes_table))} WHERE CAST({nid_q} AS VARCHAR) IN (SELECT CAST({el_q} AS VARCHAR) FROM {eq} UNION SELECT CAST({er_q} AS VARCHAR) FROM {eq})"  # noqa: S608
-        if active_nodes_table
-        else f"CREATE OR REPLACE TEMP TABLE {aq} AS SELECT DISTINCT {nid_q} FROM (SELECT {el_q} AS {nid_q} FROM {eq} UNION ALL SELECT {er_q} AS {nid_q} FROM {eq})"  # noqa: S608
-    )
+    if active_nodes_table:
+        ant_q = escape_identifier(str(active_nodes_table))
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {eq} AS SELECT e.{el_q}, e.{er_q} FROM {aet_q} e "  # noqa: S608
+            f"WHERE e.{el_q} IS NOT NULL AND e.{er_q} IS NOT NULL AND e.{el_q} != e.{er_q} "
+            f"AND EXISTS (SELECT 1 FROM {ant_q} n WHERE CAST(n.{nid_q} AS VARCHAR) = CAST(e.{el_q} AS VARCHAR)) "
+            f"AND EXISTS (SELECT 1 FROM {ant_q} n WHERE CAST(n.{nid_q} AS VARCHAR) = CAST(e.{er_q} AS VARCHAR))"
+        )
+        qn = f"CREATE OR REPLACE TEMP TABLE {aq} AS SELECT DISTINCT {nid_q} FROM {ant_q} WHERE CAST({nid_q} AS VARCHAR) IN (SELECT CAST({el_q} AS VARCHAR) FROM {eq} UNION SELECT CAST({er_q} AS VARCHAR) FROM {eq})"  # noqa: S608
+    else:
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {eq} AS SELECT {el_q}, {er_q} FROM {aet_q} WHERE {el_q} IS NOT NULL AND {er_q} IS NOT NULL AND {el_q} != {er_q}"  # noqa: S608
+        )
+        qn = f"CREATE OR REPLACE TEMP TABLE {aq} AS SELECT DISTINCT {nid_q} FROM (SELECT {el_q} AS {nid_q} FROM {eq} UNION ALL SELECT {er_q} AS {nid_q} FROM {eq})"  # noqa: S608
     con.execute(qn)
     if not (cnt := con.execute(f"SELECT COUNT(*) FROM {aq}").fetchone()) or int(cnt[0]) == 0:  # noqa: S608
         _singletons(con, out_q, nid_q, all_n)

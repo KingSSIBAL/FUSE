@@ -52,29 +52,73 @@ def _resolve_scored_paths(src: Path | Sequence[Path | str] | str) -> list[Path]:
     raise TypeError(f"Unsupported scored_dir_or_files type: {type(src)}")
 
 
+_SRC_NAME_HINTS = ("source", "dataset", "origin", "src")
+_INTERNAL_PAIR_PFX = ("tf_", "gamma_", "bf_", "mw_")
+
+
+def _resolve_pool_src_cols(
+    cols: Sequence[str], col_map: Mapping[str, str], uid_l: str, uid_r: str, preferred_src: str | None = None
+) -> tuple[str | None, str | None]:
+    if (
+        preferred_src
+        and (pl := col_map.get(f"{preferred_src.lower()}_l"))
+        and (pr := col_map.get(f"{preferred_src.lower()}_r"))
+    ):
+        return pl, pr
+    if (sl := col_map.get("source_dataset_l")) and (sr := col_map.get("source_dataset_r")):
+        return sl, sr
+    uid_bases = {uid_l[:-2].lower() for u in (uid_l,) if u.lower().endswith("_l")} | {
+        uid_r[:-2].lower() for u in (uid_r,) if u.lower().endswith("_r")
+    }
+    paired: list[tuple[str, str, str]] = []
+    for c in cols:
+        cl = c.lower()
+        if not cl.endswith("_l") or cl.startswith(_INTERNAL_PAIR_PFX):
+            continue
+        base = cl[:-2]
+        if base in uid_bases or base in ("join_key", "unique_id", "id", "uid") or f"{base}_r" not in col_map:
+            continue
+        paired.append((base, c, col_map[f"{base}_r"]))
+    if hint := next(((cl, cr) for b, cl, cr in paired if any(h in b for h in _SRC_NAME_HINTS)), None):
+        return hint
+    is_skinny = "match_key" in col_map and not any(c.lower().startswith(_INTERNAL_PAIR_PFX) for c in cols)
+    return (paired[0][1], paired[0][2]) if (is_skinny and len(paired) == 1) else (None, None)
+
+
 def _jk_expr(
-    cols: list[str], col_map: Mapping[str, str], s: str, preferred_uid: str | None = None, *, multi_source: bool = False
+    cols: list[str],
+    col_map: Mapping[str, str],
+    s: str,
+    preferred_uid: str | None = None,
+    *,
+    multi_source: bool = False,
+    src_col: str | None = None,
 ) -> str:
     uid = su.resolve_pair_id_col(cols, s, preferred_uid=preferred_uid)
-    if expr := su.format_join_key_expr(
-        uid, col_map.get(f"source_dataset_{s}"), col_map.get(f"join_key_{s}"), s, multi_source=multi_source
-    ):
+    eff_src = src_col or col_map.get(f"source_dataset_{s}")
+    if expr := su.format_join_key_expr(uid, eff_src, col_map.get(f"join_key_{s}"), s, multi_source=multi_source):
         return expr
     raise ValueError(f"Scored input files must contain 'join_key_{s}' or 'unique_id_{s}' column. Found: {cols}")
 
 
 def _infer_pool_multi_source(
-    con: duckdb.DuckDBPyConnection, input_paths: list[Path], col_map: Mapping[str, str], multi_source: bool | None
+    con: duckdb.DuckDBPyConnection,
+    input_paths: list[Path],
+    col_map: Mapping[str, str],
+    multi_source: bool | None,
+    *,
+    src_l: str | None = None,
+    src_r: str | None = None,
 ) -> bool:
     if multi_source is not None:
         return multi_source
-    src_l = col_map.get("source_dataset_l")
-    src_r = col_map.get("source_dataset_r")
-    if not src_l or not src_r:
+    eff_sl = src_l or col_map.get("source_dataset_l")
+    eff_sr = src_r or col_map.get("source_dataset_r")
+    if not eff_sl or not eff_sr:
         return False
     flist = ", ".join(su.sql_str(p) for p in input_paths)
-    c_sl = su.canon_src_sql(su.escape_identifier(src_l))
-    c_sr = su.canon_src_sql(su.escape_identifier(src_r))
+    c_sl = su.canon_src_sql(su.escape_identifier(eff_sl))
+    c_sr = su.canon_src_sql(su.escape_identifier(eff_sr))
     with contextlib.suppress(Exception):
         q = f"SELECT 1 FROM read_parquet([{flist}], union_by_name=true) WHERE {c_sl} != {c_sr} LIMIT 1"  # noqa: S608
         return con.execute(q).fetchone() is not None
@@ -105,6 +149,7 @@ def generate_review_pool(
     seed: int = 42,
     *,
     preferred_uid: str | None = None,
+    preferred_src: str | None = None,
     multi_source: bool | None = None,
 ) -> Path:
     if not str(output_path).endswith(".parquet"):
@@ -117,41 +162,42 @@ def generate_review_pool(
     col_map = {c.lower(): c for c in cols}
     if (mw_col := col_map.get("match_weight")) is None:
         raise ValueError(f"Scored input files must contain 'match_weight' column. Found columns: {cols}")
-    is_multi = _infer_pool_multi_source(con, input_paths, col_map, multi_source)
     q_mw = su.escape_identifier(mw_col)
     def_jk_l = col_map.get("join_key_l", "join_key_l")
     def_jk_r = col_map.get("join_key_r", "join_key_r")
     uid_l = su.resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default=def_jk_l) or def_jk_l
     uid_r = su.resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default=def_jk_r) or def_jk_r
+    src_l, src_r = _resolve_pool_src_cols(cols, col_map, uid_l, uid_r, preferred_src=preferred_src)
+    is_multi = _infer_pool_multi_source(con, input_paths, col_map, multi_source, src_l=src_l, src_r=src_r)
     q_uid_l = su.escape_identifier(uid_l)
     q_uid_r = su.escape_identifier(uid_r)
+    sl = f"COALESCE(CAST({su.escape_identifier(src_l)} AS VARCHAR), 'default')" if src_l else "'default'"
+    sr = f"COALESCE(CAST({su.escape_identifier(src_r)} AS VARCHAR), 'default')" if src_r else "'default'"
     exprs = [su.escape_identifier(c) for c in cols]
     names = list(cols)
     mp_expr = f"1.0 / (1.0 + pow(2.0, -{q_mw})) AS {su.escape_identifier('match_probability')}"
-    for cn, ce in (
-        ("join_key_l", _jk_expr(cols, col_map, "l", preferred_uid=preferred_uid, multi_source=is_multi)),
-        ("join_key_r", _jk_expr(cols, col_map, "r", preferred_uid=preferred_uid, multi_source=is_multi)),
+    extras: list[tuple[str, str]] = [
+        ("join_key_l", _jk_expr(cols, col_map, "l", preferred_uid=preferred_uid, multi_source=is_multi, src_col=src_l)),
+        ("join_key_r", _jk_expr(cols, col_map, "r", preferred_uid=preferred_uid, multi_source=is_multi, src_col=src_r)),
         ("unique_id_l", f"{q_uid_l} AS {su.escape_identifier('unique_id_l')}"),
         ("unique_id_r", f"{q_uid_r} AS {su.escape_identifier('unique_id_r')}"),
         ("match_key", "'0' AS match_key"),
         ("match_probability", mp_expr),
-    ):
+    ]
+    if src_l and src_r:
+        extras.extend(
+            (
+                ("source_dataset_l", f"{sl} AS {su.escape_identifier('source_dataset_l')}"),
+                ("source_dataset_r", f"{sr} AS {su.escape_identifier('source_dataset_r')}"),
+            )
+        )
+    for cn, ce in extras:
         if cn.lower() not in col_map:
             exprs.append(ce)
             names.append(cn)
     names_lower = {n.lower() for n in names}
     acols = ", ".join(su.escape_identifier(c) for c in names)
     flist = ", ".join(su.sql_str(p) for p in input_paths)
-    sl = (
-        f"COALESCE(CAST({su.escape_identifier(src_l)} AS VARCHAR), 'default')"
-        if (src_l := col_map.get("source_dataset_l"))
-        else "'default'"
-    )
-    sr = (
-        f"COALESCE(CAST({su.escape_identifier(src_r)} AS VARCHAR), 'default')"
-        if (src_r := col_map.get("source_dataset_r"))
-        else "'default'"
-    )
     q_pid = su.escape_identifier(col_map.get("pair_id", "pair_id"))
     pid_sel = "" if "pair_id" in names_lower else f", {_sp.canonical_pair_id_sql(sl, q_uid_l, sr, q_uid_r)} AS {q_pid}"
     eff_seed = su.resolve_project_seed(override_seed=seed)
@@ -277,6 +323,7 @@ def _finalize_review_pool(
         su.apply_deterministic_seed(con, seed)
         is_multi = su.normalize_link_mode(eff_link_type) not in ("dedupe", "dedupe_only")
         pref_uid = sdict.get("unique_id_column_name")
+        pref_src = sdict.get("source_dataset_column_name") or cfg.get("source_dataset_column_name")
         gen_pool(
             con,
             sfiles,
@@ -285,6 +332,7 @@ def _finalize_review_pool(
             pool_size=pool_size,
             seed=seed,
             preferred_uid=pref_uid,
+            preferred_src=pref_src,
             multi_source=is_multi,
         )
         pool_rows = pq.read_metadata(pfile).num_rows
@@ -298,6 +346,7 @@ def _finalize_review_pool(
                 boundary_width=1e9,
                 seed=seed,
                 preferred_uid=pref_uid,
+                preferred_src=pref_src,
                 multi_source=is_multi,
             )
             pool_rows = pq.read_metadata(pfile).num_rows

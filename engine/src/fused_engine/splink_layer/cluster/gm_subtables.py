@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from fused_engine.splink_layer.cluster.common import _cols_sql, _drop_tbls, _fetch_chunk_size
 from fused_engine.sqlutil import escape_identifier, iter_rows, qualify_uid_sql
+from fused_engine.sqlutil.identifiers import injective_pair_key_sql
 
 if TYPE_CHECKING:
     from fused_engine.splink_layer.cluster.common import _Con
@@ -55,7 +56,7 @@ def _build_gm_intra_tables(
         f'CREATE OR REPLACE TEMP TABLE "{mc_t}" AS SELECT {cs_c} FROM {ct_q} c JOIN "{hn_t}" n ON CAST(c.cluster_id AS VARCHAR) = n.cid WHERE n.n_nodes > 1'  # noqa: S608
     )
     drops.append(mc_t)
-    pair_col = f"CASE WHEN {e_ul} <= {e_ur} THEN {e_ul} || '|' || {e_ur} ELSE {e_ur} || '|' || {e_ul} END"
+    pair_col = injective_pair_key_sql(e_ul, e_ur)
     con.execute(
         f'CREATE OR REPLACE TEMP TABLE "{ie_t}" AS SELECT CAST(cl.cluster_id AS VARCHAR) AS __gm_cid, ({e_ul} != {e_ur}) AS __gm_ns, {pair_col} AS __gm_pair, {cs_e} '  # noqa: S608
         f'FROM {et_q} e JOIN "{mc_t}" cl ON {jl} JOIN "{mc_t}" cr ON {jr} WHERE cl.cluster_id = cr.cluster_id'
@@ -96,10 +97,13 @@ def _finalize_gm_subtables(
         f'FROM "{hs_t}" WHERE n_nodes <= {hb_limit} AND raw_ec <= {hb_edge_limit}'
     )
     ie_cols = _cols_sql(con, f'"{ie_t}"', exclude={"__gm_ns", "__gm_pair"})
+    dedup_qual = "QUALIFY ROW_NUMBER() OVER (PARTITION BY __gm_cid, __gm_pair ORDER BY __gm_cid) = 1"
     if not hb_cids:
         cs_out = mc_t if has_sng else clusters_table
         es_out = f"_fused_gm_sub_edges_{tok}"
-        con.execute(f'CREATE OR REPLACE TEMP TABLE "{es_out}" AS SELECT {ie_cols} FROM "{ie_t}"')  # noqa: S608
+        con.execute(
+            f'CREATE OR REPLACE TEMP TABLE "{es_out}" AS SELECT {ie_cols} FROM "{ie_t}" WHERE __gm_ns {dedup_qual}'  # noqa: S608
+        )
         _drop_tbls(con, *(t for t in drops if t != cs_out))
         out_drops.extend([*([mc_t] if has_sng else ()), es_out])
         return cs_out, es_out, cstats_t, hb_dens, out_drops
@@ -107,7 +111,7 @@ def _finalize_gm_subtables(
     con.execute(f'CREATE OR REPLACE TEMP TABLE "{hb_t}" AS SELECT UNNEST(?::VARCHAR[]) AS cluster_id', [hb_cids])
     con.execute(
         f'CREATE OR REPLACE TEMP TABLE "{cs_out}" AS SELECT {_cols_sql(con, f"{escape_identifier(mc_t)}", "c")} FROM "{mc_t}" c WHERE CAST(c.cluster_id AS VARCHAR) NOT IN (SELECT cluster_id FROM "{hb_t}" WHERE cluster_id IS NOT NULL); '  # noqa: S608
-        f'CREATE OR REPLACE TEMP TABLE "{es_out}" AS SELECT {ie_cols} FROM "{ie_t}" WHERE __gm_cid NOT IN (SELECT cluster_id FROM "{hb_t}" WHERE cluster_id IS NOT NULL);'
+        f'CREATE OR REPLACE TEMP TABLE "{es_out}" AS SELECT {ie_cols} FROM "{ie_t}" WHERE __gm_ns AND __gm_cid NOT IN (SELECT cluster_id FROM "{hb_t}" WHERE cluster_id IS NOT NULL) {dedup_qual};'
     )
     _drop_tbls(con, *drops)
     out_drops.extend([hb_t, cs_out, es_out])
@@ -207,7 +211,9 @@ def _adapt_gm_subtables(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tu
             )
         if need_prob:
             es_extra.append(
-                "1.0 / (1.0 + POW(2.0, -COALESCE(match_weight, 0.0))) AS match_probability"
+                "CASE WHEN match_weight IS NOT NULL AND isfinite(TRY_CAST(match_weight AS DOUBLE)) "
+                "THEN 1.0 / (1.0 + POW(2.0, -LEAST(1000.0, GREATEST(-1000.0, TRY_CAST(match_weight AS DOUBLE))))) "
+                "ELSE 0.5::DOUBLE END AS match_probability"
                 if "match_weight" in es_cols
                 else "1.0::DOUBLE AS match_probability"
             )

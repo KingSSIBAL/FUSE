@@ -8,6 +8,8 @@ from pydantic import AliasChoices, ConfigDict, Field
 from .common import CoercedJsonValue, FuseBaseModel, StrictJsonValue
 from .matching_models import BlockingRule, ComparisonConfig
 
+_SAFE_IDENTIFIER_PATTERN = r"^[A-Za-z_][A-Za-z0-9_]{0,127}$"
+
 
 class FrequencyItem(FuseBaseModel):
     value: str
@@ -170,7 +172,7 @@ class SourceConfigEntry(FuseBaseModel):
 
     name: str = ""
     file_path: str | None = None
-    unique_id_col: str | None = None
+    unique_id_col: str | None = Field(default=None, min_length=1, max_length=128, pattern=_SAFE_IDENTIFIER_PATTERN)
     truth_col: str | None = None
     row_count: int | None = None
     columns: list[str] | None = None
@@ -275,7 +277,7 @@ class QueryExecuteResponse(FuseBaseModel):
 class SourceIngestRequest(FuseBaseModel):
     name: str
     file_path: str
-    unique_id_col: str = "id"
+    unique_id_col: str = Field(default="id", min_length=1, max_length=128, pattern=_SAFE_IDENTIFIER_PATTERN)
     truth_col: str | None = None
 
 
@@ -292,7 +294,7 @@ class SourceMappingRequest(FuseBaseModel):
 
 class SourceUniqueIdRequest(FuseBaseModel):
     source_name: str
-    unique_id_col: str
+    unique_id_col: str = Field(..., min_length=1, max_length=128, pattern=_SAFE_IDENTIFIER_PATTERN)
 
 
 class SourceTruthColumnRequest(FuseBaseModel):
@@ -341,7 +343,7 @@ class SourceMappingUpdateResponse(FuseBaseModel):
 class SourceUniqueIdUpdateResponse(FuseBaseModel):
     status: Literal["updated"] = "updated"
     source_name: str
-    unique_id_col: str
+    unique_id_col: str = Field(..., min_length=1, max_length=128, pattern=_SAFE_IDENTIFIER_PATTERN)
 
 
 class SourceTruthColumnUpdateResponse(FuseBaseModel):
@@ -411,7 +413,9 @@ class ProjectConfigDetailResponse(FuseBaseModel):
     name: str
     description: str = ""
     link_mode: str = "dedupe"
-    unique_id_column_name: str | None = None
+    unique_id_column_name: str | None = Field(
+        default=None, min_length=1, max_length=128, pattern=_SAFE_IDENTIFIER_PATTERN
+    )
     active_model_version: str | None = None
     sources: list[SourceCatalogEntry] = Field(default_factory=list)
     macros: list[MacroDefinition] = Field(default_factory=list)

@@ -142,16 +142,18 @@ def test_splink_cluster_sbl_multisource_edge_cases() -> None:
             "INSERT INTO e_hs_r VALUES ('a',1,'b',1,5.0),('a',1,'b',2,5.0),('a',1,'b',3,5.0),('a',1,'b',4,5.0); "
             "CREATE TABLE e_hs_nosrc (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO e_hs_nosrc VALUES (1,2,5.0);"
         )
-        splink_cluster.cluster_single_best_links_standalone(
-            con, "n_hs_r", "e_hs_r", "o_hs_r1", ties_method="random", seed=1
-        )
-        splink_cluster.cluster_single_best_links_standalone(
-            con, "n_hs_r", "e_hs_r", "o_hs_r7", ties_method="random", seed=7
-        )
-        assert (
-            con.execute("SELECT unique_id, cluster_id FROM o_hs_r1 ORDER BY 1").fetchall()
-            != con.execute("SELECT unique_id, cluster_id FROM o_hs_r7 ORDER BY 1").fetchall()
-        )
+        rand_outcomes: set[tuple[tuple[int, str], ...]] = set()
+        for sd in range(1, 10):
+            splink_cluster.cluster_single_best_links_standalone(
+                con, "n_hs_r", "e_hs_r", f"o_hs_r{sd}", ties_method="random", seed=sd
+            )
+            rand_outcomes.add(
+                tuple(
+                    (int(u), str(c))
+                    for u, c in con.execute(f"SELECT unique_id, cluster_id FROM o_hs_r{sd} ORDER BY 1, 2").fetchall()
+                )
+            )
+        assert len(rand_outcomes) > 1
         splink_cluster.cluster_single_best_links_standalone(con, "n_hs_r", "e_hs_r", "o_hs_drp", ties_method="drop")
         assert len({r[0] for r in con.execute("SELECT cluster_id FROM o_hs_drp").fetchall()}) == 5
         splink_cluster.cluster_single_best_links_standalone(con, "n_1s", "e_hs_nosrc", "o_asym")

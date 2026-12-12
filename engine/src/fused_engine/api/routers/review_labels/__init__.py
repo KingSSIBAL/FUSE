@@ -22,7 +22,11 @@ from fused_engine.api.routers.review_common import (
 from fused_engine.api.routers.review_labels.calibration import (
     _apply_saved_beta,
     _calibration_reliability,
+    _compute_active_importance_weights,
+    _LabeledScoredPair,
     _load_labeled_scored_pairs,
+    _oof_beta_calibrated_probs,
+    _stratified_beta_ltt_split,
     _zone_empirical_stats,
 )
 from fused_engine.api.routers.review_labels.importing import (
@@ -38,6 +42,7 @@ from fused_engine.review import (
     apply_beta_calibration,
     certify_ltt_3zone_thresholds,
     detect_noisy_labels_confident_learning,
+    fit_asymmetric_beta_calibration,
     fit_noise_aware_beta_calibration,
 )
 from fused_engine.schemas import (
@@ -213,6 +218,67 @@ def get_label_noise(
         )
 
 
+_DEFAULT_FIT_BETA = fit_noise_aware_beta_calibration
+
+
+def _fit_beta_compat(
+    raw_probs: list[float], ys: list[int], *, max_eta: float, weights: list[float] | None
+) -> tuple[float, float, float, float]:
+    if weights is None:
+        return fit_noise_aware_beta_calibration(raw_probs, ys, max_eta=max_eta)
+    return fit_noise_aware_beta_calibration(raw_probs, ys, max_eta=max_eta, weights=weights)
+
+
+def _fit_beta_asymmetric_compat(
+    raw_probs: list[float], ys: list[int], *, max_eta: float, weights: list[float] | None
+) -> tuple[float, float, float, float, float]:
+    if fit_noise_aware_beta_calibration is not _DEFAULT_FIT_BETA:
+        a, b, c, eta = _fit_beta_compat(raw_probs, ys, max_eta=max_eta, weights=weights)
+        return a, b, c, eta, eta
+    if weights is None:
+        return fit_asymmetric_beta_calibration(raw_probs, ys, max_eta=max_eta)
+    return fit_asymmetric_beta_calibration(raw_probs, ys, max_eta=max_eta, weights=weights)
+
+
+def _prepare_ltt_calibration_split(
+    store: ProjectStore, mv: ModelVersion | None, rows: list[_LabeledScoredPair], req: LttThresholdsRequest
+) -> tuple[list[_LabeledScoredPair], list[float], list[float] | None, float | None]:
+    mv_ver = mv.version if mv is not None else req.model_version
+    eff_w: list[float] | None = list(req.weights) if req.weights is not None else None
+    eff_mw: float | None = req.max_weight
+    if eff_w is None:
+        eff_w, eff_mw = _compute_active_importance_weights(store, mv_ver, rows)
+    elif len(eff_w) != len(rows):
+        return rows, [r.predicted_probability for r in rows], eff_w, eff_mw
+    if not req.use_beta_calibration:
+        return rows, [r.predicted_probability for r in rows], eff_w, eff_mw
+    bc = (mv.metrics_json or {}).get("beta_calibration") if mv is not None else None
+    fitted_keys = set(bc.get("fitted_pair_keys", [])) if isinstance(bc, dict) else set()
+    overlaps = bool(fitted_keys) and any(r.pair_key in fitted_keys for r in rows)
+    if not overlaps:
+        return rows, _apply_saved_beta(mv, [r.predicted_probability for r in rows]), eff_w, eff_mw
+    disjoint_idx = [i for i, r in enumerate(rows) if r.pair_key not in fitted_keys]
+    if len(disjoint_idx) >= 2:
+        sub_rows = [rows[i] for i in disjoint_idx]
+        sub_w = [eff_w[i] for i in disjoint_idx] if eff_w is not None else None
+        return sub_rows, _apply_saved_beta(mv, [r.predicted_probability for r in sub_rows]), sub_w, eff_mw
+    seed = resolve_project_seed(store.read_config())
+    fit_idx, cert_idx = _stratified_beta_ltt_split(rows, seed=seed)
+    if not fit_idx or not cert_idx:
+        return rows, [r.predicted_probability for r in rows], eff_w, eff_mw
+    fit_w = [eff_w[i] for i in fit_idx] if eff_w is not None else None
+    max_eta = float(bc.get("max_eta", 0.30)) if isinstance(bc, dict) else 0.30
+    a, b, c, _ = _fit_beta_compat(
+        [rows[i].predicted_probability for i in fit_idx],
+        [rows[i].binary_label for i in fit_idx],
+        max_eta=max_eta,
+        weights=fit_w,
+    )
+    cert_rows = [rows[i] for i in cert_idx]
+    cert_w = [eff_w[i] for i in cert_idx] if eff_w is not None else None
+    return cert_rows, apply_beta_calibration([r.predicted_probability for r in cert_rows], a, b, c), cert_w, eff_mw
+
+
 @router.post("/review/calibrate-beta", response_model=BetaCalibrationResponse, dependencies=[Depends(verify_token)])
 def calibrate_beta(
     req: BetaCalibrationRequest, store: ProjectStore = Depends(get_current_store)
@@ -223,8 +289,9 @@ def calibrate_beta(
             mv, rows = _load_labeled_scored_pairs(
                 store, session, label_set_id=req.label_set_id, model_version=req.model_version
             )
+            seen_pair_keys = [r.pair_key for r in rows]
+            seed = resolve_project_seed(store.read_config())
             if req.exclude_suspected_mislabels and rows:
-                seed = resolve_project_seed(store.read_config())
                 keep_mask, _ = detect_noisy_labels_confident_learning(
                     [r.features for r in rows], [r.binary_label for r in rows], seed=seed
                 )
@@ -236,12 +303,19 @@ def calibrate_beta(
                     "No scored clerical labels available for Beta calibration.",
                     "Label candidate pairs and run predictions before calibrating.",
                 )
+            mv_ver = mv.version if mv is not None else req.model_version
             raw_probs = [r.predicted_probability for r in rows]
             ys = [r.binary_label for r in rows]
-            a, b, c, eta = fit_noise_aware_beta_calibration(raw_probs, ys, max_eta=req.max_eta)
-            cal_probs = apply_beta_calibration(raw_probs, a, b, c)
-            ece_before, brier_before, _ = _calibration_reliability(raw_probs, ys, req.bins)
-            ece_after, brier_after, rel_bins = _calibration_reliability(cal_probs, ys, req.bins)
+            imp_weights, _ = _compute_active_importance_weights(store, mv_ver, rows)
+            a, b, c, e01, e10 = _fit_beta_asymmetric_compat(raw_probs, ys, max_eta=req.max_eta, weights=imp_weights)
+            eta = 0.5 * (e01 + e10)
+            oof_probs = _oof_beta_calibrated_probs(raw_probs, ys, max_eta=req.max_eta, weights=imp_weights, seed=seed)
+            ece_before, brier_before, _ = _calibration_reliability(
+                raw_probs, ys, req.bins, weights=imp_weights, eta_01=e01, eta_10=e10
+            )
+            ece_after, brier_after, rel_bins = _calibration_reliability(
+                oof_probs, ys, req.bins, weights=imp_weights, eta_01=e01, eta_10=e10
+            )
             eta_out = min(0.499999, round(eta, 6))
             persisted = False
             if mv is not None:
@@ -250,12 +324,15 @@ def calibrate_beta(
                     "b": round(b, 6),
                     "c": round(c, 6),
                     "eta": eta_out,
+                    "max_eta": req.max_eta,
                     "ece_before": ece_before,
                     "ece_after": ece_after,
                     "brier_before": brier_before,
                     "brier_after": brier_after,
                     "sample_count": len(rows),
                     "excluded_suspected_mislabels": req.exclude_suspected_mislabels,
+                    "importance_weighted": imp_weights is not None,
+                    "fitted_pair_keys": seen_pair_keys,
                     "updated_at": datetime.now(UTC).isoformat(),
                 }
                 mv.metrics_json = {**(dict(mv.metrics_json or {})), "beta_calibration": summary}
@@ -264,7 +341,7 @@ def calibrate_beta(
                 session.commit()
                 persisted = True
             return BetaCalibrationResponse(
-                model_version=mv.version if mv is not None else req.model_version,
+                model_version=mv_ver,
                 sample_count=len(rows),
                 a=round(a, 6),
                 b=round(b, 6),
@@ -298,9 +375,8 @@ def certify_ltt_thresholds_endpoint(
                     "No scored clerical labels available for LTT certification.",
                     "Label candidate pairs and run predictions before certifying LTT thresholds.",
                 )
-            raw_probs = [r.predicted_probability for r in rows]
-            ys = [r.binary_label for r in rows]
-            cal_probs = _apply_saved_beta(mv, raw_probs) if req.use_beta_calibration else raw_probs
+            cert_rows, cal_probs, eff_w, eff_mw = _prepare_ltt_calibration_split(store, mv, rows, req)
+            ys = [r.binary_label for r in cert_rows]
             try:
                 certified = certify_ltt_3zone_thresholds(
                     cal_probs,
@@ -311,8 +387,8 @@ def certify_ltt_thresholds_endpoint(
                     grid_steps=req.grid_steps,
                     upper_grid=req.upper_grid,
                     lower_grid=req.lower_grid,
-                    weights=req.weights,
-                    max_weight=req.max_weight,
+                    weights=eff_w,
+                    max_weight=eff_mw,
                 )
             except ValueError as exc:
                 raise prob(
@@ -327,16 +403,16 @@ def certify_ltt_thresholds_endpoint(
                 return LttThresholdsResponse(
                     model_version=mv_ver,
                     certified=False,
-                    sample_count=len(rows),
+                    sample_count=len(cert_rows),
                     alpha=alpha,
                     alpha_fdr=req.alpha_fdr,
                     alpha_fnr=req.alpha_fnr,
                     delta=req.delta,
-                    clerical_count=len(rows),
+                    clerical_count=len(cert_rows),
                     persisted=False,
                 )
             tau_lo, tau_hi = certified
-            n_rej, n_clr, n_acc, emp_fdr, emp_fnr = _zone_empirical_stats(cal_probs, ys, req.weights, tau_lo, tau_hi)
+            n_rej, n_clr, n_acc, emp_fdr, emp_fnr = _zone_empirical_stats(cal_probs, ys, eff_w, tau_lo, tau_hi)
             now = datetime.now(UTC)
             if mv is not None:
                 ltt_metrics: dict[str, object] = {
@@ -351,7 +427,7 @@ def certify_ltt_thresholds_endpoint(
                     "auto_reject_count": n_rej,
                     "clerical_count": n_clr,
                     "auto_accept_count": n_acc,
-                    "sample_count": len(rows),
+                    "sample_count": len(cert_rows),
                     "updated_at": now.isoformat(),
                 }
                 mv.metrics_json = {**(dict(mv.metrics_json or {})), "ltt_thresholds": ltt_metrics}
@@ -367,7 +443,7 @@ def certify_ltt_thresholds_endpoint(
         return LttThresholdsResponse(
             model_version=mv_ver,
             certified=True,
-            sample_count=len(rows),
+            sample_count=len(cert_rows),
             tau_lo=tau_lo,
             tau_hi=tau_hi,
             alpha=alpha,

@@ -221,7 +221,7 @@ def test_semantic_suggestion_identical_across_pythonhashseed() -> None:
     # Assert
     assert res_a == res_b
     assert res_a["r1"]["suggested_type"] == "email"
-    assert res_a["r2"]["suggested_type"] == "numeric_id"
+    assert res_a["r2"]["suggested_type"] == "postal_code"
     assert local.model_dump() == res_a["r1"]
 
 

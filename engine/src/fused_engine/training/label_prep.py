@@ -11,6 +11,7 @@ import pyarrow as pa
 
 import fused_engine.splink_layer.training as _st
 from fused_engine import sqlutil as su
+from fused_engine.splink_layer.em import CLERICAL_MATCH_THRESHOLD
 
 from .label_tokens import _canon_quarantine_pair as _canon_quarantine_pair
 from .label_tokens import _collect_holdout_quarantine_pairs as _collect_holdout_quarantine_pairs
@@ -24,7 +25,7 @@ from .label_tokens import _strip_quarantine_side as _strip_quarantine_side
 from .label_tokens import _strip_src_prefix as _strip_src_prefix
 from .label_tokens import known_token_sources as known_token_sources
 from .label_tokens import parse_review_pair_token as parse_review_pair_token
-from .model_registry import _is_cancelled_error
+from .model_registry import _is_cancelled_error, is_finite_num
 
 
 def _source_alias_variants(*names: str) -> list[str]:
@@ -111,29 +112,48 @@ def _probe_source_uid_meta(
     return uid_type, _query_native_colon_uids(con, q_tbl, q_col, colon_cands)
 
 
+def _is_unsure_score(sc: Any) -> bool:
+    return sc is None or (is_finite_num(sc) and float(sc) == -1.0)
+
+
+def _valid_decided_score(sc: Any) -> float | None:
+    if not is_finite_num(sc):
+        return None
+    val = float(sc)
+    return val if 0.0 <= val <= 1.0 else None
+
+
 def _dedup_canonical_label_rows(pylist: Sequence[Mapping[str, Any]], norm_side: Any) -> list[dict[str, Any]]:
     seen: set[tuple[str, str, str, str]] = set()
+    active_unsure_overrides: set[tuple[str, str, str, str]] = set()
     decided: list[dict[str, Any]] = []
     for r in pylist:
         ul_raw, sl_raw = norm_side(r.get("unique_id_l"), r.get("source_dataset_l"))
         ur_raw, sr_raw = norm_side(r.get("unique_id_r"), r.get("source_dataset_r"))
         ul_v, sl_v, ur_v, sr_v = _orient_label_pair(ul_raw, sl_raw, ur_raw, sr_raw)
         key = (sl_v, str(ul_v), sr_v, str(ur_v))
-        if key in seen:
+        sc = r.get("clerical_match_score")
+        prio = r.get("_prio")
+        if _is_unsure_score(sc):
+            if prio == 0 and key not in seen:
+                active_unsure_overrides.add(key)
+            continue
+        if (val := _valid_decided_score(sc)) is None:
+            continue
+        if key in seen or (prio is not None and prio > 0 and key in active_unsure_overrides):
             continue
         seen.add(key)
-        if (sc := r.get("clerical_match_score")) is not None:
-            qs = r.get("queue_source")
-            decided.append(
-                {
-                    "unique_id_l": ul_v,
-                    "source_dataset_l": sl_v,
-                    "unique_id_r": ur_v,
-                    "source_dataset_r": sr_v,
-                    "clerical_match_score": float(sc),
-                    "queue_source": None if qs is None else str(qs),
-                }
-            )
+        qs = r.get("queue_source")
+        decided.append(
+            {
+                "unique_id_l": ul_v,
+                "source_dataset_l": sl_v,
+                "unique_id_r": ur_v,
+                "source_dataset_r": sr_v,
+                "clerical_match_score": val,
+                "queue_source": None if qs is None else str(qs),
+            }
+        )
     return decided
 
 
@@ -263,12 +283,15 @@ def _register_labels_table(
 
 
 def _count_registered_labels(con: Any, labels_tbl: str, lsid: str) -> tuple[int, int, int]:
+    score_expr = "TRY_CAST(clerical_match_score AS DOUBLE)"
     row = con.execute(
-        f"SELECT COUNT(*) FILTER (WHERE clerical_match_score = 1.0), COUNT(*) FILTER (WHERE clerical_match_score = 0.0), COUNT(*) FROM {su.escape_identifier(labels_tbl)}"  # noqa: S608
-    ).fetchone() or (0, 0, 0)
+        f"SELECT COUNT(*) FILTER (WHERE isfinite({score_expr}) AND {score_expr} >= {CLERICAL_MATCH_THRESHOLD} AND {score_expr} <= 1.0), "  # noqa: S608
+        f"COUNT(*) FILTER (WHERE isfinite({score_expr}) AND {score_expr} >= 0.0 AND {score_expr} < {CLERICAL_MATCH_THRESHOLD}) "
+        f"FROM {su.escape_identifier(labels_tbl)}"
+    ).fetchone() or (0, 0)
     pos_cnt = int(row[0] or 0)
     neg_cnt = int(row[1] or 0)
-    decided_cnt = int(row[2] or 0)
-    if pos_cnt + neg_cnt == 0:
+    decided_cnt = pos_cnt + neg_cnt
+    if decided_cnt == 0:
         _raise_empty_label_set(lsid)
     return pos_cnt, neg_cnt, decided_cnt
