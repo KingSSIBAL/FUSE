@@ -39,9 +39,7 @@ def _fetch_records_map(
     for src_alias, tbl in aligned_tables.items():
         cols = su.describe_cols(con, tbl)
         col_map = {c.lower(): c for c in cols}
-        actual_uid = col_map.get(uid_col.lower()) or col_map.get("unique_id") or (cols[0] if cols else None)
-        if not actual_uid:
-            continue
+        actual_uid = col_map.get(uid_col.lower()) or col_map.get("unique_id") or cols[0]
         sel_cols = ", ".join(su.escape_identifier(c) for c in cols)
         q_tbl, q_uid = su.escape_identifier(tbl), su.escape_identifier(actual_uid)
         rel = con.execute(
@@ -49,12 +47,9 @@ def _fetch_records_map(
             [uid_list],
         )
         src_key = su.canonical_source_name(src_alias, lower=True)
-        rows = (
-            rel.to_arrow_table().to_pylist() if hasattr(rel, "to_arrow_table") else rel.fetch_arrow_table().to_pylist()
-        )
+        rows = rel.to_arrow_table().to_pylist()
         for rec in rows:
             u_str = str(rec.get(actual_uid))
-            by_src[(src_alias.lower(), u_str)] = rec
             by_src[(src_key, u_str)] = rec
             by_uid.setdefault(u_str, rec)
     return by_src, by_uid
@@ -63,9 +58,8 @@ def _fetch_records_map(
 def _lookup_record(
     by_src: Mapping[tuple[str, str], dict[str, Any]], by_uid: Mapping[str, dict[str, Any]], src: str, uid: str
 ) -> dict[str, Any] | None:
-    s_low = src.strip().lower()
-    s_can = su.canonical_source_name(s_low)
-    return by_src.get((s_low, uid)) or by_src.get((s_can, uid)) or by_uid.get(uid)
+    s_can = su.canonical_source_name(src.strip(), lower=True)
+    return by_src.get((s_can, uid)) or by_uid.get(uid)
 
 
 def _finite_float_or_zero(val: Any) -> float:

@@ -193,3 +193,90 @@ def test_multiple_inversions_and_non_finite_levels_handled_safely() -> None:
         "warning_count": 0,
         "warnings": [],
     }
+
+
+def test_tolerance_boundary_exact_rounding_and_open_unit_prob_bounds() -> None:
+    """Verify exact tolerance boundary (<= 1e-6 ok, > 1e-6 flagged), 6-decimal rounding, and strict (0, 1) bounds."""
+    # Exact IEEE-754 boundary: log2(0.8000005545179366 / 0.2) == log2(0.8 / 0.2) + 1e-6.
+    m_boundary = 0.8000005545179366
+    assert math.log2(m_boundary / 0.2) == math.log2(0.8 / 0.2) + 1e-6
+    boundary_settings: dict[str, Any] = {
+        "comparisons": [
+            {
+                "output_column_name": "tol_exact",
+                "comparison_levels": [
+                    {"sql_condition": "l1", "m_probability": 0.8, "u_probability": 0.2},
+                    {"sql_condition": "l2", "m_probability": m_boundary, "u_probability": 0.2},
+                ],
+            }
+        ]
+    }
+    assert check_bayes_factor_monotonicity(boundary_settings)["is_monotonic"] is True
+
+    small_inv = check_bayes_factor_monotonicity(
+        {
+            "comparisons": [
+                {
+                    "column_name": "small_inv",
+                    "comparison_levels": [
+                        {"label": "OnlyLabel", "m_probability": 0.3, "u_probability": 0.7},
+                        {"sql_condition": "sql_only", "m_probability": 0.37, "u_probability": 0.7},
+                    ],
+                }
+            ]
+        }
+    )
+    assert small_inv["is_monotonic"] is False
+    w = small_inv["warnings"][0]
+    assert w["comparison"] == "small_inv"
+    assert w["higher_level_label"] == "OnlyLabel"
+    assert w["lower_level_label"] == "sql_only"
+    assert w["higher_log2_bf"] == round(math.log2(0.3 / 0.7), 6)
+    assert w["lower_log2_bf"] == round(math.log2(0.37 / 0.7), 6)
+
+    out_of_bounds = check_bayes_factor_monotonicity(
+        {
+            "comparisons": [
+                {
+                    "output_column_name": "bounds",
+                    "comparison_levels": [
+                        {"label": "neg_m", "m_probability": -0.2, "u_probability": 0.5},
+                        {"label": "valid_hi", "m_probability": 0.8, "u_probability": 0.1},
+                        {"label": "one_m", "m_probability": 1.0, "u_probability": 0.01},
+                        {"label": "over_one_m", "m_probability": 1.5, "u_probability": 0.01},
+                        {"label": "valid_lo", "m_probability": 0.2, "u_probability": 0.4},
+                    ],
+                }
+            ]
+        }
+    )
+    assert out_of_bounds["is_monotonic"] is True
+
+
+def test_null_level_low_bf_and_non_mapping_or_str_sequences_handled_cleanly() -> None:
+    """Verify low-BF null level is excluded, non-mapping comparisons do not abort loop, and str/None levels are skipped."""
+    settings: dict[str, Any] = {
+        "comparisons": [
+            "not_a_mapping",
+            {
+                "output_column_name": "null_low",
+                "comparison_levels": [
+                    {"sql_condition": "null_cond", "is_null_level": True, "m_probability": 0.01, "u_probability": 0.9},
+                    {"sql_condition": "exact", "m_probability": 0.9, "u_probability": 0.01},
+                ],
+            },
+            {"output_column_name": "str_levels", "comparison_levels": "not_a_list"},
+            {"output_column_name": "none_levels", "comparison_levels": None},
+            {
+                "comparison_levels": [
+                    {"m_probability": 0.2, "u_probability": 0.5},
+                    {"m_probability": 0.8, "u_probability": 0.1},
+                ]
+            },
+        ]
+    }
+    res = check_bayes_factor_monotonicity(settings)
+    assert res["is_monotonic"] is False
+    assert res["warning_count"] == 1
+    w = res["warnings"][0]
+    assert (w["comparison"], w["higher_level_label"], w["lower_level_label"]) == ("unknown", "level_0", "level_1")

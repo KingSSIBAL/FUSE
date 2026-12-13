@@ -1910,3 +1910,43 @@ def test_f090_f091_reingest_clears_norm_counts_hydrated_views_and_uses_update_co
             assert "norm_people" not in counts
             assert counts["people"] == 5
             assert counts["src_people"] == 5
+
+
+def test_ensure_excel_extension_already_loaded_bool_strict_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ensure_excel_extension short-circuits only on exact True, rejects int truthies (1, 2), and checks SHA-256."""
+    import fused_engine.ingest as ingest_mod
+    import fused_engine.storage.duckdb_runtime as duckdb_rt
+
+    def _make_probe_con(fetched: Any) -> tuple[list[str], Any]:
+        seen: list[str] = []
+
+        class _ProbeCon:
+            def execute(self, sql: str, _params: Any = None) -> Any:
+                seen.append(sql)
+                return SimpleNamespace(fetchone=lambda: fetched)
+
+        return seen, _ProbeCon()
+
+    seen_true, con_true = _make_probe_con((True,))
+    monkeypatch.setattr(ingest_mod, "_find_bundled_extension_dir", lambda: None)
+    ensure_excel_extension(con_true, "excel")
+    assert len(seen_true) == 1
+    assert not any("LOAD " in q for q in seen_true)
+
+    for non_true_row in (None, (), (False,), (1,), (2,)):
+        _, probe_con = _make_probe_con(non_true_row)
+        with pytest.raises(CorruptedFileError, match="not found"):
+            ensure_excel_extension(probe_con, "excel")
+
+    tampered = tmp_path / "ext_tampered"
+    tampered.mkdir()
+    (tampered / "excel.duckdb_extension").write_bytes(b"corrupt")
+    monkeypatch.setattr(ingest_mod, "_find_bundled_extension_dir", lambda: tampered)
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    _, con_false = _make_probe_con((False,))
+    with pytest.raises(FuseProblemError) as exc_info:
+        ensure_excel_extension(con_false, "excel")
+    assert exc_info.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"

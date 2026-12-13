@@ -1044,3 +1044,54 @@ def test_f102_clean_orphan_spills_preserves_resumable_train_checkpoints_and_vali
         assert ctx2.is_checkpoint_done("estimate_u", "0") is True
         (reopened.temp_dir / "train_ckpt_j_train_run.json").write_text("{corrupt", encoding="utf-8")
         assert ctx2.is_checkpoint_done("estimate_u", "0") is False
+
+
+def test_is_env_extension_dir_empty_dir_skip_hash_oserror_and_orphan_nonrecursive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify is_env_extension_dir isolation, empty extension dir skipping, hash OSError, and non-recursive root orphan sweep."""
+    ver, plat = duckdb.__version__, duckdb_rt.duckdb_platform_dir()
+    env_root = tmp_path / "m_env_ext"
+    ver_plat = env_root / f"v{ver}" / plat
+    ver_plat.mkdir(parents=True)
+    (ver_plat / "excel.duckdb_extension").write_bytes(b"stub")
+
+    monkeypatch.setenv("FUSE_DUCKDB_EXTENSIONS_DIR", str(env_root))
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    assert duckdb_rt.is_env_extension_dir(Path(str(ver_plat)), ver, plat) is True
+    assert duckdb_rt.is_env_extension_dir(Path(str(env_root)), ver, plat) is True
+    assert duckdb_rt.is_env_extension_dir(tmp_path / "aaa_before", ver, plat) is False
+    assert duckdb_rt.is_env_extension_dir(tmp_path / "zzz_after", ver, plat) is False
+
+    monkeypatch.setenv("FUSED_APPDIR", str(tmp_path / "app_root"))
+    assert duckdb_rt.is_env_extension_dir(ver_plat, ver, plat) is False
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+
+    # An existing but empty resources extension dir must NOT match _has_duckdb_ext; fallback continues to env dir.
+    empty_res = tmp_path / "empty_res_dir"
+    (empty_res / "duckdb_extensions" / f"v{ver}" / plat).mkdir(parents=True)
+    monkeypatch.setattr(duckdb_rt, "__file__", str(tmp_path / "a" / "b" / "c" / "d" / "duckdb_runtime.py"))
+    monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: empty_res)
+    assert store_mod._find_bundled_extension_dir() == ver_plat
+
+    # Missing pinned file raises DUCKDB_EXTENSION_CHECKSUM_MISMATCH via OSError handler.
+    missing_pinned = tmp_path / "splink_udfs.duckdb_extension"
+    with pytest.raises(FuseProblemError) as os_exc:
+        duckdb_rt.verify_bundled_extension_sha256(
+            missing_pinned, ver="1.5.6", plat_dir="windows_amd64", app_dir=None, from_env=False
+        )
+    assert os_exc.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
+    assert "Failed to hash" in os_exc.value.detail
+
+    # clean_orphan_spills sweeps root dotfiles (< '.fuse.lock') while NOT recursing into non-artifact dirs like libraries/.
+    proj_dir = tmp_path / "orphan_scope"
+    with ProjectStore.open_project(proj_dir, hydrate=False) as st:
+        dot_tmp = st.project_dir / ".a.tmp"
+        dot_tmp.write_bytes(b"dot_orphan")
+        lib_tmp = st.project_dir / "libraries" / "keep.tmp"
+        lib_tmp.parent.mkdir(parents=True, exist_ok=True)
+        lib_tmp.write_bytes(b"keep_in_libraries")
+
+    with ProjectStore.open_project(proj_dir, hydrate=False) as reopened:
+        assert not (reopened.project_dir / ".a.tmp").exists()
+        assert (reopened.project_dir / "libraries" / "keep.tmp").is_file()

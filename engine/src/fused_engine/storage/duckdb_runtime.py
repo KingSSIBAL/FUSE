@@ -178,7 +178,7 @@ def _unlink_orphan_files(directory: Path, *, recursive: bool, preserve: set[Path
             for p in finder(pattern):
                 if _should_unlink_orphan(p, preserve):
                     with suppress(OSError):
-                        p.unlink(missing_ok=True)
+                        p.unlink()
 
 
 def _orphan_artifact_dirs(store: Any) -> tuple[Path, ...]:
