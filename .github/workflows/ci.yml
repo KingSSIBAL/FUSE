@@ -259,6 +259,9 @@ jobs:
       - name: Install Python sidecar runtime
         run: uv sync --directory engine --frozen --no-dev
 
+      - name: Run Windows x64 runtime footprint budget gate (<= 200 MiB)
+        run: uv run --frozen --no-dev --directory engine python ../tools/check_drift.py --runtime-footprint
+
       - name: Set up Rust toolchain
         uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
         with:

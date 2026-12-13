@@ -1073,6 +1073,9 @@ def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Pa
     )
     assert has_direct_cold_start or has_just_py_cold_start
     assert "check_drift.py --runtime-footprint" in py_runs
+    assert drift.RUNTIME_FOOTPRINT_WINDOWS_CEILING_BYTES == 200 * 1024 * 1024
+    rust_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-rust"]["steps"])
+    assert "check_drift.py --runtime-footprint" in rust_runs
 
 
 def test_check_drift_split_flags_and_orval_stdlib_only(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:

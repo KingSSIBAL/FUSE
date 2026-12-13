@@ -19,7 +19,12 @@ _TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = _TOOLS.parent
 BUNDLE_CEILING_BYTES = 300 * 1024
 EAGER_JS_CEILING_BYTES = 900 * 1024
-RUNTIME_FOOTPRINT_CEILING_BYTES = 200 * 1024 * 1024
+RUNTIME_FOOTPRINT_WINDOWS_CEILING_BYTES = 200 * 1024 * 1024
+# Linux manylinux wheels (pyarrow/duckdb/igraph) ship unstripped .so libs (~265 MiB vs ~157 MiB on win_amd64);
+# the strict <= 200 MiB Windows x64 runtime footprint is enforced on Windows (verify-rust + local).
+RUNTIME_FOOTPRINT_CEILING_BYTES = (
+    RUNTIME_FOOTPRINT_WINDOWS_CEILING_BYTES if sys.platform == "win32" else 300 * 1024 * 1024
+)
 _SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc[1-9]\d*)?$")
 
 

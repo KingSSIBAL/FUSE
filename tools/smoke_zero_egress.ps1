@@ -22,6 +22,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
+$script:IsWin = if (Test-Path Variable:IsWindows) { [bool]$IsWindows } else { $true }
 
 $HelpersPath = Join-Path $PSScriptRoot "portable_helpers.ps1"
 if (Test-Path -LiteralPath $HelpersPath -PathType Leaf) {
@@ -54,6 +55,7 @@ if (Test-Path -LiteralPath $HelpersPath -PathType Leaf) {
 }
 
 function Test-IsAdministrator {
+    if (-not $script:IsWin) { return $false }
     $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
     $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
     return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -321,7 +323,11 @@ if ($HasStagedBundle) {
     $TargetBinaries.Add($FuseExe)
     $TargetBinaries.Add($PythonExe)
 } else {
-    $VenvPy = Join-Path $ProjectRoot "engine\.venv\Scripts\python.exe"
+    $VenvPy = if ($script:IsWin) {
+        Join-Path $ProjectRoot "engine\.venv\Scripts\python.exe"
+    } else {
+        Join-Path $ProjectRoot "engine/.venv/bin/python"
+    }
     if (-not (Test-Path -LiteralPath $VenvPy -PathType Leaf)) {
         throw "Neither staged bundle '$ResolvedStageDir' nor engine venv '$VenvPy' was found."
     }
@@ -344,9 +350,10 @@ if ($RequireFirewallAudit -and -not $IsAdmin) {
 $RunId = [Guid]::NewGuid().ToString("N").Substring(0, 12)
 $RuleGroup = "FUSE-ZeroEgress-$RunId"
 $EtwSession = "FUSEZeroEgress_$RunId"
-$RunRoot = Join-Path $env:TEMP "fuse-zero-egress-$RunId"
+$TmpRoot = if ($env:TEMP) { $env:TEMP } else { [System.IO.Path]::GetTempPath() }
+$RunRoot = Join-Path $TmpRoot "fuse-zero-egress-$RunId"
 $EtwEtlPath = Join-Path $RunRoot "tcpip.etl"
-$LogmanPath = Join-Path ([Environment]::SystemDirectory) "logman.exe"
+$LogmanPath = if ($script:IsWin) { Join-Path ([Environment]::SystemDirectory) "logman.exe" } else { "logman.exe" }
 
 if ($DryRun) {
     Write-Host "[DRY-RUN] Zero-egress smoke configuration valid."
@@ -354,6 +361,9 @@ if ($DryRun) {
     Write-Host "  Elevated (Firewall + ETW Microsoft-Windows-TCPIP): $IsAdmin"
     Write-Host "  Scoped binaries ($($TargetBinaries.Count)): $($TargetBinaries -join ', ')"
     exit 0
+}
+if (-not $script:IsWin) {
+    throw "Live zero-egress smoke requires Windows."
 }
 
 $LogsDir = Join-Path $RunRoot "logs"

@@ -722,6 +722,7 @@ async def test_project_win_drive_in_memory_close_and_parquet_dir_guards(
     with monkeypatch.context() as mp:
         if os.name != "nt":
             mp.setattr("fused_engine.api.routers.projects_crud.Path", PosixPath)
+            mp.setattr("fused_engine.sqlutil.paths.Path", PosixPath)
         mp.setattr(os, "name", "nt")
         mp.setattr(os.path, "realpath", lambda p: r"\\evil\share\proj" if "sym" in str(p) else str(p))
         mp.setattr(os.path, "normpath", lambda p: str(p))

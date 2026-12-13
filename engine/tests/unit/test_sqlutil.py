@@ -1316,6 +1316,7 @@ def test_resolve_local_abs_path_expand_user_and_confine_case_and_roots(
 
     # Case-mismatched Windows prefix normalization under confine_path_to_root
     with monkeypatch.context() as mp:
+        mp.setattr(os, "sep", "\\")
         mp.setattr(
             os.path, "realpath", lambda p: r"C:\RootDir" if str(p) == "ROOT_SENTINEL" else r"c:\rootdir\sub\out.parquet"
         )

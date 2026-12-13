@@ -64,6 +64,8 @@ def test_a08_reopen_view_hydration_f03_atomic_parquet_and_g03_yaml(tmp_path: Pat
 
 def test_bundled_duckdb_extension_missing_and_abi_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify load_bundled_extensions surfaces DUCKDB_EXTENSION_MISSING and DUCKDB_EXTENSION_ABI_MISMATCH under FUSED_APPDIR."""
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.setattr(store_mod, "duckdb_platform_dir", lambda: "windows_amd64")
     res_d = tmp_path / "fake_app" / "resources"
     monkeypatch.setenv("FUSED_APPDIR", str(tmp_path / "fake_app"))
     monkeypatch.setenv("FUSE_RESOURCES_DIR", str(res_d))
@@ -689,6 +691,8 @@ def test_clean_orphan_spills_and_alt_temp_fallback(tmp_path: Path, monkeypatch: 
 def test_bundled_extension_resources_dir_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify load_bundled_extensions resolves versioned windows_amd64 extensions via resolve_resources_dir without FUSED_APPDIR."""
     monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.setattr(store_mod, "duckdb_platform_dir", lambda: "windows_amd64")
     res_root = tmp_path / "fake_res"
     ext_dir = res_root / "duckdb_extensions" / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
     ext_dir.mkdir(parents=True)

@@ -86,7 +86,9 @@ def test_f23_f26_governance_reopen_and_duckdb_invariants(
     )
 
 
-def test_reopen_parquet_hydration_lock_contention_yaml_and_spills(tmp_path: Path) -> None:
+def test_reopen_parquet_hydration_lock_contention_yaml_and_spills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     proj_dir = tmp_path / "reopen_proj"
     with ProjectStore.open_project(proj_dir) as s1:
         assert (proj_dir / ".fuse.lock").exists()
@@ -133,7 +135,16 @@ def test_reopen_parquet_hydration_lock_contention_yaml_and_spills(tmp_path: Path
         (f_free := s2.temp_dir / "s1.tmp").write_text("x", encoding="utf-8")
         (f_lock := s2.temp_dir / "s2_locked.tmp").write_text("y", encoding="utf-8")
         s2._duckdb_con = None
-        with f_lock.open("r+"):
+        orig_unlink = Path.unlink
+
+        def _busy_unlink(self_p: Path, missing_ok: bool = False) -> None:
+            if self_p == f_lock:
+                raise PermissionError(13, "busy")
+            orig_unlink(self_p, missing_ok=missing_ok)
+
+        with monkeypatch.context() as mp, f_lock.open("r+"):
+            if os.name != "nt":
+                mp.setattr(Path, "unlink", _busy_unlink)
             s2.clean_orphan_spills()
             assert not f_free.exists()
             assert f_lock.exists()
