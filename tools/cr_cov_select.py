@@ -6,6 +6,8 @@ import argparse
 import ast
 import asyncio
 import hashlib
+import importlib.util
+import os
 import shlex
 import sqlite3
 import sys
@@ -82,6 +84,7 @@ def compute_module_cache_key(
         engine_root / "tests/conftest.py",
         repo_root / "tools/cr_filter_annotations.py",
         repo_root / "tools/cr_cov_select.py",
+        repo_root / "tools/run_mutation_fork.py",
     ):
         if extra.is_file():
             _hash_path_tree(h, extra, repo_root)
@@ -95,14 +98,14 @@ def load_coverage_contexts(cov_path: Path, engine_root: Path) -> dict[str, dict[
     """Read per-line test contexts from a coverage.py SQLite data file."""
     import coverage
 
-    cov_data = coverage.CoverageData(basename=str(cov_path))
-    cov_data.read()
     out: dict[str, dict[int, set[str]]] = {}
-    for fname in cov_data.measured_files():
-        rel = _canon_engine_rel(fname, engine_root)
-        line_map = out.setdefault(rel, {})
-        for lineno, contexts in cov_data.contexts_by_lineno(fname).items():
-            line_map.setdefault(int(lineno), set()).update(contexts)
+    with closing(coverage.CoverageData(basename=str(cov_path))) as cov_data:
+        cov_data.read()
+        for fname in cov_data.measured_files():
+            rel = _canon_engine_rel(fname, engine_root)
+            line_map = out.setdefault(rel, {})
+            for lineno, contexts in cov_data.contexts_by_lineno(fname).items():
+                line_map.setdefault(int(lineno), set()).update(contexts)
     return out
 
 
@@ -340,6 +343,45 @@ async def _dispatch_http(
             await _finish(t)
 
 
+_VALID_EXECUTORS = frozenset({"auto", "fork", "http", "local"})
+
+
+def resolve_executor(executor: str, worker_urls: Sequence[str]) -> str:
+    """Resolve effective mutation executor ('fork', 'http', or 'local') for the current platform."""
+    if executor not in _VALID_EXECUTORS:
+        raise ValueError(f"Unsupported executor {executor!r}; expected one of {sorted(_VALID_EXECUTORS)}")
+    has_fork = hasattr(os, "fork")
+    if executor == "auto":
+        if has_fork and not worker_urls:
+            return "fork"
+        return "http" if worker_urls else "local"
+    if executor == "fork" and not has_fork:
+        raise RuntimeError("Executor 'fork' requires POSIX os.fork()")
+    if executor == "http" and not worker_urls:
+        raise RuntimeError("Executor 'http' requires at least one --worker-url")
+    return executor
+
+
+def _load_fork_executor() -> Any:
+    mod_name = "fuse_run_mutation_fork"
+    if (existing := sys.modules.get(mod_name)) is not None:
+        return existing
+    fork_path = Path(__file__).resolve().with_name("run_mutation_fork.py")
+    spec = importlib.util.spec_from_file_location(mod_name, fork_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load fork executor from {fork_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _resolve_fork_targets(
+    selected: list[str] | None, fallback_tests: Sequence[str], engine_root: Path
+) -> tuple[list[str], bool]:
+    return _resolve_targets(selected, fallback_tests, engine_root, use_abs=False)
+
+
 def execute_plan(
     db_path: Path,
     plan: Mapping[str, list[str] | None],
@@ -349,12 +391,31 @@ def execute_plan(
     engine_root: Path,
     timeout: float,
     worker_urls: Sequence[str],
+    executor: str = "auto",
+    workers: int = 4,
 ) -> tuple[int, int]:
     """Execute covered pending Cosmic Ray work items with per-mutant targeted test commands."""
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+    mode = resolve_executor(executor, worker_urls)
+    if mode == "fork":
+        fork_mod = _load_fork_executor()
+        return tuple(
+            fork_mod.execute_fork_plan(
+                db_path,
+                plan,
+                fallback_tests=fallback_tests,
+                engine_root=engine_root,
+                timeout=timeout,
+                workers=workers,
+                resolve_targets_fn=_resolve_fork_targets,
+            )
+        )
+
     from cosmic_ray.mutating import mutate_and_test
     from cosmic_ray.work_db import WorkDB, use_db
 
-    http_mode = bool(worker_urls)
+    http_mode = mode == "http"
     targeted_cnt = 0
     fallback_cnt = 0
     with use_db(db_path, WorkDB.Mode.open) as work_db:
@@ -400,6 +461,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--fallback-tests", nargs="+", required=True)
     p_exec.add_argument("--timeout", type=float, required=True)
     p_exec.add_argument("--worker-url", action="append", default=[])
+    p_exec.add_argument("--executor", choices=("auto", "fork", "http", "local"), default="auto")
+    p_exec.add_argument("--workers", type=int, default=4)
     return parser
 
 
@@ -413,6 +476,7 @@ def main(argv: list[str] | None = None) -> int:
     cov_map = load_coverage_contexts(args.coverage, engine_root)
     durations = load_junit_durations(args.junit)
     uncovered, plan = mark_uncovered_survived(args.db, cov_map, engine_root=engine_root, durations=durations)
+    mode = resolve_executor(args.executor, args.worker_url)
     targeted, fallback = execute_plan(
         args.db,
         plan,
@@ -421,8 +485,12 @@ def main(argv: list[str] | None = None) -> int:
         engine_root=engine_root,
         timeout=args.timeout,
         worker_urls=args.worker_url,
+        executor=mode,
+        workers=args.workers,
     )
-    print(f"Coverage-guided mutation: {uncovered} uncovered->SURVIVED, {targeted} targeted, {fallback} full-fallback")
+    print(
+        f"Coverage-guided mutation ({mode}): {uncovered} uncovered->SURVIVED, {targeted} targeted, {fallback} full-fallback"
+    )
     return 0
 
 

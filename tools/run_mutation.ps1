@@ -267,7 +267,10 @@ $jobId = [guid]::NewGuid().ToString("N").Substring(0, 8)
 $sharedProcs = [System.Collections.Generic.List[System.Diagnostics.Process]]::new()
 $sharedWDirs = [System.Collections.Generic.List[string]]::new()
 $sharedWorkerUrls = [System.Collections.Generic.List[string]]::new()
+$covPrepassCache = @{}
+$covCacheDirs = [System.Collections.Generic.List[string]]::new()
 $workersStarted = $false
+$useForkExecutor = (-not $script:IsWin) -and ($env:FUSE_MUTATION_EXECUTOR -ne "http")
 $cacheDir = if (-not [string]::IsNullOrWhiteSpace($env:FUSE_MUTATION_CACHE_DIR)) { $env:FUSE_MUTATION_CACHE_DIR } else { "" }
 
 Push-Location $repoRoot
@@ -375,19 +378,37 @@ try {
             if ([int]("$remRaw" | Out-String).Trim() -eq 0) {
                 Write-Output "No mutants remaining for $modPath after filtering; skipping exec and cr-rate."
             } else {
-                $covFile = Join-Path $tmp ".coverage"
-                $junitXml = Join-Path $tmp "junit.xml"
-                $env:COVERAGE_FILE = $covFile
-                $sw = [System.Diagnostics.Stopwatch]::StartNew()
-                Invoke-NativeAllowStderr {
-                    & uv run --frozen --directory engine python -m pytest -o addopts= --import-mode=importlib -p no:cacheprovider @testTokens --cov=fused_engine --cov-context=test --cov-fail-under=0 --cov-report= --junitxml=$junitXml -q --tb=short
+                $uniqueTestTokens = @($testTokens | Sort-Object -Unique)
+                $prepassKey = $uniqueTestTokens -join ' '
+                if ($covPrepassCache.ContainsKey($prepassKey)) {
+                    $cachedPrepass = $covPrepassCache[$prepassKey]
+                    $covFile = $cachedPrepass.CovFile
+                    $junitXml = $cachedPrepass.JunitXml
+                    $timeoutSec = $cachedPrepass.TimeoutSec
+                    Write-Output "Reusing cached coverage pre-pass for $modPath (timeout=${timeoutSec}s)."
+                } else {
+                    $covDir = Join-Path $tempRoot ("cr-cov-$jobId-" + $covCacheDirs.Count)
+                    New-Item -ItemType Directory -Path $covDir -Force | Out-Null
+                    $covCacheDirs.Add($covDir)
+                    $covFile = Join-Path $covDir ".coverage"
+                    $junitXml = Join-Path $covDir "junit.xml"
+                    $env:COVERAGE_FILE = $covFile
+                    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+                    Invoke-NativeAllowStderr {
+                        & uv run --frozen --directory engine python -m pytest -o addopts= --import-mode=importlib -p no:cacheprovider @uniqueTestTokens --cov=fused_engine --cov-context=test --cov-fail-under=0 --cov-report= --junitxml=$junitXml -q --tb=short
+                    }
+                    $sw.Stop()
+                    if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                    $timeoutSec = [Math]::Max(15.0, [Math]::Round(5.0 * $sw.Elapsed.TotalSeconds, 1))
+                    $covPrepassCache[$prepassKey] = @{
+                        CovFile    = $covFile
+                        JunitXml   = $junitXml
+                        TimeoutSec = $timeoutSec
+                    }
                 }
-                $sw.Stop()
-                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                $timeoutSec = [Math]::Max(15.0, [Math]::Round(5.0 * $sw.Elapsed.TotalSeconds, 1))
 
                 $venvPy = ((Resolve-Path $venvPyPath).Path -replace '\\', '/')
-                if ($wCount -gt 1 -and -not $workersStarted) {
+                if (-not $useForkExecutor -and $wCount -gt 1 -and -not $workersStarted) {
                     $crExe = (Resolve-Path $crExePath).Path
                     $usedPorts = [System.Collections.Generic.HashSet[int]]::new()
                     for ($i = 0; $i -lt $wCount; $i++) {
@@ -404,6 +425,7 @@ try {
                     $workersStarted = $true
                 }
 
+                $executorArg = if ($useForkExecutor) { "fork" } elseif ($sharedWorkerUrls.Count -gt 0) { "http" } else { "local" }
                 $execArgs = @(
                     "../tools/cr_cov_select.py", "execute",
                     "--db", $db,
@@ -412,9 +434,13 @@ try {
                     "--repo-root", $repoRoot,
                     "--python-exe", $venvPy,
                     "--timeout", "$timeoutSec",
+                    "--executor", $executorArg,
+                    "--workers", "$wCount",
                     "--fallback-tests"
                 ) + $testTokens
-                foreach ($u in $sharedWorkerUrls) { $execArgs += @("--worker-url", $u) }
+                if (-not $useForkExecutor) {
+                    foreach ($u in $sharedWorkerUrls) { $execArgs += @("--worker-url", $u) }
+                }
                 Invoke-NativeAllowStderr { & uv run --frozen --directory engine python @execArgs }
                 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
@@ -435,6 +461,7 @@ try {
 } finally {
     foreach ($p in $sharedProcs) { Stop-ProcessTree -Proc $p }
     foreach ($wd in $sharedWDirs) { Remove-Item -Recurse -Force $wd -ErrorAction SilentlyContinue }
+    foreach ($cd in $covCacheDirs) { Remove-Item -Recurse -Force $cd -ErrorAction SilentlyContinue }
     Pop-Location
     if ($hadHyp) { $env:HYPOTHESIS_PROFILE = $prevHyp } else { Remove-Item Env:HYPOTHESIS_PROFILE -ErrorAction SilentlyContinue }
     if ($hadCov) { $env:COVERAGE_FILE = $prevCov } else { Remove-Item Env:COVERAGE_FILE -ErrorAction SilentlyContinue }
