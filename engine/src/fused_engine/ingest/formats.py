@@ -200,7 +200,7 @@ def _extension_already_loaded(con: duckdb.DuckDBPyConnection, ext: str) -> bool:
         row = con.execute("SELECT loaded FROM duckdb_extensions() WHERE extension_name = ?", [ext]).fetchone()
     except Exception:
         return False
-    return row is not None and len(row) > 0 and row[0] is True
+    return bool(row and row[0] is True)
 
 
 def ensure_excel_extension(con: duckdb.DuckDBPyConnection, ext: str = "excel") -> None:

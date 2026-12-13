@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import math
 from collections.abc import Mapping, Sequence
 from typing import Any
@@ -40,24 +41,23 @@ def _extract_ordered_level_bfs(raw_levels: Any) -> list[tuple[int, str, float]]:
 
 def _check_comparison_levels(comp_name: str, levels: Sequence[tuple[int, str, float]]) -> list[dict[str, Any]]:
     warnings: list[dict[str, Any]] = []
-    for pos_i, (idx_i, lbl_i, bf_i) in enumerate(levels):
-        for idx_j, lbl_j, bf_j in levels[pos_i + 1 :]:
-            if bf_j > bf_i + _MONOTONICITY_TOL:
-                warnings.append(
-                    {
-                        "comparison": comp_name,
-                        "higher_level_index": idx_i,
-                        "higher_level_label": lbl_i,
-                        "higher_log2_bf": round(bf_i, 6),
-                        "lower_level_index": idx_j,
-                        "lower_level_label": lbl_j,
-                        "lower_log2_bf": round(bf_j, 6),
-                        "message": (
-                            f"Comparison '{comp_name}': weaker level '{lbl_j}' "
-                            f"(log2 BF={bf_j:.3f}) exceeds stricter level '{lbl_i}' (log2 BF={bf_i:.3f})."
-                        ),
-                    }
-                )
+    for (idx_i, lbl_i, bf_i), (idx_j, lbl_j, bf_j) in itertools.combinations(levels, 2):
+        if bf_j > bf_i + _MONOTONICITY_TOL:
+            warnings.append(
+                {
+                    "comparison": comp_name,
+                    "higher_level_index": idx_i,
+                    "higher_level_label": lbl_i,
+                    "higher_log2_bf": round(bf_i, 6),
+                    "lower_level_index": idx_j,
+                    "lower_level_label": lbl_j,
+                    "lower_log2_bf": round(bf_j, 6),
+                    "message": (
+                        f"Comparison '{comp_name}': weaker level '{lbl_j}' "
+                        f"(log2 BF={bf_j:.3f}) exceeds stricter level '{lbl_i}' (log2 BF={bf_i:.3f})."
+                    ),
+                }
+            )
     return warnings
 
 
@@ -73,4 +73,4 @@ def check_bayes_factor_monotonicity(settings_dict: Mapping[str, Any]) -> dict[st
         comp_name = str(comp.get("output_column_name") or comp.get("column_name") or "unknown")
         levels = _extract_ordered_level_bfs(comp.get("comparison_levels"))
         warnings.extend(_check_comparison_levels(comp_name, levels))
-    return {"is_monotonic": len(warnings) == 0, "warning_count": len(warnings), "warnings": warnings}
+    return {"is_monotonic": not warnings, "warning_count": len(warnings), "warnings": warnings}

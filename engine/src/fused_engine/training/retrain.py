@@ -297,8 +297,8 @@ def _retrain_save_model_stage(
     ckpt_file: Path,
     *,
     applied: bool = False,
-    cleanlab_exclusion_enabled: bool = False,
-    cleanlab_excluded_count: int = 0,
+    cleanlab_exclusion_enabled: bool,
+    cleanlab_excluded_count: int,
 ) -> None:
     pkg = _tr_pkg()
     if not pkg._begin(ctx, "save_model", 95, saved, "model_version"):

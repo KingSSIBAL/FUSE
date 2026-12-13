@@ -2213,3 +2213,141 @@ def test_f060_f083_cancel_cleanup_and_blocking_hash_isolation(tmp_path: Path, mo
         with contextlib.closing(st.get_duckdb_cursor()) as chk:
             cmap = {str(u): str(c) for u, c in chk.execute('SELECT unique_id, cluster_id FROM "clusters"').fetchall()}
         assert cmap["1"] != cmap["2"]
+
+
+def test_resolve_ltt_threshold_preset_boundaries_clamping_and_errors() -> None:
+    """Verify resolve_ltt_threshold_preset exact [0, 1] clamping, non-interned string eq, enabled default, and error codes."""
+    import math
+
+    from fused_engine.errors import FuseProblemError
+
+    assert runner.resolve_ltt_threshold_preset({}, None) is None
+    assert runner.resolve_ltt_threshold_preset({}, "".join(["def", "ault"])) is None
+
+    with pytest.raises(FuseProblemError) as bad_exc:
+        runner.resolve_ltt_threshold_preset({}, "auto_bad")
+    assert bad_exc.value.status_code == 400
+    assert bad_exc.value.code == "INVALID_THRESHOLD_PRESET"
+
+    # Missing both certified and enabled defaults to False (409).
+    with pytest.raises(FuseProblemError) as uncert_exc:
+        runner.resolve_ltt_threshold_preset({"ltt": {"tau_hi": 0.9}}, "ltt_auto_accept")
+    assert uncert_exc.value.status_code == 409
+    assert uncert_exc.value.code == "LTT_NOT_CERTIFIED"
+
+    # Out-of-range and non-finite probabilities must raise 409.
+    for bad_prob in (-0.5, 1.5, float("nan"), float("inf"), float("-inf"), True, "0.8"):
+        with pytest.raises(FuseProblemError) as prob_exc:
+            runner.resolve_ltt_threshold_preset({"ltt": {"certified": True, "tau_hi": bad_prob}}, "ltt_auto_accept")
+        assert prob_exc.value.code == "LTT_NOT_CERTIFIED"
+
+    # Boundary probabilities 0.0 and 1.0 clamp to [1e-6, 1 - 1e-6] without ZeroDivisionError/ValueError.
+    hi_mw = runner.resolve_ltt_threshold_preset(
+        {"ltt": {"certified": True, "tau_hi": 1.0}}, "".join(["ltt_", "auto_accept"])
+    )
+    lo_mw = runner.resolve_ltt_threshold_preset(
+        {"ltt": {"certified": True, "tau_lo": 0.0}}, "".join(["ltt_", "auto_reject"])
+    )
+    assert hi_mw == pytest.approx(math.log2((1.0 - 1e-6) / 1e-6))
+    assert lo_mw == pytest.approx(math.log2(1e-6 / (1.0 - 1e-6)))
+
+
+def test_run_cluster_job_auto_threshold_selection_and_preset_metrics_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify run_cluster_job should_auto matrix, preset override, existing metrics preservation, and SQLite busy retry."""
+    import fused_engine.cluster.runner.execute as exec_mod
+
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    with ProjectStore(tmp_path / "preset_auto") as st:
+        st.initialize_layout("PresetAuto")
+        st.write_config(
+            {
+                **st.read_config(),
+                "active_model_version": "v1",
+                "sources": [{"name": "a"}],
+                "ltt": {"certified": True, "enabled": True, "tau_hi": 0.9, "tau_lo": 0.1},
+            }
+        )
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'), ('2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('1', '2', 5.0);"
+            )
+        with st.uow() as s:
+            s.add(
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={"link_type": "dedupe_only"},
+                    metrics_json={"keep_top": 7, "cluster_metrics": {"keep_cm": 9}},
+                )
+            )
+            for jid in ("j_none", "j_thr", "j_tmw", "j_at_t", "j_at_f", "j_preset"):
+                s.add(Job(id=jid, kind="cluster", status="running"))
+
+        auto_calls: list[str] = []
+
+        def _spy_auto(
+            con: Any,
+            ctx: Any,
+            scored_input: Any,
+            threshold: float,
+            method: str,
+            ties_method: str,
+            in_list: Any,
+            is_link_only: bool,
+            *,
+            output_table: str,
+        ) -> tuple[float, Any]:
+            auto_calls.append(ctx.job_id)
+            return threshold, None
+
+        monkeypatch.setattr(exec_mod, "_auto_tune_cluster_threshold", _spy_auto)
+        cases: list[tuple[str, dict[str, Any], bool]] = [
+            ("j_none", {"model_version": "v1"}, True),
+            ("j_thr", {"model_version": "v1", "threshold": 1.0}, False),
+            ("j_tmw", {"model_version": "v1", "threshold_match_weight": 1.0}, False),
+            ("j_at_t", {"model_version": "v1", "threshold": 1.0, "auto_threshold": True}, True),
+            ("j_at_f", {"model_version": "v1", "auto_threshold": False}, False),
+        ]
+        for jid, params, expect_auto in cases:
+            auto_calls.clear()
+            runner.run_cluster_job(JobContext(jid, "cluster", params, st, threading.Event()))
+            assert (jid in auto_calls) is expect_auto
+
+        # Preset disables auto_threshold, preserves existing metrics_json/cluster_metrics keys, and retries SQLite lock.
+        orig_uow = st.uow
+        uow_calls = 0
+
+        def _busy_on_preset_uow() -> Any:
+            nonlocal uow_calls
+            uow_calls += 1
+            if uow_calls == 2:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_uow()
+
+        auto_calls.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(st, "uow", _busy_on_preset_uow)
+            runner.run_cluster_job(
+                JobContext(
+                    "j_preset",
+                    "cluster",
+                    {"model_version": "v1", "auto_threshold": True, "threshold_preset": "ltt_auto_accept"},
+                    st,
+                    threading.Event(),
+                )
+            )
+        assert auto_calls == []
+        assert uow_calls >= 3
+        with st.get_sqlite_session() as s:
+            mv = s.get(ModelVersion, "v1")
+            assert mv is not None
+            assert mv.metrics_json["keep_top"] == 7
+            assert mv.metrics_json["threshold_preset"] == "ltt_auto_accept"
+            assert mv.metrics_json["cluster_metrics"]["total_clusters"] == 1
+            assert mv.metrics_json["cluster_metrics"]["threshold_preset"] == "ltt_auto_accept"
