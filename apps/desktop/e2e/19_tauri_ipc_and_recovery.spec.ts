@@ -109,16 +109,16 @@ async function startSidecarReverseProxy(
 ): Promise<SidecarProxyHandle> {
   const sockets = new Set<net.Socket>();
   const activeStreams = new Set<{ res: http.ServerResponse; upstream: http.ClientRequest }>();
+  const corsHeaders: http.OutgoingHttpHeaders = {
+    'Access-Control-Allow-Origin': '*',
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers':
+      'Authorization, Content-Type, Cache-Control, Accept, Last-Event-ID',
+  };
   let crashed = false;
 
   const server = http.createServer((req, res) => {
     const reqUrl = req.url ?? '/';
-    const corsHeaders: http.OutgoingHttpHeaders = {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-      'Access-Control-Allow-Headers':
-        'Authorization, Content-Type, Cache-Control, Accept, Last-Event-ID',
-    };
     if (req.method === 'OPTIONS') {
       res.writeHead(204, corsHeaders);
       res.end();
@@ -158,6 +158,10 @@ async function startSidecarReverseProxy(
         headers: forwardHeaders,
       },
       (upRes) => {
+        if (res.writableEnded) {
+          upRes.resume();
+          return;
+        }
         res.writeHead(upRes.statusCode ?? 502, {
           ...upRes.headers,
           'access-control-allow-origin': '*',
@@ -178,7 +182,9 @@ async function startSidecarReverseProxy(
       if (!res.headersSent) {
         res.writeHead(502, corsHeaders);
       }
-      res.end();
+      if (!res.writableEnded) {
+        res.end();
+      }
     });
     req.pipe(upstream);
   });
@@ -208,7 +214,15 @@ async function startSidecarReverseProxy(
       crashed = true;
       for (const pair of activeStreams) {
         pair.upstream.destroy();
-        pair.res.end();
+        if (!pair.res.headersSent) {
+          pair.res.writeHead(503, {
+            ...corsHeaders,
+            'Content-Type': 'application/problem+json',
+          });
+        }
+        if (!pair.res.writableEnded) {
+          pair.res.end();
+        }
       }
       activeStreams.clear();
     },
