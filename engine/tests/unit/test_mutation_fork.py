@@ -683,12 +683,14 @@ def test_schemata_worker_loop_runs_batch_captures_killing_test_and_handles_fallb
 
 
 class _FakeSchemataPoolHarness:
-    """In-memory NDJSON pipe simulator for testing persistent schemata pool respawn and abort on any OS."""
+    """In-memory NDJSON pipe simulator for testing persistent schemata pool respawn, shutdown grace, and abort."""
 
-    def __init__(self, fork_mod: Any, *, ready_ok: bool = True) -> None:
+    def __init__(self, fork_mod: Any, *, ready_ok: bool = True, hang_on_shutdown: bool = False) -> None:
         self._fork_mod = fork_mod
         self._ready_ok = ready_ok
+        self._hang_on_shutdown = hang_on_shutdown
         self.spawn_count = 0
+        self.reaped: list[tuple[int, bool]] = []
         self._fd_seq = 9000
         self._buffers: dict[int, bytearray] = {}
         self._closed: set[int] = set()
@@ -729,9 +731,12 @@ class _FakeSchemataPoolHarness:
 
     def close_cmd(self, worker: Any) -> None:
         if worker.cmd_fd >= 0:
-            if (res_fd := self._cmd_to_res.get(worker.cmd_fd)) is not None:
-                self._closed.add(res_fd)
+            res_fd = self._cmd_to_res.get(worker.cmd_fd)
             worker.cmd_fd = -1
+            if worker.in_flight is None:
+                worker.deadline = time.monotonic() + self._fork_mod._SHUTDOWN_GRACE_SECONDS
+            if not self._hang_on_shutdown and res_fd is not None:
+                self._closed.add(res_fd)
 
     def drain(self, fd: int, buf: bytearray) -> bool:
         if pending := self._buffers.get(fd):
@@ -739,8 +744,15 @@ class _FakeSchemataPoolHarness:
             pending.clear()
         return fd in self._closed
 
-    def wait_readable(self, fds: list[int], _timeout: float) -> list[int]:
-        return [f for f in fds if self._buffers.get(f) or f in self._closed]
+    def wait_readable(self, fds: list[int], timeout: float) -> list[int]:
+        ready = [f for f in fds if self._buffers.get(f) or f in self._closed]
+        if not ready and timeout > 0:
+            time.sleep(min(timeout, 0.02))
+        return ready
+
+    def reap(self, worker: Any, *, force_kill: bool) -> int:
+        self.reaped.append((worker.pid, force_kill))
+        return 11
 
     def attach(self, monkeypatch: MonkeyPatch) -> None:
         monkeypatch.setattr(self._fork_mod, "_spawn_schemata_worker", self.spawn)
@@ -748,7 +760,7 @@ class _FakeSchemataPoolHarness:
         monkeypatch.setattr(self._fork_mod, "_close_worker_cmd", self.close_cmd)
         monkeypatch.setattr(self._fork_mod, "_drain_fd_into", self.drain)
         monkeypatch.setattr(self._fork_mod, "_wait_readable", self.wait_readable)
-        monkeypatch.setattr(self._fork_mod, "_close_and_reap_worker", lambda _w, **_kw: 11)
+        monkeypatch.setattr(self._fork_mod, "_close_and_reap_worker", self.reap)
 
 
 def test_schemata_persistent_pool_crash_respawn_and_abort(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
@@ -905,3 +917,172 @@ def test_kill_history_persistence_corrupt_recovery_and_target_ordering(tmp_path:
     schemata_script.write_text("# v2\n", encoding="utf-8")
     h2 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample.py", ["tests/unit/test_sample.py"])
     assert h1 != h2
+
+
+def test_schemata_worker_clears_lru_caches_and_preserves_kill_on_teardown_error(tmp_path: Path) -> None:
+    """Verify warm workers clear @lru_cache across mutants and preserve KILLED when post-kill teardown raises."""
+    fork_mod = _load_tool("fuse_test_fork_lru", "run_mutation_fork.py")
+    sch_mod = _load_tool("fuse_test_sch_lru", "cr_schemata.py")
+    eng = tmp_path / "engine"
+    pkg = eng / "src" / "lru_sch_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    mod_file = pkg / "cached.py"
+    mod_file.write_text(
+        "from functools import lru_cache\n\n"
+        "@lru_cache(maxsize=16)\n"
+        "def cached_add(x: int) -> int:\n"
+        "    return x + 10\n\n"
+        "class Helper:\n"
+        "    @staticmethod\n"
+        "    @lru_cache(maxsize=16)\n"
+        "    def cached_mul(x: int) -> int:\n"
+        "        return x * 3\n\n"
+        "def other_flag() -> bool:\n"
+        "    return True\n",
+        encoding="utf-8",
+    )
+    tests_dir = eng / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "test_cached.py").write_text(
+        "import pytest\n"
+        "from lru_sch_pkg import cached\n\n"
+        "@pytest.fixture(scope='module')\n"
+        "def broken_on_mutant_teardown():\n"
+        "    yield\n"
+        "    if not cached.other_flag():\n"
+        "        raise RuntimeError('teardown failed under mutant')\n\n"
+        "def test_cached_vals() -> None:\n"
+        "    assert cached.cached_add(5) == 15\n"
+        "    assert cached.Helper.cached_mul(4) == 12\n\n"
+        "def test_flag_fail(broken_on_mutant_teardown) -> None:\n"
+        "    assert cached.other_flag() is True\n\n"
+        "def test_after_flag(broken_on_mutant_teardown) -> None:\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    rel = mod_file.relative_to(eng)
+    items = [
+        # Mutant 1: populates @lru_cache with unmutated cached_add(5)==15 and Helper.cached_mul(4)==12
+        fork_mod.ForkWorkItem(
+            job_id="j_warm_cache",
+            mutations=(
+                fork_mod.ForkMutationSpec(
+                    module_path=rel, operator_name="core/ReplaceTrueWithFalse", occurrence=0, operator_args={}
+                ),
+            ),
+            targets=("tests/test_cached.py::test_cached_vals",),
+        ),
+        # Mutant 2: mutates cached_add body (+ -> -); MUST NOT hit cached 15 from mutant 1!
+        fork_mod.ForkWorkItem(
+            job_id="j_add_mut",
+            mutations=(
+                fork_mod.ForkMutationSpec(
+                    module_path=rel, operator_name="core/ReplaceBinaryOperator_Add_Sub", occurrence=0, operator_args={}
+                ),
+            ),
+            targets=("tests/test_cached.py::test_cached_vals",),
+        ),
+        # Mutant 3: mutates Helper.cached_mul body (* -> +); MUST NOT hit cached 12!
+        fork_mod.ForkWorkItem(
+            job_id="j_mul_mut",
+            mutations=(
+                fork_mod.ForkMutationSpec(
+                    module_path=rel, operator_name="core/ReplaceBinaryOperator_Mul_Add", occurrence=0, operator_args={}
+                ),
+            ),
+            targets=("tests/test_cached.py::test_cached_vals",),
+        ),
+        # Mutant 4: test_flag_fail kills mutant AND module fixture teardown raises; must stay KILLED + recycle=True
+        fork_mod.ForkWorkItem(
+            job_id="j_td_err",
+            mutations=(
+                fork_mod.ForkMutationSpec(
+                    module_path=rel, operator_name="core/ReplaceTrueWithFalse", occurrence=0, operator_args={}
+                ),
+            ),
+            targets=("tests/test_cached.py::test_flag_fail", "tests/test_cached.py::test_after_flag"),
+        ),
+    ]
+    compiled = sch_mod.compile_module_schemata(mod_file, items, engine_root=eng)
+    verdicts: dict[str, dict[str, Any]] = {}
+    queue = iter(items)
+    try:
+        fork_mod.run_schemata_worker_loop(
+            compiled,
+            collect_targets=("tests/test_cached.py",),
+            engine_root=eng,
+            timeout=15.0,
+            next_item_fn=lambda: next(queue, None),
+            emit_verdict_fn=lambda v: verdicts.__setitem__(str(v["job_id"]), v),
+        )
+        assert verdicts["j_warm_cache"]["test_outcome"] == CrTestOutcome.SURVIVED.value
+        assert verdicts["j_add_mut"]["test_outcome"] == CrTestOutcome.KILLED.value
+        assert verdicts["j_mul_mut"]["test_outcome"] == CrTestOutcome.KILLED.value
+        assert verdicts["j_td_err"]["worker_outcome"] == WorkerOutcome.NORMAL.value
+        assert verdicts["j_td_err"]["test_outcome"] == CrTestOutcome.KILLED.value
+        assert verdicts["j_td_err"]["killing_test"] == "tests/test_cached.py::test_flag_fail"
+        assert verdicts["j_td_err"]["recycle"] is True
+    finally:
+        for name in [
+            k for k in sys.modules if k == "lru_sch_pkg" or k.startswith("lru_sch_pkg.") or k.endswith("test_cached")
+        ]:
+            sys.modules.pop(name, None)
+
+
+def test_schemata_pool_handles_malformed_verdict() -> None:
+    """Verify malformed schemata verdict dicts map to ABNORMAL and recycle without raising."""
+    fork_mod = _load_tool("fuse_test_fork_sch_malformed", "run_mutation_fork.py")
+    worker = fork_mod._ActiveSchemataWorker(
+        pid=8001,
+        cmd_fd=10,
+        res_fd=11,
+        buf=bytearray(),
+        deadline=time.monotonic() + 10.0,
+        ready=True,
+        in_flight=fork_mod.ForkWorkItem(job_id="j_bad", mutations=(), targets=("t.py",)),
+    )
+    bad_results: dict[str, Any] = {}
+    abort_mod, recycle = fork_mod._process_schemata_line(
+        worker,
+        json.dumps({"job_id": "j_bad", "worker_outcome": "bogus_outcome"}).encode("utf-8"),
+        results=bad_results,
+        killing_tests_out=None,
+        needs_fallback=[],
+    )
+    assert abort_mod is False
+    assert recycle is True
+    assert bad_results["j_bad"].worker_outcome == WorkerOutcome.ABNORMAL
+
+
+def test_schemata_pool_reaps_hung_shutdown_worker(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify shutting-down workers with cmd_fd == -1 expire after shutdown grace and are force-killed cleanly."""
+    fork_mod = _load_tool("fuse_test_fork_sch_hung", "run_mutation_fork.py")
+    sch_mod = _load_tool("fuse_test_sch_hung_c", "cr_schemata.py")
+    compiled = sch_mod.CompiledSchemata(
+        module_name="sample_pkg.mod",
+        abs_path=tmp_path / "mod.py",
+        is_pkg=False,
+        schemata_source="X = 1\n",
+        mutant_id_by_job={"j1": 1},
+        diffs_by_job={"j1": "d1"},
+        fallback_job_ids=(),
+    )
+    monkeypatch.setattr(fork_mod, "_SHUTDOWN_GRACE_SECONDS", 0.02)
+    harness = _FakeSchemataPoolHarness(fork_mod, ready_ok=True, hang_on_shutdown=True)
+    harness.attach(monkeypatch)
+    results: dict[str, Any] = {}
+    fb = fork_mod._run_schemata_module_pool(
+        compiled,
+        [fork_mod.ForkWorkItem(job_id="j1", mutations=(), targets=("tests/test_a.py::test_1",))],
+        engine_root=tmp_path,
+        timeout=15.0,
+        workers=1,
+        hard_timeout=5.0,
+        results=results,
+        killing_tests_out=None,
+        pool_overlay_root=tmp_path,
+    )
+    assert fb == []
+    assert results["j1"].test_outcome == CrTestOutcome.KILLED
+    assert harness.reaped == [(7001, True)]

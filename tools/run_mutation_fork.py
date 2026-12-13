@@ -37,6 +37,7 @@ FORK_UNSAFE_MODULES: tuple[str, ...] = ("duckdb", "pyarrow")
 _MIN_ALARM_SECONDS = 15
 _PARENT_TIMEOUT_GRACE_SECONDS = 5.0
 _STARTUP_TIMEOUT_FLOOR_SECONDS = 60.0
+_SHUTDOWN_GRACE_SECONDS = 10.0
 _KILL_GRACE_SECONDS = 1.0
 _MAX_OUTPUT_CHARS = 8192
 _SCHEMATA_ENV_VAR = "_FUSE_MUTANT_ID"
@@ -564,16 +565,43 @@ def run_mutant_in_process(
             os.chdir(prev_cwd)
 
 
+def _clear_callable_cache(obj: Any) -> None:
+    for candidate in (obj, getattr(obj, "__func__", None)):
+        clear_fn = getattr(candidate, "cache_clear", None)
+        if callable(clear_fn):
+            with suppress(Exception):
+                clear_fn()
+
+
+def _clear_module_lru_caches(mod: Any) -> None:
+    mod_name = getattr(mod, "__name__", None)
+    for val in vars(mod).values():
+        _clear_callable_cache(val)
+        if isinstance(val, type) and getattr(val, "__module__", None) == mod_name:
+            for attr in vars(val).values():
+                _clear_callable_cache(attr)
+
+
 def _set_active_mutant_id(module_name: str, mid: int) -> None:
     os.environ[_SCHEMATA_ENV_VAR] = str(mid)
     mod = sys.modules.get(module_name)
     if mod is not None and (setter := getattr(mod, _SCHEMATA_SETTER, None)) is not None:
         setter(mid)
+        _clear_module_lru_caches(mod)
 
 
 def _format_failed_reports(reports: Sequence[Any]) -> str:
     parts = [str(getattr(rep, "longreprtext", "") or rep.nodeid) for rep in reports if rep.failed]
     return "\n".join(parts)[-_MAX_OUTPUT_CHARS:]
+
+
+def _teardown_session_cleanly(session: Any) -> bool:
+    """Teardown active pytest fixtures; return True if teardown failed and worker should recycle."""
+    try:
+        session._setupstate.teardown_exact(None)
+    except Exception:
+        return True
+    return False
 
 
 def _execute_schemata_mutant(
@@ -584,6 +612,7 @@ def _execute_schemata_mutant(
 
     killing_test: str | None = None
     failure_output = ""
+    should_recycle = False
     _set_active_mutant_id(module_name, mid)
     try:
         with _sigalrm_guard(alarm_sec):
@@ -597,7 +626,7 @@ def _execute_schemata_mutant(
                     killing_test = str(test_item.nodeid)
                     failure_output = _format_failed_reports(reports)
                     if next_it is not None:
-                        session._setupstate.teardown_exact(None)
+                        should_recycle = _teardown_session_cleanly(session)
                     break
         outcome = TestOutcome.KILLED if killing_test is not None else TestOutcome.SURVIVED
         return (
@@ -609,9 +638,9 @@ def _execute_schemata_mutant(
                 "output": failure_output,
                 "diff": diff,
                 "needs_fallback": False,
-                "recycle": False,
+                "recycle": should_recycle,
             },
-            False,
+            should_recycle,
         )
     except _MutantTimeoutError:
         with suppress(Exception):
@@ -1127,6 +1156,8 @@ def _close_worker_cmd(worker: _ActiveSchemataWorker) -> None:
         with suppress(OSError):
             os.close(worker.cmd_fd)
         worker.cmd_fd = -1
+        if worker.in_flight is None:
+            worker.deadline = time.monotonic() + _SHUTDOWN_GRACE_SECONDS
 
 
 def _close_and_reap_worker(worker: _ActiveSchemataWorker, *, force_kill: bool) -> int:
@@ -1155,7 +1186,7 @@ def _dispatch_to_idle_workers(
 ) -> None:
     now = time.monotonic()
     for worker in active.values():
-        if not worker.ready or worker.in_flight is not None:
+        if not worker.ready or worker.in_flight is not None or worker.cmd_fd < 0:
             continue
         if not queue:
             _close_worker_cmd(worker)
@@ -1172,6 +1203,14 @@ def _dispatch_to_idle_workers(
         worker.deadline = now + hard_timeout
 
 
+def _parse_json_dict(line: bytes) -> dict[str, Any] | None:
+    try:
+        msg = json.loads(line.decode("utf-8", errors="replace"))
+    except ValueError:
+        return None
+    return msg if isinstance(msg, dict) else None
+
+
 def _process_schemata_line(
     worker: _ActiveSchemataWorker,
     line: bytes,
@@ -1181,17 +1220,14 @@ def _process_schemata_line(
     needs_fallback: list[ForkWorkItem],
 ) -> tuple[bool, bool]:
     """Process one NDJSON line from a warm worker; return (abort_module, recycle_worker)."""
-    try:
-        msg = json.loads(line.decode("utf-8", errors="replace"))
-    except ValueError:
-        return (not worker.ready, True)
-    if not isinstance(msg, dict):
+    from cosmic_ray.work_item import WorkerOutcome, WorkResult
+
+    msg = _parse_json_dict(line)
+    if msg is None:
         return (not worker.ready, True)
     if not worker.ready:
-        if msg.get("ready") is True:
-            worker.ready = True
-            return (False, False)
-        return (True, True)
+        worker.ready = msg.get("ready") is True
+        return (not worker.ready, not worker.ready)
     cur = worker.in_flight
     worker.in_flight = None
     if cur is None:
@@ -1199,7 +1235,13 @@ def _process_schemata_line(
     if msg.get("needs_fallback"):
         needs_fallback.append(cur)
         return (False, False)
-    res, killer = _decode_verdict_dict(msg)
+    try:
+        res, killer = _decode_verdict_dict(msg)
+    except (ValueError, KeyError, TypeError) as exc:
+        results[cur.job_id] = WorkResult(
+            worker_outcome=WorkerOutcome.ABNORMAL, output=f"malformed schemata verdict ({exc})"
+        )
+        return (False, True)
     results[cur.job_id] = res
     if killer is not None and killing_tests_out is not None:
         killing_tests_out[cur.job_id] = killer
@@ -1239,9 +1281,13 @@ def _drain_schemata_worker(
     return False
 
 
+def _has_active_deadline(worker: _ActiveSchemataWorker) -> bool:
+    return not worker.ready or worker.in_flight is not None or worker.cmd_fd < 0
+
+
 def _reap_expired_schemata_workers(active: dict[int, _ActiveSchemataWorker], results: dict[str, WorkResult]) -> bool:
     now = time.monotonic()
-    expired = [w for w in active.values() if (not w.ready or w.in_flight is not None) and now >= w.deadline]
+    expired = [w for w in active.values() if _has_active_deadline(w) and now >= w.deadline]
     for worker in expired:
         active.pop(worker.res_fd, None)
         status = _close_and_reap_worker(worker, force_kill=True)
@@ -1267,7 +1313,7 @@ def _abort_schemata_pool(
 
 
 def _schemata_wait_timeout(active: Mapping[int, _ActiveSchemataWorker]) -> float:
-    deadlines = [w.deadline for w in active.values() if not w.ready or w.in_flight is not None]
+    deadlines = [w.deadline for w in active.values() if _has_active_deadline(w)]
     if not deadlines:
         return 0.25
     return min(0.25, max(0.0, min(deadlines) - time.monotonic()))
