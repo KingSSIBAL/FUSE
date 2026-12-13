@@ -1,6 +1,5 @@
 import { execFile, execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import fs from 'node:fs';
-import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { test as base, expect } from '@playwright/test';
@@ -16,29 +15,117 @@ export interface WorkerBackend {
 
 const MAX_LOG_CHARS = 16_384;
 
-async function getFreePort(excludePort?: string): Promise<string> {
-  const port = await new Promise<string>((resolve, reject) => {
-    const srv = net.createServer();
-    srv.unref();
-    srv.on('error', reject);
-    srv.listen(0, '127.0.0.1', () => {
-      const addr = srv.address();
-      const p = typeof addr === 'object' && addr ? String(addr.port) : '';
-      srv.close((err) => {
-        if (err) {
-          reject(err);
-        } else {
-          resolve(p);
-        }
-      });
-    });
-  });
-  return port === excludePort ? getFreePort(excludePort) : port;
-}
-
 function appendCapped(buf: string, chunk: Buffer): string {
   const next = buf + chunk.toString('utf8');
   return next.length > MAX_LOG_CHARS ? next.slice(next.length - MAX_LOG_CHARS) : next;
+}
+
+async function waitForReadyPort(
+  child: ChildProcess,
+  formatLogs: () => string,
+  timeoutMs = 60_000,
+): Promise<number> {
+  const stdout = child.stdout;
+  if (!stdout) {
+    throw new Error('fused_engine stdout pipe unavailable');
+  }
+
+  return new Promise<number>((resolve, reject) => {
+    let settled = false;
+    let lineBuffer = '';
+
+    const cleanup = (): void => {
+      clearTimeout(timer);
+      stdout.off('data', onData);
+      stdout.off('end', onEnd);
+      child.off('exit', onExit);
+      child.off('error', onError);
+    };
+
+    const finishReject = (err: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const finishResolve = (port: number): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(port);
+    };
+
+    const inspectLine = (rawLine: string): boolean => {
+      const line = rawLine.trim();
+      if (!line.startsWith('FUSED_READY')) return false;
+      const jsonPart = line.slice('FUSED_READY'.length).trim();
+      if (!jsonPart) {
+        finishReject(new Error(`Malformed FUSED_READY line (missing JSON payload): ${line}\n${formatLogs()}`));
+        return true;
+      }
+      try {
+        const parsed: unknown = JSON.parse(jsonPart);
+        if (
+          typeof parsed === 'object' &&
+          parsed !== null &&
+          'port' in parsed &&
+          typeof parsed.port === 'number' &&
+          Number.isInteger(parsed.port) &&
+          parsed.port >= 1 &&
+          parsed.port <= 65_535
+        ) {
+          finishResolve(parsed.port);
+          return true;
+        }
+        finishReject(new Error(`Invalid port in FUSED_READY payload: ${line}\n${formatLogs()}`));
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        finishReject(new Error(`Failed to parse FUSED_READY JSON (${msg}): ${line}\n${formatLogs()}`));
+      }
+      return true;
+    };
+
+    const onData = (chunk: Buffer): void => {
+      lineBuffer += chunk.toString('utf8');
+      const lines = lineBuffer.split(/\r?\n/);
+      lineBuffer = lines.pop() ?? '';
+      for (const line of lines) {
+        if (inspectLine(line)) return;
+      }
+    };
+
+    const onEnd = (): void => {
+      if (lineBuffer.length > 0) {
+        inspectLine(lineBuffer);
+        lineBuffer = '';
+      }
+    };
+
+    const onExit = (code: number | null, signal: NodeJS.Signals | null): void => {
+      onEnd();
+      finishReject(
+        new Error(
+          `fused_engine exited prematurely before emitting FUSED_READY (code=${String(code)}, signal=${String(signal)})\n${formatLogs()}`,
+        ),
+      );
+    };
+
+    const onError = (err: Error): void => {
+      finishReject(new Error(`Failed to spawn fused_engine: ${err.message}\n${formatLogs()}`));
+    };
+
+    const timer = setTimeout(() => {
+      finishReject(
+        new Error(`Timed out after ${String(timeoutMs)}ms waiting for FUSED_READY\n${formatLogs()}`),
+      );
+    }, timeoutMs);
+
+    stdout.on('data', onData);
+    stdout.once('end', onEnd);
+    child.once('exit', onExit);
+    child.once('error', onError);
+  });
 }
 
 async function waitForBackendHealth(
@@ -212,9 +299,6 @@ export const test = base.extend<object, { workerBackend: WorkerBackend }>({
   workerBackend: [
     // eslint-disable-next-line no-empty-pattern
     async ({}, use, workerInfo) => {
-      const portStr = await getFreePort(process.env.FUSED_FRONTEND_PORT);
-      const port = Number(portStr);
-      const backendUrl = `http://127.0.0.1:${portStr}`;
       const token =
         process.env.VITE_ENGINE_TOKEN || process.env.FUSED_BACKEND_TOKEN || 'dev-token';
 
@@ -227,8 +311,6 @@ export const test = base.extend<object, { workerBackend: WorkerBackend }>({
       fs.mkdirSync(dataDir, { recursive: true });
       fs.mkdirSync(logDir, { recursive: true });
 
-      process.env.FUSED_BACKEND_PORT = portStr;
-      process.env.VITE_ENGINE_URL = backendUrl;
       process.env.VITE_ENGINE_TOKEN = token;
       process.env.FUSED_E2E_TMPDIR = tmpDir;
       process.env.FUSED_DATA_DIR = dataDir;
@@ -241,7 +323,7 @@ export const test = base.extend<object, { workerBackend: WorkerBackend }>({
       let stderrBuf = '';
       const child = spawn(
         uvCmd,
-        ['run', '--directory', engineDir, 'python', '-m', 'fused_engine', '--port', portStr],
+        ['run', '--directory', engineDir, 'python', '-m', 'fused_engine', '--port', '0'],
         {
           stdio: ['ignore', 'pipe', 'pipe'],
           detached: process.platform !== 'win32',
@@ -276,15 +358,24 @@ export const test = base.extend<object, { workerBackend: WorkerBackend }>({
       };
       process.once('exit', onProcessExit);
 
+      let backendUrl: string | null = null;
       try {
+        const port = await waitForReadyPort(child, formatLogs);
+        const portStr = String(port);
+        backendUrl = `http://127.0.0.1:${portStr}`;
+        process.env.FUSED_BACKEND_PORT = portStr;
+        process.env.VITE_ENGINE_URL = backendUrl;
+
         await waitForBackendHealth(`${backendUrl}/api/v1/health`, child, formatLogs);
         await use({ port, url: backendUrl, token, tmpDir, dataDir, logDir });
       } finally {
-        await fetch(`${backendUrl}/api/v1/projects/close`, {
-          method: 'POST',
-          headers: { Authorization: `Bearer ${token}` },
-          signal: AbortSignal.timeout(5_000),
-        }).catch(() => undefined);
+        if (backendUrl !== null) {
+          await fetch(`${backendUrl}/api/v1/projects/close`, {
+            method: 'POST',
+            headers: { Authorization: `Bearer ${token}` },
+            signal: AbortSignal.timeout(5_000),
+          }).catch(() => undefined);
+        }
         await terminateProcessTree(child);
         try {
           fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 });
