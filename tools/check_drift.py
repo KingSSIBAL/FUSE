@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.metadata
 import json
 import re
@@ -221,6 +222,7 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
         ("SECURITY.md", r"\|\s*`(\d+\.\d+\.x)`\s*\|\s*:white_check_mark:", expected_series),
         ("SECURITY.md (< cutoff)", r"\|\s*`<\s*(\d+\.\d+\.\d+)`\s*\|\s*:x:", f"{major_minor}.0"),
         ("THIRD_PARTY_NOTICES.txt", r"Version\s+(\d+\.\d+\.\d+)", canon),
+        ("CHANGELOG.md", r"^##\s+\[([^\]]+)\]", canon),
     ):
         rel_path = "SECURITY.md" if rel.startswith("SECURITY.md") else rel
         found = _extract_regex_version(repo_root / rel_path, pattern, repo_root)
@@ -294,9 +296,72 @@ def _write_orval_override_config(desktop_dir: Path, repo_openapi: Path, tmp: Pat
     return cfg_path
 
 
+def _extract_pinned_duckdb_ext_sha256(pins_path: Path) -> dict[tuple[str, str, str], str]:
+    pins = tomllib.loads(pins_path.read_text(encoding="utf-8"))
+    section = pins.get("duckdb_extensions")
+    if not isinstance(section, dict):
+        raise RuntimeError(f"Missing [duckdb_extensions] section in {pins_path}")
+    out: dict[tuple[str, str, str], str] = {}
+    for key, val in section.items():
+        if key in ("version", "platform"):
+            continue
+        m = re.fullmatch(r"resources/duckdb_extensions/v([^/]+)/([^/]+)/([^/]+\.duckdb_extension)", str(key))
+        if m is None:
+            raise RuntimeError(f"Unexpected [duckdb_extensions] pin key in {pins_path}: {key!r}")
+        digest = str(val).lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError(f"Invalid SHA-256 digest for {key!r} in {pins_path}: {val!r}")
+        out[(m.group(1), m.group(2), m.group(3))] = digest
+    if not out:
+        raise RuntimeError(f"No extension digests found under [duckdb_extensions] in {pins_path}")
+    return out
+
+
+def _find_top_level_assign_value(tree: ast.Module, target_name: str) -> ast.expr | None:
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == target_name:
+            return node.value
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == target_name for t in node.targets):
+            return node.value
+    return None
+
+
+def _extract_embedded_duckdb_ext_sha256(runtime_path: Path) -> dict[tuple[str, str, str], str]:
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"), filename=str(runtime_path))
+    val_node = _find_top_level_assign_value(tree, "BUNDLED_EXTENSION_SHA256")
+    if val_node is None:
+        raise RuntimeError(f"Could not locate BUNDLED_EXTENSION_SHA256 in {runtime_path}")
+    raw = ast.literal_eval(val_node)
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"BUNDLED_EXTENSION_SHA256 in {runtime_path} must be a dict literal")
+    out: dict[tuple[str, str, str], str] = {}
+    for k, v in raw.items():
+        if not (isinstance(k, tuple) and len(k) == 3 and all(isinstance(part, str) for part in k)):
+            raise RuntimeError(f"Invalid BUNDLED_EXTENSION_SHA256 key in {runtime_path}: {k!r}")
+        out[(k[0], k[1], k[2])] = str(v).lower()
+    return out
+
+
+def check_duckdb_extension_pin_parity(repo_root: Path = REPO_ROOT) -> dict[tuple[str, str, str], str]:
+    """Verify embedded BUNDLED_EXTENSION_SHA256 in duckdb_runtime.py matches tools/pins.toml."""
+    pinned = _extract_pinned_duckdb_ext_sha256(repo_root / "tools/pins.toml")
+    embedded = _extract_embedded_duckdb_ext_sha256(repo_root / "engine/src/fused_engine/storage/duckdb_runtime.py")
+    missing = sorted(set(pinned) - set(embedded))
+    extra = sorted(set(embedded) - set(pinned))
+    mismatched = sorted(k for k in (set(pinned) & set(embedded)) if pinned[k] != embedded[k])
+    if missing or extra or mismatched:
+        raise RuntimeError(
+            "DuckDB extension SHA-256 drift between tools/pins.toml and "
+            f"engine/src/fused_engine/storage/duckdb_runtime.py: "
+            f"missing={missing}, extra={extra}, mismatched={mismatched}"
+        )
+    return pinned
+
+
 def check_openapi_freshness(repo_root: Path = REPO_ROOT) -> None:
-    """Verify cross-repo version parity and openapi.json freshness without Node/Cargo."""
+    """Verify cross-repo version parity, DuckDB extension pin parity, and openapi.json freshness without Node/Cargo."""
     check_version_parity(repo_root)
+    check_duckdb_extension_pin_parity(repo_root)
     repo_openapi = repo_root / "openapi.json"
     with tempfile.TemporaryDirectory() as td:
         tmp_openapi = Path(td) / "openapi.json"

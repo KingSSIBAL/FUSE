@@ -24,6 +24,7 @@ _REPO_ROOT = Path(__file__).resolve().parents[3]
 _AUX_PARITY_FILES: tuple[str, ...] = (
     "apps/desktop/src-tauri/src/supervisor.rs",
     "apps/desktop/src/context/EngineContext.tsx",
+    "CHANGELOG.md",
 )
 _SIGNING_ENV_KEYS: tuple[str, ...] = (
     "AZURE_SIGNING_ENDPOINT",
@@ -85,6 +86,10 @@ def test_bump_version_updates_all_real_tracked_files_and_passes_check_drift(tmp_
 
     rc = bumper.main(["0.9.0", "--date", "2027-01-15", "--skip-client-gen", "--repo-root", str(tmp_path)])
     assert rc == 0
+    with pytest.raises(RuntimeError, match=r"CHANGELOG\.md"):
+        drift.check_version_parity(tmp_path)
+    cl_path = tmp_path / "CHANGELOG.md"
+    cl_path.write_text("# Changelog\n\n## [0.9.0] - 2027-01-15\n\n- Release.\n", encoding="utf-8")
     assert drift.check_version_parity(tmp_path) == "0.9.0"
 
     for rel in bumper.TRACKED_VERSION_FILES:
@@ -127,6 +132,10 @@ def test_bump_version_updates_all_real_tracked_files_and_passes_check_drift(tmp_
     assert "Version 0.9.0" in notices
     assert "releases/tag/v0.9.0" in notices
 
+    bug_tpl = (tmp_path / ".github/ISSUE_TEMPLATE/bug_report.yml").read_text(encoding="utf-8")
+    assert "e.g., v0.9.0 portable .zip" in bug_tpl
+    assert 'placeholder: "v0.9.0 (portable .zip)"' in bug_tpl
+
 
 def test_bump_version_dry_run_prints_diffs_and_leaves_disk_unchanged(
     tmp_path: Path, capsys: CaptureFixture[str]
@@ -141,8 +150,49 @@ def test_bump_version_dry_run_prints_diffs_and_leaves_disk_unchanged(
     captured = capsys.readouterr()
     assert "--- a/package.json" in captured.out
     assert "+++ b/package.json" in captured.out
+    assert "--- a/.github/ISSUE_TEMPLATE/bug_report.yml" in captured.out
     assert "[DRY-RUN]" in captured.out
     assert _snapshot_bytes(tmp_path, bumper.TRACKED_VERSION_FILES) == before
+
+
+def test_bump_version_resolves_explicit_powershell_path(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """run_client_generation resolves explicit SystemRoot powershell.exe on Windows and falls back cleanly."""
+    bumper = _load_tool("fuse_test_bump_ps_path", "bump_version.py")
+    script = tmp_path / "scripts/generate_client.ps1"
+    script.parent.mkdir(parents=True)
+    script.write_text("Write-Output 'ok'\n", encoding="utf-8")
+
+    fake_sysroot = tmp_path / "WinRoot"
+    fake_ps = fake_sysroot / "System32/WindowsPowerShell/v1.0/powershell.exe"
+    fake_ps.parent.mkdir(parents=True)
+    fake_ps.write_bytes(b"MZ")
+
+    recorded: list[tuple[list[str], Path]] = []
+
+    def _fake_run(cmd: list[str], *, cwd: Path, check: bool) -> None:
+        assert check is True
+        recorded.append((cmd, cwd))
+
+    monkeypatch.setattr(bumper.subprocess, "run", _fake_run)
+    monkeypatch.setattr(bumper.sys, "platform", "win32")
+    monkeypatch.setenv("SYSTEMROOT", str(fake_sysroot))
+    bumper.run_client_generation(tmp_path)
+    assert len(recorded) == 1
+    assert recorded[0][0][0] == str(fake_ps)
+    assert "-ExecutionPolicy" in recorded[0][0]
+    assert recorded[0][1] == tmp_path
+
+    # When SystemRoot powershell.exe is absent, fall back to shutil.which("pwsh") or shutil.which("powershell.exe").
+    recorded.clear()
+    monkeypatch.setenv("SYSTEMROOT", str(tmp_path / "MissingWinRoot"))
+    monkeypatch.setattr(bumper.shutil, "which", lambda name: "/usr/bin/pwsh" if name == "pwsh" else None)
+    bumper.run_client_generation(tmp_path)
+    assert recorded[0][0][0] == "/usr/bin/pwsh"
+    assert "-ExecutionPolicy" not in recorded[0][0]
+
+    monkeypatch.setattr(bumper.shutil, "which", lambda _name: None)
+    with pytest.raises(FileNotFoundError, match="PowerShell executable"):
+        bumper.run_client_generation(tmp_path)
 
 
 @pytest.mark.parametrize("bad_version", ["0.7", "v0.7.0", "01.2.3", "0.7.0-rc1", "0.7.0.0", "abc"])
@@ -217,6 +267,7 @@ def test_bump_version_rolls_back_atomically_on_write_failure(
             'name = "fused-engine"\nversion = "0.5.0"',
             "uv.lock",
         ),
+        ("CHANGELOG.md", "## [0.8.0]", "## [0.5.0]", r"CHANGELOG\.md"),
     ],
 )
 def test_check_drift_catches_expanded_site_pills_and_lockfile_drift(

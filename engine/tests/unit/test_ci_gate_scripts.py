@@ -115,6 +115,7 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
         f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8"
     )
     (root / "THIRD_PARTY_NOTICES.txt").write_text(f"FUSE — Version {version}\n", encoding="utf-8")
+    (root / "CHANGELOG.md").write_text(f"# Changelog\n\n## [{version}] - {rel_date}\n\n- Release.\n", encoding="utf-8")
 
 
 def _html_page(
@@ -218,9 +219,79 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*THIRD_PARTY_NOTICES\.txt"):
         drift.check_version_parity(tmp_path)
 
+    _write_synthetic_version_tree(tmp_path)
+    (tmp_path / "CHANGELOG.md").write_text("# Changelog\n\n## [0.2.0] - 2026-12-01\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*CHANGELOG\.md"):
+        drift.check_version_parity(tmp_path)
+
     _write_synthetic_version_tree(tmp_path, version="0.3")
     with pytest.raises(RuntimeError, match=r"not X\.Y\.Z semver"):
         drift.check_version_parity(tmp_path)
+
+
+def test_check_drift_duckdb_extension_pin_parity(tmp_path: Path) -> None:
+    """Verify check_duckdb_extension_pin_parity passes on live repo and catches missing, extra, or mismatched digests."""
+    drift = _load_tool("fuse_test_check_drift_ext_pins", "check_drift.py")
+    live_pins = drift.check_duckdb_extension_pin_parity(_REPO_ROOT)
+    assert ("1.5.6", "windows_amd64", "excel.duckdb_extension") in live_pins
+    assert ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension") in live_pins
+
+    (tmp_path / "tools").mkdir(parents=True)
+    (tmp_path / "engine/src/fused_engine/storage").mkdir(parents=True)
+    h1 = "a" * 64
+    h2 = "b" * 64
+    pins_file = tmp_path / "tools/pins.toml"
+    rt_file = tmp_path / "engine/src/fused_engine/storage/duckdb_runtime.py"
+    pins_file.write_text(
+        "[duckdb_extensions]\n"
+        'version = "1.5.6"\n'
+        'platform = "windows_amd64"\n'
+        f'"resources/duckdb_extensions/v1.5.6/windows_amd64/splink_udfs.duckdb_extension" = "{h1}"\n'
+        f'"resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension" = "{h2}"\n',
+        encoding="utf-8",
+    )
+    rt_file.write_text(
+        "BUNDLED_EXTENSION_SHA256: dict[tuple[str, str, str], str] = {\n"
+        f'    ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): "{h1}",\n'
+        f'    ("1.5.6", "windows_amd64", "excel.duckdb_extension"): "{h2}",\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    assert drift.check_duckdb_extension_pin_parity(tmp_path) == {
+        ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): h1,
+        ("1.5.6", "windows_amd64", "excel.duckdb_extension"): h2,
+    }
+
+    # Mismatched digest
+    rt_file.write_text(
+        "BUNDLED_EXTENSION_SHA256 = {\n"
+        f'    ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): "{"c" * 64}",\n'
+        f'    ("1.5.6", "windows_amd64", "excel.duckdb_extension"): "{h2}",\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"DuckDB extension SHA-256 drift.*mismatched=.*splink_udfs"):
+        drift.check_duckdb_extension_pin_parity(tmp_path)
+
+    # Missing digest
+    rt_file.write_text(
+        f'BUNDLED_EXTENSION_SHA256 = {{("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): "{h1}"}}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"DuckDB extension SHA-256 drift.*missing=.*excel"):
+        drift.check_duckdb_extension_pin_parity(tmp_path)
+
+    # Extra digest
+    rt_file.write_text(
+        "BUNDLED_EXTENSION_SHA256 = {\n"
+        f'    ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): "{h1}",\n'
+        f'    ("1.5.6", "windows_amd64", "excel.duckdb_extension"): "{h2}",\n'
+        f'    ("1.5.6", "windows_amd64", "extra.duckdb_extension"): "{"d" * 64}",\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"DuckDB extension SHA-256 drift.*extra=.*extra\.duckdb_extension"):
+        drift.check_duckdb_extension_pin_parity(tmp_path)
 
 
 def test_check_drift_bundle_budget_ceiling_and_missing_chunk(tmp_path: Path) -> None:
