@@ -163,13 +163,17 @@ def clean_orphan_spills(store: Any) -> None:
         store._spills_cleaned = store._spills_cleaned or cleaned
 
 
+def _has_duckdb_ext(p: Path) -> bool:
+    return p.is_dir() and any(p.glob("*.duckdb_extension"))
+
+
 def _find_bundled_extension_dir() -> Path | None:
     ver_dir = f"v{duckdb.__version__}"
     plat_dir = duckdb_platform_dir()
     app_dir = _fused_appdir()
     if app_dir is not None:
         p = app_dir / "resources" / "duckdb_extensions" / ver_dir / plat_dir
-        return p if p.is_dir() and any(p.glob("*.duckdb_extension")) else None
+        return p if _has_duckdb_ext(p) else None
     cands: list[Path] = []
     try:
         r = resolve_resources_dir()
@@ -179,7 +183,10 @@ def _find_bundled_extension_dir() -> Path | None:
     h4 = Path(__file__).resolve().parents[4] / "resources"
     cands.extend((h4 / "duckdb_extensions" / ver_dir / plat_dir, h4 / "duckdb_extensions", h4 / "extensions"))
     cands.append(Path(__file__).resolve().parent.parent / "resources" / "extensions")
-    return next((c for c in cands if c.is_dir() and any(c.glob("*.duckdb_extension"))), None)
+    if ext_env := os.environ.get("FUSE_DUCKDB_EXTENSIONS_DIR", "").strip():
+        ep = Path(ext_env).expanduser()
+        cands.extend((ep / ver_dir / plat_dir, ep))
+    return next((c for c in cands if _has_duckdb_ext(c)), None)
 
 
 def _ext_err(code: str, detail: str, rem: str) -> FuseProblemError:

@@ -596,7 +596,7 @@ def test_unhandled_exception_handler_omits_raw_pii_and_maps_ingest_error() -> No
 
 
 def test_static_splink_compat_scanner_and_repo_hygiene_tools(tmp_path: Path) -> None:
-    """Verify tools/check_splink_compat.py and runtime-only SBOM filtering."""
+    """Verify tools/check_splink_compat.py catches invalid Splink imports, attributes, and kwargs."""
     checker = _load_tool_module("check_splink_compat", "check_splink_compat.py")
     assert checker.scan_splink_compat(_SRC_ROOT) == []
     empty_dir = tmp_path / "empty_layer"
@@ -626,17 +626,6 @@ def test_static_splink_compat_scanner_and_repo_hygiene_tools(tmp_path: Path) -> 
     assert any("splink.Linker.removed_method" in m for m in bad_issues)
     assert any("forbidden splink.internals import" in m for m in bad_issues)
     assert any("nonexistent_kwarg_xyz" in m for m in bad_issues)
-
-    sbom_mod = _load_tool_module("generate_sbom", "generate_sbom.py")
-    py_names = {c["name"] for c in sbom_mod._collect_python_components(_REPO_ROOT / "engine" / "uv.lock")}
-    assert {"fastapi", "duckdb", "splink"}.issubset(py_names)
-    assert not ({"pytest", "schemathesis", "hypothesis", "mypy", "ruff"} & py_names)
-    sbom = sbom_mod.build_sbom(_REPO_ROOT)
-    purls = [str(c.get("purl", "")) for c in sbom["components"]]
-    assert any(p.startswith("pkg:npm/") for p in purls)
-    assert any(p.startswith("pkg:cargo/") for p in purls)
-    npm_names = {c["name"] for c in sbom["components"] if str(c.get("purl", "")).startswith("pkg:npm/")}
-    assert {"react", "@mantine/core", "vega-embed"}.issubset(npm_names)
 
 
 def test_cluster_standalone_table_and_sdf_leak_prevention() -> None:

@@ -91,6 +91,32 @@ def test_bundled_duckdb_extension_missing_and_abi_guards(tmp_path: Path, monkeyp
         mc.close()
 
 
+def test_find_bundled_extension_dir_env_fallback_and_appdir_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify FUSE_DUCKDB_EXTENSIONS_DIR fallback works outside FUSED_APPDIR and is ignored under FUSED_APPDIR."""
+    fake_file = tmp_path / "a" / "b" / "c" / "d" / "duckdb_runtime.py"
+    monkeypatch.setattr(duckdb_rt, "__file__", str(fake_file))
+    monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: tmp_path / "empty_res")
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+
+    env_root = tmp_path / "ext_cache"
+    ver_plat = env_root / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
+    ver_plat.mkdir(parents=True)
+    (ver_plat / "excel.duckdb_extension").write_bytes(b"stub")
+    monkeypatch.setenv("FUSE_DUCKDB_EXTENSIONS_DIR", str(env_root))
+    assert store_mod._find_bundled_extension_dir() == ver_plat
+
+    flat_root = tmp_path / "ext_flat"
+    flat_root.mkdir()
+    (flat_root / "excel.duckdb_extension").write_bytes(b"stub")
+    monkeypatch.setenv("FUSE_DUCKDB_EXTENSIONS_DIR", str(flat_root))
+    assert store_mod._find_bundled_extension_dir() == flat_root
+
+    monkeypatch.setenv("FUSED_APPDIR", str(tmp_path / "isolated_app"))
+    assert store_mod._find_bundled_extension_dir() is None
+
+
 def test_reopen_yaml_sync_and_prelock_mkdir(tmp_path: Path) -> None:
     """Verify SQLite meta.draft_config_json is never clobbered by project.yaml, legacy project.yaml migrates once when empty, and initialize_layout locks before mkdir."""
     proj_dir = tmp_path / "yaml_sync_proj"

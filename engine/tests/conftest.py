@@ -31,7 +31,7 @@ from fused_engine.jobs.manager import job_manager
 from fused_engine.schemas import FuseBaseModel
 from fused_engine.sqlutil import resolve_resources_dir, sql_str
 from fused_engine.storage.database import create_sqlite_engine, init_db
-from fused_engine.storage.store import ProjectStore
+from fused_engine.storage.store import ProjectStore, duckdb_platform_dir
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
@@ -359,6 +359,9 @@ def ephemeral_duckdb_con() -> Generator[duckdb.DuckDBPyConnection, None, None]:
     con = duckdb.connect(":memory:")
     con.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
     ext_root = resolve_resources_dir() / "duckdb_extensions"
+    plat_dir = ext_root / f"v{duckdb.__version__}" / duckdb_platform_dir()
+    if (ext_env := os.environ.get("FUSE_DUCKDB_EXTENSIONS_DIR", "").strip()) and not plat_dir.is_dir():
+        ext_root = Path(ext_env).expanduser()
     if ext_root.is_dir():
         con.execute(f"SET extension_directory = {sql_str(ext_root)};")
     try:
