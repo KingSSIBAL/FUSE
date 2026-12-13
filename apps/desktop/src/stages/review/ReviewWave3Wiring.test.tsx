@@ -89,6 +89,7 @@ describe('Wave 3 OASIS sampling, LTT filter & Cleanlab retrain wiring', () => {
           started_at: '2026-06-01T00:00:00Z',
         });
       }),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 1 })),
       http.get('*/api/v1/review/tool-ticket', () =>
         HttpResponse.json({
           ticket_id: 'tkt_o1',
@@ -265,6 +266,7 @@ describe('Wave 3 LTT 3-zone badges & CalibrationAndLttPanel persisted state', ()
           limit: 200,
         });
       }),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 1 })),
       http.get('*/api/v1/review/tool-ticket', () =>
         HttpResponse.json({
           ticket_id: 'tkt_z',
@@ -345,5 +347,124 @@ describe('Wave 3 CalibrationAndLttPanel persisted state', () => {
     expect(screen.getByTestId('cleanlab-excluded-badge').textContent).toContain('5');
     expect(screen.getByTestId('bayes-monotonicity-warning').textContent).toContain('dob');
     expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
+describe('Wave 3 score-pair fallback, Beta uncertified readout, and LTT refresh propagation', () => {
+  beforeEach(() => {
+    seedReviewWave3Project();
+  });
+
+  it('falls back to POST /predict/score-pair when active pair misses top-200 preview and renders calibrated badge', async () => {
+    const user = userEvent.setup();
+    const scorePairBodies: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.get('*/api/v1/projects/config', () => HttpResponse.json({ name: 'Wave 3 Review Project' })),
+      http.get('*/api/v1/training/models', () =>
+        HttpResponse.json({
+          rows: [
+            {
+              version: 'v1',
+              kind: 'em',
+              applied: true,
+              metrics: {
+                beta_calibration: { a: 1.1, b: 0.9, c: -0.02, eta: 0.02 },
+              },
+            },
+          ],
+        }),
+      ),
+      http.get('*/api/v1/review/rounds', () =>
+        HttpResponse.json([
+          {
+            id: 'rnd_sp_fb',
+            label_set_id: 'ls_human',
+            model_in_version: 'v1',
+            status: 'in_progress',
+            current_index: 0,
+            labeled_count: 0,
+            record_ids: ['crm:901:erp:902'],
+            started_at: '2026-06-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get('*/api/v1/predict/pairs', () =>
+        HttpResponse.json({ model_version: 'v1', rows: [], total: 500, offset: 0, limit: 200 }),
+      ),
+      http.post('*/api/v1/predict/score-pair', async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        scorePairBodies.push(body);
+        return HttpResponse.json({
+          match_weight: 1.0,
+          match_probability: 0.52,
+          calibrated_probability: body['use_beta_calibration'] === true ? 0.86 : null,
+        });
+      }),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ f1: 0.9, labels_count: 1 })),
+      http.get('*/api/v1/review/tool-ticket', () =>
+        HttpResponse.json({
+          ticket_id: 'tkt_sp',
+          nonce: '0123456789abcdef0123456789abcdef',
+          url: '/api/v1/review/tool/tkt_sp',
+        }),
+      ),
+      http.post('*/api/v1/charts/score-pair', () => HttpResponse.json({ spec: null })),
+    );
+
+    renderWithProviders(<ReviewView />);
+
+    await user.click(await screen.findByTestId('toggle-blind-scores-btn'));
+    await user.click(await screen.findByTestId('apply-beta-preview-switch'));
+
+    const calBadge = await screen.findByTestId('beta-calibrated-prob-badge');
+    expect(calBadge.textContent).toContain('Calibrated p: 86.0%');
+    expect(scorePairBodies.some((b) => b['uid_l'] === '901' && b['use_beta_calibration'] === true)).toBe(true);
+  });
+
+  it('refreshes ReviewView LTT state immediately when LTT is certified in Calibration & LTT tab', async () => {
+    const user = userEvent.setup();
+    let certified = false;
+
+    server.use(
+      http.get('*/api/v1/projects/config', () =>
+        HttpResponse.json(
+          certified
+            ? { name: 'Wave 3 Review Project', ltt: { enabled: true, lower_threshold: 0.2, upper_threshold: 0.8 } }
+            : { name: 'Wave 3 Review Project' },
+        ),
+      ),
+      http.get('*/api/v1/training/models', () =>
+        HttpResponse.json({ rows: [{ version: 'v1', kind: 'em', applied: true, metrics: {} }] }),
+      ),
+      http.get('*/api/v1/review/rounds', () => HttpResponse.json([])),
+      http.post('*/api/v1/review/ltt-thresholds', () => {
+        certified = true;
+        return HttpResponse.json({
+          model_version: 'v1',
+          certified: true,
+          sample_count: 50,
+          tau_lo: 0.2,
+          tau_hi: 0.8,
+          alpha: 0.05,
+          alpha_fdr: 0.05,
+          alpha_fnr: 0.05,
+          delta: 0.05,
+          persisted: true,
+        });
+      }),
+    );
+
+    renderWithProviders(<ReviewView />);
+
+    await waitFor(() => expect(screen.getByTestId('start-review-round-btn')).toBeInstanceOf(HTMLElement));
+    expect(screen.queryByTestId('ltt-clerical-only-switch')).toBeNull();
+
+    await user.click(screen.getByRole('tab', { name: 'Calibration & LTT' }));
+    await user.click(await screen.findByTestId('certify-ltt-btn'));
+    await screen.findByTestId('ltt-3zone-band');
+
+    await user.click(screen.getByRole('tab', { name: 'Interactive Queue' }));
+    expect(await screen.findByTestId('ltt-clerical-only-switch')).toBeInstanceOf(HTMLElement);
   });
 });

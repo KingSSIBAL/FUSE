@@ -2,29 +2,9 @@ import { useCallback, useContext, useEffect, useMemo, useRef, useState } from 'r
 import { QueryClientContext } from '@tanstack/react-query';
 import { useShallow } from 'zustand/react/shallow';
 import { unwrap, type ApiClient, type EngineEndpoint } from '@/api/client';
-import {
-  getProjectConfigApiV1ProjectsConfigGet,
-  listModelsApiV1TrainingModelsGet,
-  listReviewRoundsApiV1ReviewRoundsGet,
-  previewScoredPairsApiV1PredictPairsGet,
-} from '@/api/generated/endpoints';
-import type {
-  ModelVersionSummary,
-  PairsPreviewResponse,
-  ProjectConfigDetailResponse,
-  ReviewRoundDetailResponse,
-  ScoredPairPreviewItem,
-} from '@/api/generated/model';
-import { queryKeys } from '@/api/queryKeys';
+import { listReviewRoundsApiV1ReviewRoundsGet } from '@/api/generated/endpoints';
+import type { ReviewRoundDetailResponse } from '@/api/generated/model';
 import type { EngineStatus } from '@/context/EngineContext';
-import {
-  findActiveModelVersion,
-  findPairProbabilityFromPreview,
-  parseBayesFactorMonotonicity,
-  parseBetaCalibrationStatus,
-  parseCleanlabExcludedCount,
-  parseLttThresholds,
-} from '@/features/review/reviewDiagnostics';
 import type { SltDecisionPayload } from '@/features/review/SltIframeBridge';
 import { useRetrainRound, useReviewTicket } from '@/features/review/useReviewHooks';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -40,11 +20,11 @@ import {
 import { useUIStore } from '@/state/useUIStore';
 import {
   countCompletedPairs,
-  extractModelRows,
   getExistingLabel,
   resumeKey,
   type ActiveRoundData,
 } from './reviewSessionHelpers';
+import { useReviewDiagnosticsLoader } from './useReviewDiagnosticsLoader';
 import { useReviewMutations } from './useReviewMutations';
 import { useReviewRoundsEffect } from './useReviewRoundsQuery';
 
@@ -128,9 +108,6 @@ export function useReviewSession(p: {
   const [lttClericalOnly, setLttClericalOnly] = useState(false);
   const [excludeSuspectedOnRetrain, setExcludeSuspectedOnRetrain] = useState(false);
   const [applyBetaInPreview, setApplyBetaInPreview] = useState(false);
-  const [modelsList, setModelsList] = useState<ModelVersionSummary[]>([]);
-  const [projectConfig, setProjectConfig] = useState<ProjectConfigDetailResponse | null>(null);
-  const [previewPairs, setPreviewPairs] = useState<ScoredPairPreviewItem[]>([]);
 
   const { currentProjectId, mountedRef, seqRef } = useProjectGuard(() => {
     const curProj = useUIStore.getState().currentProjectId;
@@ -162,9 +139,6 @@ export function useReviewSession(p: {
     setLttClericalOnly(false);
     setExcludeSuspectedOnRetrain(false);
     setApplyBetaInPreview(false);
-    setModelsList([]);
-    setProjectConfig(null);
-    setPreviewPairs([]);
   });
 
   useEffect(
@@ -250,144 +224,27 @@ export function useReviewSession(p: {
     activeRoundData?.model_in_version ??
     (projMeta?.activeModelVersion ? `v${String(projMeta.activeModelVersion).replace(/^v/i, '')}` : undefined);
 
-  useEffect(() => {
-    if (!client) return;
-    let cancelled = false;
-    const guard = seqRef.current;
-    const reqProj = currentProjectId;
-    const stale = () =>
-      cancelled ||
-      !mountedRef.current ||
-      guard !== seqRef.current ||
-      useUIStore.getState().currentProjectId !== reqProj;
-    const mFn = () => listModelsApiV1TrainingModelsGet(undefined, { client }).then(unwrap);
-    const cFn = () => getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap);
-    void Promise.resolve(
-      qc
-        ? qc.fetchQuery({ queryKey: [...queryKeys.training.models(), reqProj] as const, queryFn: mFn, staleTime: 0 })
-        : mFn(),
-    )
-      .then((res) => {
-        if (!stale()) setModelsList(extractModelRows(res));
-      })
-      .catch(() => {});
-    void Promise.resolve(
-      qc
-        ? qc.fetchQuery({ queryKey: [...queryKeys.projects.config(reqProj ?? undefined)] as const, queryFn: cFn })
-        : cFn(),
-    )
-      .then((cfg) => {
-        if (!stale() && cfg) setProjectConfig(cfg);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [client, qc, currentProjectId, refreshKey, activeRoundData?.model_out_version, mountedRef, seqRef]);
-
-  const activeModel = useMemo(
-    () => findActiveModelVersion(modelsList, activeModelVer),
-    [modelsList, activeModelVer],
-  );
-  const certifiedLtt = useMemo(
-    () => parseLttThresholds({ config: projectConfig, activeModelMetrics: activeModel?.metrics }),
-    [projectConfig, activeModel?.metrics],
-  );
-  const betaCalibration = useMemo(
-    () => parseBetaCalibrationStatus(activeModel?.metrics),
-    [activeModel?.metrics],
-  );
-  const bayesMonotonicity = useMemo(
-    () => parseBayesFactorMonotonicity(activeModel?.metrics),
-    [activeModel?.metrics],
-  );
-  const cleanlabExcludedCount = useMemo(
-    () => parseCleanlabExcludedCount(activeModel?.metrics),
-    [activeModel?.metrics],
-  );
-
-  useEffect(() => {
-    if (!client || !scoresVisible || isBlindLocked || totalPairs === 0 || (!certifiedLtt && !applyBetaInPreview)) {
-      setPreviewPairs([]);
-      return;
-    }
-    let cancelled = false;
-    const guard = seqRef.current;
-    const reqProj = currentProjectId;
-    const stale = () =>
-      cancelled ||
-      !mountedRef.current ||
-      guard !== seqRef.current ||
-      useUIStore.getState().currentProjectId !== reqProj;
-    const fetchFn = async (): Promise<ScoredPairPreviewItem[]> => {
-      const res = applyBetaInPreview
-        ? unwrap(
-            await client.requestRaw<PairsPreviewResponse>('/api/v1/predict/pairs', {
-              method: 'GET',
-              params: {
-                limit: 200,
-                ...(activeModelVer ? { model_version: activeModelVer } : {}),
-                use_beta_calibration: true,
-              },
-            }),
-          )
-        : unwrap(
-            await previewScoredPairsApiV1PredictPairsGet(
-              { limit: 200, ...(activeModelVer ? { model_version: activeModelVer } : {}) },
-              { client },
-            ),
-          );
-      return Array.isArray(res?.rows) ? res.rows : [];
-    };
-    void Promise.resolve(
-      qc
-        ? qc.fetchQuery({
-            queryKey: [
-              ...queryKeys.predict.all,
-              'review-pairs-preview',
-              reqProj,
-              activeModelVer ?? 'active',
-              applyBetaInPreview ? 'beta' : 'raw',
-            ] as const,
-            queryFn: fetchFn,
-            staleTime: 0,
-          })
-        : fetchFn(),
-    )
-      .then((rows) => {
-        if (!stale()) setPreviewPairs(rows);
-      })
-      .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
-  }, [
+  const {
+    certifiedLtt,
+    betaCalibration,
+    bayesMonotonicity,
+    cleanlabExcludedCount,
+    activePairProbability,
+  } = useReviewDiagnosticsLoader({
     client,
     qc,
+    currentProjectId,
+    refreshKey,
+    activeModelVer,
+    modelOutVersion: activeRoundData?.model_out_version,
     scoresVisible,
     isBlindLocked,
     totalPairs,
-    certifiedLtt,
+    activePair,
     applyBetaInPreview,
-    activeModelVer,
-    currentProjectId,
-    refreshKey,
     mountedRef,
     seqRef,
-  ]);
-
-  const activePairProbability = useMemo(() => {
-    if (!scoresVisible || isBlindLocked || !activePair || activePair.isClusterSynthetic) return null;
-    const fromPreview = findPairProbabilityFromPreview(previewPairs, activePair, applyBetaInPreview);
-    if (fromPreview !== null) return fromPreview;
-    if (typeof activePair.matchProbability === 'number' && Number.isFinite(activePair.matchProbability)) {
-      return activePair.matchProbability;
-    }
-    if (typeof activePair.matchWeight === 'number' && Number.isFinite(activePair.matchWeight)) {
-      return 1 / (1 + Math.pow(2, -activePair.matchWeight));
-    }
-    return null;
-  }, [scoresVisible, isBlindLocked, activePair, previewPairs, applyBetaInPreview]);
+  });
 
   useEffect(() => {
     if (isBlindLocked && !hideScores) useReviewStore.setState({ hideScores: true });

@@ -139,13 +139,14 @@ export function parseLttThresholds(sources: {
   }
   if (isPlainRecord(config) && isPlainRecord(config['ltt'])) {
     const cfgLtt = config['ltt'];
-    if (cfgLtt['enabled'] !== false) {
-      const pair = validThresholdPair(
-        cfgLtt['lower_threshold'] ?? cfgLtt['tau_lo'],
-        cfgLtt['upper_threshold'] ?? cfgLtt['tau_hi'],
-      );
-      if (pair) return { ...pair, source: 'config' };
+    if (cfgLtt['enabled'] === false || cfgLtt['certified'] === false) {
+      return null;
     }
+    const pair = validThresholdPair(
+      cfgLtt['lower_threshold'] ?? cfgLtt['tau_lo'],
+      cfgLtt['upper_threshold'] ?? cfgLtt['tau_hi'],
+    );
+    if (pair) return { ...pair, source: 'config' };
   }
   if (isPlainRecord(activeModelMetrics) && isPlainRecord(activeModelMetrics['ltt_thresholds'])) {
     const modelLtt = activeModelMetrics['ltt_thresholds'];
@@ -168,18 +169,30 @@ export function findActiveModelVersion(
   models: readonly ModelVersionSummary[],
   activeModelVer?: string | null,
 ): ModelVersionSummary | null {
-  if (models.length === 0) return null;
+  const list = models;
+  if (!Array.isArray(models) || list.length === 0) return null;
   if (activeModelVer) {
     const norm = normalizeModelVer(activeModelVer);
-    const matched = models.find((m) => normalizeModelVer(m.version) === norm);
+    const matched = list.find((m) => normalizeModelVer(m.version) === norm);
     if (matched) return matched;
   }
-  return models.find((m) => Boolean(m.applied)) ?? models[0] ?? null;
+  return list.find((m) => Boolean(m.applied)) ?? list[0] ?? null;
 }
 
 function normSrc(src: string | null | undefined): string {
-  const s = (src ?? '').trim().toLowerCase();
+  const s = (src ?? '')
+    .trim()
+    .toLowerCase()
+    .replace(/^(?:norm_|src_|input_)+/, '');
   return s === '' ? 'default' : s;
+}
+
+function stripSrcPrefix(uid: string, src: string): string {
+  const idx = uid.indexOf(':');
+  if (idx <= 0) return uid;
+  const prefix = normSrc(uid.slice(0, idx));
+  if (prefix === src || src === 'default') return uid.slice(idx + 1);
+  return uid;
 }
 
 function sameEndpoint(
@@ -188,10 +201,20 @@ function sameEndpoint(
   pairUid: string,
   pairSrc: string | undefined,
 ): boolean {
-  if (String(rowUid) !== pairUid) return false;
   const rSrc = normSrc(rowSrc);
   const pSrc = normSrc(pairSrc);
-  return rSrc === 'default' || pSrc === 'default' || rSrc === pSrc;
+  if (rSrc !== 'default' && pSrc !== 'default' && rSrc !== pSrc) return false;
+  const rawRow = String(rowUid);
+  return rawRow === pairUid || stripSrcPrefix(rawRow, rSrc) === stripSrcPrefix(pairUid, pSrc);
+}
+
+export function parseScorePairProbability(raw: unknown, preferCalibrated: boolean): number | null {
+  if (!isPlainRecord(raw)) return null;
+  if (preferCalibrated) {
+    const cal = finiteNum(raw['calibrated_probability']);
+    if (cal !== null) return cal;
+  }
+  return finiteNum(raw['match_probability']);
 }
 
 export function findPairProbabilityFromPreview(

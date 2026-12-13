@@ -90,6 +90,18 @@ export function ReviewHeaderBar(p: {
               ltt={certifiedLtt}
               scoresVisible={showQueueControls && totalPairs > 0 && scoresVisible}
             />
+            {showQueueControls &&
+              totalPairs > 0 &&
+              scoresVisible &&
+              applyBetaInPreview &&
+              !certifiedLtt &&
+              activePairProbability !== null &&
+              activePairProbability !== undefined &&
+              Number.isFinite(activePairProbability) && (
+                <Badge size="xs" color="blue" variant="light" data-testid="beta-calibrated-prob-badge">
+                  Calibrated p: {(activePairProbability * 100).toFixed(1)}%
+                </Badge>
+              )}
             {showQueueControls && !isBlindLocked && betaCalibration && (
               <Badge size="xs" color="blue" variant="light" data-testid="beta-calibration-active-badge">
                 Beta Calibration Active

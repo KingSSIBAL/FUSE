@@ -496,7 +496,7 @@ export function ReviewView(): React.JSX.Element {
           <AccuracyDashboard defaultEvalMode={dashDefaultMode} />
         </Tabs.Panel>
         <Tabs.Panel value="calibration" pt="sm">
-          <CalibrationAndLttPanel />
+          <CalibrationAndLttPanel onDiagnosticsUpdated={s.triggerRefresh} />
         </Tabs.Panel>
       </Tabs>
       <PairwiseLabelImportModal

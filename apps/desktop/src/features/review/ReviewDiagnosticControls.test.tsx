@@ -17,6 +17,7 @@ import {
   parseBetaCalibrationStatus,
   parseCleanlabExcludedCount,
   parseLttThresholds,
+  parseScorePairProbability,
 } from './reviewDiagnostics';
 
 describe('reviewDiagnostics runtime parsers', () => {
@@ -67,9 +68,22 @@ describe('reviewDiagnostics runtime parsers', () => {
     expect(classifyLttZone(0.9, { tauLo: 0.2, tauHi: 0.8 })).toBe('auto_accept');
     expect(classifyLttZone(0.5, { tauLo: 0.2, tauHi: 0.8 })).toBe('clerical');
     expect(classifyLttZone(0.1, { tauLo: 0.2, tauHi: 0.8 })).toBe('auto_reject');
+
+    expect(
+      parseLttThresholds({
+        config: { ltt: { enabled: false, lower_threshold: 0.2, upper_threshold: 0.8 } },
+        activeModelMetrics: metrics,
+      }),
+    ).toBeNull();
+    expect(
+      parseLttThresholds({
+        config: { ltt: { certified: false, lower_threshold: 0.2, upper_threshold: 0.8 } },
+        activeModelMetrics: metrics,
+      }),
+    ).toBeNull();
   });
 
-  it('resolves active model and pair probability including calibrated_probability in reversed order', () => {
+  it('resolves active model and pair probability including multi-source prefixes and score-pair fallback', () => {
     const active = findActiveModelVersion(
       [
         { version: 'v1', kind: 'em', applied: false, created_at: '2026-01-01T00:00:00Z' },
@@ -96,6 +110,22 @@ describe('reviewDiagnostics runtime parsers', () => {
     expect(findPairProbabilityFromPreview(rows, { uid_l: '10', uid_r: '20', src_l: 'crm', src_r: 'erp' }, true)).toBe(
       0.91,
     );
+
+    const prefixedRows = [
+      {
+        join_key_l: 'crm:101',
+        join_key_r: 'erp:202',
+        source_dataset_l: 'norm_crm',
+        source_dataset_r: 'src_erp',
+        match_weight: 1.5,
+        match_probability: 0.64,
+      },
+    ];
+    expect(
+      findPairProbabilityFromPreview(prefixedRows, { uid_l: '101', uid_r: '202', src_l: 'crm', src_r: 'erp' }, false),
+    ).toBe(0.64);
+    expect(parseScorePairProbability({ match_probability: 0.42, calibrated_probability: 0.88 }, false)).toBe(0.42);
+    expect(parseScorePairProbability({ match_probability: 0.42, calibrated_probability: 0.88 }, true)).toBe(0.88);
   });
 });
 

@@ -14,6 +14,7 @@ import type {
   LabelNoiseResponse,
   LttThresholdsResponse,
   ModelVersionSummary,
+  PagedResponseModelVersionSummary,
 } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
@@ -32,7 +33,11 @@ import {
   parseLttThresholds,
 } from './reviewDiagnostics';
 
-export function CalibrationAndLttPanel(): React.JSX.Element {
+export function CalibrationAndLttPanel({
+  onDiagnosticsUpdated,
+}: {
+  onDiagnosticsUpdated?: (() => void) | undefined;
+} = {}): React.JSX.Element {
   const { client } = useEngine();
   const qc = useContext(QueryClientContext);
   const currentProjectId = useUIStore((s) => s.currentProjectId);
@@ -103,13 +108,14 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
       if (isStale()) return;
       setBetaData(data);
       void qc?.invalidateQueries({ queryKey: queryKeys.training.models() });
+      onDiagnosticsUpdated?.();
       showToast.success('Noise-aware Beta calibration updated.');
     } catch (e: unknown) {
       if (!isStale()) showToast.problem('Beta calibration failed', e);
     } finally {
       if (!isStale()) setBetaLoading(false);
     }
-  }, [captureGuard, client, excludeSuspected, maxEta, qc]);
+  }, [captureGuard, client, excludeSuspected, maxEta, onDiagnosticsUpdated, qc]);
 
   const handleCertifyLtt = useCallback(async () => {
     if (!client) return;
@@ -135,6 +141,7 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
       if (data.certified) {
         void qc?.invalidateQueries({ queryKey: queryKeys.training.models() });
         void qc?.invalidateQueries({ queryKey: queryKeys.projects.config(currentProjectId ?? undefined) });
+        onDiagnosticsUpdated?.();
         showToast.success('Certified 3-zone LTT thresholds persisted.');
       }
     } catch (e: unknown) {
@@ -142,14 +149,13 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
     } finally {
       if (!isStale()) setLttLoading(false);
     }
-  }, [alphaFdr, alphaFnr, captureGuard, client, currentProjectId, delta, gridSteps, qc, useBeta]);
+  }, [alphaFdr, alphaFnr, captureGuard, client, currentProjectId, delta, gridSteps, onDiagnosticsUpdated, qc, useBeta]);
 
-  const { data: modelsRes } = useQuery({
+  const { data: modelsRes } = useQuery<PagedResponseModelVersionSummary | ModelVersionSummary[] | null>({
     queryKey: [...queryKeys.training.models(), currentProjectId ?? 'none'],
-    queryFn: async (): Promise<ModelVersionSummary[]> => {
-      if (!client) return [];
-      const res = unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client }));
-      return Array.isArray(res) ? res : Array.isArray(res?.rows) ? res.rows : [];
+    queryFn: async () => {
+      if (!client) return null;
+      return unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client }));
     },
     enabled: Boolean(client),
   });
@@ -160,13 +166,21 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
     enabled: Boolean(client),
   });
 
+  const modelRows = useMemo(() => {
+    if (!modelsRes) return [];
+    if (Array.isArray(modelsRes)) return modelsRes;
+    if (Array.isArray(modelsRes.rows)) return modelsRes.rows;
+    const items = (modelsRes as { items?: unknown }).items;
+    return Array.isArray(items) ? (items as ModelVersionSummary[]) : [];
+  }, [modelsRes]);
+
   const activeModel = useMemo(
     () =>
       findActiveModelVersion(
-        modelsRes ?? [],
+        modelRows,
         activeVerNum != null ? `v${String(activeVerNum)}` : undefined,
       ),
-    [modelsRes, activeVerNum],
+    [modelRows, activeVerNum],
   );
   const persistedBeta = useMemo(() => parseBetaCalibrationStatus(activeModel?.metrics), [activeModel?.metrics]);
   const persistedLtt = useMemo(
