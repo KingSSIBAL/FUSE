@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { isTauri } from '@tauri-apps/api/core';
@@ -75,6 +75,8 @@ describe('HoldoutSampleButton: ready, queued job, size select & error paths', ()
 
 describe('HoldoutRoundBanner & HoldoutWorksheetControls: export & abort paths', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     useUIStore.getState().setSelectedProject('proj_w');
     useReviewStore.getState().resetReviewStore();
@@ -164,5 +166,81 @@ describe('HoldoutRoundBanner & HoldoutWorksheetControls: export & abort paths', 
     await user.selectOptions(screen.getByTestId('worksheet-format-select'), 'xlsx');
     await user.click(screen.getByTestId('abort-holdout-btn'));
     await waitFor(() => expect(onAborted).toHaveBeenCalledTimes(1));
+  });
+});
+
+describe('HoldoutAndBridgeControls stale-project guards and activePairIndex fallback', () => {
+  beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(save).mockReset();
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('proj_stale_h');
+    useReviewStore.getState().resetReviewStore();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('aborts using store activePairIndex when activeRoundId matches, and suppresses stale-project results/errors', async () => {
+    const user = userEvent.setup();
+    const probSpy = vi.spyOn(showToast, 'problem').mockReturnValue('p');
+    const onReady = vi.fn();
+    const onAborted = vi.fn();
+    const seenCursors: Array<Record<string, unknown>> = [];
+    let resolveHoldout!: (r: Response) => void;
+    let resolveExport!: (r: Response) => void;
+
+    useReviewStore.setState({ activeRoundId: 'r_match', activePairIndex: 7 });
+    server.use(
+      http.put('*/api/v1/review/rounds/:roundId/cursor', async ({ request }) => {
+        seenCursors.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json({ status: 'aborted' });
+      }),
+      http.post('*/api/v1/review/holdout-sample', () => new Promise<Response>((r) => { resolveHoldout = r; })),
+      http.post('*/api/v1/review/rounds/:roundId/export-worksheet', () => new Promise<Response>((r) => { resolveExport = r; })),
+    );
+
+    renderWithProviders(
+      <>
+        <HoldoutSampleButton onHoldoutReady={onReady} />
+        <HoldoutRoundBanner roundId="r_match" onImportAnnotations={vi.fn()} onAborted={onAborted} />
+      </>,
+    );
+
+    await user.click(screen.getByTestId('abort-holdout-btn'));
+    await waitFor(() => expect(onAborted).toHaveBeenCalledTimes(1));
+    expect(seenCursors[0]).toEqual({ current_index: 7, status: 'aborted' });
+
+    await user.click(screen.getByTestId('generate-holdout-btn'));
+    await user.click(screen.getByTestId('export-worksheet-btn'));
+    await waitFor(() => {
+      expect(resolveHoldout).toBeTypeOf('function');
+      expect(resolveExport).toBeTypeOf('function');
+    });
+
+    let mockedCount = 0;
+    const onMocked = ({ request }: { request: Request }) => {
+      if (request.url.includes('/holdout-sample') || request.url.includes('/export-worksheet')) {
+        mockedCount += 1;
+      }
+    };
+    server.events.on('response:mocked', onMocked);
+    try {
+      await act(async () => {
+        useUIStore.getState().setSelectedProject('proj_other_h');
+        resolveHoldout(HttpResponse.json({ detail: 'stale' }, { status: 500 }));
+        resolveExport(HttpResponse.json({ detail: 'stale' }, { status: 500 }));
+      });
+      await waitFor(() => expect(mockedCount).toBe(2));
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    } finally {
+      server.events.removeListener('response:mocked', onMocked);
+    }
+
+    expect(onReady).not.toHaveBeenCalled();
+    expect(probSpy).not.toHaveBeenCalled();
   });
 });

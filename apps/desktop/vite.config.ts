@@ -1,5 +1,4 @@
-/// <reference types="vitest" />
-import { defineConfig } from 'vite';
+import { defineConfig } from 'vitest/config';
 import react from '@vitejs/plugin-react';
 import path from 'path';
 
@@ -62,29 +61,11 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
-    environmentMatchGlobs: [
-      ['src/charts/fuseVegaTheme.test.ts', 'node'],
-      ['src/features/dashboard/clusterExplorerUtils.test.ts', 'node'],
-      ['src/features/matching/blockingRuleSql.test.ts', 'node'],
-      ['src/features/matching/comparisonLevelBuilders.test.ts', 'node'],
-      ['src/features/matching/comparisonLevelEnvelope.test.ts', 'node'],
-      ['src/features/review/labelValidator.test.ts', 'node'],
-      ['src/hooks/useJobEventSyncMetadata.test.ts', 'node'],
-      ['src/lib/format.test.ts', 'node'],
-      ['src/lib/toast.test.ts', 'node'],
-      ['src/stages/ingest/profileMappers.test.ts', 'node'],
-      ['src/stages/review/reviewSessionHelpers.test.ts', 'node'],
-      ['src/state/useJobProgressStore.test.ts', 'node'],
-      ['src/state/useJobProgressStoreCoalescing.test.ts', 'node'],
-      ['src/state/useReviewStoreUtils.test.ts', 'node'],
-      ['src/state/workspacePersistence.test.ts', 'node'],
-      ['src/state/workspacePersistenceRaces.test.ts', 'node'],
-    ],
     ...(isStrykerSandbox
       ? {}
       : {
           pool: 'threads',
-          poolOptions: { threads: { minThreads: 1, maxThreads: process.env['CI'] ? 4 : 6 } },
+          maxWorkers: process.env['CI'] ? 4 : 6,
           testTimeout: 10000,
         }),
     include: ['src/**/*.{test,spec}.{ts,tsx}'],

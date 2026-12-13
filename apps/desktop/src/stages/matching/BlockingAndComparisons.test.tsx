@@ -16,6 +16,27 @@ import {
 } from '@/features/matching/ComparisonLevelEditor';
 import { MatchingView } from '../MatchingView';
 
+vi.mock('@/components/common/LazySqlCodeEditor', () => ({
+  LazySqlCodeEditor: ({
+    value,
+    onChange,
+    ariaLabel,
+    placeholder,
+  }: {
+    value: string;
+    onChange: (next: string) => void;
+    ariaLabel?: string;
+    placeholder?: string;
+  }) => (
+    <textarea
+      aria-label={ariaLabel}
+      placeholder={placeholder}
+      value={value}
+      onChange={(e) => onChange(e.target.value)}
+    />
+  ),
+}));
+
 const resetMatchingStore = () => {
   useUIStore.getState().resetUIStore();
   useJobStore.getState().resetJobStore();

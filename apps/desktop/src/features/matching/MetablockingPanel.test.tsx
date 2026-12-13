@@ -1,10 +1,11 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'vitest-axe';
 import { http, HttpResponse } from 'msw';
 import { server } from '@/test/setup';
 import { renderWithProviders } from '@/test/utils';
+import { showToast } from '@/lib/toast';
 import { useUIStore } from '@/state/useUIStore';
 import { MetablockingPanel, type MetablockingRuleRef } from './MetablockingPanel';
 
@@ -133,5 +134,58 @@ describe('MetablockingPanel API hydration, config save, preview & project-switch
     await waitFor(() => {
       expect(screen.getByTestId('metablocking-preview-btn').hasAttribute('data-loading')).toBe(false);
     });
+  });
+});
+
+describe('MetablockingPanel error toasts, cbs_cnp hydration, and 0% reduction badge', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    setProj('proj_mb_err');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('hydrates cbs_cnp, surfaces PUT/preview errors, and renders gray 0% reduction badge', async () => {
+    const probSpy = vi.spyOn(showToast, 'problem').mockReturnValue('p');
+    let previewCalls = 0;
+
+    server.use(
+      http.get('*/api/v1/blocking/metablocking', () =>
+        HttpResponse.json({ enabled: true, method: 'cbs_cnp', k: 12, max_block_size: 250 }),
+      ),
+      http.put('*/api/v1/blocking/metablocking', () => HttpResponse.json({ detail: 'save err' }, { status: 500 })),
+      http.post('*/api/v1/blocking/metablocking/preview', () => {
+        previewCalls += 1;
+        if (previewCalls === 1) {
+          return HttpResponse.json({
+            enabled: true,
+            method: 'arcs_rcnp',
+            raw_pairs: 100,
+            kept_pairs: 100,
+            edge_reduction_pct: 0,
+          });
+        }
+        return HttpResponse.json({ detail: 'preview err' }, { status: 500 });
+      }),
+    );
+
+    renderWithProviders(<MetablockingPanel rules={SAMPLE_RULES} />);
+    const select = (await screen.findByLabelText('Meta-blocking pruning method')) as HTMLSelectElement;
+    await waitFor(() => expect(select.value).toBe('cbs_cnp'));
+
+    fireEvent.change(select, { target: { value: 'arcs_rcnp' } });
+    await waitFor(() => expect(probSpy).toHaveBeenCalledWith('Failed to save meta-blocking settings', expect.anything()));
+
+    const previewBtn = screen.getByTestId('metablocking-preview-btn');
+    await waitFor(() => expect((previewBtn as HTMLButtonElement).disabled).toBe(false));
+
+    fireEvent.click(previewBtn);
+    const badge = await screen.findByTestId('metablocking-reduction-badge');
+    expect(badge.textContent).toContain('-0.0% edges');
+
+    fireEvent.click(previewBtn);
+    await waitFor(() => expect(probSpy).toHaveBeenCalledWith('Meta-blocking preview failed', expect.anything()));
   });
 });

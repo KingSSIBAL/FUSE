@@ -509,3 +509,61 @@ describe('OutputsView pagination and >20 multi-record cluster weight KPIs', () =
     unmount3();
   }, 20_000);
 });
+
+describe('OutputsView tab switching, export dataset modes, and fallback totals', () => {
+  beforeEach(() => {
+    resetOutputsTestState();
+  });
+
+  it('switches across graph, export (pairs/posterior_mi), and incremental tabs with fallback metrics', async () => {
+    useUIStore.getState().setSelectedProject('proj_tabs', {
+      id: 'proj_tabs',
+      name: 'Tabs Project',
+      path: 'C:/proj_tabs',
+      linkMode: 'dedupe_only',
+      activeModelVersion: null,
+      isModelApplied: false,
+      hasSources: true,
+      isProfiled: true,
+      isNormalized: true,
+      hasModel: false,
+      hasPredictions: false,
+      hasClusters: false,
+      labelCount: 0,
+      totalRows: 50,
+    });
+    useUIStore.getState().setActiveStage('outputs', 'graph');
+    server.use(
+      http.get('*/api/v1/predict/status', () =>
+        HttpResponse.json({ clusters_model_version: null, scored_pairs_count: 120, full_ready: true }),
+      ),
+      http.get('*/api/v1/dashboard/cluster-metrics', () => HttpResponse.json({ detail: 'none' }, { status: 404 })),
+      http.get('*/api/v1/dashboard/kpis', () => HttpResponse.json({ detail: 'none' }, { status: 404 })),
+      http.get('*/api/v1/outputs/clusters', () => HttpResponse.json({ not_an_array: true })),
+      http.get('*/api/v1/outputs/bridges', () => HttpResponse.json([])),
+      http.get('*/api/v1/outputs/model-package', () => HttpResponse.json({ seed: 42 })),
+    );
+
+    renderWithProviders(<OutputsView />);
+    expect(screen.getByRole('tab', { name: /Clusters & Graph/i }).getAttribute('aria-selected')).toBe('true');
+
+    fireEvent.click(screen.getByRole('tab', { name: /Export Datasets/i }));
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: /Export Datasets/i }).getAttribute('aria-selected')).toBe('true'),
+    );
+
+    // Switch dataset radio options (clusters -> pairs -> posterior_mi) and verify selection
+    const pairsRadio = (await screen.findByRole('radio', { name: 'Pairwise Links' })) as HTMLInputElement;
+    fireEvent.click(pairsRadio);
+    expect(pairsRadio.checked).toBe(true);
+
+    const miRadio = screen.getByRole('radio', { name: 'Posterior MI (M=20)' }) as HTMLInputElement;
+    fireEvent.click(miRadio);
+    expect(miRadio.checked).toBe(true);
+
+    fireEvent.click(screen.getByRole('tab', { name: /Incremental Matching/i }));
+    await waitFor(() =>
+      expect(screen.getByRole('tab', { name: /Incremental Matching/i }).getAttribute('aria-selected')).toBe('true'),
+    );
+  });
+});

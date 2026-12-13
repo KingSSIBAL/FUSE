@@ -295,7 +295,7 @@ def test_sql_validators_never_raise_unhandled_exceptions_on_arbitrary_fuzz_strin
 
 
 def _assert_no_nonspillable_ast_ops(stmt: exp.Expression) -> None:
-    assert stmt.find(exp.AggFunc, exp.Pivot, exp.SortArray, exp.ArrayFilter, exp.Transform) is None
+    assert stmt.find(exp.AggFunc, exp.Pivot, exp.ArraySort, exp.ArrayFilter, exp.Transform) is None
     for fn in stmt.find_all(exp.Func):
         fn_name = (fn.name if isinstance(fn, exp.Anonymous) else fn.sql_name()).lower()
         assert not any(bad in fn_name for bad in NON_SPILLABLE_FUNCS), (

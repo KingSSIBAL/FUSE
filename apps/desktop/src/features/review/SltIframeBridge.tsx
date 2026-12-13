@@ -1,52 +1,8 @@
 import React, { useEffect, useImperativeHandle, useRef, useState } from 'react';
-import { z } from 'zod';
 import { Button } from '@mantine/core';
 import { Shield, RefreshCw, AlertTriangle } from 'lucide-react';
 import { useUIStore } from '@/state/useUIStore';
-import { validateLabelPayload, type ValidatedLabelEntry } from './labelValidator';
-
-const ALLOWED_HOTKEYS = [
-  'm',
-  'M',
-  'y',
-  'Y',
-  '1',
-  'n',
-  'N',
-  '2',
-  'u',
-  'U',
-  '3',
-  'b',
-  'B',
-  'ArrowRight',
-  'ArrowLeft',
-  'Backspace',
-  'Escape',
-  'mod+z'
-] as const;
-
-export const SltPostMessageSchema = z.union([
-  z.looseObject({
-    type: z.literal('FUSE.columns'),
-    nonce: z.string().min(22),
-    all_columns: z.array(z.union([
-      z.string(),
-      z.number()
-    ])),
-    visible_columns: z.array(z.union([
-      z.string(),
-      z.number()
-    ])).optional()
-  }),
-  z.looseObject({ type: z.literal('FUSE.hotkey'), nonce: z.string().min(22), key: z.enum(ALLOWED_HOTKEYS) }),
-  z.looseObject({
-    type: z.string().refine((t) => t !== 'FUSE.columns' &&
-      t !== 'FUSE.hotkey').optional(),
-    nonce: z.string().min(22),
-    scores_visible: z.boolean()
-  }),
-]);
+import { ALLOWED_HOTKEYS, SltPostMessageSchema, validateLabelPayload, type ValidatedLabelEntry } from './labelValidator';
 
 export interface SltDecisionPayload {
   uid_l: string;

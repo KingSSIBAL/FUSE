@@ -100,3 +100,66 @@ describe('IntroDialog plain-English walkthrough & 1-click fake_1000 launch', () 
     expect(localStorage.getItem('fuse_intro_completed')).toBeNull();
   });
 });
+
+describe('IntroDialog navigation, keyboard controls, and calibration submit', () => {
+  beforeEach(() => {
+    localStorage.removeItem('fuse_intro_completed');
+    localStorage.removeItem('fuse_reviewer_name');
+    useUIStore.getState().resetUIStore();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+  });
+
+  it('supports keyboard/dot/Back navigation, reviewer name Enter submit, calibration check, and closed/offline states', async () => {
+    const user = userEvent.setup();
+    let sysInfoCalled = false;
+    server.use(
+      http.get('*/api/v1/system/info', () => {
+        sysInfoCalled = true;
+        return HttpResponse.json({ version: '0.9.0' });
+      }),
+    );
+
+    // Closed state renders null
+    const { rerender } = renderWithProviders(<IntroDialog isOpen={false} />);
+    expect(screen.queryByRole('tablist', { name: 'Tour progress' })).toBeNull();
+
+    // Reopen via activeModal='intro' with online engine
+    vi.spyOn(EngineContextMod, 'useEngine').mockReturnValue({
+      status: 'online',
+      endpoint: TEST_ENDPOINT,
+      client: new ApiClient(TEST_ENDPOINT),
+      error: null,
+      retryConnect: vi.fn(async () => {}),
+      isTauriMode: false,
+    });
+    const onComplete = vi.fn();
+    const onClose = vi.fn();
+    useUIStore.getState().openModal('intro');
+    rerender(<IntroDialog onClose={onClose} onComplete={onComplete} />);
+
+    const tab1 = screen.getByRole('tab', { name: 'Screen 1 of 4' });
+    await user.click(tab1);
+    await user.keyboard('{ArrowRight}');
+    expect(screen.getByText('The 4 Guided Stages')).toBeInstanceOf(HTMLElement);
+    await user.keyboard('{ArrowLeft}');
+    expect(screen.getByText('Offline Entity-Resolution Workbench')).toBeInstanceOf(HTMLElement);
+
+    await user.click(screen.getByRole('tab', { name: 'Screen 4 of 4' }));
+    await user.click(screen.getByRole('button', { name: 'Back' }));
+    expect(screen.getByText('Active Learning Review Loop')).toBeInstanceOf(HTMLElement);
+    await user.click(screen.getByRole('button', { name: 'Next' }));
+
+    const input = screen.getByLabelText(/Default Reviewer Name/i);
+    await user.clear(input);
+    await user.type(input, 'Grace Hopper{Enter}');
+
+    await waitFor(() => expect(onComplete).toHaveBeenCalledWith('Grace Hopper'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(sysInfoCalled).toBe(true));
+    expect(localStorage.getItem('fuse_reviewer_name')).toBe('Grace Hopper');
+  });
+});

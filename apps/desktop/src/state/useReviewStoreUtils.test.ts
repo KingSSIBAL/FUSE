@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, it, expect, beforeEach } from 'vitest';
 import { useJobProgressStore } from './useJobProgressStore';
 import { useJobStore } from './useJobStore';

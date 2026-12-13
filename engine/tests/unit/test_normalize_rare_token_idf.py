@@ -47,7 +47,7 @@ def _assert_spillable_sql(sql: str) -> list[exp.Expr]:
     stmts = [s for s in sqlglot.parse(sql, read="duckdb") if s is not None]
     assert stmts
     for stmt in stmts:
-        assert stmt.find(exp.Pivot, exp.SortArray, exp.ArrayFilter, exp.Transform) is None
+        assert stmt.find(exp.Pivot, exp.ArraySort, exp.ArrayFilter, exp.Transform) is None
         for fn in stmt.find_all(exp.Func):
             fn_name = (fn.name if isinstance(fn, exp.Anonymous) else fn.sql_name()).lower()
             assert not any(bad in fn_name for bad in NON_SPILLABLE_FUNCS), (

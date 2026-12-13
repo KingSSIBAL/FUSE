@@ -176,6 +176,26 @@ import { orvalFetch } from '../client.ts';
 type SecondParameter<T extends (...args: never) => unknown> = Parameters<T>[1];
 
 
+const getHeaders = (...sources: (RequestInit['headers'] | Record<string, string | number | boolean | bigint | readonly string[] | undefined>)[]) => {
+  const seen = new Set<string>();
+  const layers: [string, string | readonly string[]][][] = [];
+  for (const source of sources.reverse()) {
+    if (!source) continue;
+    const entries = source instanceof Headers
+      ? source.entries()
+      : Symbol.iterator in source
+        ? Array.from(source as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string])
+        : Object.entries<string | number | boolean | bigint | readonly string[] | undefined>(source);
+    const layer: [string, string | readonly string[]][] = [];
+    for (const [name, value] of entries) {
+      if (value !== undefined && !seen.has(name.toLowerCase())) layer.push([name, typeof value === 'object' ? value : String(value)]);
+    }
+    for (const [name] of layer) seen.add(name.toLowerCase());
+    layers.push(layer);
+  }
+  return Object.fromEntries(layers.reverse().flat()) as Extract<RequestInit['headers'], Record<string, unknown>>;
+};
+
 
 const withQueryKey = <T extends object, K>(query: T, queryKey: K): T & { queryKey: K } => {
   const result = { queryKey } as T & { queryKey: K };
@@ -231,9 +251,10 @@ export const rootHealthCheckHealthGet = async ( options?: Parameters<typeof orva
 
 
 export const getRootHealthCheckHealthGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/health`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, unknown>;
     }
 
 
@@ -252,13 +273,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError> }
 }
 
 export type RootHealthCheckHealthGetQueryResult = NonNullable<Awaited<ReturnType<typeof rootHealthCheckHealthGet>>>
 export type RootHealthCheckHealthGetQueryError = unknown
 
 
+/** @summary Root Health Check */
 export function useRootHealthCheckHealthGet<TData = Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError = unknown>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -268,7 +290,8 @@ export function useRootHealthCheckHealthGet<TData = Awaited<ReturnType<typeof ro
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError> }
+/** @summary Root Health Check */
 export function useRootHealthCheckHealthGet<TData = Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError = unknown>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -278,23 +301,21 @@ export function useRootHealthCheckHealthGet<TData = Awaited<ReturnType<typeof ro
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError> }
+/** @summary Root Health Check */
 export function useRootHealthCheckHealthGet<TData = Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError = unknown>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Root Health Check
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError> }
+/** @summary Root Health Check */
 export function useRootHealthCheckHealthGet<TData = Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError = unknown>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError> } {
 
   const queryOptions = getRootHealthCheckHealthGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof rootHealthCheckHealthGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -344,9 +365,10 @@ export const healthCheckApiV1HealthGet = async ( options?: Parameters<typeof orv
 
 
 export const getHealthCheckApiV1HealthGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/health`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, unknown>;
     }
 
 
@@ -365,13 +387,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError> }
 }
 
 export type HealthCheckApiV1HealthGetQueryResult = NonNullable<Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>>
 export type HealthCheckApiV1HealthGetQueryError = unknown
 
 
+/** @summary Health Check */
 export function useHealthCheckApiV1HealthGet<TData = Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError = unknown>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -381,7 +404,8 @@ export function useHealthCheckApiV1HealthGet<TData = Awaited<ReturnType<typeof h
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError> }
+/** @summary Health Check */
 export function useHealthCheckApiV1HealthGet<TData = Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError = unknown>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -391,23 +415,21 @@ export function useHealthCheckApiV1HealthGet<TData = Awaited<ReturnType<typeof h
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError> }
+/** @summary Health Check */
 export function useHealthCheckApiV1HealthGet<TData = Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError = unknown>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Health Check
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError> }
+/** @summary Health Check */
 export function useHealthCheckApiV1HealthGet<TData = Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError = unknown>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError> } {
 
   const queryOptions = getHealthCheckApiV1HealthGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof healthCheckApiV1HealthGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -497,9 +519,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ShutdownEngineApiV1SystemShutdownPostMutationError = HTTPValidationError
 
 
-    /**
- * @summary Shutdown Engine
- */
+    /** @summary Shutdown Engine */
 export const useShutdownEngineApiV1SystemShutdownPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof shutdownEngineApiV1SystemShutdownPost>>, TError,void, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -557,9 +577,10 @@ export const systemInfoApiV1SystemInfoGet = async ( options?: Parameters<typeof 
 
 
 export const getSystemInfoApiV1SystemInfoGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/system/info`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, HTTPValidationError>;
     }
 
 
@@ -578,13 +599,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError> }
 }
 
 export type SystemInfoApiV1SystemInfoGetQueryResult = NonNullable<Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>>
 export type SystemInfoApiV1SystemInfoGetQueryError = HTTPValidationError
 
 
+/** @summary System Info */
 export function useSystemInfoApiV1SystemInfoGet<TData = Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -594,7 +616,8 @@ export function useSystemInfoApiV1SystemInfoGet<TData = Awaited<ReturnType<typeo
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError> }
+/** @summary System Info */
 export function useSystemInfoApiV1SystemInfoGet<TData = Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -604,23 +627,21 @@ export function useSystemInfoApiV1SystemInfoGet<TData = Awaited<ReturnType<typeo
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError> }
+/** @summary System Info */
 export function useSystemInfoApiV1SystemInfoGet<TData = Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary System Info
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError> }
+/** @summary System Info */
 export function useSystemInfoApiV1SystemInfoGet<TData = Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError> } {
 
   const queryOptions = getSystemInfoApiV1SystemInfoGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof systemInfoApiV1SystemInfoGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -677,9 +698,10 @@ export const diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet = async ( opti
 
 
 export const getDiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/system/diagnostics-snapshot`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, HTTPValidationError>;
     }
 
 
@@ -698,13 +720,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError> }
 }
 
 export type DiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGetQueryResult = NonNullable<Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>>
 export type DiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGetQueryError = HTTPValidationError
 
 
+/** @summary Diagnostics Snapshot */
 export function useDiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet<TData = Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -714,7 +737,8 @@ export function useDiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet<TData = 
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError> }
+/** @summary Diagnostics Snapshot */
 export function useDiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet<TData = Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -724,23 +748,21 @@ export function useDiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet<TData = 
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError> }
+/** @summary Diagnostics Snapshot */
 export function useDiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet<TData = Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Diagnostics Snapshot
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError> }
+/** @summary Diagnostics Snapshot */
 export function useDiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet<TData = Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError> } {
 
   const queryOptions = getDiagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof diagnosticsSnapshotApiV1SystemDiagnosticsSnapshotGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -807,82 +829,6 @@ export const getSystemEventsApiV1JobsEventsGet = async (params?: GetSystemEvents
 
 
 
-
-export const getGetSystemEventsApiV1JobsEventsGetQueryKey = (params?: GetSystemEventsApiV1JobsEventsGetParams,) => {
-    return [
-    `/api/v1/jobs/events`, ...(params ? [params] : [])
-    ] as const;
-    }
-
-
-export const getGetSystemEventsApiV1JobsEventsGetQueryOptions = <TData = Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError = HTTPValidationError>(params?: GetSystemEventsApiV1JobsEventsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
-) => {
-
-const {query: queryOptions, request: requestOptions} = options ?? {};
-
-  const queryKey =  queryOptions?.queryKey ?? getGetSystemEventsApiV1JobsEventsGetQueryKey(params);
-
-
-
-    const queryFn: QueryFunction<Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>> = ({ signal }) => getSystemEventsApiV1JobsEventsGet(params, { signal, ...requestOptions });
-
-
-
-
-
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
-}
-
-export type GetSystemEventsApiV1JobsEventsGetQueryResult = NonNullable<Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>>
-export type GetSystemEventsApiV1JobsEventsGetQueryError = HTTPValidationError
-
-
-export function useGetSystemEventsApiV1JobsEventsGet<TData = Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError = HTTPValidationError>(
- params: undefined |  GetSystemEventsApiV1JobsEventsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError, TData>> & Pick<
-        DefinedInitialDataOptions<
-          Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>,
-          TError,
-          Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof orvalFetch>}
- , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetSystemEventsApiV1JobsEventsGet<TData = Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError = HTTPValidationError>(
- params?: GetSystemEventsApiV1JobsEventsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError, TData>> & Pick<
-        UndefinedInitialDataOptions<
-          Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>,
-          TError,
-          Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>
-        > , 'initialData'
-      >, request?: SecondParameter<typeof orvalFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-export function useGetSystemEventsApiV1JobsEventsGet<TData = Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError = HTTPValidationError>(
- params?: GetSystemEventsApiV1JobsEventsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
- , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get System Events
- */
-
-export function useGetSystemEventsApiV1JobsEventsGet<TData = Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError = HTTPValidationError>(
- params?: GetSystemEventsApiV1JobsEventsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSystemEventsApiV1JobsEventsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
- , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
-
-  const queryOptions = getGetSystemEventsApiV1JobsEventsGetQueryOptions(params,options)
-
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
-
-  return withQueryKey(query, queryOptions.queryKey);
-}
-
-
-
-
-
-
-
 export type listJobsApiV1JobsGetResponse200 = {
   data: PagedResponseJobResponse
   status: 200
@@ -936,9 +882,10 @@ export const listJobsApiV1JobsGet = async (params?: ListJobsApiV1JobsGetParams, 
 
 
 export const getListJobsApiV1JobsGetQueryKey = (params?: ListJobsApiV1JobsGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/jobs`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, HTTPValidationError>;
     }
 
 
@@ -957,13 +904,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError> }
 }
 
 export type ListJobsApiV1JobsGetQueryResult = NonNullable<Awaited<ReturnType<typeof listJobsApiV1JobsGet>>>
 export type ListJobsApiV1JobsGetQueryError = HTTPValidationError
 
 
+/** @summary List Jobs */
 export function useListJobsApiV1JobsGet<TData = Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError = HTTPValidationError>(
  params: undefined |  ListJobsApiV1JobsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -973,7 +921,8 @@ export function useListJobsApiV1JobsGet<TData = Awaited<ReturnType<typeof listJo
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError> }
+/** @summary List Jobs */
 export function useListJobsApiV1JobsGet<TData = Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError = HTTPValidationError>(
  params?: ListJobsApiV1JobsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -983,23 +932,21 @@ export function useListJobsApiV1JobsGet<TData = Awaited<ReturnType<typeof listJo
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError> }
+/** @summary List Jobs */
 export function useListJobsApiV1JobsGet<TData = Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError = HTTPValidationError>(
  params?: ListJobsApiV1JobsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Jobs
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError> }
+/** @summary List Jobs */
 export function useListJobsApiV1JobsGet<TData = Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError = HTTPValidationError>(
  params?: ListJobsApiV1JobsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError> } {
 
   const queryOptions = getListJobsApiV1JobsGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listJobsApiV1JobsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -1056,9 +1003,10 @@ export const getJobApiV1JobsJobIdGet = async (jobId: string, options?: Parameter
 
 
 export const getGetJobApiV1JobsJobIdGetQueryKey = (jobId: string,) => {
-    return [
+    const queryKey = [
     `/api/v1/jobs/${jobId}`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, HTTPValidationError>;
     }
 
 
@@ -1077,13 +1025,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, enabled: jobId !== null && jobId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, enabled: jobId !== null && jobId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError> }
 }
 
 export type GetJobApiV1JobsJobIdGetQueryResult = NonNullable<Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>>
 export type GetJobApiV1JobsJobIdGetQueryError = HTTPValidationError
 
 
+/** @summary Get Job */
 export function useGetJobApiV1JobsJobIdGet<TData = Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError = HTTPValidationError>(
  jobId: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -1093,7 +1042,8 @@ export function useGetJobApiV1JobsJobIdGet<TData = Awaited<ReturnType<typeof get
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError> }
+/** @summary Get Job */
 export function useGetJobApiV1JobsJobIdGet<TData = Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError = HTTPValidationError>(
  jobId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -1103,23 +1053,21 @@ export function useGetJobApiV1JobsJobIdGet<TData = Awaited<ReturnType<typeof get
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError> }
+/** @summary Get Job */
 export function useGetJobApiV1JobsJobIdGet<TData = Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError = HTTPValidationError>(
  jobId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Job
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError> }
+/** @summary Get Job */
 export function useGetJobApiV1JobsJobIdGet<TData = Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError = HTTPValidationError>(
  jobId: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError> } {
 
   const queryOptions = getGetJobApiV1JobsJobIdGetQueryOptions(jobId,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getJobApiV1JobsJobIdGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -1209,9 +1157,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CancelJobApiV1JobsJobIdCancelPostMutationError = HTTPValidationError
     export type CancelJobApiV1JobsJobIdCancelPostMutationVariables = {jobId: string}
 
-    /**
- * @summary Cancel Job
- */
+    /** @summary Cancel Job */
 export const useCancelJobApiV1JobsJobIdCancelPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof cancelJobApiV1JobsJobIdCancelPost>>, TError,CancelJobApiV1JobsJobIdCancelPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -1302,9 +1248,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ResumeJobApiV1JobsJobIdResumePostMutationError = HTTPValidationError
     export type ResumeJobApiV1JobsJobIdResumePostMutationVariables = {jobId: string}
 
-    /**
- * @summary Resume Job
- */
+    /** @summary Resume Job */
 export const useResumeJobApiV1JobsJobIdResumePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof resumeJobApiV1JobsJobIdResumePost>>, TError,ResumeJobApiV1JobsJobIdResumePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -1348,25 +1292,11 @@ export const getCreateProjectApiV1ProjectsCreatePostUrl = () => {
  */
 export const createProjectApiV1ProjectsCreatePost = async (projectCreateRequest: ProjectCreateRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<createProjectApiV1ProjectsCreatePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<createProjectApiV1ProjectsCreatePostResponse>(getCreateProjectApiV1ProjectsCreatePostUrl(),
+  return orvalFetch<createProjectApiV1ProjectsCreatePostResponse>(getCreateProjectApiV1ProjectsCreatePostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(projectCreateRequest)
   }
 );}
@@ -1409,9 +1339,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CreateProjectApiV1ProjectsCreatePostMutationError = HTTPValidationError
     export type CreateProjectApiV1ProjectsCreatePostMutationVariables = {data: ProjectCreateRequest}
 
-    /**
- * @summary Create Project
- */
+    /** @summary Create Project */
 export const useCreateProjectApiV1ProjectsCreatePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createProjectApiV1ProjectsCreatePost>>, TError,CreateProjectApiV1ProjectsCreatePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -1463,25 +1391,11 @@ export const getOpenProjectApiV1ProjectsOpenPostUrl = (params?: OpenProjectApiV1
 export const openProjectApiV1ProjectsOpenPost = async (projectOpenRequestNull?: ProjectOpenRequest | null,
     params?: OpenProjectApiV1ProjectsOpenPostParams, options?: Parameters<typeof orvalFetch>[1]): Promise<openProjectApiV1ProjectsOpenPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<openProjectApiV1ProjectsOpenPostResponse>(getOpenProjectApiV1ProjectsOpenPostUrl(params),
+  return orvalFetch<openProjectApiV1ProjectsOpenPostResponse>(getOpenProjectApiV1ProjectsOpenPostUrl(params),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(projectOpenRequestNull)
   }
 );}
@@ -1524,9 +1438,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type OpenProjectApiV1ProjectsOpenPostMutationError = HTTPValidationError
     export type OpenProjectApiV1ProjectsOpenPostMutationVariables = {data?: ProjectOpenRequest | null;params?: OpenProjectApiV1ProjectsOpenPostParams}
 
-    /**
- * @summary Open Project
- */
+    /** @summary Open Project */
 export const useOpenProjectApiV1ProjectsOpenPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof openProjectApiV1ProjectsOpenPost>>, TError,OpenProjectApiV1ProjectsOpenPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -1617,9 +1529,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CloseProjectApiV1ProjectsClosePostMutationError = HTTPValidationError
 
 
-    /**
- * @summary Close Project
- */
+    /** @summary Close Project */
 export const useCloseProjectApiV1ProjectsClosePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof closeProjectApiV1ProjectsClosePost>>, TError,void, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -1677,9 +1587,10 @@ export const listRecentProjectsApiV1ProjectsGet = async ( options?: Parameters<t
 
 
 export const getListRecentProjectsApiV1ProjectsGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/projects`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, HTTPValidationError>;
     }
 
 
@@ -1698,13 +1609,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError> }
 }
 
 export type ListRecentProjectsApiV1ProjectsGetQueryResult = NonNullable<Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>>
 export type ListRecentProjectsApiV1ProjectsGetQueryError = HTTPValidationError
 
 
+/** @summary List Recent Projects */
 export function useListRecentProjectsApiV1ProjectsGet<TData = Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -1714,7 +1626,8 @@ export function useListRecentProjectsApiV1ProjectsGet<TData = Awaited<ReturnType
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError> }
+/** @summary List Recent Projects */
 export function useListRecentProjectsApiV1ProjectsGet<TData = Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -1724,23 +1637,21 @@ export function useListRecentProjectsApiV1ProjectsGet<TData = Awaited<ReturnType
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError> }
+/** @summary List Recent Projects */
 export function useListRecentProjectsApiV1ProjectsGet<TData = Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Recent Projects
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError> }
+/** @summary List Recent Projects */
 export function useListRecentProjectsApiV1ProjectsGet<TData = Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError> } {
 
   const queryOptions = getListRecentProjectsApiV1ProjectsGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listRecentProjectsApiV1ProjectsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -1797,9 +1708,10 @@ export const getProjectStatusApiV1ProjectsStatusGet = async ( options?: Paramete
 
 
 export const getGetProjectStatusApiV1ProjectsStatusGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/projects/status`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, HTTPValidationError>;
     }
 
 
@@ -1818,13 +1730,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError> }
 }
 
 export type GetProjectStatusApiV1ProjectsStatusGetQueryResult = NonNullable<Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>>
 export type GetProjectStatusApiV1ProjectsStatusGetQueryError = HTTPValidationError
 
 
+/** @summary Get Project Status */
 export function useGetProjectStatusApiV1ProjectsStatusGet<TData = Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -1834,7 +1747,8 @@ export function useGetProjectStatusApiV1ProjectsStatusGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError> }
+/** @summary Get Project Status */
 export function useGetProjectStatusApiV1ProjectsStatusGet<TData = Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -1844,23 +1758,21 @@ export function useGetProjectStatusApiV1ProjectsStatusGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError> }
+/** @summary Get Project Status */
 export function useGetProjectStatusApiV1ProjectsStatusGet<TData = Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Project Status
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError> }
+/** @summary Get Project Status */
 export function useGetProjectStatusApiV1ProjectsStatusGet<TData = Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError> } {
 
   const queryOptions = getGetProjectStatusApiV1ProjectsStatusGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStatusApiV1ProjectsStatusGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -1917,9 +1829,10 @@ export const getProjectStagesApiV1ProjectsStagesGet = async ( options?: Paramete
 
 
 export const getGetProjectStagesApiV1ProjectsStagesGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/projects/stages`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, HTTPValidationError>;
     }
 
 
@@ -1938,13 +1851,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError> }
 }
 
 export type GetProjectStagesApiV1ProjectsStagesGetQueryResult = NonNullable<Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>>
 export type GetProjectStagesApiV1ProjectsStagesGetQueryError = HTTPValidationError
 
 
+/** @summary Get Project Stages */
 export function useGetProjectStagesApiV1ProjectsStagesGet<TData = Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -1954,7 +1868,8 @@ export function useGetProjectStagesApiV1ProjectsStagesGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError> }
+/** @summary Get Project Stages */
 export function useGetProjectStagesApiV1ProjectsStagesGet<TData = Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -1964,23 +1879,21 @@ export function useGetProjectStagesApiV1ProjectsStagesGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError> }
+/** @summary Get Project Stages */
 export function useGetProjectStagesApiV1ProjectsStagesGet<TData = Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Project Stages
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError> }
+/** @summary Get Project Stages */
 export function useGetProjectStagesApiV1ProjectsStagesGet<TData = Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError> } {
 
   const queryOptions = getGetProjectStagesApiV1ProjectsStagesGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectStagesApiV1ProjectsStagesGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -2023,25 +1936,11 @@ export const getUpdateProjectSettingsApiV1ProjectsSettingsPutUrl = () => {
  */
 export const updateProjectSettingsApiV1ProjectsSettingsPut = async (projectSettings: ProjectSettings, options?: Parameters<typeof orvalFetch>[1]): Promise<updateProjectSettingsApiV1ProjectsSettingsPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<updateProjectSettingsApiV1ProjectsSettingsPutResponse>(getUpdateProjectSettingsApiV1ProjectsSettingsPutUrl(),
+  return orvalFetch<updateProjectSettingsApiV1ProjectsSettingsPutResponse>(getUpdateProjectSettingsApiV1ProjectsSettingsPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(projectSettings)
   }
 );}
@@ -2084,9 +1983,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type UpdateProjectSettingsApiV1ProjectsSettingsPutMutationError = HTTPValidationError
     export type UpdateProjectSettingsApiV1ProjectsSettingsPutMutationVariables = {data: ProjectSettings}
 
-    /**
- * @summary Update Project Settings
- */
+    /** @summary Update Project Settings */
 export const useUpdateProjectSettingsApiV1ProjectsSettingsPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateProjectSettingsApiV1ProjectsSettingsPut>>, TError,UpdateProjectSettingsApiV1ProjectsSettingsPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -2144,9 +2041,10 @@ export const getProjectConfigApiV1ProjectsConfigGet = async ( options?: Paramete
 
 
 export const getGetProjectConfigApiV1ProjectsConfigGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/projects/config`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, HTTPValidationError>;
     }
 
 
@@ -2165,13 +2063,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError> }
 }
 
 export type GetProjectConfigApiV1ProjectsConfigGetQueryResult = NonNullable<Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>>
 export type GetProjectConfigApiV1ProjectsConfigGetQueryError = HTTPValidationError
 
 
+/** @summary Get Project Config */
 export function useGetProjectConfigApiV1ProjectsConfigGet<TData = Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -2181,7 +2080,8 @@ export function useGetProjectConfigApiV1ProjectsConfigGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError> }
+/** @summary Get Project Config */
 export function useGetProjectConfigApiV1ProjectsConfigGet<TData = Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -2191,23 +2091,21 @@ export function useGetProjectConfigApiV1ProjectsConfigGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError> }
+/** @summary Get Project Config */
 export function useGetProjectConfigApiV1ProjectsConfigGet<TData = Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Project Config
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError> }
+/** @summary Get Project Config */
 export function useGetProjectConfigApiV1ProjectsConfigGet<TData = Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError> } {
 
   const queryOptions = getGetProjectConfigApiV1ProjectsConfigGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProjectConfigApiV1ProjectsConfigGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -2264,9 +2162,10 @@ export const listProjectDatasetsApiV1ProjectsDatasetsGet = async ( options?: Par
 
 
 export const getListProjectDatasetsApiV1ProjectsDatasetsGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/projects/datasets`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, HTTPValidationError>;
     }
 
 
@@ -2285,13 +2184,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError> }
 }
 
 export type ListProjectDatasetsApiV1ProjectsDatasetsGetQueryResult = NonNullable<Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>>
 export type ListProjectDatasetsApiV1ProjectsDatasetsGetQueryError = HTTPValidationError
 
 
+/** @summary List Project Datasets */
 export function useListProjectDatasetsApiV1ProjectsDatasetsGet<TData = Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -2301,7 +2201,8 @@ export function useListProjectDatasetsApiV1ProjectsDatasetsGet<TData = Awaited<R
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError> }
+/** @summary List Project Datasets */
 export function useListProjectDatasetsApiV1ProjectsDatasetsGet<TData = Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -2311,23 +2212,21 @@ export function useListProjectDatasetsApiV1ProjectsDatasetsGet<TData = Awaited<R
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError> }
+/** @summary List Project Datasets */
 export function useListProjectDatasetsApiV1ProjectsDatasetsGet<TData = Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Project Datasets
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError> }
+/** @summary List Project Datasets */
 export function useListProjectDatasetsApiV1ProjectsDatasetsGet<TData = Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError> } {
 
   const queryOptions = getListProjectDatasetsApiV1ProjectsDatasetsGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listProjectDatasetsApiV1ProjectsDatasetsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -2380,25 +2279,11 @@ export const loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPost = async (d
     loadDatasetRequestNull?: LoadDatasetRequest | null,
     params?: LoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostParams, options?: Parameters<typeof orvalFetch>[1]): Promise<loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostResponse>(getLoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostUrl(datasetId,params),
+  return orvalFetch<loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostResponse>(getLoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostUrl(datasetId,params),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(loadDatasetRequestNull)
   }
 );}
@@ -2441,9 +2326,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type LoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostMutationError = HTTPValidationError
     export type LoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostMutationVariables = {datasetId: string;data?: LoadDatasetRequest | null;params?: LoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostParams}
 
-    /**
- * @summary Load Project Dataset
- */
+    /** @summary Load Project Dataset */
 export const useLoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof loadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPost>>, TError,LoadProjectDatasetApiV1ProjectsDatasetsDatasetIdLoadPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -2508,9 +2391,10 @@ export const listTablesApiV1TablesGet = async (params?: ListTablesApiV1TablesGet
 
 
 export const getListTablesApiV1TablesGetQueryKey = (params?: ListTablesApiV1TablesGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/tables`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, HTTPValidationError>;
     }
 
 
@@ -2529,13 +2413,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError> }
 }
 
 export type ListTablesApiV1TablesGetQueryResult = NonNullable<Awaited<ReturnType<typeof listTablesApiV1TablesGet>>>
 export type ListTablesApiV1TablesGetQueryError = HTTPValidationError
 
 
+/** @summary List Tables */
 export function useListTablesApiV1TablesGet<TData = Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError = HTTPValidationError>(
  params: undefined |  ListTablesApiV1TablesGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -2545,7 +2430,8 @@ export function useListTablesApiV1TablesGet<TData = Awaited<ReturnType<typeof li
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError> }
+/** @summary List Tables */
 export function useListTablesApiV1TablesGet<TData = Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError = HTTPValidationError>(
  params?: ListTablesApiV1TablesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -2555,23 +2441,21 @@ export function useListTablesApiV1TablesGet<TData = Awaited<ReturnType<typeof li
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError> }
+/** @summary List Tables */
 export function useListTablesApiV1TablesGet<TData = Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError = HTTPValidationError>(
  params?: ListTablesApiV1TablesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Tables
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError> }
+/** @summary List Tables */
 export function useListTablesApiV1TablesGet<TData = Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError = HTTPValidationError>(
  params?: ListTablesApiV1TablesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError> } {
 
   const queryOptions = getListTablesApiV1TablesGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTablesApiV1TablesGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -2628,9 +2512,10 @@ export const getTableSchemaApiV1TablesTableNameSchemaGet = async (tableName: str
 
 
 export const getGetTableSchemaApiV1TablesTableNameSchemaGetQueryKey = (tableName: string,) => {
-    return [
+    const queryKey = [
     `/api/v1/tables/${tableName}/schema`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, HTTPValidationError>;
     }
 
 
@@ -2649,13 +2534,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, enabled: tableName !== null && tableName !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, enabled: tableName !== null && tableName !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError> }
 }
 
 export type GetTableSchemaApiV1TablesTableNameSchemaGetQueryResult = NonNullable<Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>>
 export type GetTableSchemaApiV1TablesTableNameSchemaGetQueryError = HTTPValidationError
 
 
+/** @summary Get Table Schema */
 export function useGetTableSchemaApiV1TablesTableNameSchemaGet<TData = Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError = HTTPValidationError>(
  tableName: string, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -2665,7 +2551,8 @@ export function useGetTableSchemaApiV1TablesTableNameSchemaGet<TData = Awaited<R
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError> }
+/** @summary Get Table Schema */
 export function useGetTableSchemaApiV1TablesTableNameSchemaGet<TData = Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError = HTTPValidationError>(
  tableName: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -2675,23 +2562,21 @@ export function useGetTableSchemaApiV1TablesTableNameSchemaGet<TData = Awaited<R
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError> }
+/** @summary Get Table Schema */
 export function useGetTableSchemaApiV1TablesTableNameSchemaGet<TData = Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError = HTTPValidationError>(
  tableName: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Table Schema
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError> }
+/** @summary Get Table Schema */
 export function useGetTableSchemaApiV1TablesTableNameSchemaGet<TData = Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError = HTTPValidationError>(
  tableName: string, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError> } {
 
   const queryOptions = getGetTableSchemaApiV1TablesTableNameSchemaGetQueryOptions(tableName,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getTableSchemaApiV1TablesTableNameSchemaGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -2734,25 +2619,11 @@ export const getQueryGridApiV1GridQueryPostUrl = () => {
  */
 export const queryGridApiV1GridQueryPost = async (gridQueryRequest: GridQueryRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<queryGridApiV1GridQueryPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<queryGridApiV1GridQueryPostResponse>(getQueryGridApiV1GridQueryPostUrl(),
+  return orvalFetch<queryGridApiV1GridQueryPostResponse>(getQueryGridApiV1GridQueryPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(gridQueryRequest)
   }
 );}
@@ -2795,9 +2666,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type QueryGridApiV1GridQueryPostMutationError = HTTPValidationError
     export type QueryGridApiV1GridQueryPostMutationVariables = {data: GridQueryRequest}
 
-    /**
- * @summary Query Grid
- */
+    /** @summary Query Grid */
 export const useQueryGridApiV1GridQueryPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof queryGridApiV1GridQueryPost>>, TError,QueryGridApiV1GridQueryPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -2841,25 +2710,11 @@ export const getExecuteQueryApiV1QueriesExecutePostUrl = () => {
  */
 export const executeQueryApiV1QueriesExecutePost = async (queryExecuteRequest: QueryExecuteRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<executeQueryApiV1QueriesExecutePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<executeQueryApiV1QueriesExecutePostResponse>(getExecuteQueryApiV1QueriesExecutePostUrl(),
+  return orvalFetch<executeQueryApiV1QueriesExecutePostResponse>(getExecuteQueryApiV1QueriesExecutePostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(queryExecuteRequest)
   }
 );}
@@ -2902,9 +2757,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ExecuteQueryApiV1QueriesExecutePostMutationError = HTTPValidationError
     export type ExecuteQueryApiV1QueriesExecutePostMutationVariables = {data: QueryExecuteRequest}
 
-    /**
- * @summary Execute Query
- */
+    /** @summary Execute Query */
 export const useExecuteQueryApiV1QueriesExecutePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof executeQueryApiV1QueriesExecutePost>>, TError,ExecuteQueryApiV1QueriesExecutePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -2948,25 +2801,11 @@ export const getIngestSourceApiV1SourcesPostUrl = () => {
  */
 export const ingestSourceApiV1SourcesPost = async (sourceIngestRequest: SourceIngestRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<ingestSourceApiV1SourcesPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<ingestSourceApiV1SourcesPostResponse>(getIngestSourceApiV1SourcesPostUrl(),
+  return orvalFetch<ingestSourceApiV1SourcesPostResponse>(getIngestSourceApiV1SourcesPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(sourceIngestRequest)
   }
 );}
@@ -3009,9 +2848,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type IngestSourceApiV1SourcesPostMutationError = HTTPValidationError
     export type IngestSourceApiV1SourcesPostMutationVariables = {data: SourceIngestRequest}
 
-    /**
- * @summary Ingest Source
- */
+    /** @summary Ingest Source */
 export const useIngestSourceApiV1SourcesPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof ingestSourceApiV1SourcesPost>>, TError,IngestSourceApiV1SourcesPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -3079,9 +2916,10 @@ export const previewSourceApiV1SourcesSourceNamePreviewGet = async (sourceName: 
 
 export const getPreviewSourceApiV1SourcesSourceNamePreviewGetQueryKey = (sourceName: string,
     params?: PreviewSourceApiV1SourcesSourceNamePreviewGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/sources/${sourceName}/preview`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, HTTPValidationError>;
     }
 
 
@@ -3101,13 +2939,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, enabled: sourceName !== null && sourceName !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, enabled: sourceName !== null && sourceName !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError> }
 }
 
 export type PreviewSourceApiV1SourcesSourceNamePreviewGetQueryResult = NonNullable<Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>>
 export type PreviewSourceApiV1SourcesSourceNamePreviewGetQueryError = HTTPValidationError
 
 
+/** @summary Preview Source */
 export function usePreviewSourceApiV1SourcesSourceNamePreviewGet<TData = Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError = HTTPValidationError>(
  sourceName: string,
     params: undefined |  PreviewSourceApiV1SourcesSourceNamePreviewGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError, TData>> & Pick<
@@ -3118,7 +2957,8 @@ export function usePreviewSourceApiV1SourcesSourceNamePreviewGet<TData = Awaited
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError> }
+/** @summary Preview Source */
 export function usePreviewSourceApiV1SourcesSourceNamePreviewGet<TData = Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError = HTTPValidationError>(
  sourceName: string,
     params?: PreviewSourceApiV1SourcesSourceNamePreviewGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError, TData>> & Pick<
@@ -3129,25 +2969,23 @@ export function usePreviewSourceApiV1SourcesSourceNamePreviewGet<TData = Awaited
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError> }
+/** @summary Preview Source */
 export function usePreviewSourceApiV1SourcesSourceNamePreviewGet<TData = Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError = HTTPValidationError>(
  sourceName: string,
     params?: PreviewSourceApiV1SourcesSourceNamePreviewGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Preview Source
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError> }
+/** @summary Preview Source */
 export function usePreviewSourceApiV1SourcesSourceNamePreviewGet<TData = Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError = HTTPValidationError>(
  sourceName: string,
     params?: PreviewSourceApiV1SourcesSourceNamePreviewGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError> } {
 
   const queryOptions = getPreviewSourceApiV1SourcesSourceNamePreviewGetQueryOptions(sourceName,params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewSourceApiV1SourcesSourceNamePreviewGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -3190,25 +3028,11 @@ export const getPreviewSourcePostApiV1SourcesPreviewPostUrl = () => {
  */
 export const previewSourcePostApiV1SourcesPreviewPost = async (sourcePreviewRequest: SourcePreviewRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<previewSourcePostApiV1SourcesPreviewPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<previewSourcePostApiV1SourcesPreviewPostResponse>(getPreviewSourcePostApiV1SourcesPreviewPostUrl(),
+  return orvalFetch<previewSourcePostApiV1SourcesPreviewPostResponse>(getPreviewSourcePostApiV1SourcesPreviewPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(sourcePreviewRequest)
   }
 );}
@@ -3251,9 +3075,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type PreviewSourcePostApiV1SourcesPreviewPostMutationError = HTTPValidationError
     export type PreviewSourcePostApiV1SourcesPreviewPostMutationVariables = {data: SourcePreviewRequest}
 
-    /**
- * @summary Preview Source Post
- */
+    /** @summary Preview Source Post */
 export const usePreviewSourcePostApiV1SourcesPreviewPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewSourcePostApiV1SourcesPreviewPost>>, TError,PreviewSourcePostApiV1SourcesPreviewPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -3297,25 +3119,11 @@ export const getUpdateSourceMappingApiV1SourcesMappingPutUrl = () => {
  */
 export const updateSourceMappingApiV1SourcesMappingPut = async (sourceMappingRequest: SourceMappingRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<updateSourceMappingApiV1SourcesMappingPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<updateSourceMappingApiV1SourcesMappingPutResponse>(getUpdateSourceMappingApiV1SourcesMappingPutUrl(),
+  return orvalFetch<updateSourceMappingApiV1SourcesMappingPutResponse>(getUpdateSourceMappingApiV1SourcesMappingPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(sourceMappingRequest)
   }
 );}
@@ -3358,9 +3166,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type UpdateSourceMappingApiV1SourcesMappingPutMutationError = HTTPValidationError
     export type UpdateSourceMappingApiV1SourcesMappingPutMutationVariables = {data: SourceMappingRequest}
 
-    /**
- * @summary Update Source Mapping
- */
+    /** @summary Update Source Mapping */
 export const useUpdateSourceMappingApiV1SourcesMappingPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateSourceMappingApiV1SourcesMappingPut>>, TError,UpdateSourceMappingApiV1SourcesMappingPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -3404,25 +3210,11 @@ export const getUpdateSourceUniqueIdApiV1SourcesUniqueIdPutUrl = () => {
  */
 export const updateSourceUniqueIdApiV1SourcesUniqueIdPut = async (sourceUniqueIdRequest: SourceUniqueIdRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<updateSourceUniqueIdApiV1SourcesUniqueIdPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<updateSourceUniqueIdApiV1SourcesUniqueIdPutResponse>(getUpdateSourceUniqueIdApiV1SourcesUniqueIdPutUrl(),
+  return orvalFetch<updateSourceUniqueIdApiV1SourcesUniqueIdPutResponse>(getUpdateSourceUniqueIdApiV1SourcesUniqueIdPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(sourceUniqueIdRequest)
   }
 );}
@@ -3465,9 +3257,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type UpdateSourceUniqueIdApiV1SourcesUniqueIdPutMutationError = HTTPValidationError
     export type UpdateSourceUniqueIdApiV1SourcesUniqueIdPutMutationVariables = {data: SourceUniqueIdRequest}
 
-    /**
- * @summary Update Source Unique Id
- */
+    /** @summary Update Source Unique Id */
 export const useUpdateSourceUniqueIdApiV1SourcesUniqueIdPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateSourceUniqueIdApiV1SourcesUniqueIdPut>>, TError,UpdateSourceUniqueIdApiV1SourcesUniqueIdPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -3511,25 +3301,11 @@ export const getUpdateSourceTruthColumnApiV1SourcesTruthColumnPutUrl = () => {
  */
 export const updateSourceTruthColumnApiV1SourcesTruthColumnPut = async (sourceTruthColumnRequest: SourceTruthColumnRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<updateSourceTruthColumnApiV1SourcesTruthColumnPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<updateSourceTruthColumnApiV1SourcesTruthColumnPutResponse>(getUpdateSourceTruthColumnApiV1SourcesTruthColumnPutUrl(),
+  return orvalFetch<updateSourceTruthColumnApiV1SourcesTruthColumnPutResponse>(getUpdateSourceTruthColumnApiV1SourcesTruthColumnPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(sourceTruthColumnRequest)
   }
 );}
@@ -3572,9 +3348,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type UpdateSourceTruthColumnApiV1SourcesTruthColumnPutMutationError = HTTPValidationError
     export type UpdateSourceTruthColumnApiV1SourcesTruthColumnPutMutationVariables = {data: SourceTruthColumnRequest}
 
-    /**
- * @summary Update Source Truth Column
- */
+    /** @summary Update Source Truth Column */
 export const useUpdateSourceTruthColumnApiV1SourcesTruthColumnPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateSourceTruthColumnApiV1SourcesTruthColumnPut>>, TError,UpdateSourceTruthColumnApiV1SourcesTruthColumnPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -3626,25 +3400,11 @@ export const getTriggerProfileApiV1ProfilePostUrl = (params?: TriggerProfileApiV
 export const triggerProfileApiV1ProfilePost = async (profileTriggerRequestNull?: ProfileTriggerRequest | null,
     params?: TriggerProfileApiV1ProfilePostParams, options?: Parameters<typeof orvalFetch>[1]): Promise<triggerProfileApiV1ProfilePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<triggerProfileApiV1ProfilePostResponse>(getTriggerProfileApiV1ProfilePostUrl(params),
+  return orvalFetch<triggerProfileApiV1ProfilePostResponse>(getTriggerProfileApiV1ProfilePostUrl(params),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(profileTriggerRequestNull)
   }
 );}
@@ -3687,9 +3447,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type TriggerProfileApiV1ProfilePostMutationError = HTTPValidationError
     export type TriggerProfileApiV1ProfilePostMutationVariables = {data?: ProfileTriggerRequest | null;params?: TriggerProfileApiV1ProfilePostParams}
 
-    /**
- * @summary Trigger Profile
- */
+    /** @summary Trigger Profile */
 export const useTriggerProfileApiV1ProfilePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof triggerProfileApiV1ProfilePost>>, TError,TriggerProfileApiV1ProfilePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -3754,9 +3512,10 @@ export const getProfileApiV1ProfileGet = async (params?: GetProfileApiV1ProfileG
 
 
 export const getGetProfileApiV1ProfileGetQueryKey = (params?: GetProfileApiV1ProfileGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/profile`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, HTTPValidationError>;
     }
 
 
@@ -3775,13 +3534,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError> }
 }
 
 export type GetProfileApiV1ProfileGetQueryResult = NonNullable<Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>>
 export type GetProfileApiV1ProfileGetQueryError = HTTPValidationError
 
 
+/** @summary Get Profile */
 export function useGetProfileApiV1ProfileGet<TData = Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError = HTTPValidationError>(
  params: undefined |  GetProfileApiV1ProfileGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -3791,7 +3551,8 @@ export function useGetProfileApiV1ProfileGet<TData = Awaited<ReturnType<typeof g
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError> }
+/** @summary Get Profile */
 export function useGetProfileApiV1ProfileGet<TData = Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError = HTTPValidationError>(
  params?: GetProfileApiV1ProfileGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -3801,23 +3562,21 @@ export function useGetProfileApiV1ProfileGet<TData = Awaited<ReturnType<typeof g
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError> }
+/** @summary Get Profile */
 export function useGetProfileApiV1ProfileGet<TData = Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError = HTTPValidationError>(
  params?: GetProfileApiV1ProfileGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Profile
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError> }
+/** @summary Get Profile */
 export function useGetProfileApiV1ProfileGet<TData = Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError = HTTPValidationError>(
  params?: GetProfileApiV1ProfileGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError> } {
 
   const queryOptions = getGetProfileApiV1ProfileGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getProfileApiV1ProfileGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -3860,25 +3619,11 @@ export const getUpdateSemanticTypesApiV1ProfileSemanticTypesPutUrl = () => {
  */
 export const updateSemanticTypesApiV1ProfileSemanticTypesPut = async (semanticTypesUpdateRequest: SemanticTypesUpdateRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<updateSemanticTypesApiV1ProfileSemanticTypesPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<updateSemanticTypesApiV1ProfileSemanticTypesPutResponse>(getUpdateSemanticTypesApiV1ProfileSemanticTypesPutUrl(),
+  return orvalFetch<updateSemanticTypesApiV1ProfileSemanticTypesPutResponse>(getUpdateSemanticTypesApiV1ProfileSemanticTypesPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(semanticTypesUpdateRequest)
   }
 );}
@@ -3921,9 +3666,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type UpdateSemanticTypesApiV1ProfileSemanticTypesPutMutationError = HTTPValidationError
     export type UpdateSemanticTypesApiV1ProfileSemanticTypesPutMutationVariables = {data: SemanticTypesUpdateRequest}
 
-    /**
- * @summary Update Semantic Types
- */
+    /** @summary Update Semantic Types */
 export const useUpdateSemanticTypesApiV1ProfileSemanticTypesPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateSemanticTypesApiV1ProfileSemanticTypesPut>>, TError,UpdateSemanticTypesApiV1ProfileSemanticTypesPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -3981,9 +3724,10 @@ export const listMacrosApiV1NormalizeMacrosGet = async ( options?: Parameters<ty
 
 
 export const getListMacrosApiV1NormalizeMacrosGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/normalize/macros`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, HTTPValidationError>;
     }
 
 
@@ -4002,13 +3746,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError> }
 }
 
 export type ListMacrosApiV1NormalizeMacrosGetQueryResult = NonNullable<Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>>
 export type ListMacrosApiV1NormalizeMacrosGetQueryError = HTTPValidationError
 
 
+/** @summary List Macros */
 export function useListMacrosApiV1NormalizeMacrosGet<TData = Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -4018,7 +3763,8 @@ export function useListMacrosApiV1NormalizeMacrosGet<TData = Awaited<ReturnType<
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError> }
+/** @summary List Macros */
 export function useListMacrosApiV1NormalizeMacrosGet<TData = Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -4028,23 +3774,21 @@ export function useListMacrosApiV1NormalizeMacrosGet<TData = Awaited<ReturnType<
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError> }
+/** @summary List Macros */
 export function useListMacrosApiV1NormalizeMacrosGet<TData = Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Macros
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError> }
+/** @summary List Macros */
 export function useListMacrosApiV1NormalizeMacrosGet<TData = Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError> } {
 
   const queryOptions = getListMacrosApiV1NormalizeMacrosGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listMacrosApiV1NormalizeMacrosGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -4087,25 +3831,11 @@ export const getPutMacrosApiV1NormalizeMacrosPutUrl = () => {
  */
 export const putMacrosApiV1NormalizeMacrosPut = async (macroDefinition: MacroDefinition[], options?: Parameters<typeof orvalFetch>[1]): Promise<putMacrosApiV1NormalizeMacrosPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<putMacrosApiV1NormalizeMacrosPutResponse>(getPutMacrosApiV1NormalizeMacrosPutUrl(),
+  return orvalFetch<putMacrosApiV1NormalizeMacrosPutResponse>(getPutMacrosApiV1NormalizeMacrosPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(macroDefinition)
   }
 );}
@@ -4148,9 +3878,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type PutMacrosApiV1NormalizeMacrosPutMutationError = HTTPValidationError
     export type PutMacrosApiV1NormalizeMacrosPutMutationVariables = {data: MacroDefinition[]}
 
-    /**
- * @summary Put Macros
- */
+    /** @summary Put Macros */
 export const usePutMacrosApiV1NormalizeMacrosPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof putMacrosApiV1NormalizeMacrosPut>>, TError,PutMacrosApiV1NormalizeMacrosPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -4194,25 +3922,11 @@ export const getPreviewMacroApiV1NormalizeMacrosPreviewPostUrl = () => {
  */
 export const previewMacroApiV1NormalizeMacrosPreviewPost = async (macroPreviewRequest: MacroPreviewRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<previewMacroApiV1NormalizeMacrosPreviewPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<previewMacroApiV1NormalizeMacrosPreviewPostResponse>(getPreviewMacroApiV1NormalizeMacrosPreviewPostUrl(),
+  return orvalFetch<previewMacroApiV1NormalizeMacrosPreviewPostResponse>(getPreviewMacroApiV1NormalizeMacrosPreviewPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(macroPreviewRequest)
   }
 );}
@@ -4255,9 +3969,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type PreviewMacroApiV1NormalizeMacrosPreviewPostMutationError = HTTPValidationError
     export type PreviewMacroApiV1NormalizeMacrosPreviewPostMutationVariables = {data: MacroPreviewRequest}
 
-    /**
- * @summary Preview Macro
- */
+    /** @summary Preview Macro */
 export const usePreviewMacroApiV1NormalizeMacrosPreviewPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewMacroApiV1NormalizeMacrosPreviewPost>>, TError,PreviewMacroApiV1NormalizeMacrosPreviewPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -4301,25 +4013,11 @@ export const getTriggerNormalizeApiV1NormalizePostUrl = () => {
  */
 export const triggerNormalizeApiV1NormalizePost = async (normalizeTriggerRequestNull?: NormalizeTriggerRequest | null, options?: Parameters<typeof orvalFetch>[1]): Promise<triggerNormalizeApiV1NormalizePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<triggerNormalizeApiV1NormalizePostResponse>(getTriggerNormalizeApiV1NormalizePostUrl(),
+  return orvalFetch<triggerNormalizeApiV1NormalizePostResponse>(getTriggerNormalizeApiV1NormalizePostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(normalizeTriggerRequestNull)
   }
 );}
@@ -4362,9 +4060,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type TriggerNormalizeApiV1NormalizePostMutationError = HTTPValidationError
     export type TriggerNormalizeApiV1NormalizePostMutationVariables = {data?: NormalizeTriggerRequest | null}
 
-    /**
- * @summary Trigger Normalize
- */
+    /** @summary Trigger Normalize */
 export const useTriggerNormalizeApiV1NormalizePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof triggerNormalizeApiV1NormalizePost>>, TError,TriggerNormalizeApiV1NormalizePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -4429,9 +4125,10 @@ export const listSynonymsApiV1LibrariesSynonymsGet = async (params?: ListSynonym
 
 
 export const getListSynonymsApiV1LibrariesSynonymsGetQueryKey = (params?: ListSynonymsApiV1LibrariesSynonymsGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/libraries/synonyms`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, HTTPValidationError>;
     }
 
 
@@ -4450,13 +4147,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError> }
 }
 
 export type ListSynonymsApiV1LibrariesSynonymsGetQueryResult = NonNullable<Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>>
 export type ListSynonymsApiV1LibrariesSynonymsGetQueryError = HTTPValidationError
 
 
+/** @summary List Synonyms */
 export function useListSynonymsApiV1LibrariesSynonymsGet<TData = Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError = HTTPValidationError>(
  params: undefined |  ListSynonymsApiV1LibrariesSynonymsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -4466,7 +4164,8 @@ export function useListSynonymsApiV1LibrariesSynonymsGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError> }
+/** @summary List Synonyms */
 export function useListSynonymsApiV1LibrariesSynonymsGet<TData = Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError = HTTPValidationError>(
  params?: ListSynonymsApiV1LibrariesSynonymsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -4476,23 +4175,21 @@ export function useListSynonymsApiV1LibrariesSynonymsGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError> }
+/** @summary List Synonyms */
 export function useListSynonymsApiV1LibrariesSynonymsGet<TData = Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError = HTTPValidationError>(
  params?: ListSynonymsApiV1LibrariesSynonymsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Synonyms
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError> }
+/** @summary List Synonyms */
 export function useListSynonymsApiV1LibrariesSynonymsGet<TData = Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError = HTTPValidationError>(
  params?: ListSynonymsApiV1LibrariesSynonymsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError> } {
 
   const queryOptions = getListSynonymsApiV1LibrariesSynonymsGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listSynonymsApiV1LibrariesSynonymsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -4535,25 +4232,11 @@ export const getCreateSynonymApiV1LibrariesSynonymsPostUrl = () => {
  */
 export const createSynonymApiV1LibrariesSynonymsPost = async (synonymCreateRequest: SynonymCreateRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<createSynonymApiV1LibrariesSynonymsPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<createSynonymApiV1LibrariesSynonymsPostResponse>(getCreateSynonymApiV1LibrariesSynonymsPostUrl(),
+  return orvalFetch<createSynonymApiV1LibrariesSynonymsPostResponse>(getCreateSynonymApiV1LibrariesSynonymsPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(synonymCreateRequest)
   }
 );}
@@ -4596,9 +4279,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CreateSynonymApiV1LibrariesSynonymsPostMutationError = HTTPValidationError
     export type CreateSynonymApiV1LibrariesSynonymsPostMutationVariables = {data: SynonymCreateRequest}
 
-    /**
- * @summary Create Synonym
- */
+    /** @summary Create Synonym */
 export const useCreateSynonymApiV1LibrariesSynonymsPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createSynonymApiV1LibrariesSynonymsPost>>, TError,CreateSynonymApiV1LibrariesSynonymsPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -4689,9 +4370,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type DeleteSynonymApiV1LibrariesSynonymsSynonymIdDeleteMutationError = HTTPValidationError
     export type DeleteSynonymApiV1LibrariesSynonymsSynonymIdDeleteMutationVariables = {synonymId: string}
 
-    /**
- * @summary Delete Synonym
- */
+    /** @summary Delete Synonym */
 export const useDeleteSynonymApiV1LibrariesSynonymsSynonymIdDelete = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteSynonymApiV1LibrariesSynonymsSynonymIdDelete>>, TError,DeleteSynonymApiV1LibrariesSynonymsSynonymIdDeleteMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -4789,9 +4468,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ImportLibraryCsvApiV1LibrariesImportCsvPostMutationError = HTTPValidationError
     export type ImportLibraryCsvApiV1LibrariesImportCsvPostMutationVariables = {params: ImportLibraryCsvApiV1LibrariesImportCsvPostParams}
 
-    /**
- * @summary Import Library Csv
- */
+    /** @summary Import Library Csv */
 export const useImportLibraryCsvApiV1LibrariesImportCsvPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof importLibraryCsvApiV1LibrariesImportCsvPost>>, TError,ImportLibraryCsvApiV1LibrariesImportCsvPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -4856,9 +4533,10 @@ export const exportLibraryCsvApiV1LibrariesExportCsvGet = async (params?: Export
 
 
 export const getExportLibraryCsvApiV1LibrariesExportCsvGetQueryKey = (params?: ExportLibraryCsvApiV1LibrariesExportCsvGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/libraries/export-csv`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, HTTPValidationError>;
     }
 
 
@@ -4877,13 +4555,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError> }
 }
 
 export type ExportLibraryCsvApiV1LibrariesExportCsvGetQueryResult = NonNullable<Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>>
 export type ExportLibraryCsvApiV1LibrariesExportCsvGetQueryError = HTTPValidationError
 
 
+/** @summary Export Library Csv */
 export function useExportLibraryCsvApiV1LibrariesExportCsvGet<TData = Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError = HTTPValidationError>(
  params: undefined |  ExportLibraryCsvApiV1LibrariesExportCsvGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -4893,7 +4572,8 @@ export function useExportLibraryCsvApiV1LibrariesExportCsvGet<TData = Awaited<Re
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError> }
+/** @summary Export Library Csv */
 export function useExportLibraryCsvApiV1LibrariesExportCsvGet<TData = Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError = HTTPValidationError>(
  params?: ExportLibraryCsvApiV1LibrariesExportCsvGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -4903,23 +4583,21 @@ export function useExportLibraryCsvApiV1LibrariesExportCsvGet<TData = Awaited<Re
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError> }
+/** @summary Export Library Csv */
 export function useExportLibraryCsvApiV1LibrariesExportCsvGet<TData = Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError = HTTPValidationError>(
  params?: ExportLibraryCsvApiV1LibrariesExportCsvGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Export Library Csv
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError> }
+/** @summary Export Library Csv */
 export function useExportLibraryCsvApiV1LibrariesExportCsvGet<TData = Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError = HTTPValidationError>(
  params?: ExportLibraryCsvApiV1LibrariesExportCsvGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError> } {
 
   const queryOptions = getExportLibraryCsvApiV1LibrariesExportCsvGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof exportLibraryCsvApiV1LibrariesExportCsvGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -4962,25 +4640,11 @@ export const getValidateBlockingRuleEndpointApiV1BlockingValidatePostUrl = () =>
  */
 export const validateBlockingRuleEndpointApiV1BlockingValidatePost = async (blockingValidateRequest: BlockingValidateRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<validateBlockingRuleEndpointApiV1BlockingValidatePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<validateBlockingRuleEndpointApiV1BlockingValidatePostResponse>(getValidateBlockingRuleEndpointApiV1BlockingValidatePostUrl(),
+  return orvalFetch<validateBlockingRuleEndpointApiV1BlockingValidatePostResponse>(getValidateBlockingRuleEndpointApiV1BlockingValidatePostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(blockingValidateRequest)
   }
 );}
@@ -5023,9 +4687,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ValidateBlockingRuleEndpointApiV1BlockingValidatePostMutationError = HTTPValidationError
     export type ValidateBlockingRuleEndpointApiV1BlockingValidatePostMutationVariables = {data: BlockingValidateRequest}
 
-    /**
- * @summary Validate Blocking Rule Endpoint
- */
+    /** @summary Validate Blocking Rule Endpoint */
 export const useValidateBlockingRuleEndpointApiV1BlockingValidatePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof validateBlockingRuleEndpointApiV1BlockingValidatePost>>, TError,ValidateBlockingRuleEndpointApiV1BlockingValidatePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -5083,9 +4745,10 @@ export const listBlockingRulesApiV1BlockingRulesGet = async ( options?: Paramete
 
 
 export const getListBlockingRulesApiV1BlockingRulesGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/blocking/rules`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, HTTPValidationError>;
     }
 
 
@@ -5104,13 +4767,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError> }
 }
 
 export type ListBlockingRulesApiV1BlockingRulesGetQueryResult = NonNullable<Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>>
 export type ListBlockingRulesApiV1BlockingRulesGetQueryError = HTTPValidationError
 
 
+/** @summary List Blocking Rules */
 export function useListBlockingRulesApiV1BlockingRulesGet<TData = Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -5120,7 +4784,8 @@ export function useListBlockingRulesApiV1BlockingRulesGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError> }
+/** @summary List Blocking Rules */
 export function useListBlockingRulesApiV1BlockingRulesGet<TData = Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -5130,23 +4795,21 @@ export function useListBlockingRulesApiV1BlockingRulesGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError> }
+/** @summary List Blocking Rules */
 export function useListBlockingRulesApiV1BlockingRulesGet<TData = Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Blocking Rules
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError> }
+/** @summary List Blocking Rules */
 export function useListBlockingRulesApiV1BlockingRulesGet<TData = Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError> } {
 
   const queryOptions = getListBlockingRulesApiV1BlockingRulesGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBlockingRulesApiV1BlockingRulesGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -5189,25 +4852,11 @@ export const getSaveBlockingRulesApiV1BlockingRulesPutUrl = () => {
  */
 export const saveBlockingRulesApiV1BlockingRulesPut = async (blockingRule: BlockingRule[], options?: Parameters<typeof orvalFetch>[1]): Promise<saveBlockingRulesApiV1BlockingRulesPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<saveBlockingRulesApiV1BlockingRulesPutResponse>(getSaveBlockingRulesApiV1BlockingRulesPutUrl(),
+  return orvalFetch<saveBlockingRulesApiV1BlockingRulesPutResponse>(getSaveBlockingRulesApiV1BlockingRulesPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(blockingRule)
   }
 );}
@@ -5250,9 +4899,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SaveBlockingRulesApiV1BlockingRulesPutMutationError = HTTPValidationError
     export type SaveBlockingRulesApiV1BlockingRulesPutMutationVariables = {data: BlockingRule[]}
 
-    /**
- * @summary Save Blocking Rules
- */
+    /** @summary Save Blocking Rules */
 export const useSaveBlockingRulesApiV1BlockingRulesPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof saveBlockingRulesApiV1BlockingRulesPut>>, TError,SaveBlockingRulesApiV1BlockingRulesPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -5310,9 +4957,10 @@ export const getBlockingSuggestionsApiV1BlockingSuggestionsGet = async ( options
 
 
 export const getGetBlockingSuggestionsApiV1BlockingSuggestionsGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/blocking/suggestions`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, HTTPValidationError>;
     }
 
 
@@ -5331,13 +4979,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError> }
 }
 
 export type GetBlockingSuggestionsApiV1BlockingSuggestionsGetQueryResult = NonNullable<Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>>
 export type GetBlockingSuggestionsApiV1BlockingSuggestionsGetQueryError = HTTPValidationError
 
 
+/** @summary Get Blocking Suggestions */
 export function useGetBlockingSuggestionsApiV1BlockingSuggestionsGet<TData = Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -5347,7 +4996,8 @@ export function useGetBlockingSuggestionsApiV1BlockingSuggestionsGet<TData = Awa
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError> }
+/** @summary Get Blocking Suggestions */
 export function useGetBlockingSuggestionsApiV1BlockingSuggestionsGet<TData = Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -5357,23 +5007,21 @@ export function useGetBlockingSuggestionsApiV1BlockingSuggestionsGet<TData = Awa
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError> }
+/** @summary Get Blocking Suggestions */
 export function useGetBlockingSuggestionsApiV1BlockingSuggestionsGet<TData = Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Blocking Suggestions
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError> }
+/** @summary Get Blocking Suggestions */
 export function useGetBlockingSuggestionsApiV1BlockingSuggestionsGet<TData = Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError> } {
 
   const queryOptions = getGetBlockingSuggestionsApiV1BlockingSuggestionsGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getBlockingSuggestionsApiV1BlockingSuggestionsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -5416,25 +5064,11 @@ export const getAnalyseBlockingRulesApiV1BlockingAnalysePostUrl = () => {
  */
 export const analyseBlockingRulesApiV1BlockingAnalysePost = async (blockingAnalysisRequest: BlockingAnalysisRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<analyseBlockingRulesApiV1BlockingAnalysePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<analyseBlockingRulesApiV1BlockingAnalysePostResponse>(getAnalyseBlockingRulesApiV1BlockingAnalysePostUrl(),
+  return orvalFetch<analyseBlockingRulesApiV1BlockingAnalysePostResponse>(getAnalyseBlockingRulesApiV1BlockingAnalysePostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(blockingAnalysisRequest)
   }
 );}
@@ -5477,9 +5111,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type AnalyseBlockingRulesApiV1BlockingAnalysePostMutationError = HTTPValidationError
     export type AnalyseBlockingRulesApiV1BlockingAnalysePostMutationVariables = {data: BlockingAnalysisRequest}
 
-    /**
- * @summary Analyse Blocking Rules
- */
+    /** @summary Analyse Blocking Rules */
 export const useAnalyseBlockingRulesApiV1BlockingAnalysePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof analyseBlockingRulesApiV1BlockingAnalysePost>>, TError,AnalyseBlockingRulesApiV1BlockingAnalysePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -5537,9 +5169,10 @@ export const getMetablockingConfigApiV1BlockingMetablockingGet = async ( options
 
 
 export const getGetMetablockingConfigApiV1BlockingMetablockingGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/blocking/metablocking`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, HTTPValidationError>;
     }
 
 
@@ -5558,13 +5191,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError> }
 }
 
 export type GetMetablockingConfigApiV1BlockingMetablockingGetQueryResult = NonNullable<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>>
 export type GetMetablockingConfigApiV1BlockingMetablockingGetQueryError = HTTPValidationError
 
 
+/** @summary Get Metablocking Config */
 export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -5574,7 +5208,8 @@ export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awa
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError> }
+/** @summary Get Metablocking Config */
 export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -5584,23 +5219,21 @@ export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awa
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError> }
+/** @summary Get Metablocking Config */
 export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Metablocking Config
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError> }
+/** @summary Get Metablocking Config */
 export function useGetMetablockingConfigApiV1BlockingMetablockingGet<TData = Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError> } {
 
   const queryOptions = getGetMetablockingConfigApiV1BlockingMetablockingGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getMetablockingConfigApiV1BlockingMetablockingGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -5643,25 +5276,11 @@ export const getSaveMetablockingConfigApiV1BlockingMetablockingPutUrl = () => {
  */
 export const saveMetablockingConfigApiV1BlockingMetablockingPut = async (metablockingConfig: MetablockingConfig, options?: Parameters<typeof orvalFetch>[1]): Promise<saveMetablockingConfigApiV1BlockingMetablockingPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<saveMetablockingConfigApiV1BlockingMetablockingPutResponse>(getSaveMetablockingConfigApiV1BlockingMetablockingPutUrl(),
+  return orvalFetch<saveMetablockingConfigApiV1BlockingMetablockingPutResponse>(getSaveMetablockingConfigApiV1BlockingMetablockingPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(metablockingConfig)
   }
 );}
@@ -5704,9 +5323,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SaveMetablockingConfigApiV1BlockingMetablockingPutMutationError = HTTPValidationError
     export type SaveMetablockingConfigApiV1BlockingMetablockingPutMutationVariables = {data: MetablockingConfig}
 
-    /**
- * @summary Save Metablocking Config
- */
+    /** @summary Save Metablocking Config */
 export const useSaveMetablockingConfigApiV1BlockingMetablockingPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof saveMetablockingConfigApiV1BlockingMetablockingPut>>, TError,SaveMetablockingConfigApiV1BlockingMetablockingPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -5750,25 +5367,11 @@ export const getPreviewMetablockingApiV1BlockingMetablockingPreviewPostUrl = () 
  */
 export const previewMetablockingApiV1BlockingMetablockingPreviewPost = async (metablockingPreviewRequest: MetablockingPreviewRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<previewMetablockingApiV1BlockingMetablockingPreviewPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<previewMetablockingApiV1BlockingMetablockingPreviewPostResponse>(getPreviewMetablockingApiV1BlockingMetablockingPreviewPostUrl(),
+  return orvalFetch<previewMetablockingApiV1BlockingMetablockingPreviewPostResponse>(getPreviewMetablockingApiV1BlockingMetablockingPreviewPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(metablockingPreviewRequest)
   }
 );}
@@ -5811,9 +5414,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationError = HTTPValidationError
     export type PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationVariables = {data: MetablockingPreviewRequest}
 
-    /**
- * @summary Preview Metablocking
- */
+    /** @summary Preview Metablocking */
 export const usePreviewMetablockingApiV1BlockingMetablockingPreviewPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof previewMetablockingApiV1BlockingMetablockingPreviewPost>>, TError,PreviewMetablockingApiV1BlockingMetablockingPreviewPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -5871,9 +5472,10 @@ export const listComparisonsApiV1ComparisonsGet = async ( options?: Parameters<t
 
 
 export const getListComparisonsApiV1ComparisonsGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/comparisons`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, HTTPValidationError>;
     }
 
 
@@ -5892,13 +5494,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError> }
 }
 
 export type ListComparisonsApiV1ComparisonsGetQueryResult = NonNullable<Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>>
 export type ListComparisonsApiV1ComparisonsGetQueryError = HTTPValidationError
 
 
+/** @summary List Comparisons */
 export function useListComparisonsApiV1ComparisonsGet<TData = Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -5908,7 +5511,8 @@ export function useListComparisonsApiV1ComparisonsGet<TData = Awaited<ReturnType
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError> }
+/** @summary List Comparisons */
 export function useListComparisonsApiV1ComparisonsGet<TData = Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -5918,23 +5522,21 @@ export function useListComparisonsApiV1ComparisonsGet<TData = Awaited<ReturnType
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError> }
+/** @summary List Comparisons */
 export function useListComparisonsApiV1ComparisonsGet<TData = Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Comparisons
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError> }
+/** @summary List Comparisons */
 export function useListComparisonsApiV1ComparisonsGet<TData = Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError> } {
 
   const queryOptions = getListComparisonsApiV1ComparisonsGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonsApiV1ComparisonsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -5977,25 +5579,11 @@ export const getUpdateComparisonsApiV1ComparisonsPutUrl = () => {
  */
 export const updateComparisonsApiV1ComparisonsPut = async (comparisonConfig: ComparisonConfig[], options?: Parameters<typeof orvalFetch>[1]): Promise<updateComparisonsApiV1ComparisonsPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<updateComparisonsApiV1ComparisonsPutResponse>(getUpdateComparisonsApiV1ComparisonsPutUrl(),
+  return orvalFetch<updateComparisonsApiV1ComparisonsPutResponse>(getUpdateComparisonsApiV1ComparisonsPutUrl(),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(comparisonConfig)
   }
 );}
@@ -6038,9 +5626,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type UpdateComparisonsApiV1ComparisonsPutMutationError = HTTPValidationError
     export type UpdateComparisonsApiV1ComparisonsPutMutationVariables = {data: ComparisonConfig[]}
 
-    /**
- * @summary Update Comparisons
- */
+    /** @summary Update Comparisons */
 export const useUpdateComparisonsApiV1ComparisonsPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateComparisonsApiV1ComparisonsPut>>, TError,UpdateComparisonsApiV1ComparisonsPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -6098,9 +5684,10 @@ export const getComparisonPaletteApiV1ComparisonsPaletteGet = async ( options?: 
 
 
 export const getGetComparisonPaletteApiV1ComparisonsPaletteGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/comparisons/palette`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, HTTPValidationError>;
     }
 
 
@@ -6119,13 +5706,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError> }
 }
 
 export type GetComparisonPaletteApiV1ComparisonsPaletteGetQueryResult = NonNullable<Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>>
 export type GetComparisonPaletteApiV1ComparisonsPaletteGetQueryError = HTTPValidationError
 
 
+/** @summary Get Comparison Palette */
 export function useGetComparisonPaletteApiV1ComparisonsPaletteGet<TData = Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -6135,7 +5723,8 @@ export function useGetComparisonPaletteApiV1ComparisonsPaletteGet<TData = Awaite
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError> }
+/** @summary Get Comparison Palette */
 export function useGetComparisonPaletteApiV1ComparisonsPaletteGet<TData = Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -6145,23 +5734,21 @@ export function useGetComparisonPaletteApiV1ComparisonsPaletteGet<TData = Awaite
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError> }
+/** @summary Get Comparison Palette */
 export function useGetComparisonPaletteApiV1ComparisonsPaletteGet<TData = Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Comparison Palette
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError> }
+/** @summary Get Comparison Palette */
 export function useGetComparisonPaletteApiV1ComparisonsPaletteGet<TData = Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError> } {
 
   const queryOptions = getGetComparisonPaletteApiV1ComparisonsPaletteGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonPaletteApiV1ComparisonsPaletteGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -6218,9 +5805,10 @@ export const listComparisonTemplatesApiV1ComparisonsTemplatesGet = async ( optio
 
 
 export const getListComparisonTemplatesApiV1ComparisonsTemplatesGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/comparisons/templates`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, HTTPValidationError>;
     }
 
 
@@ -6239,13 +5827,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError> }
 }
 
 export type ListComparisonTemplatesApiV1ComparisonsTemplatesGetQueryResult = NonNullable<Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>>
 export type ListComparisonTemplatesApiV1ComparisonsTemplatesGetQueryError = HTTPValidationError
 
 
+/** @summary List Comparison Templates */
 export function useListComparisonTemplatesApiV1ComparisonsTemplatesGet<TData = Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -6255,7 +5844,8 @@ export function useListComparisonTemplatesApiV1ComparisonsTemplatesGet<TData = A
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError> }
+/** @summary List Comparison Templates */
 export function useListComparisonTemplatesApiV1ComparisonsTemplatesGet<TData = Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -6265,23 +5855,21 @@ export function useListComparisonTemplatesApiV1ComparisonsTemplatesGet<TData = A
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError> }
+/** @summary List Comparison Templates */
 export function useListComparisonTemplatesApiV1ComparisonsTemplatesGet<TData = Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Comparison Templates
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError> }
+/** @summary List Comparison Templates */
 export function useListComparisonTemplatesApiV1ComparisonsTemplatesGet<TData = Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError> } {
 
   const queryOptions = getListComparisonTemplatesApiV1ComparisonsTemplatesGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listComparisonTemplatesApiV1ComparisonsTemplatesGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -6324,25 +5912,11 @@ export const getCompileComparisonApiV1ComparisonsCompilePostUrl = () => {
  */
 export const compileComparisonApiV1ComparisonsCompilePost = async (comparisonCompileRequest: ComparisonCompileRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<compileComparisonApiV1ComparisonsCompilePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<compileComparisonApiV1ComparisonsCompilePostResponse>(getCompileComparisonApiV1ComparisonsCompilePostUrl(),
+  return orvalFetch<compileComparisonApiV1ComparisonsCompilePostResponse>(getCompileComparisonApiV1ComparisonsCompilePostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(comparisonCompileRequest)
   }
 );}
@@ -6385,9 +5959,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CompileComparisonApiV1ComparisonsCompilePostMutationError = HTTPValidationError
     export type CompileComparisonApiV1ComparisonsCompilePostMutationVariables = {data: ComparisonCompileRequest}
 
-    /**
- * @summary Compile Comparison
- */
+    /** @summary Compile Comparison */
 export const useCompileComparisonApiV1ComparisonsCompilePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof compileComparisonApiV1ComparisonsCompilePost>>, TError,CompileComparisonApiV1ComparisonsCompilePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -6445,9 +6017,10 @@ export const getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet = async (
 
 
 export const getGetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/comparisons/settings-json`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, HTTPValidationError>;
     }
 
 
@@ -6466,13 +6039,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError> }
 }
 
 export type GetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGetQueryResult = NonNullable<Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>>
 export type GetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGetQueryError = HTTPValidationError
 
 
+/** @summary Get Comparisons Settings Json */
 export function useGetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet<TData = Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -6482,7 +6056,8 @@ export function useGetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet<TDa
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError> }
+/** @summary Get Comparisons Settings Json */
 export function useGetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet<TData = Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -6492,23 +6067,21 @@ export function useGetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet<TDa
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError> }
+/** @summary Get Comparisons Settings Json */
 export function useGetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet<TData = Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Comparisons Settings Json
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError> }
+/** @summary Get Comparisons Settings Json */
 export function useGetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet<TData = Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError> } {
 
   const queryOptions = getGetComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getComparisonsSettingsJsonApiV1ComparisonsSettingsJsonGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -6551,25 +6124,11 @@ export const getSubmitTrainingApiV1TrainingRunPostUrl = () => {
  */
 export const submitTrainingApiV1TrainingRunPost = async (trainModelRequest: TrainModelRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<submitTrainingApiV1TrainingRunPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<submitTrainingApiV1TrainingRunPostResponse>(getSubmitTrainingApiV1TrainingRunPostUrl(),
+  return orvalFetch<submitTrainingApiV1TrainingRunPostResponse>(getSubmitTrainingApiV1TrainingRunPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(trainModelRequest)
   }
 );}
@@ -6612,9 +6171,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SubmitTrainingApiV1TrainingRunPostMutationError = HTTPValidationError
     export type SubmitTrainingApiV1TrainingRunPostMutationVariables = {data: TrainModelRequest}
 
-    /**
- * @summary Submit Training
- */
+    /** @summary Submit Training */
 export const useSubmitTrainingApiV1TrainingRunPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof submitTrainingApiV1TrainingRunPost>>, TError,SubmitTrainingApiV1TrainingRunPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -6679,9 +6236,10 @@ export const listModelsApiV1TrainingModelsGet = async (params?: ListModelsApiV1T
 
 
 export const getListModelsApiV1TrainingModelsGetQueryKey = (params?: ListModelsApiV1TrainingModelsGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/training/models`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, HTTPValidationError>;
     }
 
 
@@ -6700,13 +6258,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError> }
 }
 
 export type ListModelsApiV1TrainingModelsGetQueryResult = NonNullable<Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>>
 export type ListModelsApiV1TrainingModelsGetQueryError = HTTPValidationError
 
 
+/** @summary List Models */
 export function useListModelsApiV1TrainingModelsGet<TData = Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError = HTTPValidationError>(
  params: undefined |  ListModelsApiV1TrainingModelsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -6716,7 +6275,8 @@ export function useListModelsApiV1TrainingModelsGet<TData = Awaited<ReturnType<t
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError> }
+/** @summary List Models */
 export function useListModelsApiV1TrainingModelsGet<TData = Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError = HTTPValidationError>(
  params?: ListModelsApiV1TrainingModelsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -6726,23 +6286,21 @@ export function useListModelsApiV1TrainingModelsGet<TData = Awaited<ReturnType<t
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError> }
+/** @summary List Models */
 export function useListModelsApiV1TrainingModelsGet<TData = Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError = HTTPValidationError>(
  params?: ListModelsApiV1TrainingModelsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Models
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError> }
+/** @summary List Models */
 export function useListModelsApiV1TrainingModelsGet<TData = Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError = HTTPValidationError>(
  params?: ListModelsApiV1TrainingModelsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError> } {
 
   const queryOptions = getListModelsApiV1TrainingModelsGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listModelsApiV1TrainingModelsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -6832,9 +6390,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ActivateModelApiV1TrainingModelsVersionApplyPostMutationError = HTTPValidationError
     export type ActivateModelApiV1TrainingModelsVersionApplyPostMutationVariables = {version: string}
 
-    /**
- * @summary Activate Model
- */
+    /** @summary Activate Model */
 export const useActivateModelApiV1TrainingModelsVersionApplyPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof activateModelApiV1TrainingModelsVersionApplyPost>>, TError,ActivateModelApiV1TrainingModelsVersionApplyPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -6925,9 +6481,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type RollbackModelApiV1TrainingModelsVersionRollbackPostMutationError = HTTPValidationError
     export type RollbackModelApiV1TrainingModelsVersionRollbackPostMutationVariables = {version: string}
 
-    /**
- * @summary Rollback Model
- */
+    /** @summary Rollback Model */
 export const useRollbackModelApiV1TrainingModelsVersionRollbackPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof rollbackModelApiV1TrainingModelsVersionRollbackPost>>, TError,RollbackModelApiV1TrainingModelsVersionRollbackPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -7018,9 +6572,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type DeleteModelApiV1TrainingModelsVersionDeleteMutationError = HTTPValidationError
     export type DeleteModelApiV1TrainingModelsVersionDeleteMutationVariables = {version: string}
 
-    /**
- * @summary Delete Model
- */
+    /** @summary Delete Model */
 export const useDeleteModelApiV1TrainingModelsVersionDelete = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof deleteModelApiV1TrainingModelsVersionDelete>>, TError,DeleteModelApiV1TrainingModelsVersionDeleteMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -7064,25 +6616,11 @@ export const getPredictPreflightApiV1PredictPreflightPostUrl = () => {
  */
 export const predictPreflightApiV1PredictPreflightPost = async (preflightRequest: PreflightRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<predictPreflightApiV1PredictPreflightPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<predictPreflightApiV1PredictPreflightPostResponse>(getPredictPreflightApiV1PredictPreflightPostUrl(),
+  return orvalFetch<predictPreflightApiV1PredictPreflightPostResponse>(getPredictPreflightApiV1PredictPreflightPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(preflightRequest)
   }
 );}
@@ -7125,9 +6663,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type PredictPreflightApiV1PredictPreflightPostMutationError = HTTPValidationError
     export type PredictPreflightApiV1PredictPreflightPostMutationVariables = {data: PreflightRequest}
 
-    /**
- * @summary Predict Preflight
- */
+    /** @summary Predict Preflight */
 export const usePredictPreflightApiV1PredictPreflightPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof predictPreflightApiV1PredictPreflightPost>>, TError,PredictPreflightApiV1PredictPreflightPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -7171,25 +6707,11 @@ export const getSubmitPredictApiV1PredictPostUrl = () => {
  */
 export const submitPredictApiV1PredictPost = async (predictRequest: PredictRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<submitPredictApiV1PredictPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<submitPredictApiV1PredictPostResponse>(getSubmitPredictApiV1PredictPostUrl(),
+  return orvalFetch<submitPredictApiV1PredictPostResponse>(getSubmitPredictApiV1PredictPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(predictRequest)
   }
 );}
@@ -7232,9 +6754,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SubmitPredictApiV1PredictPostMutationError = HTTPValidationError
     export type SubmitPredictApiV1PredictPostMutationVariables = {data: PredictRequest}
 
-    /**
- * @summary Submit Predict
- */
+    /** @summary Submit Predict */
 export const useSubmitPredictApiV1PredictPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof submitPredictApiV1PredictPost>>, TError,SubmitPredictApiV1PredictPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -7278,25 +6798,11 @@ export const getSubmitClusteringApiV1PredictClusterPostUrl = () => {
  */
 export const submitClusteringApiV1PredictClusterPost = async (clusterRequest: ClusterRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<submitClusteringApiV1PredictClusterPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<submitClusteringApiV1PredictClusterPostResponse>(getSubmitClusteringApiV1PredictClusterPostUrl(),
+  return orvalFetch<submitClusteringApiV1PredictClusterPostResponse>(getSubmitClusteringApiV1PredictClusterPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(clusterRequest)
   }
 );}
@@ -7339,9 +6845,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SubmitClusteringApiV1PredictClusterPostMutationError = HTTPValidationError
     export type SubmitClusteringApiV1PredictClusterPostMutationVariables = {data: ClusterRequest}
 
-    /**
- * @summary Submit Clustering
- */
+    /** @summary Submit Clustering */
 export const useSubmitClusteringApiV1PredictClusterPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof submitClusteringApiV1PredictClusterPost>>, TError,SubmitClusteringApiV1PredictClusterPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -7399,9 +6903,10 @@ export const getPredictStatusApiV1PredictStatusGet = async ( options?: Parameter
 
 
 export const getGetPredictStatusApiV1PredictStatusGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/predict/status`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, HTTPValidationError>;
     }
 
 
@@ -7420,13 +6925,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError> }
 }
 
 export type GetPredictStatusApiV1PredictStatusGetQueryResult = NonNullable<Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>>
 export type GetPredictStatusApiV1PredictStatusGetQueryError = HTTPValidationError
 
 
+/** @summary Get Predict Status */
 export function useGetPredictStatusApiV1PredictStatusGet<TData = Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -7436,7 +6942,8 @@ export function useGetPredictStatusApiV1PredictStatusGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError> }
+/** @summary Get Predict Status */
 export function useGetPredictStatusApiV1PredictStatusGet<TData = Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -7446,23 +6953,21 @@ export function useGetPredictStatusApiV1PredictStatusGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError> }
+/** @summary Get Predict Status */
 export function useGetPredictStatusApiV1PredictStatusGet<TData = Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Predict Status
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError> }
+/** @summary Get Predict Status */
 export function useGetPredictStatusApiV1PredictStatusGet<TData = Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError> } {
 
   const queryOptions = getGetPredictStatusApiV1PredictStatusGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getPredictStatusApiV1PredictStatusGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -7526,9 +7031,10 @@ export const previewScoredPairsApiV1PredictPairsGet = async (params?: PreviewSco
 
 
 export const getPreviewScoredPairsApiV1PredictPairsGetQueryKey = (params?: PreviewScoredPairsApiV1PredictPairsGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/predict/pairs`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, HTTPValidationError>;
     }
 
 
@@ -7547,13 +7053,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError> }
 }
 
 export type PreviewScoredPairsApiV1PredictPairsGetQueryResult = NonNullable<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>>
 export type PreviewScoredPairsApiV1PredictPairsGetQueryError = HTTPValidationError
 
 
+/** @summary Preview Scored Pairs */
 export function usePreviewScoredPairsApiV1PredictPairsGet<TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError = HTTPValidationError>(
  params: undefined |  PreviewScoredPairsApiV1PredictPairsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -7563,7 +7070,8 @@ export function usePreviewScoredPairsApiV1PredictPairsGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError> }
+/** @summary Preview Scored Pairs */
 export function usePreviewScoredPairsApiV1PredictPairsGet<TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError = HTTPValidationError>(
  params?: PreviewScoredPairsApiV1PredictPairsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -7573,23 +7081,21 @@ export function usePreviewScoredPairsApiV1PredictPairsGet<TData = Awaited<Return
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError> }
+/** @summary Preview Scored Pairs */
 export function usePreviewScoredPairsApiV1PredictPairsGet<TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError = HTTPValidationError>(
  params?: PreviewScoredPairsApiV1PredictPairsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Preview Scored Pairs
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError> }
+/** @summary Preview Scored Pairs */
 export function usePreviewScoredPairsApiV1PredictPairsGet<TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError = HTTPValidationError>(
  params?: PreviewScoredPairsApiV1PredictPairsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError> } {
 
   const queryOptions = getPreviewScoredPairsApiV1PredictPairsGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -7632,25 +7138,11 @@ export const getScorePairPreviewApiV1PredictScorePairPostUrl = () => {
  */
 export const scorePairPreviewApiV1PredictScorePairPost = async (scorePairRequest: ScorePairRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<scorePairPreviewApiV1PredictScorePairPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<scorePairPreviewApiV1PredictScorePairPostResponse>(getScorePairPreviewApiV1PredictScorePairPostUrl(),
+  return orvalFetch<scorePairPreviewApiV1PredictScorePairPostResponse>(getScorePairPreviewApiV1PredictScorePairPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(scorePairRequest)
   }
 );}
@@ -7693,9 +7185,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ScorePairPreviewApiV1PredictScorePairPostMutationError = HTTPValidationError
     export type ScorePairPreviewApiV1PredictScorePairPostMutationVariables = {data: ScorePairRequest}
 
-    /**
- * @summary Score Pair Preview
- */
+    /** @summary Score Pair Preview */
 export const useScorePairPreviewApiV1PredictScorePairPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof scorePairPreviewApiV1PredictScorePairPost>>, TError,ScorePairPreviewApiV1PredictScorePairPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -7753,9 +7243,10 @@ export const listLabelSetsApiV1ReviewLabelSetsGet = async ( options?: Parameters
 
 
 export const getListLabelSetsApiV1ReviewLabelSetsGetQueryKey = () => {
-    return [
+    const queryKey = [
     `/api/v1/review/label-sets`
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, HTTPValidationError>;
     }
 
 
@@ -7774,13 +7265,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError> }
 }
 
 export type ListLabelSetsApiV1ReviewLabelSetsGetQueryResult = NonNullable<Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>>
 export type ListLabelSetsApiV1ReviewLabelSetsGetQueryError = HTTPValidationError
 
 
+/** @summary List Label Sets */
 export function useListLabelSetsApiV1ReviewLabelSetsGet<TData = Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError = HTTPValidationError>(
   options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -7790,7 +7282,8 @@ export function useListLabelSetsApiV1ReviewLabelSetsGet<TData = Awaited<ReturnTy
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError> }
+/** @summary List Label Sets */
 export function useListLabelSetsApiV1ReviewLabelSetsGet<TData = Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -7800,23 +7293,21 @@ export function useListLabelSetsApiV1ReviewLabelSetsGet<TData = Awaited<ReturnTy
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError> }
+/** @summary List Label Sets */
 export function useListLabelSetsApiV1ReviewLabelSetsGet<TData = Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Label Sets
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError> }
+/** @summary List Label Sets */
 export function useListLabelSetsApiV1ReviewLabelSetsGet<TData = Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError = HTTPValidationError>(
   options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError> } {
 
   const queryOptions = getListLabelSetsApiV1ReviewLabelSetsGetQueryOptions(options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listLabelSetsApiV1ReviewLabelSetsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -7859,25 +7350,11 @@ export const getCreateLabelSetApiV1ReviewLabelSetsPostUrl = () => {
  */
 export const createLabelSetApiV1ReviewLabelSetsPost = async (labelSetCreateRequest: LabelSetCreateRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<createLabelSetApiV1ReviewLabelSetsPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<createLabelSetApiV1ReviewLabelSetsPostResponse>(getCreateLabelSetApiV1ReviewLabelSetsPostUrl(),
+  return orvalFetch<createLabelSetApiV1ReviewLabelSetsPostResponse>(getCreateLabelSetApiV1ReviewLabelSetsPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(labelSetCreateRequest)
   }
 );}
@@ -7920,9 +7397,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CreateLabelSetApiV1ReviewLabelSetsPostMutationError = HTTPValidationError
     export type CreateLabelSetApiV1ReviewLabelSetsPostMutationVariables = {data: LabelSetCreateRequest}
 
-    /**
- * @summary Create Label Set
- */
+    /** @summary Create Label Set */
 export const useCreateLabelSetApiV1ReviewLabelSetsPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createLabelSetApiV1ReviewLabelSetsPost>>, TError,CreateLabelSetApiV1ReviewLabelSetsPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -7987,9 +7462,10 @@ export const listReviewRoundsApiV1ReviewRoundsGet = async (params?: ListReviewRo
 
 
 export const getListReviewRoundsApiV1ReviewRoundsGetQueryKey = (params?: ListReviewRoundsApiV1ReviewRoundsGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/review/rounds`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, HTTPValidationError>;
     }
 
 
@@ -8008,13 +7484,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError> }
 }
 
 export type ListReviewRoundsApiV1ReviewRoundsGetQueryResult = NonNullable<Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>>
 export type ListReviewRoundsApiV1ReviewRoundsGetQueryError = HTTPValidationError
 
 
+/** @summary List Review Rounds */
 export function useListReviewRoundsApiV1ReviewRoundsGet<TData = Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError = HTTPValidationError>(
  params: undefined |  ListReviewRoundsApiV1ReviewRoundsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -8024,7 +7501,8 @@ export function useListReviewRoundsApiV1ReviewRoundsGet<TData = Awaited<ReturnTy
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError> }
+/** @summary List Review Rounds */
 export function useListReviewRoundsApiV1ReviewRoundsGet<TData = Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError = HTTPValidationError>(
  params?: ListReviewRoundsApiV1ReviewRoundsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -8034,23 +7512,21 @@ export function useListReviewRoundsApiV1ReviewRoundsGet<TData = Awaited<ReturnTy
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError> }
+/** @summary List Review Rounds */
 export function useListReviewRoundsApiV1ReviewRoundsGet<TData = Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError = HTTPValidationError>(
  params?: ListReviewRoundsApiV1ReviewRoundsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Review Rounds
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError> }
+/** @summary List Review Rounds */
 export function useListReviewRoundsApiV1ReviewRoundsGet<TData = Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError = HTTPValidationError>(
  params?: ListReviewRoundsApiV1ReviewRoundsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError> } {
 
   const queryOptions = getListReviewRoundsApiV1ReviewRoundsGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listReviewRoundsApiV1ReviewRoundsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -8093,25 +7569,11 @@ export const getCreateReviewRoundApiV1ReviewRoundsPostUrl = () => {
  */
 export const createReviewRoundApiV1ReviewRoundsPost = async (reviewRoundCreateRequest: ReviewRoundCreateRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<createReviewRoundApiV1ReviewRoundsPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<createReviewRoundApiV1ReviewRoundsPostResponse>(getCreateReviewRoundApiV1ReviewRoundsPostUrl(),
+  return orvalFetch<createReviewRoundApiV1ReviewRoundsPostResponse>(getCreateReviewRoundApiV1ReviewRoundsPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(reviewRoundCreateRequest)
   }
 );}
@@ -8154,9 +7616,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CreateReviewRoundApiV1ReviewRoundsPostMutationError = HTTPValidationError
     export type CreateReviewRoundApiV1ReviewRoundsPostMutationVariables = {data: ReviewRoundCreateRequest}
 
-    /**
- * @summary Create Review Round
- */
+    /** @summary Create Review Round */
 export const useCreateReviewRoundApiV1ReviewRoundsPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof createReviewRoundApiV1ReviewRoundsPost>>, TError,CreateReviewRoundApiV1ReviewRoundsPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -8201,25 +7661,11 @@ export const getUpdateRoundCursorApiV1ReviewRoundsRoundIdCursorPutUrl = (roundId
 export const updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut = async (roundId: string,
     reviewCursorUpdateRequest: ReviewCursorUpdateRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<updateRoundCursorApiV1ReviewRoundsRoundIdCursorPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<updateRoundCursorApiV1ReviewRoundsRoundIdCursorPutResponse>(getUpdateRoundCursorApiV1ReviewRoundsRoundIdCursorPutUrl(roundId),
+  return orvalFetch<updateRoundCursorApiV1ReviewRoundsRoundIdCursorPutResponse>(getUpdateRoundCursorApiV1ReviewRoundsRoundIdCursorPutUrl(roundId),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(reviewCursorUpdateRequest)
   }
 );}
@@ -8262,9 +7708,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type UpdateRoundCursorApiV1ReviewRoundsRoundIdCursorPutMutationError = HTTPValidationError
     export type UpdateRoundCursorApiV1ReviewRoundsRoundIdCursorPutMutationVariables = {roundId: string;data: ReviewCursorUpdateRequest}
 
-    /**
- * @summary Update Round Cursor
- */
+    /** @summary Update Round Cursor */
 export const useUpdateRoundCursorApiV1ReviewRoundsRoundIdCursorPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut>>, TError,UpdateRoundCursorApiV1ReviewRoundsRoundIdCursorPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -8364,9 +7808,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostMutationError = HTTPValidationError
     export type RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostMutationVariables = {roundId: string;params?: RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostParams}
 
-    /**
- * @summary Retrain Round
- */
+    /** @summary Retrain Round */
 export const useRetrainRoundApiV1ReviewRoundsRoundIdRetrainPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof retrainRoundApiV1ReviewRoundsRoundIdRetrainPost>>, TError,RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -8410,25 +7852,11 @@ export const getHoldoutSampleApiV1ReviewHoldoutSamplePostUrl = () => {
  */
 export const holdoutSampleApiV1ReviewHoldoutSamplePost = async (holdoutSampleRequestNull?: HoldoutSampleRequest | null, options?: Parameters<typeof orvalFetch>[1]): Promise<holdoutSampleApiV1ReviewHoldoutSamplePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<holdoutSampleApiV1ReviewHoldoutSamplePostResponse>(getHoldoutSampleApiV1ReviewHoldoutSamplePostUrl(),
+  return orvalFetch<holdoutSampleApiV1ReviewHoldoutSamplePostResponse>(getHoldoutSampleApiV1ReviewHoldoutSamplePostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(holdoutSampleRequestNull)
   }
 );}
@@ -8471,9 +7899,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type HoldoutSampleApiV1ReviewHoldoutSamplePostMutationError = HTTPValidationError
     export type HoldoutSampleApiV1ReviewHoldoutSamplePostMutationVariables = {data?: HoldoutSampleRequest | null}
 
-    /**
- * @summary Holdout Sample
- */
+    /** @summary Holdout Sample */
 export const useHoldoutSampleApiV1ReviewHoldoutSamplePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof holdoutSampleApiV1ReviewHoldoutSamplePost>>, TError,HoldoutSampleApiV1ReviewHoldoutSamplePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -8518,25 +7944,11 @@ export const getExportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostU
 export const exportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPost = async (roundId: string,
     worksheetExportRequestNull?: WorksheetExportRequest | null, options?: Parameters<typeof orvalFetch>[1]): Promise<exportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<exportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostResponse>(getExportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostUrl(roundId),
+  return orvalFetch<exportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostResponse>(getExportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostUrl(roundId),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(worksheetExportRequestNull)
   }
 );}
@@ -8579,9 +7991,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ExportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostMutationError = HTTPValidationError
     export type ExportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostMutationVariables = {roundId: string;data?: WorksheetExportRequest | null}
 
-    /**
- * @summary Export Round Worksheet
- */
+    /** @summary Export Round Worksheet */
 export const useExportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof exportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPost>>, TError,ExportRoundWorksheetApiV1ReviewRoundsRoundIdExportWorksheetPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -8672,9 +8082,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type AutoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPostMutationError = HTTPValidationError
     export type AutoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPostMutationVariables = {roundId: string}
 
-    /**
- * @summary Auto Label Round
- */
+    /** @summary Auto Label Round */
 export const useAutoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof autoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPost>>, TError,AutoLabelRoundApiV1ReviewRoundsRoundIdAutoLabelPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -8718,25 +8126,11 @@ export const getSubmitLabelApiV1ReviewLabelsPostUrl = () => {
  */
 export const submitLabelApiV1ReviewLabelsPost = async (reviewLabelSubmitRequest: ReviewLabelSubmitRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<submitLabelApiV1ReviewLabelsPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<submitLabelApiV1ReviewLabelsPostResponse>(getSubmitLabelApiV1ReviewLabelsPostUrl(),
+  return orvalFetch<submitLabelApiV1ReviewLabelsPostResponse>(getSubmitLabelApiV1ReviewLabelsPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(reviewLabelSubmitRequest)
   }
 );}
@@ -8779,9 +8173,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SubmitLabelApiV1ReviewLabelsPostMutationError = HTTPValidationError
     export type SubmitLabelApiV1ReviewLabelsPostMutationVariables = {data: ReviewLabelSubmitRequest}
 
-    /**
- * @summary Submit Label
- */
+    /** @summary Submit Label */
 export const useSubmitLabelApiV1ReviewLabelsPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof submitLabelApiV1ReviewLabelsPost>>, TError,SubmitLabelApiV1ReviewLabelsPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -8825,25 +8217,11 @@ export const getImportLabelsApiV1ReviewLabelsImportPostUrl = () => {
  */
 export const importLabelsApiV1ReviewLabelsImportPost = async (labelImportRequest: LabelImportRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<importLabelsApiV1ReviewLabelsImportPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<importLabelsApiV1ReviewLabelsImportPostResponse>(getImportLabelsApiV1ReviewLabelsImportPostUrl(),
+  return orvalFetch<importLabelsApiV1ReviewLabelsImportPostResponse>(getImportLabelsApiV1ReviewLabelsImportPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(labelImportRequest)
   }
 );}
@@ -8886,9 +8264,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ImportLabelsApiV1ReviewLabelsImportPostMutationError = HTTPValidationError
     export type ImportLabelsApiV1ReviewLabelsImportPostMutationVariables = {data: LabelImportRequest}
 
-    /**
- * @summary Import Labels
- */
+    /** @summary Import Labels */
 export const useImportLabelsApiV1ReviewLabelsImportPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof importLabelsApiV1ReviewLabelsImportPost>>, TError,ImportLabelsApiV1ReviewLabelsImportPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -8953,9 +8329,10 @@ export const getLabelNoiseApiV1ReviewLabelNoiseGet = async (params?: GetLabelNoi
 
 
 export const getGetLabelNoiseApiV1ReviewLabelNoiseGetQueryKey = (params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/review/label-noise`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, HTTPValidationError>;
     }
 
 
@@ -8974,13 +8351,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError> }
 }
 
 export type GetLabelNoiseApiV1ReviewLabelNoiseGetQueryResult = NonNullable<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>>
 export type GetLabelNoiseApiV1ReviewLabelNoiseGetQueryError = HTTPValidationError
 
 
+/** @summary Get Label Noise */
 export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(
  params: undefined |  GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -8990,7 +8368,8 @@ export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError> }
+/** @summary Get Label Noise */
 export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(
  params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -9000,23 +8379,21 @@ export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError> }
+/** @summary Get Label Noise */
 export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(
  params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Label Noise
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError> }
+/** @summary Get Label Noise */
 export function useGetLabelNoiseApiV1ReviewLabelNoiseGet<TData = Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError = HTTPValidationError>(
  params?: GetLabelNoiseApiV1ReviewLabelNoiseGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError> } {
 
   const queryOptions = getGetLabelNoiseApiV1ReviewLabelNoiseGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getLabelNoiseApiV1ReviewLabelNoiseGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -9059,25 +8436,11 @@ export const getCalibrateBetaApiV1ReviewCalibrateBetaPostUrl = () => {
  */
 export const calibrateBetaApiV1ReviewCalibrateBetaPost = async (betaCalibrationRequest: BetaCalibrationRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<calibrateBetaApiV1ReviewCalibrateBetaPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<calibrateBetaApiV1ReviewCalibrateBetaPostResponse>(getCalibrateBetaApiV1ReviewCalibrateBetaPostUrl(),
+  return orvalFetch<calibrateBetaApiV1ReviewCalibrateBetaPostResponse>(getCalibrateBetaApiV1ReviewCalibrateBetaPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(betaCalibrationRequest)
   }
 );}
@@ -9120,9 +8483,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CalibrateBetaApiV1ReviewCalibrateBetaPostMutationError = HTTPValidationError
     export type CalibrateBetaApiV1ReviewCalibrateBetaPostMutationVariables = {data: BetaCalibrationRequest}
 
-    /**
- * @summary Calibrate Beta
- */
+    /** @summary Calibrate Beta */
 export const useCalibrateBetaApiV1ReviewCalibrateBetaPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof calibrateBetaApiV1ReviewCalibrateBetaPost>>, TError,CalibrateBetaApiV1ReviewCalibrateBetaPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -9166,25 +8527,11 @@ export const getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostUrl = ()
  */
 export const certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost = async (lttThresholdsRequest: LttThresholdsRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse>(getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostUrl(),
+  return orvalFetch<certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostResponse>(getCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(lttThresholdsRequest)
   }
 );}
@@ -9227,9 +8574,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationError = HTTPValidationError
     export type CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationVariables = {data: LttThresholdsRequest}
 
-    /**
- * @summary Certify Ltt Thresholds Endpoint
- */
+    /** @summary Certify Ltt Thresholds Endpoint */
 export const useCertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost>>, TError,CertifyLttThresholdsEndpointApiV1ReviewLttThresholdsPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -9294,9 +8639,10 @@ export const issueToolTicketApiV1ReviewToolTicketGet = async (params?: IssueTool
 
 
 export const getIssueToolTicketApiV1ReviewToolTicketGetQueryKey = (params?: IssueToolTicketApiV1ReviewToolTicketGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/review/tool-ticket`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, HTTPValidationError>;
     }
 
 
@@ -9315,13 +8661,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError> }
 }
 
 export type IssueToolTicketApiV1ReviewToolTicketGetQueryResult = NonNullable<Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>>
 export type IssueToolTicketApiV1ReviewToolTicketGetQueryError = HTTPValidationError
 
 
+/** @summary Issue Tool Ticket */
 export function useIssueToolTicketApiV1ReviewToolTicketGet<TData = Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError = HTTPValidationError>(
  params: undefined |  IssueToolTicketApiV1ReviewToolTicketGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -9331,7 +8678,8 @@ export function useIssueToolTicketApiV1ReviewToolTicketGet<TData = Awaited<Retur
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError> }
+/** @summary Issue Tool Ticket */
 export function useIssueToolTicketApiV1ReviewToolTicketGet<TData = Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError = HTTPValidationError>(
  params?: IssueToolTicketApiV1ReviewToolTicketGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -9341,23 +8689,21 @@ export function useIssueToolTicketApiV1ReviewToolTicketGet<TData = Awaited<Retur
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError> }
+/** @summary Issue Tool Ticket */
 export function useIssueToolTicketApiV1ReviewToolTicketGet<TData = Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError = HTTPValidationError>(
  params?: IssueToolTicketApiV1ReviewToolTicketGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Issue Tool Ticket
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError> }
+/** @summary Issue Tool Ticket */
 export function useIssueToolTicketApiV1ReviewToolTicketGet<TData = Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError = HTTPValidationError>(
  params?: IssueToolTicketApiV1ReviewToolTicketGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError> } {
 
   const queryOptions = getIssueToolTicketApiV1ReviewToolTicketGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof issueToolTicketApiV1ReviewToolTicketGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -9424,9 +8770,10 @@ export const getToolPageApiV1ReviewToolTicketGet = async (ticket: string,
 
 export const getGetToolPageApiV1ReviewToolTicketGetQueryKey = (ticket: string,
     params?: GetToolPageApiV1ReviewToolTicketGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/review/tool/${ticket}`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, HTTPValidationError>;
     }
 
 
@@ -9446,13 +8793,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, enabled: ticket !== null && ticket !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, enabled: ticket !== null && ticket !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError> }
 }
 
 export type GetToolPageApiV1ReviewToolTicketGetQueryResult = NonNullable<Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>>
 export type GetToolPageApiV1ReviewToolTicketGetQueryError = HTTPValidationError
 
 
+/** @summary Get Tool Page */
 export function useGetToolPageApiV1ReviewToolTicketGet<TData = Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError = HTTPValidationError>(
  ticket: string,
     params: undefined |  GetToolPageApiV1ReviewToolTicketGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError, TData>> & Pick<
@@ -9463,7 +8811,8 @@ export function useGetToolPageApiV1ReviewToolTicketGet<TData = Awaited<ReturnTyp
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError> }
+/** @summary Get Tool Page */
 export function useGetToolPageApiV1ReviewToolTicketGet<TData = Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError = HTTPValidationError>(
  ticket: string,
     params?: GetToolPageApiV1ReviewToolTicketGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError, TData>> & Pick<
@@ -9474,25 +8823,23 @@ export function useGetToolPageApiV1ReviewToolTicketGet<TData = Awaited<ReturnTyp
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError> }
+/** @summary Get Tool Page */
 export function useGetToolPageApiV1ReviewToolTicketGet<TData = Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError = HTTPValidationError>(
  ticket: string,
     params?: GetToolPageApiV1ReviewToolTicketGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Tool Page
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError> }
+/** @summary Get Tool Page */
 export function useGetToolPageApiV1ReviewToolTicketGet<TData = Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError = HTTPValidationError>(
  ticket: string,
     params?: GetToolPageApiV1ReviewToolTicketGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError> } {
 
   const queryOptions = getGetToolPageApiV1ReviewToolTicketGetQueryOptions(ticket,params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getToolPageApiV1ReviewToolTicketGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -9556,9 +8903,10 @@ export const getDashboardKpisApiV1DashboardKpisGet = async (params?: GetDashboar
 
 
 export const getGetDashboardKpisApiV1DashboardKpisGetQueryKey = (params?: GetDashboardKpisApiV1DashboardKpisGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/dashboard/kpis`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, HTTPValidationError>;
     }
 
 
@@ -9577,13 +8925,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError> }
 }
 
 export type GetDashboardKpisApiV1DashboardKpisGetQueryResult = NonNullable<Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>>
 export type GetDashboardKpisApiV1DashboardKpisGetQueryError = HTTPValidationError
 
 
+/** @summary Get Dashboard Kpis */
 export function useGetDashboardKpisApiV1DashboardKpisGet<TData = Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError = HTTPValidationError>(
  params: undefined |  GetDashboardKpisApiV1DashboardKpisGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -9593,7 +8942,8 @@ export function useGetDashboardKpisApiV1DashboardKpisGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError> }
+/** @summary Get Dashboard Kpis */
 export function useGetDashboardKpisApiV1DashboardKpisGet<TData = Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError = HTTPValidationError>(
  params?: GetDashboardKpisApiV1DashboardKpisGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -9603,23 +8953,21 @@ export function useGetDashboardKpisApiV1DashboardKpisGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError> }
+/** @summary Get Dashboard Kpis */
 export function useGetDashboardKpisApiV1DashboardKpisGet<TData = Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError = HTTPValidationError>(
  params?: GetDashboardKpisApiV1DashboardKpisGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Dashboard Kpis
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError> }
+/** @summary Get Dashboard Kpis */
 export function useGetDashboardKpisApiV1DashboardKpisGet<TData = Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError = HTTPValidationError>(
  params?: GetDashboardKpisApiV1DashboardKpisGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError> } {
 
   const queryOptions = getGetDashboardKpisApiV1DashboardKpisGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardKpisApiV1DashboardKpisGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -9683,9 +9031,10 @@ export const getDashboardCurvesApiV1DashboardCurvesGet = async (params?: GetDash
 
 
 export const getGetDashboardCurvesApiV1DashboardCurvesGetQueryKey = (params?: GetDashboardCurvesApiV1DashboardCurvesGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/dashboard/curves`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, HTTPValidationError>;
     }
 
 
@@ -9704,13 +9053,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError> }
 }
 
 export type GetDashboardCurvesApiV1DashboardCurvesGetQueryResult = NonNullable<Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>>
 export type GetDashboardCurvesApiV1DashboardCurvesGetQueryError = HTTPValidationError
 
 
+/** @summary Get Dashboard Curves */
 export function useGetDashboardCurvesApiV1DashboardCurvesGet<TData = Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError = HTTPValidationError>(
  params: undefined |  GetDashboardCurvesApiV1DashboardCurvesGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -9720,7 +9070,8 @@ export function useGetDashboardCurvesApiV1DashboardCurvesGet<TData = Awaited<Ret
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError> }
+/** @summary Get Dashboard Curves */
 export function useGetDashboardCurvesApiV1DashboardCurvesGet<TData = Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError = HTTPValidationError>(
  params?: GetDashboardCurvesApiV1DashboardCurvesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -9730,23 +9081,21 @@ export function useGetDashboardCurvesApiV1DashboardCurvesGet<TData = Awaited<Ret
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError> }
+/** @summary Get Dashboard Curves */
 export function useGetDashboardCurvesApiV1DashboardCurvesGet<TData = Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError = HTTPValidationError>(
  params?: GetDashboardCurvesApiV1DashboardCurvesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Dashboard Curves
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError> }
+/** @summary Get Dashboard Curves */
 export function useGetDashboardCurvesApiV1DashboardCurvesGet<TData = Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError = HTTPValidationError>(
  params?: GetDashboardCurvesApiV1DashboardCurvesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError> } {
 
   const queryOptions = getGetDashboardCurvesApiV1DashboardCurvesGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardCurvesApiV1DashboardCurvesGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -9810,9 +9159,10 @@ export const getClusterMetricsApiV1DashboardClusterMetricsGet = async (params?: 
 
 
 export const getGetClusterMetricsApiV1DashboardClusterMetricsGetQueryKey = (params?: GetClusterMetricsApiV1DashboardClusterMetricsGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/dashboard/cluster-metrics`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, HTTPValidationError>;
     }
 
 
@@ -9831,13 +9181,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError> }
 }
 
 export type GetClusterMetricsApiV1DashboardClusterMetricsGetQueryResult = NonNullable<Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>>
 export type GetClusterMetricsApiV1DashboardClusterMetricsGetQueryError = HTTPValidationError
 
 
+/** @summary Get Cluster Metrics */
 export function useGetClusterMetricsApiV1DashboardClusterMetricsGet<TData = Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError = HTTPValidationError>(
  params: undefined |  GetClusterMetricsApiV1DashboardClusterMetricsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -9847,7 +9198,8 @@ export function useGetClusterMetricsApiV1DashboardClusterMetricsGet<TData = Awai
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError> }
+/** @summary Get Cluster Metrics */
 export function useGetClusterMetricsApiV1DashboardClusterMetricsGet<TData = Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError = HTTPValidationError>(
  params?: GetClusterMetricsApiV1DashboardClusterMetricsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -9857,23 +9209,21 @@ export function useGetClusterMetricsApiV1DashboardClusterMetricsGet<TData = Awai
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError> }
+/** @summary Get Cluster Metrics */
 export function useGetClusterMetricsApiV1DashboardClusterMetricsGet<TData = Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError = HTTPValidationError>(
  params?: GetClusterMetricsApiV1DashboardClusterMetricsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Cluster Metrics
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError> }
+/** @summary Get Cluster Metrics */
 export function useGetClusterMetricsApiV1DashboardClusterMetricsGet<TData = Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError = HTTPValidationError>(
  params?: GetClusterMetricsApiV1DashboardClusterMetricsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError> } {
 
   const queryOptions = getGetClusterMetricsApiV1DashboardClusterMetricsGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterMetricsApiV1DashboardClusterMetricsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -9937,9 +9287,10 @@ export const compareModelsApiV1DashboardCompareModelsGet = async (params: Compar
 
 
 export const getCompareModelsApiV1DashboardCompareModelsGetQueryKey = (params?: CompareModelsApiV1DashboardCompareModelsGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/dashboard/compare-models`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, HTTPValidationError>;
     }
 
 
@@ -9958,13 +9309,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError> }
 }
 
 export type CompareModelsApiV1DashboardCompareModelsGetQueryResult = NonNullable<Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>>
 export type CompareModelsApiV1DashboardCompareModelsGetQueryError = HTTPValidationError
 
 
+/** @summary Compare Models */
 export function useCompareModelsApiV1DashboardCompareModelsGet<TData = Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError = HTTPValidationError>(
  params: CompareModelsApiV1DashboardCompareModelsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -9974,7 +9326,8 @@ export function useCompareModelsApiV1DashboardCompareModelsGet<TData = Awaited<R
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError> }
+/** @summary Compare Models */
 export function useCompareModelsApiV1DashboardCompareModelsGet<TData = Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError = HTTPValidationError>(
  params: CompareModelsApiV1DashboardCompareModelsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -9984,23 +9337,21 @@ export function useCompareModelsApiV1DashboardCompareModelsGet<TData = Awaited<R
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError> }
+/** @summary Compare Models */
 export function useCompareModelsApiV1DashboardCompareModelsGet<TData = Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError = HTTPValidationError>(
  params: CompareModelsApiV1DashboardCompareModelsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Compare Models
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError> }
+/** @summary Compare Models */
 export function useCompareModelsApiV1DashboardCompareModelsGet<TData = Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError = HTTPValidationError>(
  params: CompareModelsApiV1DashboardCompareModelsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError> } {
 
   const queryOptions = getCompareModelsApiV1DashboardCompareModelsGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof compareModelsApiV1DashboardCompareModelsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -10064,9 +9415,10 @@ export const getDashboardErrorsApiV1DashboardErrorsGet = async (params?: GetDash
 
 
 export const getGetDashboardErrorsApiV1DashboardErrorsGetQueryKey = (params?: GetDashboardErrorsApiV1DashboardErrorsGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/dashboard/errors`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, HTTPValidationError>;
     }
 
 
@@ -10085,13 +9437,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError> }
 }
 
 export type GetDashboardErrorsApiV1DashboardErrorsGetQueryResult = NonNullable<Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>>
 export type GetDashboardErrorsApiV1DashboardErrorsGetQueryError = HTTPValidationError
 
 
+/** @summary Get Dashboard Errors */
 export function useGetDashboardErrorsApiV1DashboardErrorsGet<TData = Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError = HTTPValidationError>(
  params: undefined |  GetDashboardErrorsApiV1DashboardErrorsGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -10101,7 +9454,8 @@ export function useGetDashboardErrorsApiV1DashboardErrorsGet<TData = Awaited<Ret
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError> }
+/** @summary Get Dashboard Errors */
 export function useGetDashboardErrorsApiV1DashboardErrorsGet<TData = Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError = HTTPValidationError>(
  params?: GetDashboardErrorsApiV1DashboardErrorsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -10111,23 +9465,21 @@ export function useGetDashboardErrorsApiV1DashboardErrorsGet<TData = Awaited<Ret
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError> }
+/** @summary Get Dashboard Errors */
 export function useGetDashboardErrorsApiV1DashboardErrorsGet<TData = Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError = HTTPValidationError>(
  params?: GetDashboardErrorsApiV1DashboardErrorsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Dashboard Errors
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError> }
+/** @summary Get Dashboard Errors */
 export function useGetDashboardErrorsApiV1DashboardErrorsGet<TData = Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError = HTTPValidationError>(
  params?: GetDashboardErrorsApiV1DashboardErrorsGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError> } {
 
   const queryOptions = getGetDashboardErrorsApiV1DashboardErrorsGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getDashboardErrorsApiV1DashboardErrorsGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -10191,9 +9543,10 @@ export const getEvaluationReportApiV1DashboardReportGet = async (params?: GetEva
 
 
 export const getGetEvaluationReportApiV1DashboardReportGetQueryKey = (params?: GetEvaluationReportApiV1DashboardReportGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/dashboard/report`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, HTTPValidationError>;
     }
 
 
@@ -10212,13 +9565,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError> }
 }
 
 export type GetEvaluationReportApiV1DashboardReportGetQueryResult = NonNullable<Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>>
 export type GetEvaluationReportApiV1DashboardReportGetQueryError = HTTPValidationError
 
 
+/** @summary Get Evaluation Report */
 export function useGetEvaluationReportApiV1DashboardReportGet<TData = Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError = HTTPValidationError>(
  params: undefined |  GetEvaluationReportApiV1DashboardReportGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -10228,7 +9582,8 @@ export function useGetEvaluationReportApiV1DashboardReportGet<TData = Awaited<Re
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError> }
+/** @summary Get Evaluation Report */
 export function useGetEvaluationReportApiV1DashboardReportGet<TData = Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError = HTTPValidationError>(
  params?: GetEvaluationReportApiV1DashboardReportGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -10238,23 +9593,21 @@ export function useGetEvaluationReportApiV1DashboardReportGet<TData = Awaited<Re
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError> }
+/** @summary Get Evaluation Report */
 export function useGetEvaluationReportApiV1DashboardReportGet<TData = Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError = HTTPValidationError>(
  params?: GetEvaluationReportApiV1DashboardReportGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Evaluation Report
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError> }
+/** @summary Get Evaluation Report */
 export function useGetEvaluationReportApiV1DashboardReportGet<TData = Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError = HTTPValidationError>(
  params?: GetEvaluationReportApiV1DashboardReportGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError> } {
 
   const queryOptions = getGetEvaluationReportApiV1DashboardReportGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getEvaluationReportApiV1DashboardReportGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -10297,25 +9650,11 @@ export const getSubmitExportApiV1OutputsExportPostUrl = () => {
  */
 export const submitExportApiV1OutputsExportPost = async (exportRequest: ExportRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<submitExportApiV1OutputsExportPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<submitExportApiV1OutputsExportPostResponse>(getSubmitExportApiV1OutputsExportPostUrl(),
+  return orvalFetch<submitExportApiV1OutputsExportPostResponse>(getSubmitExportApiV1OutputsExportPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(exportRequest)
   }
 );}
@@ -10358,9 +9697,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SubmitExportApiV1OutputsExportPostMutationError = HTTPValidationError
     export type SubmitExportApiV1OutputsExportPostMutationVariables = {data: ExportRequest}
 
-    /**
- * @summary Submit Export
- */
+    /** @summary Submit Export */
 export const useSubmitExportApiV1OutputsExportPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof submitExportApiV1OutputsExportPost>>, TError,SubmitExportApiV1OutputsExportPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -10404,25 +9741,11 @@ export const getSubmitExcelExportApiV1OutputsExportExcelPostUrl = () => {
  */
 export const submitExcelExportApiV1OutputsExportExcelPost = async (exportRequest: ExportRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<submitExcelExportApiV1OutputsExportExcelPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<submitExcelExportApiV1OutputsExportExcelPostResponse>(getSubmitExcelExportApiV1OutputsExportExcelPostUrl(),
+  return orvalFetch<submitExcelExportApiV1OutputsExportExcelPostResponse>(getSubmitExcelExportApiV1OutputsExportExcelPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(exportRequest)
   }
 );}
@@ -10465,9 +9788,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SubmitExcelExportApiV1OutputsExportExcelPostMutationError = HTTPValidationError
     export type SubmitExcelExportApiV1OutputsExportExcelPostMutationVariables = {data: ExportRequest}
 
-    /**
- * @summary Submit Excel Export
- */
+    /** @summary Submit Excel Export */
 export const useSubmitExcelExportApiV1OutputsExportExcelPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof submitExcelExportApiV1OutputsExportExcelPost>>, TError,SubmitExcelExportApiV1OutputsExportExcelPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -10532,9 +9853,10 @@ export const getSurvivorshipConfigApiV1OutputsSurvivorshipGet = async (params?: 
 
 
 export const getGetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryKey = (params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/outputs/survivorship`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, HTTPValidationError>;
     }
 
 
@@ -10553,13 +9875,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError> }
 }
 
 export type GetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryResult = NonNullable<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>>
 export type GetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryError = HTTPValidationError
 
 
+/** @summary Get Survivorship Config */
 export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(
  params: undefined |  GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -10569,7 +9892,8 @@ export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awai
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError> }
+/** @summary Get Survivorship Config */
 export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(
  params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -10579,23 +9903,21 @@ export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awai
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError> }
+/** @summary Get Survivorship Config */
 export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(
  params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Survivorship Config
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError> }
+/** @summary Get Survivorship Config */
 export function useGetSurvivorshipConfigApiV1OutputsSurvivorshipGet<TData = Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError = HTTPValidationError>(
  params?: GetSurvivorshipConfigApiV1OutputsSurvivorshipGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError> } {
 
   const queryOptions = getGetSurvivorshipConfigApiV1OutputsSurvivorshipGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getSurvivorshipConfigApiV1OutputsSurvivorshipGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -10646,25 +9968,11 @@ export const getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutUrl = (params
 export const updateSurvivorshipConfigApiV1OutputsSurvivorshipPut = async (survivorshipConfig: SurvivorshipConfig,
     params?: UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutParams, options?: Parameters<typeof orvalFetch>[1]): Promise<updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse>(getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutUrl(params),
+  return orvalFetch<updateSurvivorshipConfigApiV1OutputsSurvivorshipPutResponse>(getUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutUrl(params),
   {
     ...options,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(survivorshipConfig)
   }
 );}
@@ -10707,9 +10015,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationError = HTTPValidationError
     export type UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationVariables = {data: SurvivorshipConfig;params?: UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutParams}
 
-    /**
- * @summary Update Survivorship Config
- */
+    /** @summary Update Survivorship Config */
 export const useUpdateSurvivorshipConfigApiV1OutputsSurvivorshipPut = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof updateSurvivorshipConfigApiV1OutputsSurvivorshipPut>>, TError,UpdateSurvivorshipConfigApiV1OutputsSurvivorshipPutMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -10774,9 +10080,10 @@ export const getModelPackageApiV1OutputsModelPackageGet = async (params?: GetMod
 
 
 export const getGetModelPackageApiV1OutputsModelPackageGetQueryKey = (params?: GetModelPackageApiV1OutputsModelPackageGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/outputs/model-package`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, HTTPValidationError>;
     }
 
 
@@ -10795,13 +10102,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError> }
 }
 
 export type GetModelPackageApiV1OutputsModelPackageGetQueryResult = NonNullable<Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>>
 export type GetModelPackageApiV1OutputsModelPackageGetQueryError = HTTPValidationError
 
 
+/** @summary Get Model Package */
 export function useGetModelPackageApiV1OutputsModelPackageGet<TData = Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError = HTTPValidationError>(
  params: undefined |  GetModelPackageApiV1OutputsModelPackageGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -10811,7 +10119,8 @@ export function useGetModelPackageApiV1OutputsModelPackageGet<TData = Awaited<Re
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError> }
+/** @summary Get Model Package */
 export function useGetModelPackageApiV1OutputsModelPackageGet<TData = Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError = HTTPValidationError>(
  params?: GetModelPackageApiV1OutputsModelPackageGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -10821,23 +10130,21 @@ export function useGetModelPackageApiV1OutputsModelPackageGet<TData = Awaited<Re
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError> }
+/** @summary Get Model Package */
 export function useGetModelPackageApiV1OutputsModelPackageGet<TData = Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError = HTTPValidationError>(
  params?: GetModelPackageApiV1OutputsModelPackageGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Model Package
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError> }
+/** @summary Get Model Package */
 export function useGetModelPackageApiV1OutputsModelPackageGet<TData = Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError = HTTPValidationError>(
  params?: GetModelPackageApiV1OutputsModelPackageGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError> } {
 
   const queryOptions = getGetModelPackageApiV1OutputsModelPackageGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getModelPackageApiV1OutputsModelPackageGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -10880,25 +10187,11 @@ export const getSubmitIncrementalMatchApiV1OutputsIncrementalPostUrl = () => {
  */
 export const submitIncrementalMatchApiV1OutputsIncrementalPost = async (incrementalMatchRequest: IncrementalMatchRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<submitIncrementalMatchApiV1OutputsIncrementalPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<submitIncrementalMatchApiV1OutputsIncrementalPostResponse>(getSubmitIncrementalMatchApiV1OutputsIncrementalPostUrl(),
+  return orvalFetch<submitIncrementalMatchApiV1OutputsIncrementalPostResponse>(getSubmitIncrementalMatchApiV1OutputsIncrementalPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(incrementalMatchRequest)
   }
 );}
@@ -10941,9 +10234,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type SubmitIncrementalMatchApiV1OutputsIncrementalPostMutationError = HTTPValidationError
     export type SubmitIncrementalMatchApiV1OutputsIncrementalPostMutationVariables = {data: IncrementalMatchRequest}
 
-    /**
- * @summary Submit Incremental Match
- */
+    /** @summary Submit Incremental Match */
 export const useSubmitIncrementalMatchApiV1OutputsIncrementalPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof submitIncrementalMatchApiV1OutputsIncrementalPost>>, TError,SubmitIncrementalMatchApiV1OutputsIncrementalPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -11008,9 +10299,10 @@ export const listClustersApiV1OutputsClustersGet = async (params?: ListClustersA
 
 
 export const getListClustersApiV1OutputsClustersGetQueryKey = (params?: ListClustersApiV1OutputsClustersGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/outputs/clusters`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, HTTPValidationError>;
     }
 
 
@@ -11029,13 +10321,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError> }
 }
 
 export type ListClustersApiV1OutputsClustersGetQueryResult = NonNullable<Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>>
 export type ListClustersApiV1OutputsClustersGetQueryError = HTTPValidationError
 
 
+/** @summary List Clusters */
 export function useListClustersApiV1OutputsClustersGet<TData = Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError = HTTPValidationError>(
  params: undefined |  ListClustersApiV1OutputsClustersGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -11045,7 +10338,8 @@ export function useListClustersApiV1OutputsClustersGet<TData = Awaited<ReturnTyp
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError> }
+/** @summary List Clusters */
 export function useListClustersApiV1OutputsClustersGet<TData = Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError = HTTPValidationError>(
  params?: ListClustersApiV1OutputsClustersGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -11055,23 +10349,21 @@ export function useListClustersApiV1OutputsClustersGet<TData = Awaited<ReturnTyp
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError> }
+/** @summary List Clusters */
 export function useListClustersApiV1OutputsClustersGet<TData = Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError = HTTPValidationError>(
  params?: ListClustersApiV1OutputsClustersGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Clusters
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError> }
+/** @summary List Clusters */
 export function useListClustersApiV1OutputsClustersGet<TData = Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError = HTTPValidationError>(
  params?: ListClustersApiV1OutputsClustersGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError> } {
 
   const queryOptions = getListClustersApiV1OutputsClustersGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listClustersApiV1OutputsClustersGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -11138,9 +10430,10 @@ export const getClusterDetailApiV1OutputsClustersClusterIdGet = async (clusterId
 
 export const getGetClusterDetailApiV1OutputsClustersClusterIdGetQueryKey = (clusterId: string,
     params?: GetClusterDetailApiV1OutputsClustersClusterIdGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/outputs/clusters/${clusterId}`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, HTTPValidationError>;
     }
 
 
@@ -11160,13 +10453,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, enabled: clusterId !== null && clusterId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, enabled: clusterId !== null && clusterId !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError> }
 }
 
 export type GetClusterDetailApiV1OutputsClustersClusterIdGetQueryResult = NonNullable<Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>>
 export type GetClusterDetailApiV1OutputsClustersClusterIdGetQueryError = HTTPValidationError
 
 
+/** @summary Get Cluster Detail */
 export function useGetClusterDetailApiV1OutputsClustersClusterIdGet<TData = Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError = HTTPValidationError>(
  clusterId: string,
     params: undefined |  GetClusterDetailApiV1OutputsClustersClusterIdGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError, TData>> & Pick<
@@ -11177,7 +10471,8 @@ export function useGetClusterDetailApiV1OutputsClustersClusterIdGet<TData = Awai
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError> }
+/** @summary Get Cluster Detail */
 export function useGetClusterDetailApiV1OutputsClustersClusterIdGet<TData = Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError = HTTPValidationError>(
  clusterId: string,
     params?: GetClusterDetailApiV1OutputsClustersClusterIdGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError, TData>> & Pick<
@@ -11188,25 +10483,23 @@ export function useGetClusterDetailApiV1OutputsClustersClusterIdGet<TData = Awai
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError> }
+/** @summary Get Cluster Detail */
 export function useGetClusterDetailApiV1OutputsClustersClusterIdGet<TData = Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError = HTTPValidationError>(
  clusterId: string,
     params?: GetClusterDetailApiV1OutputsClustersClusterIdGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Cluster Detail
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError> }
+/** @summary Get Cluster Detail */
 export function useGetClusterDetailApiV1OutputsClustersClusterIdGet<TData = Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError = HTTPValidationError>(
  clusterId: string,
     params?: GetClusterDetailApiV1OutputsClustersClusterIdGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError> } {
 
   const queryOptions = getGetClusterDetailApiV1OutputsClustersClusterIdGetQueryOptions(clusterId,params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getClusterDetailApiV1OutputsClustersClusterIdGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -11270,9 +10563,10 @@ export const listTombstonesApiV1OutputsTombstonesGet = async (params?: ListTombs
 
 
 export const getListTombstonesApiV1OutputsTombstonesGetQueryKey = (params?: ListTombstonesApiV1OutputsTombstonesGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/outputs/tombstones`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, HTTPValidationError>;
     }
 
 
@@ -11291,13 +10585,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError> }
 }
 
 export type ListTombstonesApiV1OutputsTombstonesGetQueryResult = NonNullable<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>>
 export type ListTombstonesApiV1OutputsTombstonesGetQueryError = HTTPValidationError
 
 
+/** @summary List Tombstones */
 export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(
  params: undefined |  ListTombstonesApiV1OutputsTombstonesGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -11307,7 +10602,8 @@ export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<Retur
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError> }
+/** @summary List Tombstones */
 export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(
  params?: ListTombstonesApiV1OutputsTombstonesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -11317,23 +10613,21 @@ export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<Retur
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError> }
+/** @summary List Tombstones */
 export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(
  params?: ListTombstonesApiV1OutputsTombstonesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Tombstones
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError> }
+/** @summary List Tombstones */
 export function useListTombstonesApiV1OutputsTombstonesGet<TData = Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError = HTTPValidationError>(
  params?: ListTombstonesApiV1OutputsTombstonesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError> } {
 
   const queryOptions = getListTombstonesApiV1OutputsTombstonesGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listTombstonesApiV1OutputsTombstonesGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -11397,9 +10691,10 @@ export const listBridgeItemsApiV1OutputsBridgesGet = async (params?: ListBridgeI
 
 
 export const getListBridgeItemsApiV1OutputsBridgesGetQueryKey = (params?: ListBridgeItemsApiV1OutputsBridgesGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/outputs/bridges`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, HTTPValidationError>;
     }
 
 
@@ -11418,13 +10713,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError> }
 }
 
 export type ListBridgeItemsApiV1OutputsBridgesGetQueryResult = NonNullable<Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>>
 export type ListBridgeItemsApiV1OutputsBridgesGetQueryError = HTTPValidationError
 
 
+/** @summary List Bridge Items */
 export function useListBridgeItemsApiV1OutputsBridgesGet<TData = Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError = HTTPValidationError>(
  params: undefined |  ListBridgeItemsApiV1OutputsBridgesGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError, TData>> & Pick<
         DefinedInitialDataOptions<
@@ -11434,7 +10730,8 @@ export function useListBridgeItemsApiV1OutputsBridgesGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError> }
+/** @summary List Bridge Items */
 export function useListBridgeItemsApiV1OutputsBridgesGet<TData = Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError = HTTPValidationError>(
  params?: ListBridgeItemsApiV1OutputsBridgesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError, TData>> & Pick<
         UndefinedInitialDataOptions<
@@ -11444,23 +10741,21 @@ export function useListBridgeItemsApiV1OutputsBridgesGet<TData = Awaited<ReturnT
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError> }
+/** @summary List Bridge Items */
 export function useListBridgeItemsApiV1OutputsBridgesGet<TData = Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError = HTTPValidationError>(
  params?: ListBridgeItemsApiV1OutputsBridgesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary List Bridge Items
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError> }
+/** @summary List Bridge Items */
 export function useListBridgeItemsApiV1OutputsBridgesGet<TData = Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError = HTTPValidationError>(
  params?: ListBridgeItemsApiV1OutputsBridgesGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError> } {
 
   const queryOptions = getListBridgeItemsApiV1OutputsBridgesGetQueryOptions(params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof listBridgeItemsApiV1OutputsBridgesGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }
@@ -11504,25 +10799,11 @@ export const getResolveBridgeApiV1OutputsBridgesBridgeIdResolvePostUrl = (bridge
 export const resolveBridgeApiV1OutputsBridgesBridgeIdResolvePost = async (bridgeId: string,
     bridgeResolveRequest: BridgeResolveRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<resolveBridgeApiV1OutputsBridgesBridgeIdResolvePostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<resolveBridgeApiV1OutputsBridgesBridgeIdResolvePostResponse>(getResolveBridgeApiV1OutputsBridgesBridgeIdResolvePostUrl(bridgeId),
+  return orvalFetch<resolveBridgeApiV1OutputsBridgesBridgeIdResolvePostResponse>(getResolveBridgeApiV1OutputsBridgesBridgeIdResolvePostUrl(bridgeId),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(bridgeResolveRequest)
   }
 );}
@@ -11565,9 +10846,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ResolveBridgeApiV1OutputsBridgesBridgeIdResolvePostMutationError = HTTPValidationError
     export type ResolveBridgeApiV1OutputsBridgesBridgeIdResolvePostMutationVariables = {bridgeId: string;data: BridgeResolveRequest}
 
-    /**
- * @summary Resolve Bridge
- */
+    /** @summary Resolve Bridge */
 export const useResolveBridgeApiV1OutputsBridgesBridgeIdResolvePost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof resolveBridgeApiV1OutputsBridgesBridgeIdResolvePost>>, TError,ResolveBridgeApiV1OutputsBridgesBridgeIdResolvePostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -11611,25 +10890,11 @@ export const getScorePairChartApiV1ChartsScorePairPostUrl = () => {
  */
 export const scorePairChartApiV1ChartsScorePairPost = async (scorePairRequest: ScorePairRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<scorePairChartApiV1ChartsScorePairPostResponse> => {
 
-    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
-    if (!h) return {};
-    if (h instanceof Headers) return Object.fromEntries(h.entries());
-    if (Symbol.iterator in h) {
-      return Object.fromEntries(
-        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
-      );
-    }
-    const headers: Record<string, string | readonly string[]> = {};
-    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
-      if (value !== undefined) headers[name] = value;
-    }
-    return headers;
-  };
-return orvalFetch<scorePairChartApiV1ChartsScorePairPostResponse>(getScorePairChartApiV1ChartsScorePairPostUrl(),
+  return orvalFetch<scorePairChartApiV1ChartsScorePairPostResponse>(getScorePairChartApiV1ChartsScorePairPostUrl(),
   {
     ...options,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    headers: getHeaders({ 'Content-Type': 'application/json' }, options?.headers),
     body: JSON.stringify(scorePairRequest)
   }
 );}
@@ -11672,9 +10937,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type ScorePairChartApiV1ChartsScorePairPostMutationError = HTTPValidationError
     export type ScorePairChartApiV1ChartsScorePairPostMutationVariables = {data: ScorePairRequest}
 
-    /**
- * @summary Score Pair Chart
- */
+    /** @summary Score Pair Chart */
 export const useScorePairChartApiV1ChartsScorePairPost = <TError = HTTPValidationError,
     TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof scorePairChartApiV1ChartsScorePairPost>>, TError,ScorePairChartApiV1ChartsScorePairPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient): UseMutationResult<
@@ -11742,9 +11005,10 @@ export const getChartSpecApiV1ChartsKindGet = async (kind: string,
 
 export const getGetChartSpecApiV1ChartsKindGetQueryKey = (kind: string,
     params?: GetChartSpecApiV1ChartsKindGetParams,) => {
-    return [
+    const queryKey = [
     `/api/v1/charts/${kind}`, ...(params ? [params] : [])
     ] as const;
+    return queryKey as DataTag<typeof queryKey, Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, HTTPValidationError>;
     }
 
 
@@ -11764,13 +11028,14 @@ const {query: queryOptions, request: requestOptions} = options ?? {};
 
 
 
-   return  { queryKey, queryFn, enabled: kind !== null && kind !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+   return  { queryKey, queryFn, enabled: kind !== null && kind !== undefined, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError, TData> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError> }
 }
 
 export type GetChartSpecApiV1ChartsKindGetQueryResult = NonNullable<Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>>
 export type GetChartSpecApiV1ChartsKindGetQueryError = HTTPValidationError
 
 
+/** @summary Get Chart Spec */
 export function useGetChartSpecApiV1ChartsKindGet<TData = Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError = HTTPValidationError>(
  kind: string,
     params: undefined |  GetChartSpecApiV1ChartsKindGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError, TData>> & Pick<
@@ -11781,7 +11046,8 @@ export function useGetChartSpecApiV1ChartsKindGet<TData = Awaited<ReturnType<typ
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError> }
+/** @summary Get Chart Spec */
 export function useGetChartSpecApiV1ChartsKindGet<TData = Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError = HTTPValidationError>(
  kind: string,
     params?: GetChartSpecApiV1ChartsKindGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError, TData>> & Pick<
@@ -11792,25 +11058,23 @@ export function useGetChartSpecApiV1ChartsKindGet<TData = Awaited<ReturnType<typ
         > , 'initialData'
       >, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError> }
+/** @summary Get Chart Spec */
 export function useGetChartSpecApiV1ChartsKindGet<TData = Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError = HTTPValidationError>(
  kind: string,
     params?: GetChartSpecApiV1ChartsKindGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
-  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
-/**
- * @summary Get Chart Spec
- */
-
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError> }
+/** @summary Get Chart Spec */
 export function useGetChartSpecApiV1ChartsKindGet<TData = Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError = HTTPValidationError>(
  kind: string,
     params?: GetChartSpecApiV1ChartsKindGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
  , queryClient?: QueryClient
- ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError> } {
 
   const queryOptions = getGetChartSpecApiV1ChartsKindGetQueryOptions(kind,params,options)
 
-  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, Awaited<ReturnType<typeof getChartSpecApiV1ChartsKindGet>>, TError> };
 
   return withQueryKey(query, queryOptions.queryKey);
 }

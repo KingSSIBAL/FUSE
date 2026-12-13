@@ -43,6 +43,8 @@ function seedProj(id: string, overrides: Partial<ProjectMetadata> = {}): void {
 
 describe('LibrariesEditor CRUD, filtering, pagination & accessibility', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     vi.clearAllMocks();
   });
@@ -136,6 +138,8 @@ describe('LibrariesEditor CRUD, filtering, pagination & accessibility', () => {
 
 describe('LibrariesEditor override deduplication & conflict replacement', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     vi.clearAllMocks();
   });
@@ -227,6 +231,8 @@ describe('LibrariesEditor override deduplication & conflict replacement', () => 
 
 describe('LibrariesEditor race conditions & mutation error handling', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     vi.clearAllMocks();
   });
@@ -286,6 +292,8 @@ describe('LibrariesEditor race conditions & mutation error handling', () => {
 
 describe('LibrariesEditor mutation error handling & project switch guard', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     vi.clearAllMocks();
   });
@@ -388,6 +396,8 @@ describe('LibrariesEditor mutation error handling & project switch guard', () =>
 
 describe('LibrariesEditor fuse:save-active shortcut (W3-S5-06)', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     vi.clearAllMocks();
   });

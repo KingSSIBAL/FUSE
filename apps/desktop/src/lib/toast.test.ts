@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import fc from 'fast-check';
 import { notifications } from '@mantine/notifications';

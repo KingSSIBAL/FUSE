@@ -5,7 +5,8 @@ import { act, fireEvent, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { renderWithMantine } from '@/test/utils';
 import { useUIStore } from '@/state/useUIStore';
-import { SltIframeBridge, SltPostMessageSchema } from './SltIframeBridge';
+import { SltIframeBridge } from './SltIframeBridge';
+import { SltPostMessageSchema } from './labelValidator';
 
 const NONCE = 'f0e1d2c3b4a5968778695a4b3c2d1e0f';
 const ORIGIN = 'http://127.0.0.1:8001';

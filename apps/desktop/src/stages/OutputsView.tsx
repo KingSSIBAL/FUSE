@@ -25,7 +25,7 @@ import {
   type ExportDatasetType,
 } from './outputs/exportHelpers';
 
-export { ExportPanel, IncrementalMatchingView, type ExportDatasetType };
+export { ExportPanel, IncrementalMatchingView };
 
 export function OutputsView(): React.JSX.Element {
   const rawSubStep = useUIStore((s) => s.activeSubStep.outputs);

@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import type { ProfileColumnStats } from '@/api/generated/model';
 import { mapProfileColumn } from './profileMappers';
