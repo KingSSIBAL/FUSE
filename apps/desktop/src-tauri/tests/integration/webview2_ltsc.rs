@@ -1,11 +1,6 @@
 //! Integration tests for Windows 10 LTSC / air-gapped `WebView2` pre-launch detection.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{unique_temp_dir, EnvVarGuard, TestResult, ENV_LOCK};
+use crate::common::{unique_temp_dir, EnvVarGuard, TestResult, ENV_LOCK};
 use fuse_desktop_lib::{
     build_missing_webview2_dialog_command, default_evergreen_install_dirs,
     detect_webview2_runtime_with, ensure_webview2_available, ensure_webview2_available_with,

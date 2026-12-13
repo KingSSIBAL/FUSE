@@ -2,12 +2,7 @@
 //! covering `get_engine_endpoint`, `restart_engine`, `export_diagnostics_bundle`,
 //! and `handle_close_requested`.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{
+use crate::common::{
     build_mock_app, invoke_ipc, read_zip_entries_with_py, require_python_interpreter,
     unique_temp_dir, write_mock_sidecar_wrapper, write_platform_script, EnvVarGuard,
     MockHttpResponse, MockHttpServer, TestResult, ENV_LOCK,

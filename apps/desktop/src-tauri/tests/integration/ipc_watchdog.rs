@@ -1,12 +1,7 @@
 //! In-process Tauri IPC integration tests for watchdog auto-restart,
 //! circuit-breaker re-arming, shutdown barrier, and live-hang grace window.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{
+use crate::common::{
     build_mock_app, invoke_ipc, require_python_interpreter, unique_temp_dir,
     write_mock_sidecar_wrapper, write_platform_script, write_python_wrapper, EnvVarGuard,
     MockHttpServer, TestResult, ENV_LOCK,
