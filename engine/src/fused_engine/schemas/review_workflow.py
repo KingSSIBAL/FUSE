@@ -27,6 +27,8 @@ class ReviewRoundCreateRequest(FuseBaseModel):
     mix_uncertain: float = Field(default=0.7, ge=0.0, le=1.0)
     mix_random: float = Field(default=0.2, ge=0.0, le=1.0)
     mix_suspicious: float = Field(default=0.1, ge=0.0, le=1.0)
+    sampling_strategy: Literal["cte", "oasis"] = "cte"
+    ltt_clerical_only: bool = False
 
 
 class ReviewRoundResponse(FuseBaseModel):
