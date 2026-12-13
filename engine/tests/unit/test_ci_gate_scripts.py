@@ -1535,6 +1535,16 @@ def test_ci_accuracy_lowmem_split_and_path_filter_matrix() -> None:
         "CHANGELOG.md",
         "THIRD_PARTY_NOTICES.txt",
         "docs/licenses.md",
+        "docs/perf/math_formal_cert.json",
+        "apps/desktop/src-tauri/deny.toml",
+        "apps/desktop/src-tauri/capabilities/default.json",
+        "apps/desktop/src-tauri/tauri.conf.json",
+        "apps/desktop/src-tauri/tauri.installer.conf.json",
+        "apps/desktop/src-tauri/windows-app-manifest.xml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "apps/desktop/src-tauri/Cargo.toml",
+        "crates/*/Cargo.toml",
         ".github/workflows/**",
     ):
         assert expected_py in filters["py"]
@@ -1543,7 +1553,15 @@ def test_ci_accuracy_lowmem_split_and_path_filter_matrix() -> None:
     assert {"apps/desktop/src/**", "apps/desktop/public/**", "pnpm-workspace.yaml", "package.json"} <= set(
         filters["ui"]
     )
-    assert {"apps/desktop/src-tauri/**", "rust-toolchain.toml"} <= set(filters["rust"])
+    assert {
+        "apps/desktop/src-tauri/**",
+        "rust-toolchain.toml",
+        "engine/uv.lock",
+        "engine/pyproject.toml",
+        "apps/desktop/src/bindings.ts",
+        "scripts/swarm_worktree.ps1",
+        "tools/check_drift.py",
+    } <= set(filters["rust"])
 
     assert "needs" not in jobs["workflow-security"]
     assert "if" not in jobs["workflow-security"]
@@ -1569,6 +1587,60 @@ def test_ci_accuracy_lowmem_split_and_path_filter_matrix() -> None:
                 assert sha_pin_re.fullmatch(str(uses)), f"ci.yml:{jname} unpinned: {uses}"
             if (run_body := step.get("run")) is not None:
                 assert "${{" not in str(run_body), f"ci.yml:{jname} interpolation in run"
+
+
+def _expand_glob_braces(pattern: str) -> list[str]:
+    match = re.search(r"\{([^{}]+)\}", pattern)
+    if match is None:
+        return [pattern]
+    prefix, suffix = pattern[: match.start()], pattern[match.end() :]
+    return [p for alt in match.group(1).split(",") for p in _expand_glob_braces(f"{prefix}{alt}{suffix}")]
+
+
+def _glob_matches_posix(pattern: str, rel_path: str) -> bool:
+    for expanded in _expand_glob_braces(pattern):
+        regex = re.escape(expanded).replace(r"\*\*/", "(?:.+/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+        if re.fullmatch(regex.replace(r"\?", "[^/]"), rel_path):
+            return True
+    return False
+
+
+def test_ci_path_filters_guard_contracts_and_skip_prose_docs() -> None:
+    """Verify newly guarded contract/footprint paths trigger CI gates while pure prose docs skip all gates."""
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    filter_step = ci_wf["jobs"]["changes"]["steps"][0]
+    filters: dict[str, list[str]] = yaml.safe_load(str(filter_step["with"]["filters"]))
+
+    guarded_py = (
+        "docs/perf/math_formal_cert.json",
+        "apps/desktop/src-tauri/deny.toml",
+        "apps/desktop/src-tauri/capabilities/default.json",
+        "apps/desktop/src-tauri/tauri.conf.json",
+        "apps/desktop/src-tauri/tauri.installer.conf.json",
+        "apps/desktop/src-tauri/windows-app-manifest.xml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "apps/desktop/src-tauri/Cargo.toml",
+        "crates/fuse-shell-core/Cargo.toml",
+    )
+    for rel in guarded_py:
+        assert any(_glob_matches_posix(pat, rel) for pat in filters["py"]), f"{rel} not matched by py filter"
+
+    guarded_rust = (
+        "engine/uv.lock",
+        "engine/pyproject.toml",
+        "apps/desktop/src/bindings.ts",
+        "scripts/swarm_worktree.ps1",
+        "tools/check_drift.py",
+    )
+    for rel in guarded_rust:
+        assert any(_glob_matches_posix(pat, rel) for pat in filters["rust"]), f"{rel} not matched by rust filter"
+
+    for doc_path in ("docs/PRD.md", "docs/TDD.md", "README.md"):
+        matched = [
+            (group, pat) for group, pats in filters.items() for pat in pats if _glob_matches_posix(pat, doc_path)
+        ]
+        assert matched == [], f"Prose doc {doc_path} unexpectedly matched CI filters: {matched}"
 
 
 def test_ci_verify_aggregator_script_semantics() -> None:
@@ -1626,6 +1698,10 @@ def test_shard_py_tests_measured_durations_and_overhead_balance(tmp_path: Path) 
     sharder = _load_tool("fuse_test_shard_py_tests_weighted", "shard_py_tests.py")
     eng_root = _REPO_ROOT / "engine"
     files = sharder.collect_test_files(eng_root)
+    missing_weights = [p.as_posix() for p in files if p.as_posix() not in sharder._MEASURED_WEIGHT_MS]
+    assert missing_weights == [], f"Unlisted test files falling back to byte size: {missing_weights}"
+    assert sharder.file_weight_ms(eng_root, Path("tests/unit/test_mutation_fork.py")) >= 25_000
+    assert sharder.file_weight_ms(eng_root, Path("tests/unit/test_cr_schemata.py")) > 0
     buckets = sharder.partition_shards(eng_root, files, 4)
 
     sbom_rel = "tests/unit/test_generate_sbom.py"

@@ -34,6 +34,7 @@ _MEASURED_WEIGHT_MS: dict[str, int] = {
     "tests/unit/test_bench_10m_scale.py": 25_715,
     "tests/unit/test_cluster_runner_metrics_remediation.py": 25_461,
     "tests/unit/test_seed_reproducibility.py": 25_208,
+    "tests/unit/test_mutation_fork.py": 25_000,  # POSIX os.fork() floor (3_700 ms active + 7_955 ms wall measured on Windows)
     "tests/unit/test_export_mi_fd_remediation.py": 23_194,
     "tests/unit/test_training_retrain.py": 23_027,
     "tests/integration/test_chaos_recovery.py": 22_633,
@@ -46,8 +47,8 @@ _MEASURED_WEIGHT_MS: dict[str, int] = {
     "tests/unit/test_calibration_ltt.py": 15_737,
     "tests/unit/test_bump_version_and_release.py": 15_499,
     "tests/unit/test_predict_runner.py": 15_498,
-    "tests/unit/test_mutation_fork.py": 15_000,  # POSIX os.fork() floor (5_131 ms measured on Windows)
     "tests/unit/test_ci_gate_scripts.py": 13_677,
+    "tests/unit/test_cr_schemata.py": 13_110,
     "tests/unit/test_cluster_active_nodes.py": 12_747,
     "tests/integration/test_wave3_stack_c_wiring.py": 12_397,
     "tests/unit/test_property_invariants.py": 11_478,
