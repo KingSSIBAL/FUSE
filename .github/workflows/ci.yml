@@ -95,10 +95,7 @@ jobs:
               - 'CHANGELOG.md'
               - 'THIRD_PARTY_NOTICES.txt'
               - 'docs/licenses.md'
-              - '.github/workflows/ci.yml'
-              - '.github/workflows/pages.yml'
-              - '.github/workflows/nightly-assurance.yml'
-              - '.github/workflows/release.yml'
+              - '.github/workflows/**'
               - '.github/dependabot.yml'
             version_files:
               - 'apps/desktop/package.json'
@@ -112,10 +109,13 @@ jobs:
               - 'Cargo.lock'
             ui:
               - 'apps/desktop/src/**'
+              - 'apps/desktop/public/**'
               - 'apps/desktop/e2e/**'
               - 'apps/desktop/e2e-tauri/**'
               - 'apps/desktop/package.json'
               - 'apps/desktop/index.html'
+              - 'package.json'
+              - 'pnpm-workspace.yaml'
               - 'pnpm-lock.yaml'
               - 'apps/desktop/*.{ts,js,mjs,json}'
               - '.node-version'
@@ -127,6 +127,7 @@ jobs:
               - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
+              - 'rust-toolchain.toml'
               - '.cargo/**'
               - '.config/nextest.toml'
               - 'Justfile'
@@ -607,6 +608,10 @@ jobs:
               if res not in req:
                   failures.append(f"{job}={res} (expected {sorted(req)})")
               print(f"{job}: {res}")
+          tests_res = needs.get("verify-py-tests", {}).get("result")
+          cov_res = needs.get("verify-py-cov", {}).get("result")
+          if tests_res == "success" and cov_res != "success":
+              failures.append(f"verify-py-cov={cov_res} (expected ['success'] when verify-py-tests=success)")
           if failures:
               print("Gate failure(s): " + ", ".join(failures), file=sys.stderr)
               sys.exit(1)

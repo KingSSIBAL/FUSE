@@ -1525,13 +1525,15 @@ def test_ci_accuracy_lowmem_split_and_path_filter_matrix() -> None:
         "CHANGELOG.md",
         "THIRD_PARTY_NOTICES.txt",
         "docs/licenses.md",
-        ".github/workflows/ci.yml",
+        ".github/workflows/**",
     ):
         assert expected_py in filters["py"]
     assert "apps/desktop/package.json" in filters["version_files"]
     assert "apps/desktop/src-tauri/Cargo.toml" in filters["version_files"]
-    assert "apps/desktop/src/**" in filters["ui"]
-    assert "apps/desktop/src-tauri/**" in filters["rust"]
+    assert {"apps/desktop/src/**", "apps/desktop/public/**", "pnpm-workspace.yaml", "package.json"} <= set(
+        filters["ui"]
+    )
+    assert {"apps/desktop/src-tauri/**", "rust-toolchain.toml"} <= set(filters["rust"])
 
     assert "needs" not in jobs["workflow-security"]
     assert "if" not in jobs["workflow-security"]
@@ -1578,6 +1580,11 @@ def test_ci_verify_aggregator_script_semantics() -> None:
         name: {"result": "success" if name in {"changes", "workflow-security"} else "skipped"} for name in all_needs
     }
     failed_tests_pr = {**all_needs, "verify-py-tests": {"result": "failure"}, "verify-py-cov": {"result": "skipped"}}
+    tests_ok_cov_skipped_pr = {
+        **all_needs,
+        "verify-py-tests": {"result": "success"},
+        "verify-py-cov": {"result": "skipped"},
+    }
     cancelled_pr = {**all_needs, "verify-ui": {"result": "cancelled"}}
     push_skip = {**all_needs, "verify-ui": {"result": "skipped"}}
     changes_skipped_pr = {**docs_pr, "changes": {"result": "skipped"}}
@@ -1586,6 +1593,7 @@ def test_ci_verify_aggregator_script_semantics() -> None:
     cases = (
         ("pull_request", docs_pr, 0),
         ("pull_request", failed_tests_pr, 1),
+        ("pull_request", tests_ok_cov_skipped_pr, 1),
         ("pull_request", cancelled_pr, 1),
         ("push", push_skip, 1),
         ("push", all_needs, 0),
