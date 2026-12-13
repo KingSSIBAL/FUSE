@@ -58,10 +58,86 @@ jobs:
           advanced-security: false
           annotations: true
 
+  changes:
+    name: Detect changed paths
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      py: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.py == 'true') && 'true' || 'false' }}
+      py_lint: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.py == 'true' || steps.filter.outputs.version_files == 'true') && 'true' || 'false' }}
+      ui: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.ui == 'true') && 'true' || 'false' }}
+      rust: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true') && 'true' || 'false' }}
+      e2e: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.py == 'true' || steps.filter.outputs.ui == 'true') && 'true' || 'false' }}
+    steps:
+      - name: Detect changed paths on pull requests
+        id: filter
+        if: github.event_name == 'pull_request'
+        uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+        with:
+          filters: |
+            py:
+              - 'engine/**'
+              - 'tools/**'
+              - 'packaging/**'
+              - 'Justfile'
+              - 'openapi.json'
+              - '.node-version'
+              - 'site/**'
+              - 'resources/**'
+              - 'scripts/**'
+              - 'package.json'
+              - 'pyproject.toml'
+              - 'CITATION.cff'
+              - 'SECURITY.md'
+              - 'CHANGELOG.md'
+              - 'THIRD_PARTY_NOTICES.txt'
+              - 'docs/licenses.md'
+              - '.github/workflows/ci.yml'
+              - '.github/workflows/pages.yml'
+              - '.github/workflows/nightly-assurance.yml'
+              - '.github/workflows/release.yml'
+              - '.github/dependabot.yml'
+            version_files:
+              - 'apps/desktop/package.json'
+              - 'apps/desktop/src/context/EngineContext.tsx'
+              - 'apps/desktop/src-tauri/Cargo.toml'
+              - 'crates/fuse-shell-core/Cargo.toml'
+              - 'crates/fuse-shell-core/src/supervisor.rs'
+              - 'apps/desktop/src-tauri/src/supervisor.rs'
+              - 'apps/desktop/src-tauri/tauri.conf.json'
+              - 'apps/desktop/src-tauri/windows-app-manifest.xml'
+              - 'Cargo.lock'
+            ui:
+              - 'apps/desktop/src/**'
+              - 'apps/desktop/e2e/**'
+              - 'apps/desktop/e2e-tauri/**'
+              - 'apps/desktop/package.json'
+              - 'apps/desktop/index.html'
+              - 'pnpm-lock.yaml'
+              - 'apps/desktop/*.{ts,js,mjs,json}'
+              - '.node-version'
+              - 'openapi.json'
+              - 'Justfile'
+              - '.github/workflows/ci.yml'
+            rust:
+              - 'apps/desktop/src-tauri/**'
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.cargo/**'
+              - '.config/nextest.toml'
+              - 'Justfile'
+              - '.github/workflows/ci.yml'
+
   verify-py-lint:
     name: Verify Python Lint & Drift
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.py_lint == 'true'
     permissions:
       contents: read
     steps:
@@ -104,6 +180,8 @@ jobs:
     name: Verify Python Contracts
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.py == 'true'
     env:
       FUSE_DUCKDB_EXTENSIONS_DIR: ~/.cache/fuse-duckdb-extensions
     permissions:
@@ -156,6 +234,8 @@ jobs:
     name: Verify Python Tests (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.py == 'true'
     env:
       FUSE_DUCKDB_EXTENSIONS_DIR: ~/.cache/fuse-duckdb-extensions
     permissions:
@@ -254,7 +334,8 @@ jobs:
     name: Verify Python Coverage (>= 90%)
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    needs: [verify-py-tests]
+    needs: [changes, verify-py-tests]
+    if: success() && (github.event_name != 'pull_request' || needs.changes.outputs.py == 'true')
     permissions:
       contents: read
     steps:
@@ -294,9 +375,11 @@ jobs:
           uv run --frozen --directory engine coverage report --fail-under=90
 
   verify-py-accuracy:
-    name: Verify Python Accuracy & Lowmem
+    name: Verify Python Accuracy
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.py == 'true'
     env:
       FUSE_DUCKDB_EXTENSIONS_DIR: ~/.cache/fuse-duckdb-extensions
     permissions:
@@ -329,16 +412,56 @@ jobs:
         run: |
           uv run --frozen --directory engine python -c 'import duckdb, os, pathlib; ext = pathlib.Path(os.environ["FUSE_DUCKDB_EXTENSIONS_DIR"]).expanduser(); ext.mkdir(parents=True, exist_ok=True); c = duckdb.connect(":memory:", config={"extension_directory": str(ext)}); c.execute("INSTALL excel"); c.execute("INSTALL splink_udfs FROM community")'
 
-      - name: Run Python accuracy and lowmem integration suites
+      - name: Run Python accuracy integration suite
+        run: uv run --frozen --directory engine pytest -n auto --maxprocesses=4 tests/integration -m "accuracy" --tb=short -q
+
+  verify-py-lowmem:
+    name: Verify Python Lowmem
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.py == 'true'
+    env:
+      FUSE_DUCKDB_EXTENSIONS_DIR: ~/.cache/fuse-duckdb-extensions
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Cache Linux DuckDB extensions
+        id: duckdb-ext-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fuse-duckdb-extensions
+          key: duckdb-ext-v1.5.6-${{ runner.os }}-${{ hashFiles('engine/uv.lock') }}
+
+      - name: Install Linux DuckDB extensions (excel, splink_udfs)
+        if: steps.duckdb-ext-cache.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          uv run --frozen --directory engine pytest -n auto --maxprocesses=4 tests/integration -m "accuracy" --tb=short -q
-          uv run --frozen --directory engine pytest tests/integration -m "lowmem" --tb=short -q
+          uv run --frozen --directory engine python -c 'import duckdb, os, pathlib; ext = pathlib.Path(os.environ["FUSE_DUCKDB_EXTENSIONS_DIR"]).expanduser(); ext.mkdir(parents=True, exist_ok=True); c = duckdb.connect(":memory:", config={"extension_directory": str(ext)}); c.execute("INSTALL excel"); c.execute("INSTALL splink_udfs FROM community")'
+
+      - name: Run Python lowmem integration suite (serial)
+        run: uv run --frozen --directory engine pytest tests/integration -m "lowmem" --tb=short -q
 
   verify-ui:
     name: Verify UI
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.ui == 'true'
     permissions:
       contents: read
     steps:
@@ -388,6 +511,8 @@ jobs:
     name: Verify Rust & Coverage (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 35
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     env:
       CARGO_INCREMENTAL: "0"
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -444,16 +569,55 @@ jobs:
     name: Verify (Windows x64)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-security, verify-py-lint, verify-py-contract, verify-py-cov, verify-py-accuracy, verify-ui, verify-rust]
+    if: always()
+    needs:
+      - changes
+      - workflow-security
+      - verify-py-lint
+      - verify-py-contract
+      - verify-py-tests
+      - verify-py-cov
+      - verify-py-accuracy
+      - verify-py-lowmem
+      - verify-ui
+      - verify-rust
+      - verify-e2e
+      - audit
     permissions: {}
     steps:
-      - name: Confirm parallel verification gates succeeded
-        run: echo "workflow-security, verify-py-lint, verify-py-contract, verify-py-cov, verify-py-accuracy, verify-ui, and verify-rust passed"
+      - name: Enforce all non-skipped gates succeeded
+        shell: bash
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          needs = json.loads(os.environ["NEEDS_JSON"])
+          event_name = os.environ["EVENT_NAME"]
+          always_required = {"changes", "workflow-security"}
+          allowed = {"success", "skipped"} if event_name == "pull_request" else {"success"}
+          failures = []
+          for job, info in sorted(needs.items()):
+              res = info.get("result")
+              req = {"success"} if job in always_required else allowed
+              if res not in req:
+                  failures.append(f"{job}={res} (expected {sorted(req)})")
+              print(f"{job}: {res}")
+          if failures:
+              print("Gate failure(s): " + ", ".join(failures), file=sys.stderr)
+              sys.exit(1)
+          PY
 
   verify-e2e:
     name: Verify E2E (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.e2e == 'true'
     env:
       FUSE_DUCKDB_EXTENSIONS_DIR: ~/.cache/fuse-duckdb-extensions
     permissions:
@@ -554,6 +718,8 @@ jobs:
     name: Security & Dependency Audit
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.py == 'true' || needs.changes.outputs.ui == 'true' || needs.changes.outputs.rust == 'true'
     permissions:
       contents: read
     steps:
