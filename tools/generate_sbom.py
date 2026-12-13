@@ -280,12 +280,19 @@ def _collect_rust_components(repo_root: Path) -> tuple[list[dict[str, Any]], str
     ]
     meta = json.loads(_run([cargo, *c_args]))
     rt_ids = _resolve_rust_runtime_pkg_ids(meta)
+    local_ids = {str(m) for m in meta.get("workspace_members", [])}
     lock_hashes = _load_cargo_lock_hashes(repo_root)
     rust: list[dict[str, Any]] = []
     for p in meta.get("packages", []):
         name = str(p.get("name", ""))
         ver = str(p.get("version", ""))
-        if not name or name == "fuse-desktop" or (rt_ids is not None and str(p.get("id", "")) not in rt_ids):
+        pkg_id = str(p.get("id", ""))
+        if (
+            not name
+            or name in {"fuse-desktop", "fuse-shell-core"}
+            or pkg_id in local_ids
+            or (rt_ids is not None and pkg_id not in rt_ids)
+        ):
             continue
         comp: dict[str, Any] = {"type": "library", "name": name, "version": ver, "purl": f"pkg:cargo/{name}@{ver}"}
         if lic := p.get("license"):

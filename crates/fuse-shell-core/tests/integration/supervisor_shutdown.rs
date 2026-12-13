@@ -2,13 +2,13 @@
 //! `StdoutClosed` handling, and `WebView2`/path fallback resolution.
 
 use crate::common::{
-    read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, write_platform_script,
+    read_zip_entries, require_python_interpreter, unique_temp_dir, write_platform_script,
     write_python_wrapper, EnvVarGuard, MockHttpServer, TestResult, ENV_LOCK,
 };
-use fuse_desktop_lib::supervisor::{
+use fuse_shell_core::supervisor::{
     resolve_python_path, resolve_resources_dir, EngineEndpoint, Supervisor, SupervisorError,
 };
-use fuse_desktop_lib::{build_diagnostics_bundle_with_timeout, configure_webview2_env};
+use fuse_shell_core::{build_diagnostics_bundle_with_timeout, configure_webview2_env};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -302,14 +302,12 @@ fn test_supervisor_timeout_malformed_handshake_and_webview2_env() -> TestResult 
             timed_out_zip
         );
         assert!(timed_out_zip.is_file());
-        if let Some(real_py) = require_python_interpreter()? {
-            let entries = read_zip_entries_with_py(&real_py, &timed_out_zip)?;
-            let mf: serde_json::Value = serde_json::from_str(&entries["manifest.json"])?;
-            assert_eq!(mf["engine_reachable"], serde_json::Value::Bool(false));
-            assert_eq!(mf["engine_error"], "timed out");
-            assert!(!entries.contains_key("engine_diagnostics_snapshot.json"));
-            assert!(!entries["rust_panic.log"].contains("TimeoutCanary"));
-        }
+        let entries = read_zip_entries(&timed_out_zip)?;
+        let mf: serde_json::Value = serde_json::from_str(&entries["manifest.json"])?;
+        assert_eq!(mf["engine_reachable"], serde_json::Value::Bool(false));
+        assert_eq!(mf["engine_error"], "timed out");
+        assert!(!entries.contains_key("engine_diagnostics_snapshot.json"));
+        assert!(!entries["rust_panic.log"].contains("TimeoutCanary"));
         Ok(())
     })();
 

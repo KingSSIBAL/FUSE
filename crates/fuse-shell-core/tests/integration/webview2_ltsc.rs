@@ -1,7 +1,7 @@
 //! Integration tests for Windows 10 LTSC / air-gapped `WebView2` pre-launch detection.
 
 use crate::common::{unique_temp_dir, EnvVarGuard, TestResult, ENV_LOCK};
-use fuse_desktop_lib::{
+use fuse_shell_core::{
     build_missing_webview2_dialog_command, default_evergreen_install_dirs,
     detect_webview2_runtime_with, ensure_webview2_available, ensure_webview2_available_with,
     find_webview2_exe_in_dir, format_missing_webview2_message, is_valid_webview2_version,
@@ -192,7 +192,10 @@ fn format_missing_webview2_message_gives_offline_ltsc_guidance() {
     let exe_dir = Path::new(r"C:\Program Files\FUSE");
     let msg = format_missing_webview2_message(Some(exe_dir));
     assert!(msg.contains("Windows 10 LTSC"));
-    assert!(msg.contains(r"C:\Program Files\FUSE\WebView2\msedgewebview2.exe"));
+    assert!(msg.contains(&format!(
+        "{}\\msedgewebview2.exe",
+        exe_dir.join("WebView2").display()
+    )));
     assert!(msg.contains("FUSE_WEBVIEW2_DIR"));
     assert!(msg.contains("Fixed Version"));
 
@@ -206,7 +209,7 @@ fn dialog_command_passes_untrusted_text_strictly_via_env_vars() {
     let cmd = build_missing_webview2_dialog_command(WEBVIEW2_MISSING_TITLE, payload);
     assert_eq!(
         cmd.get_program(),
-        fuse_desktop_lib::webview2_check::resolve_powershell_exe_path().as_os_str()
+        fuse_shell_core::webview2_check::resolve_powershell_exe_path().as_os_str()
     );
 
     let args: Vec<String> = cmd
