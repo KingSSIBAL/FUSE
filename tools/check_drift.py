@@ -159,9 +159,34 @@ def _extract_supervisor_version(path: Path, cargo_ver: str, repo_root: Path = RE
     txt = path.read_text(encoding="utf-8")
     if re.search(r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*env!\("CARGO_PKG_VERSION"\)\.to_string\(\)\s*\}', txt):
         return cargo_ver
+    if (
+        re.search(r"pub\s+use\s+fuse_shell_core::supervisor::\*;", txt)
+        and (repo_root / "crates/fuse-shell-core/Cargo.toml").is_file()
+    ):
+        return cargo_ver
     return _extract_regex_version(
         path, r'fn\s+default_version\(\)\s*->\s*String\s*\{\s*"([^"]+)"\.to_string\(\)\s*\}', repo_root
     )
+
+
+def _collect_rust_crate_versions(repo_root: Path) -> dict[str, str]:
+    cargo_ver = str(
+        tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"][
+            "version"
+        ]
+    )
+    out: dict[str, str] = {"apps/desktop/src-tauri/Cargo.toml": cargo_ver}
+    core_toml = repo_root / "crates/fuse-shell-core/Cargo.toml"
+    sup_cargo_ver = cargo_ver
+    if core_toml.is_file():
+        sup_cargo_ver = str(tomllib.loads(core_toml.read_text(encoding="utf-8"))["package"]["version"])
+        out["crates/fuse-shell-core/Cargo.toml"] = sup_cargo_ver
+    core_sup = repo_root / "crates/fuse-shell-core/src/supervisor.rs"
+    sup_rel = (
+        "crates/fuse-shell-core/src/supervisor.rs" if core_sup.is_file() else "apps/desktop/src-tauri/src/supervisor.rs"
+    )
+    out[sup_rel] = _extract_supervisor_version(repo_root / sup_rel, sup_cargo_ver, repo_root)
+    return out
 
 
 def _check_engine_context_version(repo_root: Path, desktop_pkg_ver: str) -> str:
@@ -244,10 +269,13 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
         found = _extract_regex_version(repo_root / rel_path, pattern, repo_root)
         if found != expected:
             drift[rel] = found
-    for lock_rel, pkg_name, expected_ver in (
+    lock_checks: list[tuple[str, str, str]] = [
         ("Cargo.lock", "fuse-desktop", canon),
         ("engine/uv.lock", "fused-engine", pep440),
-    ):
+    ]
+    if (repo_root / "crates/fuse-shell-core/Cargo.toml").is_file():
+        lock_checks.append(("Cargo.lock", "fuse-shell-core", canon))
+    for lock_rel, pkg_name, expected_ver in lock_checks:
         found = _extract_lock_package_version(repo_root / lock_rel, pkg_name, repo_root)
         if found != expected_ver:
             drift[f"{lock_rel} ({pkg_name})"] = found
@@ -257,17 +285,12 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
 
 def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
     cff_ver, cff_date = _load_cff_metadata(repo_root)
-    cargo_ver = str(
-        tomllib.loads((repo_root / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))["package"][
-            "version"
-        ]
-    )
     desktop_ver = str(json.loads((repo_root / "apps/desktop/package.json").read_text(encoding="utf-8"))["version"])
     versions: dict[str, str] = {
         "package.json": str(json.loads((repo_root / "package.json").read_text(encoding="utf-8"))["version"]),
         "apps/desktop/package.json": desktop_ver,
         "apps/desktop/src/context/EngineContext.tsx": _check_engine_context_version(repo_root, desktop_ver),
-        "apps/desktop/src-tauri/Cargo.toml": cargo_ver,
+        **_collect_rust_crate_versions(repo_root),
         "apps/desktop/src-tauri/tauri.conf.json": str(
             json.loads((repo_root / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))["version"]
         ),
@@ -276,9 +299,6 @@ def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
         ),
         "engine/src/fused_engine/__init__.py": _extract_regex_version(
             repo_root / "engine/src/fused_engine/__init__.py", r'^__version__\s*=\s*"([^"]+)"', repo_root
-        ),
-        "apps/desktop/src-tauri/src/supervisor.rs": _extract_supervisor_version(
-            repo_root / "apps/desktop/src-tauri/src/supervisor.rs", cargo_ver, repo_root
         ),
         "CITATION.cff": cff_ver,
     }

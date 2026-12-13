@@ -29,6 +29,7 @@ export default {
   concurrency: process.env.CI ? 4 : 6,
   timeoutMS: 5000,
   timeoutFactor: 1.5,
+  dryRunTimeoutMinutes: 10,
   cleanTempDir: 'always',
   incremental: true,
   incrementalFile: 'reports/stryker-incremental.json',

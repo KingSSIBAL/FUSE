@@ -30,6 +30,7 @@ TRACKED_VERSION_FILES: tuple[str, ...] = (
     "package.json",
     "apps/desktop/package.json",
     "apps/desktop/src-tauri/Cargo.toml",
+    "crates/fuse-shell-core/Cargo.toml",
     "Cargo.lock",
     "apps/desktop/src-tauri/tauri.conf.json",
     "apps/desktop/src-tauri/windows-app-manifest.xml",
@@ -241,13 +242,21 @@ def _bump_citation_studio_js(text: str, version: str, release_date: str, label: 
     )
 
 
+def _bump_cargo_lock_versions(text: str, version: str, label: str) -> str:
+    updated = _bump_lock_package_version(text, "fuse-desktop", version, label)
+    if 'name = "fuse-shell-core"' in updated:
+        updated = _bump_lock_package_version(updated, "fuse-shell-core", version, label)
+    return updated
+
+
 def _updaters(version: str, release_date: str) -> dict[str, Callable[[str, str], str]]:
     pep440 = _pep440_version(version)
     return {
         "package.json": lambda t, lbl: _bump_json_version(t, version, lbl),
         "apps/desktop/package.json": lambda t, lbl: _bump_json_version(t, version, lbl),
         "apps/desktop/src-tauri/Cargo.toml": lambda t, lbl: _bump_toml_section_version(t, "package", version, lbl),
-        "Cargo.lock": lambda t, lbl: _bump_lock_package_version(t, "fuse-desktop", version, lbl),
+        "crates/fuse-shell-core/Cargo.toml": lambda t, lbl: _bump_toml_section_version(t, "package", version, lbl),
+        "Cargo.lock": lambda t, lbl: _bump_cargo_lock_versions(t, version, lbl),
         "apps/desktop/src-tauri/tauri.conf.json": lambda t, lbl: _bump_json_version(t, version, lbl),
         "apps/desktop/src-tauri/windows-app-manifest.xml": lambda t, lbl: _bump_manifest_xml(t, version, lbl),
         "engine/pyproject.toml": lambda t, lbl: _bump_toml_section_version(t, "project", pep440, lbl),

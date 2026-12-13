@@ -20,16 +20,16 @@ if printf '%s\n' "$STAGED" | grep -v '^apps/desktop/src-tauri/' | grep -qE '^(ap
     "$PNPM_BIN" --dir apps/desktop lint
 fi
 
-if printf '%s\n' "$STAGED" | grep -qE '^apps/desktop/src-tauri/'; then
+if printf '%s\n' "$STAGED" | grep -qE '^(apps/desktop/src-tauri/|crates/|Cargo\.toml$|Cargo\.lock$)'; then
     CARGO_BIN="$(_resolve_bin cargo.exe cargo)"
-    "$CARGO_BIN" fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
+    "$CARGO_BIN" fmt --all --check
     _stub_dist=0
     if [ ! -d apps/desktop/dist ]; then
         _stub_dist=1
         _ensure_dist_stub
         trap 'rm -rf apps/desktop/dist' EXIT INT TERM
     fi
-    "$CARGO_BIN" clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets -- -D warnings
+    "$CARGO_BIN" clippy --workspace --locked --all-targets -- -D warnings
     if [ "$_stub_dist" -eq 1 ]; then
         rm -rf apps/desktop/dist
         trap - EXIT INT TERM

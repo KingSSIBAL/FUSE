@@ -683,10 +683,12 @@ def test_memory_governor_limits_low_memory_and_temp_spill(
     temp_project_store.apply_governor_limits(con)
     cfg = dict(
         con.execute(
-            "SELECT name, value FROM duckdb_settings() WHERE name IN ('max_memory','threads','preserve_insertion_order')"
+            "SELECT name, value FROM duckdb_settings() "
+            "WHERE name IN ('max_memory','threads','preserve_insertion_order','enable_external_file_cache')"
         ).fetchall()
     )
     assert cfg["preserve_insertion_order"] == "false"
+    assert cfg["enable_external_file_cache"] == "false"
     assert "max_memory" in cfg
     assert gov.format_bytes_for_duckdb(256 << 20) == "256MiB"
     assert gov.format_bytes_for_duckdb(1023 << 20) == "1023MiB"

@@ -6,6 +6,8 @@ import argparse
 import ast
 import asyncio
 import hashlib
+import importlib.util
+import os
 import shlex
 import sqlite3
 import sys
@@ -82,6 +84,7 @@ def compute_module_cache_key(
         engine_root / "tests/conftest.py",
         repo_root / "tools/cr_filter_annotations.py",
         repo_root / "tools/cr_cov_select.py",
+        repo_root / "tools/run_mutation_fork.py",
     ):
         if extra.is_file():
             _hash_path_tree(h, extra, repo_root)
@@ -95,14 +98,14 @@ def load_coverage_contexts(cov_path: Path, engine_root: Path) -> dict[str, dict[
     """Read per-line test contexts from a coverage.py SQLite data file."""
     import coverage
 
-    cov_data = coverage.CoverageData(basename=str(cov_path))
-    cov_data.read()
     out: dict[str, dict[int, set[str]]] = {}
-    for fname in cov_data.measured_files():
-        rel = _canon_engine_rel(fname, engine_root)
-        line_map = out.setdefault(rel, {})
-        for lineno, contexts in cov_data.contexts_by_lineno(fname).items():
-            line_map.setdefault(int(lineno), set()).update(contexts)
+    with closing(coverage.CoverageData(basename=str(cov_path))) as cov_data:
+        cov_data.read()
+        for fname in cov_data.measured_files():
+            rel = _canon_engine_rel(fname, engine_root)
+            line_map = out.setdefault(rel, {})
+            for lineno, contexts in cov_data.contexts_by_lineno(fname).items():
+                line_map.setdefault(int(lineno), set()).update(contexts)
     return out
 
 
@@ -148,10 +151,22 @@ def _record_span(spans: dict[int, tuple[int, int]], start: int, end: int) -> Non
             spans[ln] = (start, end)
 
 
+def _header_span(node: ast.AST) -> tuple[int, int] | None:
+    body = getattr(node, "body", None)
+    ln = getattr(node, "lineno", None)
+    if not body or ln is None:
+        return None
+    first_body = getattr(body[0], "lineno", None)
+    if first_body is None or first_body - 1 <= ln:
+        return None
+    return (ln, first_body - 1)
+
+
 def _target_span(node: ast.AST) -> tuple[int, int] | None:
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
-        ln, first_body = getattr(node, "lineno", None), getattr(node.body[0], "lineno", None)
-        return (ln, first_body - 1) if ln is not None and first_body is not None and first_body - 1 > ln else None
+    if isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.With, ast.AsyncWith, ast.ExceptHandler)
+    ):
+        return _header_span(node)
     target: ast.AST | None = None
     if isinstance(node, _SIMPLE_MULTILINE_NODES):
         target = node
@@ -166,7 +181,7 @@ def _target_span(node: ast.AST) -> tuple[int, int] | None:
 
 
 def build_simple_stmt_spans(source_path: Path) -> dict[int, tuple[int, int]]:
-    """Map lines inside multi-line simple statements or branch headers to their enclosing span."""
+    """Map lines inside multi-line simple statements, decorators, or compound headers to their enclosing span."""
     if not source_path.is_file():
         return {}
     raw = source_path.read_bytes().removeprefix(b"\xef\xbb\xbf")
@@ -175,7 +190,67 @@ def build_simple_stmt_spans(source_path: Path) -> dict[int, tuple[int, int]]:
     for node in ast.walk(tree):
         if (span := _target_span(node)) is not None:
             _record_span(spans, span[0], span[1])
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                d_end = getattr(dec, "end_lineno", None)
+                if d_end is not None and d_end > dec.lineno:
+                    _record_span(spans, dec.lineno, d_end)
     return spans
+
+
+def _add_line_range(out: set[int], start: int, end: int | None) -> None:
+    out.update(range(start, max(start, start if end is None else end) + 1))
+
+
+def _add_decorator_and_header_lines(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, out: set[int]) -> None:
+    for dec in node.decorator_list:
+        _add_line_range(out, dec.lineno, getattr(dec, "end_lineno", None))
+    first_body = getattr(node.body[0], "lineno", node.lineno) if node.body else node.lineno
+    _add_line_range(out, node.lineno, max(node.lineno, first_body - 1))
+
+
+def _collect_compound_import_lines(stmt: ast.stmt, out: set[int]) -> bool:
+    if isinstance(stmt, ast.Match):
+        _add_line_range(out, stmt.lineno, getattr(stmt.subject, "end_lineno", stmt.lineno))
+        for case in stmt.cases:
+            _add_line_range(out, case.pattern.lineno, getattr(case.guard or case.pattern, "end_lineno", None))
+            _collect_import_lines(case.body, out)
+        return True
+    if not isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar)):
+        return False
+    first_body = getattr(stmt.body[0], "lineno", stmt.lineno) if stmt.body else stmt.lineno
+    _add_line_range(out, stmt.lineno, max(stmt.lineno, first_body - 1))
+    _collect_import_lines(stmt.body, out)
+    for attr in ("orelse", "finalbody"):
+        if branch := getattr(stmt, attr, None):
+            _collect_import_lines(branch, out)
+    for handler in getattr(stmt, "handlers", ()):
+        h_body = getattr(handler.body[0], "lineno", handler.lineno) if handler.body else handler.lineno
+        _add_line_range(out, handler.lineno, max(handler.lineno, h_body - 1))
+        _collect_import_lines(handler.body, out)
+    return True
+
+
+def _collect_import_lines(stmts: Sequence[ast.stmt], out: set[int]) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _add_decorator_and_header_lines(stmt, out)
+        elif isinstance(stmt, ast.ClassDef):
+            _add_decorator_and_header_lines(stmt, out)
+            _collect_import_lines(stmt.body, out)
+        elif not _collect_compound_import_lines(stmt, out):
+            _add_line_range(out, stmt.lineno, getattr(stmt, "end_lineno", None))
+
+
+def build_import_time_lines(source_path: Path) -> set[int]:
+    """Return 1-based line numbers executed once at module import or class definition time."""
+    if not source_path.is_file():
+        return set()
+    raw = source_path.read_bytes().removeprefix(b"\xef\xbb\xbf")
+    tree = ast.parse(raw, filename=str(source_path))
+    lines: set[int] = set()
+    _collect_import_lines(tree.body, lines)
+    return lines
 
 
 def _collect_range_contexts(line_map: Mapping[int, set[str]], start: int, end: int) -> set[str]:
@@ -206,6 +281,15 @@ def _contexts_for_spec(
     return set()
 
 
+def _overlaps_import_lines(
+    rel_path: str, start_row: int, end_row: int, *, engine_root: Path, import_cache: dict[str, set[int]]
+) -> bool:
+    if rel_path not in import_cache:
+        import_cache[rel_path] = build_import_time_lines(engine_root / rel_path)
+    imp_lines = import_cache[rel_path]
+    return any(ln in imp_lines for ln in range(start_row, max(start_row, end_row) + 1))
+
+
 def select_tests_for_work_item(
     specs: Sequence[tuple[str, int, int]],
     cov_map: Mapping[str, Mapping[int, set[str]]],
@@ -213,17 +297,23 @@ def select_tests_for_work_item(
     *,
     engine_root: Path,
     stmt_cache: dict[str, dict[int, tuple[int, int]]],
+    import_cache: dict[str, set[int]] | None = None,
 ) -> list[str] | None:
-    """Return [] if uncovered, None if import-time fallback needed, or fastest-first node IDs."""
+    """Return [] if uncovered, None if import-time/setup fallback needed, or fastest-first node IDs."""
+    imp_cache = import_cache if import_cache is not None else {}
     contexts: set[str] = set()
+    import_time = False
     for mod_path, start_row, end_row in specs:
         rel = _canon_engine_rel(mod_path, engine_root)
-        contexts.update(
-            _contexts_for_spec(rel, start_row, end_row, cov_map, engine_root=engine_root, stmt_cache=stmt_cache)
-        )
+        spec_ctxs = _contexts_for_spec(rel, start_row, end_row, cov_map, engine_root=engine_root, stmt_cache=stmt_cache)
+        contexts.update(spec_ctxs)
+        if spec_ctxs and _overlaps_import_lines(
+            rel, start_row, end_row, engine_root=engine_root, import_cache=imp_cache
+        ):
+            import_time = True
     if not contexts:
         return []
-    if "" in contexts:
+    if "" in contexts or import_time or any(c.endswith("|setup") for c in contexts):
         return None
     return sorted(
         {_strip_context_phase(c) for c in contexts if c}, key=lambda nid: (_duration_for_node(nid, durations), nid)
@@ -240,6 +330,7 @@ def mark_uncovered_survived(
     """Record uncovered pending mutants as SURVIVED in Cosmic Ray DB; return (uncovered_count, plan)."""
     dur_map = durations or {}
     stmt_cache: dict[str, dict[int, tuple[int, int]]] = {}
+    import_cache: dict[str, set[int]] = {}
     with closing(sqlite3.connect(db_path)) as con:
         rows = con.execute(
             "SELECT m.job_id, m.module_path, m.start_pos_row, m.end_pos_row "
@@ -255,7 +346,7 @@ def mark_uncovered_survived(
         plan: dict[str, list[str] | None] = {}
         for jid, specs in by_job.items():
             selected = select_tests_for_work_item(
-                specs, cov_map, dur_map, engine_root=engine_root, stmt_cache=stmt_cache
+                specs, cov_map, dur_map, engine_root=engine_root, stmt_cache=stmt_cache, import_cache=import_cache
             )
             if selected == []:
                 uncovered_rows.append((jid, "NORMAL", _UNCOVERED_MSG, "SURVIVED", ""))
@@ -340,6 +431,45 @@ async def _dispatch_http(
             await _finish(t)
 
 
+_VALID_EXECUTORS = frozenset({"auto", "fork", "http", "local"})
+
+
+def resolve_executor(executor: str, worker_urls: Sequence[str]) -> str:
+    """Resolve effective mutation executor ('fork', 'http', or 'local') for the current platform."""
+    if executor not in _VALID_EXECUTORS:
+        raise ValueError(f"Unsupported executor {executor!r}; expected one of {sorted(_VALID_EXECUTORS)}")
+    has_fork = hasattr(os, "fork")
+    if executor == "auto":
+        if has_fork and not worker_urls:
+            return "fork"
+        return "http" if worker_urls else "local"
+    if executor == "fork" and not has_fork:
+        raise RuntimeError("Executor 'fork' requires POSIX os.fork()")
+    if executor == "http" and not worker_urls:
+        raise RuntimeError("Executor 'http' requires at least one --worker-url")
+    return executor
+
+
+def _load_fork_executor() -> Any:
+    mod_name = "fuse_run_mutation_fork"
+    if (existing := sys.modules.get(mod_name)) is not None:
+        return existing
+    fork_path = Path(__file__).resolve().with_name("run_mutation_fork.py")
+    spec = importlib.util.spec_from_file_location(mod_name, fork_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load fork executor from {fork_path}")
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _resolve_fork_targets(
+    selected: list[str] | None, fallback_tests: Sequence[str], engine_root: Path
+) -> tuple[list[str], bool]:
+    return _resolve_targets(selected, fallback_tests, engine_root, use_abs=False)
+
+
 def execute_plan(
     db_path: Path,
     plan: Mapping[str, list[str] | None],
@@ -349,12 +479,31 @@ def execute_plan(
     engine_root: Path,
     timeout: float,
     worker_urls: Sequence[str],
+    executor: str = "auto",
+    workers: int = 4,
 ) -> tuple[int, int]:
     """Execute covered pending Cosmic Ray work items with per-mutant targeted test commands."""
+    if workers < 1:
+        raise ValueError(f"workers must be >= 1, got {workers}")
+    mode = resolve_executor(executor, worker_urls)
+    if mode == "fork":
+        fork_mod = _load_fork_executor()
+        return tuple(
+            fork_mod.execute_fork_plan(
+                db_path,
+                plan,
+                fallback_tests=fallback_tests,
+                engine_root=engine_root,
+                timeout=timeout,
+                workers=workers,
+                resolve_targets_fn=_resolve_fork_targets,
+            )
+        )
+
     from cosmic_ray.mutating import mutate_and_test
     from cosmic_ray.work_db import WorkDB, use_db
 
-    http_mode = bool(worker_urls)
+    http_mode = mode == "http"
     targeted_cnt = 0
     fallback_cnt = 0
     with use_db(db_path, WorkDB.Mode.open) as work_db:
@@ -400,6 +549,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--fallback-tests", nargs="+", required=True)
     p_exec.add_argument("--timeout", type=float, required=True)
     p_exec.add_argument("--worker-url", action="append", default=[])
+    p_exec.add_argument("--executor", choices=("auto", "fork", "http", "local"), default="auto")
+    p_exec.add_argument("--workers", type=int, default=4)
     return parser
 
 
@@ -413,6 +564,7 @@ def main(argv: list[str] | None = None) -> int:
     cov_map = load_coverage_contexts(args.coverage, engine_root)
     durations = load_junit_durations(args.junit)
     uncovered, plan = mark_uncovered_survived(args.db, cov_map, engine_root=engine_root, durations=durations)
+    mode = resolve_executor(args.executor, args.worker_url)
     targeted, fallback = execute_plan(
         args.db,
         plan,
@@ -421,8 +573,12 @@ def main(argv: list[str] | None = None) -> int:
         engine_root=engine_root,
         timeout=args.timeout,
         worker_urls=args.worker_url,
+        executor=mode,
+        workers=args.workers,
     )
-    print(f"Coverage-guided mutation: {uncovered} uncovered->SURVIVED, {targeted} targeted, {fallback} full-fallback")
+    print(
+        f"Coverage-guided mutation ({mode}): {uncovered} uncovered->SURVIVED, {targeted} targeted, {fallback} full-fallback"
+    )
     return 0
 
 

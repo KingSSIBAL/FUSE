@@ -58,12 +58,10 @@ jobs:
           advanced-security: false
           annotations: true
 
-  verify-py:
-    name: Verify Python & Contracts
+  verify-py-lint:
+    name: Verify Python Lint & Drift
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      FUSE_DUCKDB_EXTENSIONS_DIR: ~/.cache/fuse-duckdb-extensions
+    timeout-minutes: 15
     permissions:
       contents: read
     steps:
@@ -72,26 +70,12 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-
-      - name: Set up Node.js
-        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
-        with:
-          node-version-file: ".node-version"
-          cache: "pnpm"
-          cache-dependency-path: "pnpm-lock.yaml"
 
       - name: Cache mypy and ruff
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -107,7 +91,50 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --directory engine --frozen
 
-      - name: Install production Node.js dependencies for SBOM checks
+      - name: Run Python lint, static analysis, and compatibility gates
+        run: uv run --frozen --directory engine just --justfile ../Justfile py-lint
+
+      - name: Run OpenAPI contract drift gate
+        run: uv run --frozen --directory engine python ../tools/check_drift.py --openapi-only
+
+      - name: Run runtime footprint budget gate
+        run: uv run --frozen --directory engine python ../tools/check_drift.py --runtime-footprint
+
+  verify-py-contract:
+    name: Verify Python Contracts
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      FUSE_DUCKDB_EXTENSIONS_DIR: ~/.cache/fuse-duckdb-extensions
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Install production Node.js dependencies for SBOM contract tests
         run: pnpm install --frozen-lockfile --prod --ignore-scripts
 
       - name: Cache Linux DuckDB extensions
@@ -122,14 +149,149 @@ jobs:
         run: |
           uv run --frozen --directory engine python -c 'import duckdb, os, pathlib; ext = pathlib.Path(os.environ["FUSE_DUCKDB_EXTENSIONS_DIR"]).expanduser(); ext.mkdir(parents=True, exist_ok=True); c = duckdb.connect(":memory:", config={"extension_directory": str(ext)}); c.execute("INSTALL excel"); c.execute("INSTALL splink_udfs FROM community")'
 
-      - name: Run Python lint, unit, integration, and contract suites
-        run: uv run --frozen --directory engine just --justfile ../Justfile py
+      - name: Run Python contract test suite
+        run: uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=worksteal tests/contract -m "contract" --tb=short -q
 
-      - name: Run OpenAPI contract drift gate
-        run: uv run --frozen --directory engine python ../tools/check_drift.py --openapi-only
+  verify-py-tests:
+    name: Verify Python Tests (${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      FUSE_DUCKDB_EXTENSIONS_DIR: ~/.cache/fuse-duckdb-extensions
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Run runtime footprint budget gate
-        run: uv run --frozen --directory engine python ../tools/check_drift.py --runtime-footprint
+      - name: Select deterministic test shard
+        id: select-shard
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          TOTAL_SHARDS: "4"
+        run: |
+          set -euo pipefail
+          files="$(python3 tools/shard_py_tests.py --root engine --shard "${SHARD}" --total "${TOTAL_SHARDS}")"
+          if [ -z "${files}" ]; then
+            echo "Selected shard ${SHARD}/${TOTAL_SHARDS} is empty" >&2
+            exit 1
+          fi
+          echo "files=${files}" >> "$GITHUB_OUTPUT"
+          if [[ " ${files} " == *" tests/unit/test_generate_sbom.py "* ]]; then
+            echo "needs_node=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "needs_node=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Set up pnpm
+        if: steps.select-shard.outputs.needs_node == 'true'
+        uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+
+      - name: Set up Node.js
+        if: steps.select-shard.outputs.needs_node == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: ".node-version"
+          cache: "pnpm"
+          cache-dependency-path: "pnpm-lock.yaml"
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Install production Node.js dependencies for SBOM unit test
+        if: steps.select-shard.outputs.needs_node == 'true'
+        run: pnpm install --frozen-lockfile --prod --ignore-scripts
+
+      - name: Cache Linux DuckDB extensions
+        id: duckdb-ext-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fuse-duckdb-extensions
+          key: duckdb-ext-v1.5.6-${{ runner.os }}-${{ hashFiles('engine/uv.lock') }}
+
+      - name: Install Linux DuckDB extensions (excel, splink_udfs)
+        if: steps.duckdb-ext-cache.outputs.cache-hit != 'true'
+        run: |
+          uv run --frozen --directory engine python -c 'import duckdb, os, pathlib; ext = pathlib.Path(os.environ["FUSE_DUCKDB_EXTENSIONS_DIR"]).expanduser(); ext.mkdir(parents=True, exist_ok=True); c = duckdb.connect(":memory:", config={"extension_directory": str(ext)}); c.execute("INSTALL excel"); c.execute("INSTALL splink_udfs FROM community")'
+
+      - name: Run Python unit and integration test shard
+        shell: bash
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARD_FILES: ${{ steps.select-shard.outputs.files }}
+        run: |
+          set -euo pipefail
+          read -r -a test_files <<< "${SHARD_FILES}"
+          uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=worksteal "${test_files[@]}" -m "not lowmem and not accuracy and not contract and not cold_start" --cov=fused_engine --cov-branch --cov-fail-under=0 --cov-report= --tb=short -q
+          if [ "${SHARD}" = "1" ]; then
+            uv run --frozen --directory engine pytest tests/unit -m "cold_start" --cov=fused_engine --cov-branch --cov-append --cov-fail-under=0 --cov-report= --tb=short -q
+          fi
+
+      - name: Upload Python coverage shard
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: py-cov-shard-${{ matrix.shard }}
+          path: engine/.coverage
+          include-hidden-files: true
+          retention-days: 1
+          if-no-files-found: error
+
+  verify-py-cov:
+    name: Verify Python Coverage (>= 90%)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [verify-py-tests]
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Download Python coverage shards
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: py-cov-shard-*
+          merge-multiple: false
+          path: coverage-shards
+
+      - name: Combine coverage shards and enforce >= 90% branch floor
+        shell: bash
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          shards=("$PWD"/coverage-shards/py-cov-shard-*/.coverage)
+          if [ "${#shards[@]}" -ne 4 ]; then
+            echo "Expected 4 Python coverage shards, found ${#shards[@]}" >&2
+            exit 1
+          fi
+          uv run --frozen --directory engine coverage combine --keep "${shards[@]}"
+          uv run --frozen --directory engine coverage report --fail-under=90
 
   verify-py-accuracy:
     name: Verify Python Accuracy & Lowmem
@@ -145,14 +307,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
@@ -245,14 +403,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
@@ -290,11 +444,11 @@ jobs:
     name: Verify (Windows x64)
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [workflow-security, verify-py, verify-py-accuracy, verify-ui, verify-rust]
+    needs: [workflow-security, verify-py-lint, verify-py-contract, verify-py-cov, verify-py-accuracy, verify-ui, verify-rust]
     permissions: {}
     steps:
       - name: Confirm parallel verification gates succeeded
-        run: echo "workflow-security, verify-py, verify-py-accuracy, verify-ui, and verify-rust passed"
+        run: echo "workflow-security, verify-py-lint, verify-py-contract, verify-py-cov, verify-py-accuracy, verify-ui, and verify-rust passed"
 
   verify-e2e:
     name: Verify E2E (${{ matrix.shard }}/4)
@@ -314,14 +468,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
@@ -356,12 +506,20 @@ jobs:
       - name: Build UI bundle for preview server
         run: pnpm --dir apps/desktop build
 
+      - name: Resolve Playwright version
+        id: pw-ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="$(node -e 'const fs=require("fs"); const m=fs.readFileSync("pnpm-lock.yaml","utf8").match(/@playwright\/test@([0-9][0-9A-Za-z._-]*)/); if (!m) { console.error("Unable to resolve @playwright/test version from pnpm-lock.yaml"); process.exit(1); } console.log(m[1]);')"
+          echo "version=${ver}" >> "$GITHUB_OUTPUT"
+
       - name: Cache Playwright Chromium browser
         id: playwright-cache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          key: playwright-${{ runner.os }}-${{ steps.pw-ver.outputs.version }}
 
       - name: Install Playwright system dependencies (cache hit)
         if: steps.playwright-cache.outputs.cache-hit == 'true'
@@ -404,14 +562,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
@@ -456,14 +610,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 

@@ -1121,11 +1121,7 @@ dependencies = [
 name = "fuse-desktop"
 version = "0.8.0"
 dependencies = [
- "dirs",
- "flate2",
- "proptest",
- "rand 0.9.5",
- "regex",
+ "fuse-shell-core",
  "serde",
  "serde_json",
  "specta",
@@ -1137,6 +1133,21 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tauri-plugin-window-state",
  "tauri-specta",
+ "ureq",
+]
+
+[[package]]
+name = "fuse-shell-core"
+version = "0.8.0"
+dependencies = [
+ "dirs",
+ "flate2",
+ "proptest",
+ "rand 0.9.5",
+ "regex",
+ "serde",
+ "serde_json",
+ "specta",
  "thiserror 2.0.21",
  "time",
  "ureq",

@@ -712,7 +712,8 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
         if "windows" in str(job.get("runs-on", "")).lower()
         for m in (job.get("strategy", {}).get("matrix", {}),)
     )
-    assert win_jobs <= 25
+    assert win_jobs <= 6
+    assert win_jobs == 1
 
     review_shards = {str(it["shard"]) for it in matrix_items if it["module"] == "review"}
     assert review_shards == {"0/2", "1/2"}
@@ -720,6 +721,7 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
     notify = wf["jobs"]["notify-failure"]
     assert notify["permissions"] == {"issues": "write"}
     assert "failure()" in str(notify["if"])
+    assert set(notify["needs"]) == {"nightly-hypothesis", "mutate-py", "mutate-ui", "mutate-rust-core", "mutate-rust"}
 
     nightly_mods = {tok.strip() for it in matrix_items for tok in str(it["module"]).split(",") if tok.strip()}
     assert nightly_mods.issubset(modmap.keys())
@@ -1060,20 +1062,40 @@ def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Pa
     with pytest.raises(RuntimeError, match="Runtime dependency footprint"):
         drift.check_runtime_footprint(_REPO_ROOT, ceiling_bytes=1024)
 
-    # verify-py PR workflow runs cold-start (directly or via `just ... py`) and runtime footprint gates
+    # Sharded verify-py* PR workflow runs lint, runtime-footprint, cold-start, and >= 90% branch coverage gate
     ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
-    py_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py"]["steps"])
-    justfile_text = (_REPO_ROOT / "Justfile").read_text(encoding="utf-8")
-    py_recipe = re.search(r"^py:.*?(?=^\S|\Z)", justfile_text, flags=re.MULTILINE | re.DOTALL)
-    has_direct_cold_start = '-m "cold_start"' in py_runs
-    has_just_py_cold_start = (
-        bool(re.search(r"\bjust\b.*\bpy\b", py_runs))
-        and py_recipe is not None
-        and '-m "cold_start"' in py_recipe.group(0)
-    )
-    assert has_direct_cold_start or has_just_py_cold_start
-    assert "check_drift.py --runtime-footprint" in py_runs
+    assert "verify-py" not in ci_wf["jobs"]
+    py_lint_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py-lint"]["steps"])
+    assert "py-lint" in py_lint_runs
+    assert "check_drift.py --openapi-only" in py_lint_runs
+    assert "check_drift.py --runtime-footprint" in py_lint_runs
     assert drift.RUNTIME_FOOTPRINT_WINDOWS_CEILING_BYTES == 200 * 1024 * 1024
+
+    py_tests_job = ci_wf["jobs"]["verify-py-tests"]
+    assert py_tests_job["strategy"]["matrix"]["shard"] == [1, 2, 3, 4]
+    py_tests_runs = "\n".join(str(s.get("run", "")) for s in py_tests_job["steps"])
+    assert "tools/shard_py_tests.py" in py_tests_runs
+    assert '-m "cold_start"' in py_tests_runs
+    assert "--dist=worksteal" in py_tests_runs
+    upload_cov_step = next(s for s in py_tests_job["steps"] if "Upload Python coverage" in str(s.get("name", "")))
+    assert upload_cov_step["with"]["include-hidden-files"] is True
+
+    py_cov_job = ci_wf["jobs"]["verify-py-cov"]
+    assert py_cov_job["needs"] == ["verify-py-tests"]
+    py_cov_runs = "\n".join(str(s.get("run", "")) for s in py_cov_job["steps"])
+    assert 'shards=("$PWD"/coverage-shards/py-cov-shard-*/.coverage)' in py_cov_runs
+    assert 'coverage combine --keep "${shards[@]}"' in py_cov_runs
+    assert "coverage report --fail-under=90" in py_cov_runs
+
+    assert set(ci_wf["jobs"]["verify"]["needs"]) == {
+        "workflow-security",
+        "verify-py-lint",
+        "verify-py-contract",
+        "verify-py-cov",
+        "verify-py-accuracy",
+        "verify-ui",
+        "verify-rust",
+    }
     rust_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-rust"]["steps"])
     assert "check_drift.py --runtime-footprint" in rust_runs
 
@@ -1210,6 +1232,92 @@ def test_cr_cov_select_uncovered_survived_and_test_selection(tmp_path: Path) -> 
     assert row == ("NORMAL", "SURVIVED")
 
 
+def test_cr_cov_select_lazy_import_setup_fallback_and_multiline_headers(tmp_path: Path) -> None:
+    """Verify lazy-import definitions, |setup fixture helpers, and multi-line decorator/with/except spans."""
+    sel = _load_tool("fuse_test_cr_cov_select_lazy", "cr_cov_select.py")
+    eng = tmp_path / "engine"
+    mod_file = eng / "src/fused_engine/lazy_router.py"
+    mod_file.parent.mkdir(parents=True)
+    mod_file.write_text(
+        "DEFAULT_LIMIT = 10\n"  # L1: module-level const (lazy |run ctx)
+        "if False:\n"  # L2: module-level dead branch
+        "    DEAD_CONST = 99\n"  # L3: uncovered top-level line -> still SURVIVED
+        "def fixture_helper() -> int:\n"  # L4: def header
+        "    return 1\n"  # L5: function body run in |setup -> full fallback
+        "@router.post(\n"  # L6: multi-line decorator start (covered under |setup only)
+        "    '/items',\n"  # L7: multi-line decorator continuation (unmarked by cov)
+        "    status_code=201,\n"  # L8: multi-line decorator continuation
+        ")\n"  # L9
+        "def create_item(limit: int = DEFAULT_LIMIT) -> int:\n"  # L10: def header + default arg
+        "    try:\n"  # L11
+        "        with (\n"  # L12: multi-line with header start (covered under |run)
+        "            open_a(),\n"  # L13: multi-line with continuation (unmarked)
+        "        ):\n"  # L14
+        "            return limit + 1\n"  # L15: normal |run body -> targeted
+        "    except (\n"  # L16: multi-line except header start (covered under |run)
+        "        ValueError,\n"  # L17: multi-line except continuation (unmarked)
+        "    ):\n"  # L18
+        "        return 0\n",  # L19
+        encoding="utf-8",
+    )
+
+    cov_file = tmp_path / ".coverage"
+    cd = coverage.CoverageData(basename=str(cov_file))
+    # Module lazily imported during test_first|setup (NO '' context anywhere!)
+    cd.set_context("tests/unit/test_lazy_router.py::test_first|setup")
+    cd.add_lines({str(mod_file.resolve()): [4, 5, 6, 10]})
+    cd.set_context("tests/unit/test_lazy_router.py::test_first|run")
+    cd.add_lines({str(mod_file.resolve()): [1]})
+    cd.set_context("tests/unit/test_lazy_router.py::test_create|run")
+    cd.add_lines({str(mod_file.resolve()): [11, 12, 15, 16, 19]})
+    cd.write()
+
+    db = tmp_path / "cr_lazy.sqlite"
+    jobs = (
+        ("j_const_lazy_run", 1, 1),
+        ("j_dead_top", 3, 3),
+        ("j_setup_helper", 5, 5),
+        ("j_dec_start", 6, 10),
+        ("j_dec_cont", 8, 8),
+        ("j_with_cont", 13, 13),
+        ("j_body_run", 15, 15),
+        ("j_except_cont", 17, 17),
+    )
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE work_items (job_id TEXT PRIMARY KEY)")
+        con.execute(
+            "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, "
+            "operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, "
+            "end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, "
+            "output TEXT, test_outcome TEXT, diff TEXT)"
+        )
+        for jid, sr, er in jobs:
+            con.execute("INSERT INTO work_items VALUES (?)", (jid,))
+            con.execute(
+                "INSERT INTO mutation_specs VALUES (?, 'src/fused_engine/lazy_router.py', 'core/Add', '{}', 0, ?, 0, ?, 1, NULL)",
+                (jid, sr, er),
+            )
+        con.commit()
+
+    cov_map = sel.load_coverage_contexts(cov_file, eng)
+    uncovered_cnt, plan = sel.mark_uncovered_survived(db, cov_map, engine_root=eng)
+    assert uncovered_cnt == 1
+    assert "j_dead_top" not in plan
+    # Lazy import definitions (both |run and |setup) and |setup fixture helpers fall back to full suite
+    assert plan["j_const_lazy_run"] is None
+    assert plan["j_setup_helper"] is None
+    assert plan["j_dec_start"] is None
+    assert plan["j_dec_cont"] is None
+    # Multi-line with/except continuations and normal body lines stay accurately targeted
+    expected_create = ["tests/unit/test_lazy_router.py::test_create"]
+    assert plan["j_with_cont"] == expected_create
+    assert plan["j_body_run"] == expected_create
+    assert plan["j_except_cont"] == expected_create
+
+
 def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
     """Verify per-module mutation cache key changes on source, test, or shard changes."""
     sel = _load_tool("fuse_test_cr_cov_select_hash", "cr_cov_select.py")
@@ -1247,3 +1355,125 @@ def test_justfile_mutate_rust_omits_jobs_flag_with_in_place() -> None:
     assert 'if ($extraTokens -notcontains "--in-place") { $argsList += @("-j", "$wJobs") }' in just_src
     assert "if ($extraTokens.Count -gt 0) { $argsList += $extraTokens }" in just_src
     assert '"apps/desktop/src-tauri/Cargo.toml", "-j", "$wJobs"' not in just_src
+
+
+def test_ci_playwright_cache_key_and_setup_uv_consolidation() -> None:
+    """Verify ci.yml keys Playwright cache on @playwright/test version and consolidates setup-python into setup-uv."""
+    ci_raw = (_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8")
+    ci_wf = yaml.safe_load(ci_raw)
+    e2e_steps = ci_wf["jobs"]["verify-e2e"]["steps"]
+    pw_ver_step = next(s for s in e2e_steps if s.get("id") == "pw-ver")
+    assert "@playwright\\/test@([0-9][0-9A-Za-z._-]*)" in str(pw_ver_step["run"])
+    assert "process.exit(1)" in str(pw_ver_step["run"])
+    pw_cache_step = next(s for s in e2e_steps if s.get("id") == "playwright-cache")
+    assert pw_cache_step["with"]["key"] == "playwright-${{ runner.os }}-${{ steps.pw-ver.outputs.version }}"
+
+    for wf_rel in (
+        ".github/workflows/ci.yml",
+        ".github/workflows/nightly-assurance.yml",
+        ".github/workflows/release.yml",
+    ):
+        raw = (_REPO_ROOT / wf_rel).read_text(encoding="utf-8")
+        assert "actions/setup-python" not in raw, f"{wf_rel} should consolidate setup-python into setup-uv"
+        wf = yaml.safe_load(raw)
+        for job_name, job in wf["jobs"].items():
+            for step in job.get("steps", []):
+                uses = str(step.get("uses", ""))
+                if uses.startswith("astral-sh/setup-uv@"):
+                    assert step["with"].get("python-version") == "3.12", f"{wf_rel}:{job_name} missing python-version"
+                    if wf_rel == ".github/workflows/release.yml":
+                        assert step["with"].get("enable-cache") is False
+
+
+def test_nightly_assurance_wave_bc_mutation_wiring() -> None:
+    """Verify nightly-assurance.yml wires mutate-ui diff_ref, mutate-py cache keys, and mutate-rust-core/win split."""
+    raw = (_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8")
+    wf = yaml.safe_load(raw)
+    sha_pin_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+    for job_name, job in wf["jobs"].items():
+        for step in job.get("steps", []):
+            uses = step.get("uses")
+            if uses is not None:
+                assert sha_pin_re.fullmatch(uses), f"nightly-assurance.yml:{job_name} unpinned: {uses}"
+            run_body = step.get("run")
+            if run_body is not None:
+                assert "${{" not in str(run_body), f"nightly-assurance.yml:{job_name} interpolation in run"
+    assert "--dist=worksteal" in "\n".join(str(s.get("run", "")) for s in wf["jobs"]["nightly-hypothesis"]["steps"])
+
+    mut_py_cache = next(s for s in wf["jobs"]["mutate-py"]["steps"] if "Cache per-module" in str(s.get("name", "")))
+    assert "tools/cr_cov_select.py" in mut_py_cache["with"]["key"]
+    assert "tools/run_mutation_fork.py" in mut_py_cache["with"]["key"]
+
+    mut_ui = wf["jobs"]["mutate-ui"]
+    co_step = mut_ui["steps"][0]
+    assert co_step["with"]["fetch-depth"] == "${{ inputs.diff_ref == '' && 1 || 0 }}"
+    stryker_step = mut_ui["steps"][-1]
+    assert stryker_step["env"]["DIFF_REF"] == "${{ inputs.diff_ref }}"
+    assert "git" in str(stryker_step["run"])
+    assert "diff" in str(stryker_step["run"])
+
+    mut_core = wf["jobs"]["mutate-rust-core"]
+    assert mut_core["runs-on"] == "ubuntu-latest"
+    assert mut_core["strategy"]["matrix"]["shard"] == ["0/4", "1/4", "2/4", "3/4"]
+    assert "fuse-ld=lld" in str(mut_core["env"]["RUSTFLAGS"])
+    assert "just mutate-rust-core" in "\n".join(str(s.get("run", "")) for s in mut_core["steps"])
+
+    mut_win = wf["jobs"]["mutate-rust"]
+    assert mut_win["runs-on"] == "windows-latest"
+    assert "strategy" not in mut_win
+    assert "just mutate-rust-win" in "\n".join(str(s.get("run", "")) for s in mut_win["steps"])
+
+
+def test_shard_py_tests_covers_all_files_deterministically_without_overlap(tmp_path: Path) -> None:
+    """Verify tools/shard_py_tests.py covers 100% of unit+integration test files with zero overlap and determinism."""
+    sharder = _load_tool("fuse_test_shard_py_tests", "shard_py_tests.py")
+    eng_root = _REPO_ROOT / "engine"
+    all_files = sharder.collect_test_files(eng_root)
+    expected_files = sorted(
+        p.relative_to(eng_root).as_posix()
+        for sub in ("tests/unit", "tests/integration")
+        for p in (eng_root / sub).rglob("test_*.py")
+        if p.is_file()
+    )
+    assert [p.as_posix() for p in all_files] == expected_files
+
+    buckets_a = sharder.partition_shards(eng_root, all_files, 4)
+    buckets_b = sharder.partition_shards(eng_root, all_files, 4)
+    assert buckets_a == buckets_b
+    assert len(buckets_a) == 4
+    assert all(len(b) > 0 for b in buckets_a)
+    flattened = [item for bucket in buckets_a for item in bucket]
+    assert len(flattened) == len(expected_files)
+    assert len(set(flattened)) == len(expected_files)
+    assert set(flattened) == set(expected_files)
+
+    # Synthetic LPT balance check
+    syn_eng = tmp_path / "engine"
+    (syn_eng / "tests/unit").mkdir(parents=True)
+    for idx, size in enumerate((1000, 900, 800, 700, 100, 100, 100, 100)):
+        (syn_eng / f"tests/unit/test_{idx}.py").write_bytes(b"x" * size)
+    syn_files = sharder.collect_test_files(syn_eng)
+    syn_buckets = sharder.partition_shards(syn_eng, syn_files, 4)
+    syn_loads = sorted(sum((syn_eng / p).stat().st_size for p in b) for b in syn_buckets)
+    assert syn_loads == [900, 900, 1000, 1000]
+    assert [len(b) for b in syn_buckets] == [1, 2, 2, 3]
+    assert sharder.main(["--root", str(syn_eng), "--shard", "1", "--total", "4"]) == 0
+    with pytest.raises(ValueError, match="total_shards"):
+        sharder.partition_shards(syn_eng, syn_files, 0)
+    with pytest.raises(SystemExit):
+        sharder.main(["--root", str(syn_eng), "--shard", "5", "--total", "4"])
+
+
+def test_ci_verify_py_shards_defer_coverage_floor_to_combine() -> None:
+    """Verify verify-py-tests disables per-shard fail_under so verify-py-cov enforces >= 90% after combine."""
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    shard_step = next(
+        s
+        for s in ci_wf["jobs"]["verify-py-tests"]["steps"]
+        if "Run Python unit and integration test shard" in str(s.get("name", ""))
+    )
+    pytest_lines = [line.strip() for line in str(shard_step["run"]).splitlines() if " pytest " in line]
+    assert len(pytest_lines) == 2
+    assert all("--cov-fail-under=0" in line for line in pytest_lines)
+    cov_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py-cov"]["steps"])
+    assert "coverage report --fail-under=90" in cov_runs

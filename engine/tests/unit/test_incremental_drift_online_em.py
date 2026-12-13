@@ -1544,6 +1544,7 @@ def test_drift_telemetry_immutable_baseline_snapshot_disk(tmp_path: Path) -> Non
                     assert prev_wealth is not None
                     assert float(dt["wealth"]) == pytest.approx(prev_wealth)
                 prev_wealth = float(dt["wealth"])
+            assert con.execute("SELECT COUNT(*) FROM duckdb_external_file_cache()").fetchone() == (0,)
         finally:
             con.close()
 
