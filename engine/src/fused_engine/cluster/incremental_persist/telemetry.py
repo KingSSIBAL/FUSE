@@ -20,6 +20,11 @@ from fused_engine.cluster.incremental_drift import (
     compute_prior_shift_bits,
     update_online_em_m_gated,
 )
+from fused_engine.cluster.incremental_subgraph import (
+    _format_suspicious_topology_item,
+    _resolve_hairball_cutoff,
+    _summarize_topology_entries,
+)
 from fused_engine.storage.database import retriable_uow
 from fused_engine.storage.models import ClusterTombstone, canonical_model_version_id, resolve_model_version
 
@@ -72,6 +77,141 @@ def classify_tombstone_events(by_old: Mapping[str, set[str]]) -> list[tuple[str,
     return out
 
 
+def _collect_overlay_touched_cids(
+    con: duckdb.DuckDBPyConnection, *, is_ms: bool, source_canon_map: Mapping[str, str] | None
+) -> set[str]:
+    if not _nonempty_temp_table(con, "_fused_inc_overlay"):
+        return set()
+    touched = {
+        str(r[0])
+        for r in con.execute(
+            "SELECT DISTINCT CAST(cluster_id AS VARCHAR) FROM _fused_inc_overlay WHERE cluster_id IS NOT NULL"
+        ).fetchall()
+    }
+    if _table_exists(con, "_fused_inc_base"):
+        use_cmp = is_ms or bool(source_canon_map)
+        uid_eq = (
+            f"{_normalize_uid_col_sql('b.unique_id', source_canon_map, lower_pfx=True, is_ms=is_ms)} = {_normalize_uid_col_sql('o.unique_id', source_canon_map, lower_pfx=True, is_ms=is_ms)}"
+            if use_cmp
+            else "CAST(b.unique_id AS VARCHAR) = o.unique_id"
+        )
+        rows = con.execute(
+            f"SELECT DISTINCT CAST(b.cluster_id AS VARCHAR) FROM _fused_inc_base b JOIN _fused_inc_overlay o ON {uid_eq} WHERE b.cluster_id IS NOT NULL"  # noqa: S608
+        ).fetchall()
+        touched.update(str(r[0]) for r in rows)
+    return touched
+
+
+def _load_prev_cluster_metrics(
+    store: ProjectStore, model_version: str
+) -> tuple[dict[str, Any] | None, int | None, float | None]:
+    if not hasattr(store, "get_sqlite_session"):
+        return None, None, None
+    with contextlib.suppress(Exception), store.get_sqlite_session() as sess:
+        mv = resolve_model_version(sess, model_version)
+        if mv is None:
+            return None, None, None
+        mv_thr = _finite_conf(mv.threshold_weight)
+        mj: Mapping[str, Any] = mv.metrics_json or {}
+        prev_cm = dict(cm) if isinstance(cm := mj.get("cluster_metrics"), Mapping) else None
+        return prev_cm, _resolve_hairball_cutoff(None, mj), mv_thr
+    return None, None, None
+
+
+def _finite_conf(raw: object) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        val = float(raw)
+        return val if math.isfinite(val) else None
+    return None
+
+
+def _suspicious_sort_key(item: Mapping[str, Any]) -> tuple[bool, bool, int, float, str]:
+    dens_raw = _finite_conf(item.get("density"))
+    return (
+        not bool(item.get("is_oversized_hairball")),
+        not bool(item.get("is_ktruss_hairball")),
+        -int(item.get("size") or 0),
+        dens_raw if dens_raw is not None else 1.0,
+        str(item.get("cluster_id") or ""),
+    )
+
+
+def _merge_min_maxst_confidence(
+    prev_cm: Mapping[str, Any],
+    kept_susp: Sequence[Mapping[str, Any]],
+    removed_susp: Sequence[Mapping[str, Any]],
+    touched_min: float | None,
+    *,
+    total_multi: int,
+    touched_multi: int,
+) -> float | None:
+    if total_multi <= 0:
+        return None
+    cands: list[float] = [float(touched_min)] if touched_min is not None else []
+    cands.extend(c for s in kept_susp if (c := _finite_conf(s.get("maxst_bottleneck_confidence"))) is not None)
+    if (prev_f := _finite_conf(prev_cm.get("min_maxst_confidence"))) is not None and total_multi > touched_multi:
+        removed_had_min = any(
+            (rc := _finite_conf(s.get("maxst_bottleneck_confidence"))) is not None and rc <= prev_f + 1e-9
+            for s in removed_susp
+        )
+        if not removed_had_min or not cands:
+            cands.append(prev_f)
+    return round(min(cands), 4) if cands else None
+
+
+def _merge_incremental_cluster_metrics(
+    con: duckdb.DuckDBPyConnection,
+    clusters_table: str,
+    prev_cm: Mapping[str, Any],
+    topo_by_cid: Mapping[str, Mapping[str, Any]],
+    touched_all_cids: set[str],
+    *,
+    hb_limit: int,
+) -> dict[str, Any]:
+    from fused_engine.cluster.metrics import summarize_cluster_sizes
+
+    sz = summarize_cluster_sizes(con, clusters_table) if _table_exists(con, clusters_table) else None
+    hb_edge_limit = max(5_000, hb_limit * 10)
+    prev_susp = [dict(s) for s in (prev_cm.get("suspicious_clusters") or ()) if isinstance(s, Mapping)]
+    kept_susp = [s for s in prev_susp if str(s.get("cluster_id")) not in touched_all_cids]
+    removed_susp = [s for s in prev_susp if str(s.get("cluster_id")) in touched_all_cids]
+    new_susp = [
+        item
+        for entry in topo_by_cid.values()
+        if (item := _format_suspicious_topology_item(entry, hb_limit=hb_limit, hb_edge_limit=hb_edge_limit)) is not None
+    ]
+    merged_susp = sorted([*kept_susp, *new_susp], key=_suspicious_sort_key)[:100]
+    removed_ktruss = sum(1 for s in removed_susp if bool(s.get("is_ktruss_hairball")))
+    touched_ktruss, touched_min = _summarize_topology_entries(topo_by_cid)
+    untouched_ktruss = max(0, int(prev_cm.get("ktruss_hairball_count") or 0) - removed_ktruss)
+    new_ktruss = max(
+        untouched_ktruss + touched_ktruss, sum(1 for s in merged_susp if bool(s.get("is_ktruss_hairball")))
+    )
+    total_multi = int(sz["multi_record_clusters"]) if sz is not None else int(prev_cm.get("multi_record_clusters") or 0)
+    touched_multi = sum(1 for it in topo_by_cid.values() if int(it.get("size") or 0) >= 2)
+    min_conf = _merge_min_maxst_confidence(
+        prev_cm, kept_susp, removed_susp, touched_min, total_multi=total_multi, touched_multi=touched_multi
+    )
+    updated: dict[str, Any] = {
+        **prev_cm,
+        "suspicious_clusters": merged_susp,
+        "ktruss_hairball_count": int(new_ktruss),
+        "min_maxst_confidence": min_conf,
+    }
+    if sz is not None:
+        updated.update(
+            {
+                "total_clusters": int(sz["total_clusters"]),
+                "singletons": int(sz["singletons"]),
+                "multi_record_clusters": int(sz["multi_record_clusters"]),
+                "max_cluster_size": int(sz["max_cluster_size"]),
+                "size_histogram": dict(sz["size_histogram"]),
+            }
+        )
+    updated.pop("_cache", None)
+    return updated
+
+
 def _persist_tombstones_and_drift_atomic(
     store: ProjectStore,
     tombstones: Sequence[tuple[str, str | None, str]],
@@ -79,17 +219,20 @@ def _persist_tombstones_and_drift_atomic(
     *,
     batch_id: str,
     model_version: str,
-) -> tuple[list[int], bool]:
-    if (not tombstones and drift_telemetry is None) or not hasattr(store, "uow"):
-        return [], False
+    cluster_metrics: dict[str, Any] | None = None,
+) -> tuple[list[int], bool, bool]:
+    if (not tombstones and drift_telemetry is None and cluster_metrics is None) or not hasattr(store, "uow"):
+        return [], False, False
     created_ids: list[int] = []
     drift_written = False
+    cm_written = False
 
     @retriable_uow()
     def _save() -> None:
-        nonlocal drift_written
+        nonlocal drift_written, cm_written
         created_ids.clear()
         drift_written = False
+        cm_written = False
         with store.uow() as session:
             for old_cid, new_cid, evt in tombstones:
                 row = ClusterTombstone(
@@ -98,15 +241,21 @@ def _persist_tombstones_and_drift_atomic(
                 session.add(row)
                 session.flush()
                 created_ids.append(int(row.id))
-            if drift_telemetry is not None:
-                mv = resolve_model_version(session, model_version)
-                if mv is not None:
-                    mv.metrics_json = {**(mv.metrics_json or {}), "drift_telemetry": drift_telemetry}
-                    session.add(mv)
+            if (drift_telemetry is not None or cluster_metrics is not None) and (
+                mv := resolve_model_version(session, model_version)
+            ) is not None:
+                mj = dict(mv.metrics_json or {})
+                if drift_telemetry is not None:
+                    mj["drift_telemetry"] = drift_telemetry
                     drift_written = True
+                if cluster_metrics is not None:
+                    mj["cluster_metrics"] = cluster_metrics
+                    cm_written = True
+                mv.metrics_json = mj
+                session.add(mv)
 
     _save()
-    return created_ids, drift_written
+    return created_ids, drift_written, cm_written
 
 
 def _edge_drift_mp_sql(cols: set[str]) -> str:

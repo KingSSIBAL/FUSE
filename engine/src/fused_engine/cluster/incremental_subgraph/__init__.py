@@ -30,3 +30,9 @@ from .recluster import _recluster_induced_subgraph as _recluster_induced_subgrap
 from .recluster import _resolve_incremental_clustering_method as _resolve_incremental_clustering_method
 from .recluster import _resolve_model_cluster_method as _resolve_model_cluster_method
 from .recluster import _should_use_correlation_clustering as _should_use_correlation_clustering
+from .topology import _format_suspicious_topology_item as _format_suspicious_topology_item
+from .topology import _resolve_hairball_cutoff as _resolve_hairball_cutoff
+from .topology import _summarize_topology_entries as _summarize_topology_entries
+from .topology import compute_incremental_cluster_topology as compute_incremental_cluster_topology
+
+__all__ = ["compute_incremental_cluster_topology"]

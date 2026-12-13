@@ -26,13 +26,20 @@ from fused_engine.cluster.incremental_persist import (
     _stage_rescored_uids,
     persist_incremental_results,
 )
-from fused_engine.cluster.incremental_scoring import _find_missing_link_edges, _load_incremental_model_settings
+from fused_engine.cluster.incremental_scoring import (
+    _collect_explicit_rescored_links,
+    _find_missing_link_edges,
+    _load_incremental_model_settings,
+)
 from fused_engine.cluster.incremental_scoring.splink_score import _BATCH_SCORE_DEFAULT_TMW
 from fused_engine.cluster.incremental_subgraph import (
     _make_cid_exists_checker,
     _next_available_cid,
     _recluster_induced_subgraph,
+    _resolve_hairball_cutoff,
     _resolve_incremental_clustering_method,
+    _summarize_topology_entries,
+    compute_incremental_cluster_topology,
 )
 from fused_engine.storage.models import ModelVersion, canonical_model_version_id, resolve_model_version
 
@@ -228,6 +235,35 @@ def _refresh_bridges_after_rescore(
             b["cluster_id_a"], b["cluster_id_b"] = matched[0], matched[1]
 
 
+def _compute_unpersisted_topology_telemetry(
+    con: duckdb.DuckDBPyConnection,
+    clusters_table: str,
+    assigned: Sequence[Mapping[str, Any]],
+    sg_touched_cids: AbstractSet[str],
+    *,
+    existing_edges_table: str,
+    is_ms: bool,
+    src_canon_map: Mapping[str, str],
+    threshold_weight: float,
+    cfg: Mapping[str, Any] | None,
+) -> dict[str, Any]:
+    updated_cids = set(sg_touched_cids) | {str(a["cluster_id"]) for a in assigned if a.get("cluster_id") is not None}
+    topo_by_cid = compute_incremental_cluster_topology(
+        con,
+        clusters_table,
+        updated_cids,
+        existing_edges_table=existing_edges_table,
+        is_ms=is_ms,
+        source_canon_map=src_canon_map,
+        threshold_weight=float(threshold_weight),
+        hairball_node_cutoff=_resolve_hairball_cutoff(cfg),
+        seed=su.resolve_project_seed(cfg),
+        cfg=cfg,
+    )
+    ktruss_cnt, min_conf = _summarize_topology_entries(topo_by_cid)
+    return {"cluster_topology": topo_by_cid, "ktruss_hairball_count": ktruss_cnt, "min_maxst_confidence": min_conf}
+
+
 def _validate_explicit_incremental_model_version(store: ProjectStore | None, model_version: str) -> None:
     req_mv = str(model_version or "").strip()
     if not req_mv or store is None or not hasattr(store, "get_sqlite_session"):
@@ -297,6 +333,11 @@ def match_incremental_subgraph(
         keep_tf_tables=not persist,
         keep_subthreshold=use_corr,
     )
+    has_splink_scored = bool(scored_rows)
+    if not force_rescore:
+        _collect_explicit_rescored_links(
+            recs, uid_cols, src_uid_map, src_canon_map, is_ms=is_ms, scored_rows_out=scored_rows, rescored_uids_out=None
+        )
     if rescored_uids:
         _stage_rescored_uids(con, rescored_uids, src_canon_map, is_ms=is_ms)
     if scored_rows:
@@ -356,6 +397,7 @@ def match_incremental_subgraph(
     reserved_non_sg = _resolve_non_subgraph_cid_collisions(
         con, clusters_table, assigned, touched_cids | rescored_prior_cids, is_ms=is_ms, source_canon_map=src_canon_map
     )
+    sg_touched_cids: set[str] = set()
     if sg_records or rescored_prior_cids:
         br_exclude = {
             _uid_cmp_key(str(a["unique_id"]), is_ms=is_ms, src_canon_map=src_canon_map)
@@ -403,6 +445,7 @@ def match_incremental_subgraph(
         )
         assigned.extend(sg_ass)
         touched_cids.update(sg_t)
+        sg_touched_cids.update(sg_t)
         _refresh_bridges_after_rescore(
             bridges,
             recs,
@@ -423,7 +466,7 @@ def match_incremental_subgraph(
     update_active = _should_mount_active_clusters(store, clusters_table, model_version)
     telemetry_out: dict[str, Any] = {}
     if persist:
-        drift_min_w = _BATCH_SCORE_DEFAULT_TMW if scored_rows else None
+        drift_min_w = _BATCH_SCORE_DEFAULT_TMW if has_splink_scored else None
         _inc_attr("persist_incremental_results", persist_incremental_results)(
             con,
             store,
@@ -444,7 +487,25 @@ def match_incremental_subgraph(
         _stage_unpersisted_incremental(
             con, assigned, bridges, clusters_table, src_canon_map, is_ms=is_ms, update_active=update_active
         )
-    result: dict[str, Any] = {"assigned": assigned, "touched_clusters": sorted(touched_cids), "bridges_queued": bridges}
-    if telemetry_out:
-        result.update(telemetry_out)
-    return result
+        telemetry_out.update(
+            _compute_unpersisted_topology_telemetry(
+                con,
+                clusters_table,
+                assigned,
+                sg_touched_cids,
+                existing_edges_table=existing_edges_table,
+                is_ms=is_ms,
+                src_canon_map=src_canon_map,
+                threshold_weight=threshold_weight,
+                cfg=cfg,
+            )
+        )
+    return {
+        "cluster_topology": {},
+        "ktruss_hairball_count": 0,
+        "min_maxst_confidence": None,
+        **telemetry_out,
+        "assigned": assigned,
+        "touched_clusters": sorted(touched_cids),
+        "bridges_queued": bridges,
+    }
