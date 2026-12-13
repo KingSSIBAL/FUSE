@@ -1337,6 +1337,7 @@ def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
     (tmp_path / "tools").mkdir(parents=True)
     (tmp_path / "tools/cr_filter_annotations.py").write_text("# f\n", encoding="utf-8")
     (tmp_path / "tools/cr_cov_select.py").write_text("# c\n", encoding="utf-8")
+    (tmp_path / "tools/cr_schemata.py").write_text("# s\n", encoding="utf-8")
 
     (eng / "tests/conftest.py").write_text("# shared fixtures\n", encoding="utf-8")
     k1 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
@@ -1352,6 +1353,9 @@ def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
     mod_file.write_text("X = 2\n", encoding="utf-8")
     k3 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
     assert k3 != k_conf
+    (tmp_path / "tools/cr_schemata.py").write_text("# s2\n", encoding="utf-8")
+    k4 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    assert k4 != k3
 
 
 def test_justfile_mutate_rust_omits_jobs_flag_with_in_place() -> None:
@@ -1408,6 +1412,7 @@ def test_nightly_assurance_wave_bc_mutation_wiring() -> None:
     mut_py_cache = next(s for s in wf["jobs"]["mutate-py"]["steps"] if "Cache per-module" in str(s.get("name", "")))
     assert "tools/cr_cov_select.py" in mut_py_cache["with"]["key"]
     assert "tools/run_mutation_fork.py" in mut_py_cache["with"]["key"]
+    assert "tools/cr_schemata.py" in mut_py_cache["with"]["key"]
 
     mut_ui = wf["jobs"]["mutate-ui"]
     co_step = mut_ui["steps"][0]

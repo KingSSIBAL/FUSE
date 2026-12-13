@@ -7,17 +7,21 @@ import ast
 import asyncio
 import hashlib
 import importlib.util
+import json
 import os
+import re
 import shlex
 import sqlite3
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
+    from collections.abc import Set as AbstractSet
 
     from cosmic_ray.work_item import WorkItem
 
@@ -34,6 +38,47 @@ _SIMPLE_MULTILINE_NODES = (
     ast.Delete,
 )
 _UNCOVERED_MSG = "uncovered line (pre-pass --cov-context=test)"
+_FAILED_NODE_RE = re.compile(r"^FAILED\s+(\S+)", re.MULTILINE)
+
+
+def mutant_history_key(rel_module_path: str, operator_name: str, occurrence: int) -> str:
+    """Build a stable cross-run key identifying a single mutant for kill-history ordering."""
+    norm = PurePosixPath(rel_module_path.replace("\\", "/")).as_posix().lstrip("./")
+    return f"{norm}|{operator_name}|{int(occurrence)}"
+
+
+def load_kill_history(path: Path | None) -> dict[str, str]:
+    """Load mutant_key -> killing_test JSON mapping, recovering cleanly from missing or corrupt files."""
+    if path is None or not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and k and v}
+
+
+def save_kill_history(path: Path | None, updates: Mapping[str, str]) -> None:
+    """Merge new killing-test entries into kill-history JSON on disk atomically via temp file + os.replace."""
+    clean_updates = {str(k): str(v) for k, v in updates.items() if k and v}
+    if path is None or not clean_updates:
+        return
+    merged = load_kill_history(path)
+    merged.update(clean_updates)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".kill-hist-", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+            json.dump(merged, handle, sort_keys=True, indent=2)
+            handle.write("\n")
+        tmp_path.replace(path)
+    except BaseException:
+        with suppress(OSError):
+            tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def _canon_engine_rel(raw_path: str, engine_root: Path) -> str:
@@ -85,6 +130,7 @@ def compute_module_cache_key(
         repo_root / "tools/cr_filter_annotations.py",
         repo_root / "tools/cr_cov_select.py",
         repo_root / "tools/run_mutation_fork.py",
+        repo_root / "tools/cr_schemata.py",
     ):
         if extra.is_file():
             _hash_path_tree(h, extra, repo_root)
@@ -290,6 +336,12 @@ def _overlaps_import_lines(
     return any(ln in imp_lines for ln in range(start_row, max(start_row, end_row) + 1))
 
 
+def _promote_killing_test(nodes: list[str], prev_killer: str | None) -> list[str]:
+    if not prev_killer or prev_killer not in nodes:
+        return nodes
+    return [prev_killer, *(n for n in nodes if n != prev_killer)]
+
+
 def select_tests_for_work_item(
     specs: Sequence[tuple[str, int, int]],
     cov_map: Mapping[str, Mapping[int, set[str]]],
@@ -298,6 +350,8 @@ def select_tests_for_work_item(
     engine_root: Path,
     stmt_cache: dict[str, dict[int, tuple[int, int]]],
     import_cache: dict[str, set[int]] | None = None,
+    kill_history: Mapping[str, str] | None = None,
+    history_key: str | None = None,
 ) -> list[str] | None:
     """Return [] if uncovered, None if import-time/setup fallback needed, or fastest-first node IDs."""
     imp_cache = import_cache if import_cache is not None else {}
@@ -315,9 +369,11 @@ def select_tests_for_work_item(
         return []
     if "" in contexts or import_time or any(c.endswith("|setup") for c in contexts):
         return None
-    return sorted(
+    ordered = sorted(
         {_strip_context_phase(c) for c in contexts if c}, key=lambda nid: (_duration_for_node(nid, durations), nid)
     )
+    prev_killer = kill_history.get(history_key) if (kill_history and history_key) else None
+    return _promote_killing_test(ordered, prev_killer)
 
 
 def mark_uncovered_survived(
@@ -326,6 +382,7 @@ def mark_uncovered_survived(
     *,
     engine_root: Path,
     durations: Mapping[str, float] | None = None,
+    kill_history: Mapping[str, str] | None = None,
 ) -> tuple[int, dict[str, list[str] | None]]:
     """Record uncovered pending mutants as SURVIVED in Cosmic Ray DB; return (uncovered_count, plan)."""
     dur_map = durations or {}
@@ -333,20 +390,33 @@ def mark_uncovered_survived(
     import_cache: dict[str, set[int]] = {}
     with closing(sqlite3.connect(db_path)) as con:
         rows = con.execute(
-            "SELECT m.job_id, m.module_path, m.start_pos_row, m.end_pos_row "
+            "SELECT m.job_id, m.module_path, m.start_pos_row, m.end_pos_row, m.operator_name, m.occurrence "
             "FROM mutation_specs m "
             "JOIN work_items w ON w.job_id = m.job_id "
             "LEFT JOIN work_results r ON r.job_id = w.job_id "
             "WHERE r.job_id IS NULL"
         ).fetchall()
-        by_job: dict[str, list[tuple[str, int, int]]] = {}
-        for jid, mp, sr, er in rows:
-            by_job.setdefault(str(jid), []).append((str(mp), int(sr), int(er)))
+        by_job: dict[str, list[tuple[str, int, int, str, int]]] = {}
+        for jid, mp, sr, er, op_name, occ in rows:
+            by_job.setdefault(str(jid), []).append((str(mp), int(sr), int(er), str(op_name), int(occ)))
         uncovered_rows: list[tuple[str, str, str, str, str]] = []
         plan: dict[str, list[str] | None] = {}
-        for jid, specs in by_job.items():
+        for jid, raw_specs in by_job.items():
+            specs = [(mp, sr, er) for mp, sr, er, _, _ in raw_specs]
+            hkey = (
+                mutant_history_key(_canon_engine_rel(raw_specs[0][0], engine_root), raw_specs[0][3], raw_specs[0][4])
+                if len(raw_specs) == 1
+                else None
+            )
             selected = select_tests_for_work_item(
-                specs, cov_map, dur_map, engine_root=engine_root, stmt_cache=stmt_cache, import_cache=import_cache
+                specs,
+                cov_map,
+                dur_map,
+                engine_root=engine_root,
+                stmt_cache=stmt_cache,
+                import_cache=import_cache,
+                kill_history=kill_history,
+                history_key=hkey,
             )
             if selected == []:
                 uncovered_rows.append((jid, "NORMAL", _UNCOVERED_MSG, "SURVIVED", ""))
@@ -370,16 +440,111 @@ def _format_target(node_or_file: str, engine_root: Path, *, use_abs: bool) -> st
     return f"{abs_file}::{rest}" if sep else abs_file
 
 
+def _killer_matches_fallback(killer: str, fallback_tests: Sequence[str], known_tests: AbstractSet[str] | None) -> bool:
+    if known_tests is not None and killer not in known_tests:
+        return False
+    file_part = killer.replace("\\", "/").partition("::")[0].lstrip("./")
+    for raw_fb in fallback_tests:
+        fb = raw_fb.replace("\\", "/").rstrip("/").lstrip("./")
+        if file_part == fb or file_part.startswith(f"{fb}/"):
+            return True
+    return False
+
+
 def _resolve_targets(
-    selected: list[str] | None, fallback_tests: Sequence[str], engine_root: Path, *, use_abs: bool
+    selected: list[str] | None,
+    fallback_tests: Sequence[str],
+    engine_root: Path,
+    *,
+    use_abs: bool,
+    fallback_killer: str | None = None,
+    known_tests: AbstractSet[str] | None = None,
 ) -> tuple[list[str], bool]:
     if not selected:
-        return ([_format_target(t, engine_root, use_abs=use_abs) for t in fallback_tests], False)
+        base = list(fallback_tests)
+        if fallback_killer and _killer_matches_fallback(fallback_killer, fallback_tests, known_tests):
+            base = list(dict.fromkeys([fallback_killer, *base]))
+        return ([_format_target(t, engine_root, use_abs=use_abs) for t in base], False)
     formatted = [_format_target(n, engine_root, use_abs=use_abs) for n in selected]
     if sum(len(x) + 3 for x in formatted) <= _MAX_NODE_CMD_CHARS:
         return (formatted, True)
     unique_files = list(dict.fromkeys(n.partition("::")[0] for n in selected))
     return ([_format_target(f, engine_root, use_abs=use_abs) for f in unique_files], True)
+
+
+def _load_pending_history_keys(db_path: Path, engine_root: Path) -> dict[str, str]:
+    if not db_path.is_file():
+        return {}
+    with closing(sqlite3.connect(db_path)) as con:
+        rows = con.execute(
+            "SELECT m.job_id, m.module_path, m.operator_name, m.occurrence "
+            "FROM mutation_specs m "
+            "JOIN work_items w ON w.job_id = m.job_id "
+            "LEFT JOIN work_results r ON r.job_id = w.job_id "
+            "WHERE r.job_id IS NULL"
+        ).fetchall()
+    by_job: dict[str, list[tuple[str, str, int]]] = {}
+    for jid, mp, op_name, occ in rows:
+        by_job.setdefault(str(jid), []).append((str(mp), str(op_name), int(occ)))
+    return {
+        jid: mutant_history_key(_canon_engine_rel(specs[0][0], engine_root), specs[0][1], specs[0][2])
+        for jid, specs in by_job.items()
+        if len(specs) == 1
+    }
+
+
+def _collect_known_tests(
+    cov_map: Mapping[str, Mapping[int, set[str]]], durations: Mapping[str, float]
+) -> set[str] | None:
+    known = {
+        _strip_context_phase(ctx) for line_map in cov_map.values() for ctxs in line_map.values() for ctx in ctxs if ctx
+    }
+    for key in durations:
+        if "::" in key:
+            mod_cls, _, name = key.partition("::")
+            parts = mod_cls.split(".")
+            for cut in range(len(parts), 0, -1):
+                file_rel = "/".join(parts[:cut]) + ".py"
+                cls_tail = parts[cut:]
+                node = "::".join([file_rel, *cls_tail, name])
+                known.add(node)
+    return known or None
+
+
+def _extract_killing_test_from_output(output: str | None) -> str | None:
+    if not output:
+        return None
+    match = _FAILED_NODE_RE.search(output)
+    return match.group(1) if match is not None else None
+
+
+def _build_fallback_killers(
+    plan: Mapping[str, list[str] | None],
+    job_keys: Mapping[str, str],
+    kill_history: Mapping[str, str] | None,
+    fallback_tests: Sequence[str],
+    known_tests: AbstractSet[str] | None,
+) -> dict[str, str]:
+    if not kill_history:
+        return {}
+    out: dict[str, str] = {}
+    for jid, hkey in job_keys.items():
+        if (
+            plan.get(jid) is None
+            and (killer := kill_history.get(hkey))
+            and _killer_matches_fallback(killer, fallback_tests, known_tests)
+        ):
+            out[jid] = killer
+    return out
+
+
+def _persist_job_kills(
+    kill_history_path: Path | None, job_keys: Mapping[str, str], job_kills: Mapping[str, str]
+) -> None:
+    if kill_history_path is None or not job_kills:
+        return
+    updates = {job_keys[jid]: killer for jid, killer in job_kills.items() if jid in job_keys and killer}
+    save_kill_history(kill_history_path, updates)
 
 
 def build_pytest_command(python_exe: str, targets: Sequence[str], *, http_worker_mode: bool) -> str:
@@ -470,6 +635,95 @@ def _resolve_fork_targets(
     return _resolve_targets(selected, fallback_tests, engine_root, use_abs=False)
 
 
+def _execute_fork_mode(
+    db_path: Path,
+    plan: Mapping[str, list[str] | None],
+    *,
+    fallback_tests: Sequence[str],
+    engine_root: Path,
+    timeout: float,
+    workers: int,
+    job_keys: Mapping[str, str],
+    fallback_killers: Mapping[str, str],
+    kill_history_path: Path | None,
+) -> tuple[int, int]:
+    fork_mod = _load_fork_executor()
+    job_kills: dict[str, str] = {}
+    kwargs: dict[str, Any] = {
+        "fallback_tests": fallback_tests,
+        "engine_root": engine_root,
+        "timeout": timeout,
+        "workers": workers,
+        "resolve_targets_fn": _resolve_fork_targets,
+    }
+    if kill_history_path is not None:
+        kwargs["killing_tests_out"] = job_kills
+    if fallback_killers:
+        kwargs["fallback_killers"] = fallback_killers
+    counts = tuple(fork_mod.execute_fork_plan(db_path, plan, **kwargs))
+    _persist_job_kills(kill_history_path, job_keys, job_kills)
+    return (int(counts[0]), int(counts[1]))
+
+
+def _execute_local_or_http_mode(
+    db_path: Path,
+    plan: Mapping[str, list[str] | None],
+    *,
+    python_exe: str,
+    fallback_tests: Sequence[str],
+    engine_root: Path,
+    timeout: float,
+    worker_urls: Sequence[str],
+    http_mode: bool,
+    fallback_killers: Mapping[str, str],
+    known_tests: AbstractSet[str] | None,
+    job_kills: dict[str, str],
+) -> tuple[int, int]:
+    from cosmic_ray.mutating import mutate_and_test
+    from cosmic_ray.work_db import WorkDB, use_db
+
+    targeted_cnt = 0
+    fallback_cnt = 0
+
+    def _record_result(work_db: Any, job_id: str, res: Any) -> None:
+        work_db.set_result(job_id, res)
+        if getattr(res, "is_killed", False) and (
+            killer := _extract_killing_test_from_output(getattr(res, "output", None))
+        ):
+            job_kills[job_id] = killer
+
+    with use_db(db_path, WorkDB.Mode.open) as work_db:
+        pending = list(work_db.pending_work_items)
+        if not pending:
+            return (0, 0)
+        commands: dict[str, str] = {}
+        for item in pending:
+            targets, is_targeted = _resolve_targets(
+                plan.get(item.job_id),
+                fallback_tests,
+                engine_root,
+                use_abs=http_mode,
+                fallback_killer=fallback_killers.get(item.job_id),
+                known_tests=known_tests,
+            )
+            if is_targeted:
+                targeted_cnt += 1
+            else:
+                fallback_cnt += 1
+            commands[item.job_id] = build_pytest_command(python_exe, targets, http_worker_mode=http_mode)
+        if http_mode:
+            asyncio.run(
+                _dispatch_http(
+                    pending, commands, worker_urls, timeout, lambda jid, res: _record_result(work_db, jid, res)
+                )
+            )
+        else:
+            for item in pending:
+                res = mutate_and_test(item.mutations, commands[item.job_id], timeout)
+                _record_result(work_db, item.job_id, res)
+    return (targeted_cnt, fallback_cnt)
+
+
 def execute_plan(
     db_path: Path,
     plan: Mapping[str, list[str] | None],
@@ -481,52 +735,44 @@ def execute_plan(
     worker_urls: Sequence[str],
     executor: str = "auto",
     workers: int = 4,
+    kill_history: Mapping[str, str] | None = None,
+    kill_history_path: Path | None = None,
+    known_tests: AbstractSet[str] | None = None,
 ) -> tuple[int, int]:
     """Execute covered pending Cosmic Ray work items with per-mutant targeted test commands."""
     if workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
     mode = resolve_executor(executor, worker_urls)
+    job_keys = _load_pending_history_keys(db_path, engine_root) if (kill_history or kill_history_path) else {}
+    fallback_killers = _build_fallback_killers(plan, job_keys, kill_history, fallback_tests, known_tests)
     if mode == "fork":
-        fork_mod = _load_fork_executor()
-        return tuple(
-            fork_mod.execute_fork_plan(
-                db_path,
-                plan,
-                fallback_tests=fallback_tests,
-                engine_root=engine_root,
-                timeout=timeout,
-                workers=workers,
-                resolve_targets_fn=_resolve_fork_targets,
-            )
+        return _execute_fork_mode(
+            db_path,
+            plan,
+            fallback_tests=fallback_tests,
+            engine_root=engine_root,
+            timeout=timeout,
+            workers=workers,
+            job_keys=job_keys,
+            fallback_killers=fallback_killers,
+            kill_history_path=kill_history_path,
         )
-
-    from cosmic_ray.mutating import mutate_and_test
-    from cosmic_ray.work_db import WorkDB, use_db
-
-    http_mode = mode == "http"
-    targeted_cnt = 0
-    fallback_cnt = 0
-    with use_db(db_path, WorkDB.Mode.open) as work_db:
-        pending = list(work_db.pending_work_items)
-        if not pending:
-            return (0, 0)
-        commands: dict[str, str] = {}
-        for item in pending:
-            targets, is_targeted = _resolve_targets(
-                plan.get(item.job_id), fallback_tests, engine_root, use_abs=http_mode
-            )
-            if is_targeted:
-                targeted_cnt += 1
-            else:
-                fallback_cnt += 1
-            commands[item.job_id] = build_pytest_command(python_exe, targets, http_worker_mode=http_mode)
-        if http_mode:
-            asyncio.run(_dispatch_http(pending, commands, worker_urls, timeout, work_db.set_result))
-        else:
-            for item in pending:
-                res = mutate_and_test(item.mutations, commands[item.job_id], timeout)
-                work_db.set_result(item.job_id, res)
-    return (targeted_cnt, fallback_cnt)
+    job_kills: dict[str, str] = {}
+    counts = _execute_local_or_http_mode(
+        db_path,
+        plan,
+        python_exe=python_exe,
+        fallback_tests=fallback_tests,
+        engine_root=engine_root,
+        timeout=timeout,
+        worker_urls=worker_urls,
+        http_mode=mode == "http",
+        fallback_killers=fallback_killers,
+        known_tests=known_tests,
+        job_kills=job_kills,
+    )
+    _persist_job_kills(kill_history_path, job_keys, job_kills)
+    return counts
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -551,6 +797,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument("--worker-url", action="append", default=[])
     p_exec.add_argument("--executor", choices=("auto", "fork", "http", "local"), default="auto")
     p_exec.add_argument("--workers", type=int, default=4)
+    p_exec.add_argument("--kill-history", type=Path, default=None)
     return parser
 
 
@@ -563,7 +810,11 @@ def main(argv: list[str] | None = None) -> int:
     engine_root = repo_root / "engine"
     cov_map = load_coverage_contexts(args.coverage, engine_root)
     durations = load_junit_durations(args.junit)
-    uncovered, plan = mark_uncovered_survived(args.db, cov_map, engine_root=engine_root, durations=durations)
+    kill_history = load_kill_history(args.kill_history)
+    known_tests = _collect_known_tests(cov_map, durations)
+    uncovered, plan = mark_uncovered_survived(
+        args.db, cov_map, engine_root=engine_root, durations=durations, kill_history=kill_history
+    )
     mode = resolve_executor(args.executor, args.worker_url)
     targeted, fallback = execute_plan(
         args.db,
@@ -575,6 +826,9 @@ def main(argv: list[str] | None = None) -> int:
         worker_urls=args.worker_url,
         executor=mode,
         workers=args.workers,
+        kill_history=kill_history,
+        kill_history_path=args.kill_history,
+        known_tests=known_tests,
     )
     print(
         f"Coverage-guided mutation ({mode}): {uncovered} uncovered->SURVIVED, {targeted} targeted, {fallback} full-fallback"

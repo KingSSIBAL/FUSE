@@ -139,9 +139,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fuse-mutation
-          key: fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py', 'tools/cr_cov_select.py', 'tools/run_mutation_fork.py') }}-${{ github.sha }}
+          key: fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py', 'tools/cr_cov_select.py', 'tools/run_mutation_fork.py', 'tools/cr_schemata.py') }}-${{ github.sha }}
           restore-keys: |
-            fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py', 'tools/cr_cov_select.py', 'tools/run_mutation_fork.py') }}-
+            fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py', 'tools/cr_cov_select.py', 'tools/run_mutation_fork.py', 'tools/cr_schemata.py') }}-
             fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Run Python mutation testing (cosmic-ray)
