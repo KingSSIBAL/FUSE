@@ -328,6 +328,8 @@ def apply_governor_limits(
             f"SET memory_limit = {sql_str(mem_s)}",
             f"SET threads = {store.governor.calculate_threads()}",
             "SET preserve_insertion_order = false",
+            # Atomic local os.replace() Parquet overwrites can collide on same size + 1s Linux st_mtime in ExternalFileCache -> TProtocolException.
+            "SET enable_external_file_cache = false",
             "PRAGMA autoinstall_known_extensions=false",
             "PRAGMA autoload_known_extensions=false",
             *ext_lock,

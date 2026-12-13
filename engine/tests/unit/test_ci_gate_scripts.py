@@ -1376,3 +1376,18 @@ def test_shard_py_tests_covers_all_files_deterministically_without_overlap(tmp_p
         sharder.partition_shards(syn_eng, syn_files, 0)
     with pytest.raises(SystemExit):
         sharder.main(["--root", str(syn_eng), "--shard", "5", "--total", "4"])
+
+
+def test_ci_verify_py_shards_defer_coverage_floor_to_combine() -> None:
+    """Verify verify-py-tests disables per-shard fail_under so verify-py-cov enforces >= 90% after combine."""
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    shard_step = next(
+        s
+        for s in ci_wf["jobs"]["verify-py-tests"]["steps"]
+        if "Run Python unit and integration test shard" in str(s.get("name", ""))
+    )
+    pytest_lines = [line.strip() for line in str(shard_step["run"]).splitlines() if " pytest " in line]
+    assert len(pytest_lines) == 2
+    assert all("--cov-fail-under=0" in line for line in pytest_lines)
+    cov_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py-cov"]["steps"])
+    assert "coverage report --fail-under=90" in cov_runs

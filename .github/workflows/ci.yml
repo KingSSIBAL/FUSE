@@ -236,9 +236,9 @@ jobs:
         run: |
           set -euo pipefail
           read -r -a test_files <<< "${SHARD_FILES}"
-          uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=worksteal "${test_files[@]}" -m "not lowmem and not accuracy and not contract and not cold_start" --cov=fused_engine --cov-branch --cov-report= --tb=short -q
+          uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=worksteal "${test_files[@]}" -m "not lowmem and not accuracy and not contract and not cold_start" --cov=fused_engine --cov-branch --cov-fail-under=0 --cov-report= --tb=short -q
           if [ "${SHARD}" = "1" ]; then
-            uv run --frozen --directory engine pytest tests/unit -m "cold_start" --cov=fused_engine --cov-branch --cov-append --cov-report= --tb=short -q
+            uv run --frozen --directory engine pytest tests/unit -m "cold_start" --cov=fused_engine --cov-branch --cov-append --cov-fail-under=0 --cov-report= --tb=short -q
           fi
 
       - name: Upload Python coverage shard
