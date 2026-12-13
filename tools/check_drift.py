@@ -20,6 +20,15 @@ REPO_ROOT = _TOOLS.parent
 BUNDLE_CEILING_BYTES = 300 * 1024
 EAGER_JS_CEILING_BYTES = 900 * 1024
 RUNTIME_FOOTPRINT_CEILING_BYTES = 200 * 1024 * 1024
+_SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc[1-9]\d*)?$")
+
+
+def _core_version(version: str) -> str:
+    return version.split("-", 1)[0]
+
+
+def _pep440_version(version: str) -> str:
+    return version.replace("-rc", "rc")
 
 
 class _EagerJsParser(HTMLParser):
@@ -155,7 +164,7 @@ def _check_engine_context_version(repo_root: Path, desktop_pkg_ver: str) -> str:
     if not ctx_path.is_file():
         return desktop_pkg_ver
     txt = ctx_path.read_text(encoding="utf-8")
-    hardcoded = re.findall(r"""['"](\d+\.\d+\.\d+(?:-dev)?)['"]""", txt)
+    hardcoded = re.findall(r"""['"](\d+\.\d+\.\d+(?:-rc[1-9]\d*)?(?:-dev)?)['"]""", txt)
     if hardcoded:
         mismatched = [v for v in hardcoded if v not in {desktop_pkg_ver, f"{desktop_pkg_ver}-dev"}]
         return mismatched[0] if mismatched else desktop_pkg_ver
@@ -210,7 +219,9 @@ def _extract_lock_package_version(lock_path: Path, pkg_name: str, repo_root: Pat
 
 
 def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
-    major_minor = ".".join(canon.split(".")[:2])
+    core = _core_version(canon)
+    pep440 = _pep440_version(canon)
+    major_minor = ".".join(core.split(".")[:2])
     expected_series = f"{major_minor}.x"
     drift: dict[str, str] = {}
     for rel, pattern, expected in (
@@ -221,16 +232,19 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
         ("site/cite.html", r'class="version-pill">v([^<]+)<', canon),
         ("SECURITY.md", r"\|\s*`(\d+\.\d+\.x)`\s*\|\s*:white_check_mark:", expected_series),
         ("SECURITY.md (< cutoff)", r"\|\s*`<\s*(\d+\.\d+\.\d+)`\s*\|\s*:x:", f"{major_minor}.0"),
-        ("THIRD_PARTY_NOTICES.txt", r"Version\s+(\d+\.\d+\.\d+)", canon),
+        ("THIRD_PARTY_NOTICES.txt", r"Version\s+(\S+)", canon),
         ("CHANGELOG.md", r"^##\s+\[([^\]]+)\]", canon),
     ):
         rel_path = "SECURITY.md" if rel.startswith("SECURITY.md") else rel
         found = _extract_regex_version(repo_root / rel_path, pattern, repo_root)
         if found != expected:
             drift[rel] = found
-    for lock_rel, pkg_name in (("Cargo.lock", "fuse-desktop"), ("engine/uv.lock", "fused-engine")):
+    for lock_rel, pkg_name, expected_ver in (
+        ("Cargo.lock", "fuse-desktop", canon),
+        ("engine/uv.lock", "fused-engine", pep440),
+    ):
         found = _extract_lock_package_version(repo_root / lock_rel, pkg_name, repo_root)
-        if found != canon:
+        if found != expected_ver:
             drift[f"{lock_rel} ({pkg_name})"] = found
     if drift:
         raise RuntimeError(f"Docs/site version parity drift against {canon!r}: {drift}")
@@ -264,12 +278,20 @@ def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
         "CITATION.cff": cff_ver,
     }
     canon = versions["package.json"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", canon):
-        raise RuntimeError(f"Canonical version {canon!r} is not X.Y.Z semver")
+    if not _SEMVER_RE.fullmatch(canon):
+        raise RuntimeError(f"Canonical version {canon!r} is not X.Y.Z semver (or X.Y.Z-rcN prerelease)")
+    core = _core_version(canon)
+    pep440 = _pep440_version(canon)
+    expected_map: dict[str, str] = {
+        **dict.fromkeys(versions, canon),
+        "engine/pyproject.toml": pep440,
+        "engine/src/fused_engine/__init__.py": pep440,
+    }
     manifest_ver = _extract_manifest_version(repo_root / "apps/desktop/src-tauri/windows-app-manifest.xml")
-    if manifest_ver != f"{canon}.0":
+    if manifest_ver != f"{core}.0":
         versions["apps/desktop/src-tauri/windows-app-manifest.xml"] = manifest_ver
-    mismatches = {k: v for k, v in versions.items() if v != canon}
+        expected_map["apps/desktop/src-tauri/windows-app-manifest.xml"] = f"{core}.0"
+    mismatches = {k: v for k, v in versions.items() if v != expected_map[k]}
     if mismatches:
         raise RuntimeError(f"Version parity drift against canonical {canon!r}: {mismatches}")
     _check_site_citation_parity(repo_root, canon, cff_date)
