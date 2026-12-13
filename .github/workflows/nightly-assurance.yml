@@ -65,8 +65,8 @@ jobs:
           - { label: "cluster-incremental-a", module: "cluster/incremental,cluster/incremental_common,cluster/incremental_drift", shard: "" }
           - { label: "cluster-incremental-b", module: "cluster/incremental_persist,cluster/incremental_scoring,cluster/incremental_subgraph", shard: "" }
           - { label: "cluster-runner-corr", module: "cluster/runner,cluster/metrics,cluster/persist,cluster/correlation", shard: "" }
-          - { label: "review (0/2)", module: "review", shard: "0/2" }
-          - { label: "review (1/2)", module: "review", shard: "1/2" }
+          - { label: "review-0-of-2", module: "review", shard: "0/2" }
+          - { label: "review-1-of-2", module: "review", shard: "1/2" }
           - { label: "dashboard-review-routers-a", module: "api/routers/dashboard,api/routers/dashboard_curves,api/routers/dashboard_report,api/routers/dashboard_stats,api/routers/review,api/routers/review_common,api/routers/review_labels,api/routers/review_oracle", shard: "" }
           - { label: "review-outputs-routers", module: "api/routers/review_rounds,api/routers/review_tickets,api/routers/outputs,api/routers/outputs_export,api/routers/outputs_clusters,api/routers/outputs_bridges", shard: "" }
           - { label: "projects-holdout-routers", module: "api/routers/projects,api/routers/projects_crud,api/routers/projects_query,api/routers/dashboard_holdout,api/routers/dashboard_holdout_context,api/routers/dashboard_holdout_eval,api/routers/dashboard_holdout_errors", shard: "" }
@@ -151,7 +151,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: ${{ inputs.diff_ref != '' && '0' || '1' }}
           persist-credentials: false
 
       - name: Set up pnpm
@@ -178,14 +177,7 @@ jobs:
       - name: Run frontend mutation testing (Stryker)
         env:
           MUTATE_TARGET: ${{ matrix.target }}
-          DIFF_REF: ${{ inputs.diff_ref }}
-        run: |
-          set -euo pipefail
-          args=(--mutate "${MUTATE_TARGET},!src/**/*.test.ts,!src/**/*.test.tsx")
-          if [ -n "${DIFF_REF}" ]; then
-            args+=(--since "${DIFF_REF}")
-          fi
-          pnpm --dir apps/desktop exec stryker run "${args[@]}"
+        run: pnpm --dir apps/desktop exec stryker run --mutate "${MUTATE_TARGET},!src/**/*.test.ts,!src/**/*.test.tsx"
 
   mutate-rust:
     name: Rust Mutation (${{ matrix.shard }}, Windows x64)
