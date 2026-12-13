@@ -179,13 +179,15 @@ describe('useRetrainRound hook behavior (PA2-A9-01 & PA2-A9-07)', () => {
 
   it('completes retraining, syncs active model, marks downstream stale, and prevents rapid double-submit', async () => {
     let retrainPosts = 0;
+    const retrainUrls: string[] = [];
     let resolveJob: ((res: Response) => void) | undefined;
     const okSpy = vi.spyOn(showToast, 'success');
     const onComplete = vi.fn();
 
     server.use(
-      http.post('*/api/v1/review/rounds/rnd_42/retrain', () => {
+      http.post('*/api/v1/review/rounds/rnd_42/retrain', ({ request }) => {
         retrainPosts += 1;
+        retrainUrls.push(request.url);
         return HttpResponse.json({ job_id: 'job_ret_ok' });
       }),
       http.get('*/api/v1/jobs/job_ret_ok', () => new Promise<Response>((res) => { resolveJob = res; })),
@@ -203,6 +205,7 @@ describe('useRetrainRound hook behavior (PA2-A9-01 & PA2-A9-07)', () => {
 
     await waitFor(() => expect(screen.getByTestId('retrain-polling').textContent).toBe('true'));
     expect(retrainPosts).toBe(1);
+    expect(new URL(retrainUrls[0] ?? 'http://localhost').searchParams.get('exclude_suspected_mislabels')).toBeNull();
 
     await act(async () => {
       resolveJob?.(HttpResponse.json({ status: 'done' }));
@@ -212,6 +215,75 @@ describe('useRetrainRound hook behavior (PA2-A9-01 & PA2-A9-07)', () => {
     expect(okSpy).toHaveBeenCalledWith('Model retrained with clerical labels.');
     expect(screen.getByTestId('retrain-polling').textContent).toBe('false');
     expect(useJobProgressStore.getState().status).toBe('done');
+  });
+});
+
+describe('useRetrainRound exclude_suspected_mislabels object argument', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useJobStore.getState().resetJobStore();
+    useJobProgressStore.getState().resetProgress();
+    seedReviewProject('proj_ret_obj');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
+  });
+
+  it('forwards exclude_suspected_mislabels when passed as object arg and omits it when false', async () => {
+    const seenUrls: string[] = [];
+    const onComplete = vi.fn();
+
+    server.use(
+      http.post('*/api/v1/review/rounds/rnd_obj/retrain', ({ request }) => {
+        seenUrls.push(request.url);
+        return HttpResponse.json({ job_id: `job_obj_${seenUrls.length}` });
+      }),
+      http.get('*/api/v1/jobs/:id', () => HttpResponse.json({ status: 'done' })),
+      http.get('*/api/v1/training/models', () => HttpResponse.json({ rows: [{ version: 'v2', applied: true }] })),
+    );
+
+    function ObjectRetrainHarness(): React.JSX.Element {
+      const { status } = EngineContext.useEngine();
+      const retrain = useRetrainRound(onComplete);
+      return (
+        <div>
+          <span data-testid="engine-status-obj">{status}</span>
+          <button type="button" onClick={() => { retrain.mutate({ roundId: 'rnd_obj', excludeSuspectedMislabels: true }); }}>
+            RetrainExclude
+          </button>
+          <button type="button" onClick={() => { retrain.mutate({ roundId: 'rnd_obj', excludeSuspectedMislabels: false }); }}>
+            RetrainInclude
+          </button>
+        </div>
+      );
+    }
+
+    renderWithProviders(<ObjectRetrainHarness />);
+    await waitFor(() => expect(screen.getByTestId('engine-status-obj').textContent).toBe('online'));
+
+    fireEvent.click(screen.getByRole('button', { name: 'RetrainExclude' }));
+    await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+    expect(new URL(seenUrls[0] ?? 'http://localhost').searchParams.get('exclude_suspected_mislabels')).toBe('true');
+
+    fireEvent.click(screen.getByRole('button', { name: 'RetrainInclude' }));
+    await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(2));
+    expect(new URL(seenUrls[1] ?? 'http://localhost').searchParams.get('exclude_suspected_mislabels')).toBeNull();
+  });
+});
+
+describe('useRetrainRound error, cancel & project-switch handling', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useJobStore.getState().resetJobStore();
+    useJobProgressStore.getState().resetProgress();
+    seedReviewProject('proj_ret_1');
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    cleanup();
   });
 
   it('surfaces error toasts on start failure and waitForJob failure, skips toast on cancel, and resets on project switch', async () => {

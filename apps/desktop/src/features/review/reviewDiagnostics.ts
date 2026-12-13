@@ -49,7 +49,9 @@ function finiteNum(val: unknown): number | null {
 }
 
 function nonEmptyStr(val: unknown): string | null {
-  return typeof val === 'string' && val.trim().length > 0 ? val.trim() : null;
+  if (typeof val !== 'string') return null;
+  const trimmed = val.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 function parseWarningItem(raw: unknown): BayesMonotonicityWarning | null {
@@ -79,10 +81,13 @@ export function parseBayesFactorMonotonicity(metrics: unknown): BayesFactorMonot
   if (!isPlainRecord(metrics)) return null;
   const raw = metrics['bayes_factor_monotonicity'];
   if (!isPlainRecord(raw)) return null;
-  const rawWarnings = Array.isArray(raw['warnings']) ? raw['warnings'] : [];
-  const warnings = rawWarnings
-    .map(parseWarningItem)
-    .filter((item): item is BayesMonotonicityWarning => item !== null);
+  const warnings: BayesMonotonicityWarning[] = [];
+  if (Array.isArray(raw['warnings'])) {
+    for (const entry of raw['warnings']) {
+      const parsed = parseWarningItem(entry);
+      if (parsed !== null) warnings.push(parsed);
+    }
+  }
   const rawCount = finiteNum(raw['warning_count']);
   const warningCount = rawCount !== null && rawCount >= 0 ? Math.trunc(rawCount) : warnings.length;
   const isMonotonic =
@@ -116,7 +121,7 @@ export function parseBetaCalibrationStatus(metrics: unknown): BetaCalibrationSta
 export function parseCleanlabExcludedCount(metrics: unknown): number {
   if (!isPlainRecord(metrics)) return 0;
   const count = finiteNum(metrics['cleanlab_excluded_count']);
-  return count !== null && count > 0 ? Math.trunc(count) : 0;
+  return count !== null && count >= 1 ? Math.trunc(count) : 0;
 }
 
 function validThresholdPair(lo: unknown, hi: unknown): { tauLo: number; tauHi: number } | null {
@@ -170,7 +175,7 @@ export function findActiveModelVersion(
   activeModelVer?: string | null,
 ): ModelVersionSummary | null {
   const list = models;
-  if (!Array.isArray(models) || list.length === 0) return null;
+  if (!Array.isArray(models)) return null;
   if (activeModelVer) {
     const norm = normalizeModelVer(activeModelVer);
     const matched = list.find((m) => normalizeModelVer(m.version) === norm);

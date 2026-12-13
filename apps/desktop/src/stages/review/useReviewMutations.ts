@@ -136,10 +136,8 @@ export function useReviewMutations(p: {
           ),
         );
         if (isStale()) return;
-        preferredRoundIdRef.current = createdRound?.id ?? null;
+        preferredRoundIdRef.current = createdRound.id ?? null;
         preferHoldoutRef.current = false;
-        const prevRoundId = useReviewStore.getState().activeRoundId;
-        if (prevRoundId) useReviewStore.getState().clearRoundResumeState(resumeKey(reqProject, prevRoundId));
         resumedIdxRef.current = 0;
         priorLabeledRef.current = null;
         decidedIdxRef.current = null;

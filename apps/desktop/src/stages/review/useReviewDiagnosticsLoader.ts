@@ -26,6 +26,25 @@ import type { CandidatePair } from '@/state/useReviewStore';
 import { useUIStore } from '@/state/useUIStore';
 import { extractModelRows } from './reviewSessionHelpers';
 
+function makeStaleGuard(
+  mountedRef: MutableRefObject<boolean>,
+  seqRef: MutableRefObject<number>,
+  reqProj: string | null,
+) {
+  let cancelled = false;
+  const guard = seqRef.current;
+  return {
+    cancel: () => {
+      cancelled = true;
+    },
+    isStale: () =>
+      cancelled ||
+      !mountedRef.current ||
+      guard !== seqRef.current ||
+      useUIStore.getState().currentProjectId !== reqProj,
+  };
+}
+
 export function useReviewDiagnosticsLoader(p: {
   client: ApiClient | null;
   qc: QueryClient | undefined;
@@ -73,14 +92,8 @@ export function useReviewDiagnosticsLoader(p: {
 
   useEffect(() => {
     if (!client) return;
-    let cancelled = false;
-    const guard = seqRef.current;
     const reqProj = currentProjectId;
-    const stale = () =>
-      cancelled ||
-      !mountedRef.current ||
-      guard !== seqRef.current ||
-      useUIStore.getState().currentProjectId !== reqProj;
+    const guard = makeStaleGuard(mountedRef, seqRef, reqProj);
     const mFn = () => listModelsApiV1TrainingModelsGet(undefined, { client }).then(unwrap);
     const cFn = () => getProjectConfigApiV1ProjectsConfigGet({ client }).then(unwrap);
     void Promise.resolve(
@@ -89,7 +102,7 @@ export function useReviewDiagnosticsLoader(p: {
         : mFn(),
     )
       .then((res) => {
-        if (!stale()) setModelsList(extractModelRows(res));
+        if (!guard.isStale()) setModelsList(extractModelRows(res));
       })
       .catch(() => {});
     void Promise.resolve(
@@ -102,12 +115,10 @@ export function useReviewDiagnosticsLoader(p: {
         : cFn(),
     )
       .then((cfg) => {
-        if (!stale() && cfg) setProjectConfig(cfg);
+        if (!guard.isStale()) setProjectConfig(cfg);
       })
       .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
+    return guard.cancel;
   }, [client, qc, currentProjectId, refreshKey, modelOutVersion, mountedRef, seqRef]);
 
   const activeModel = useMemo(
@@ -131,7 +142,7 @@ export function useReviewDiagnosticsLoader(p: {
     [activeModel?.metrics],
   );
 
-  const curPreviewKey = `${currentProjectId ?? ''}|${activeModelVer ?? 'active'}|${applyBetaInPreview ? 'beta' : 'raw'}|${refreshKey}`;
+  const curPreviewKey = `${String(currentProjectId)}|${String(activeModelVer)}|${applyBetaInPreview ? 'beta' : 'raw'}|${refreshKey}`;
 
   useEffect(() => {
     if (!client || !scoresVisible || isBlindLocked || totalPairs === 0 || (!certifiedLtt && !applyBetaInPreview)) {
@@ -139,14 +150,8 @@ export function useReviewDiagnosticsLoader(p: {
       setPreviewLoadedKey(null);
       return;
     }
-    let cancelled = false;
-    const guard = seqRef.current;
     const reqProj = currentProjectId;
-    const stale = () =>
-      cancelled ||
-      !mountedRef.current ||
-      guard !== seqRef.current ||
-      useUIStore.getState().currentProjectId !== reqProj;
+    const guard = makeStaleGuard(mountedRef, seqRef, reqProj);
     const fetchFn = async (): Promise<ScoredPairPreviewItem[]> => {
       const res = unwrap(
         await previewScoredPairsApiV1PredictPairsGet(
@@ -158,7 +163,7 @@ export function useReviewDiagnosticsLoader(p: {
           { client },
         ),
       );
-      return Array.isArray(res?.rows) ? res.rows : [];
+      return Array.isArray(res.rows) ? res.rows : [];
     };
     void Promise.resolve(
       qc
@@ -176,20 +181,18 @@ export function useReviewDiagnosticsLoader(p: {
         : fetchFn(),
     )
       .then((rows) => {
-        if (!stale()) {
+        if (!guard.isStale()) {
           setPreviewPairs(rows);
           setPreviewLoadedKey(curPreviewKey);
         }
       })
       .catch(() => {
-        if (!stale()) {
+        if (!guard.isStale()) {
           setPreviewPairs([]);
           setPreviewLoadedKey(curPreviewKey);
         }
       });
-    return () => {
-      cancelled = true;
-    };
+    return guard.cancel;
   }, [
     client,
     qc,
@@ -226,14 +229,8 @@ export function useReviewDiagnosticsLoader(p: {
       return;
     }
     setFallbackPairProb(null);
-    let cancelled = false;
-    const guard = seqRef.current;
     const reqProj = currentProjectId;
-    const stale = () =>
-      cancelled ||
-      !mountedRef.current ||
-      guard !== seqRef.current ||
-      useUIStore.getState().currentProjectId !== reqProj;
+    const guard = makeStaleGuard(mountedRef, seqRef, reqProj);
     const scoreFn = async (): Promise<number | null> => {
       const res = unwrap(
         await scorePairPreviewApiV1PredictScorePairPost(
@@ -270,12 +267,10 @@ export function useReviewDiagnosticsLoader(p: {
         : scoreFn(),
     )
       .then((probVal) => {
-        if (!stale()) setFallbackPairProb(probVal);
+        if (!guard.isStale()) setFallbackPairProb(probVal);
       })
       .catch(() => {});
-    return () => {
-      cancelled = true;
-    };
+    return guard.cancel;
   }, [
     client,
     qc,

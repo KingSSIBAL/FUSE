@@ -79,7 +79,16 @@ describe('useReviewRoundsEffect: pair resolution, KPI/model hydration, resume & 
       ),
       http.get('http://127.0.0.1:8001/api/v1/predict/pairs', () =>
         HttpResponse.json({
-          rows: [{ unique_id_l: 'rec_plain', unique_id_r: 'rec_other', source_dataset_l: 'crm', source_dataset_r: 'crm' }],
+          rows: [
+            {
+              unique_id_l: 'rec_plain',
+              unique_id_r: 'rec_other',
+              source_dataset_l: 'crm',
+              source_dataset_r: 'crm',
+              match_weight: 3.25,
+              match_probability: 0.91,
+            },
+          ],
         }),
       ),
       http.get('http://127.0.0.1:8001/api/v1/dashboard/kpis', () =>
@@ -110,6 +119,9 @@ describe('useReviewRoundsEffect: pair resolution, KPI/model hydration, resume & 
     });
 
     await waitFor(() => expect(useReviewStore.getState().candidatePairs).toHaveLength(2));
+    const plainPair = useReviewStore.getState().candidatePairs.find((pair) => pair.uid_l === 'rec_plain');
+    expect(plainPair?.matchWeight).toBe(3.25);
+    expect(plainPair?.matchProbability).toBe(0.91);
     await waitFor(() => expect(getActive()?.delta_f1).toBeCloseTo(0.11, 2));
     expect(params.setTruthCol).toHaveBeenCalledWith('cluster');
 
@@ -190,7 +202,16 @@ describe('useReviewRoundsEffect: no-qc fallbacks, holdout preference, aborted ro
       ),
       http.get('http://127.0.0.1:8001/api/v1/predict/pairs', () =>
         HttpResponse.json({
-          rows: [{ join_key_l: 'plain_1', join_key_r: 'plain_2', source_dataset_l: null, source_dataset_r: null }],
+          rows: [
+            {
+              join_key_l: 'plain_1',
+              join_key_r: 'plain_2',
+              source_dataset_l: null,
+              source_dataset_r: null,
+              match_weight: null,
+              match_probability: null,
+            },
+          ],
         }),
       ),
       http.get('http://127.0.0.1:8001/api/v1/dashboard/kpis', () =>
@@ -210,6 +231,10 @@ describe('useReviewRoundsEffect: no-qc fallbacks, holdout preference, aborted ro
     });
     const { unmount } = renderHook(() => useReviewRoundsEffect(params), { wrapper });
     await waitFor(() => expect(useReviewStore.getState().activeRoundId).toBe('r_ho'));
+    const hoPlainPair = useReviewStore.getState().candidatePairs.find((pair) => pair.uid_l === 'plain_1');
+    expect(hoPlainPair).toBeDefined();
+    expect(hoPlainPair && 'matchWeight' in hoPlainPair).toBe(false);
+    expect(hoPlainPair && 'matchProbability' in hoPlainPair).toBe(false);
     expect(useReviewStore.getState().queueSource).toBe('holdout');
     expect(params.setTruthCol).toHaveBeenCalledWith(null);
     unmount();
