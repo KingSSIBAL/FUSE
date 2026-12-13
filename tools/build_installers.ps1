@@ -99,7 +99,14 @@ function Assert-InstallerCompliance {
         $msiExtractDir = Join-Path $env:TEMP ("fuse-msi-verify-" + [Guid]::NewGuid().ToString("N"))
         New-Item -ItemType Directory -Path $msiExtractDir -Force | Out-Null
         try {
-            $msiProc = Start-Process -FilePath "msiexec.exe" -ArgumentList @("/a", "`"$MsiPath`"", "/qn", "TARGETDIR=`"$msiExtractDir`"") -Wait -PassThru -NoNewWindow
+            $resolvedMsi = (Resolve-Path -LiteralPath $MsiPath).Path
+            $cleanExtractDir = [System.IO.Path]::GetFullPath($msiExtractDir).TrimEnd('\')
+            if ($resolvedMsi.Contains('"') -or $cleanExtractDir.Contains('"')) {
+                throw "MSI or extraction path must not contain double quotes."
+            }
+            $msiexecPath = Join-Path ([Environment]::SystemDirectory) "msiexec.exe"
+            $msiArgs = '/a "{0}" /qn TARGETDIR="{1}"' -f $resolvedMsi, $cleanExtractDir
+            $msiProc = Start-Process -FilePath $msiexecPath -ArgumentList $msiArgs -Wait -PassThru -NoNewWindow
             if ($msiProc.ExitCode -ne 0) {
                 throw "msiexec /a administrative unpack failed for $MsiPath (exit=$($msiProc.ExitCode))"
             }

@@ -9,7 +9,6 @@ use fuse_desktop_lib::{
     SIMULATE_MISSING_WEBVIEW2_ENV, WEBVIEW2_MISSING_TITLE,
 };
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -205,7 +204,10 @@ fn format_missing_webview2_message_gives_offline_ltsc_guidance() {
 fn dialog_command_passes_untrusted_text_strictly_via_env_vars() {
     let payload = "bad'\"$(whoami);calc.exe";
     let cmd = build_missing_webview2_dialog_command(WEBVIEW2_MISSING_TITLE, payload);
-    assert_eq!(cmd.get_program(), OsStr::new("powershell.exe"));
+    assert_eq!(
+        cmd.get_program(),
+        fuse_desktop_lib::webview2_check::resolve_powershell_exe_path().as_os_str()
+    );
 
     let args: Vec<String> = cmd
         .get_args()

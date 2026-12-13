@@ -11,7 +11,7 @@ param(
     [Parameter(Mandatory = $true)]
     [string[]]$Paths,
 
-    [string]$TimestampUrl = "http://timestamp.acs.microsoft.com",
+    [string]$TimestampUrl = "https://timestamp.digicert.com",
 
     [switch]$RequireSignature,
 
@@ -164,27 +164,54 @@ function Invoke-AzureTrustedSigning([string[]]$TargetPaths, [string]$TsUrl) {
 }
 
 function Invoke-PfxOrThumbprintSigning([string[]]$TargetPaths, [string]$TsUrl) {
-    $signtool = Find-SignTool
     $pfxPath = $env:FUSE_SIGNING_PFX_PATH
     $thumbprint = $env:FUSE_SIGNING_CERT_THUMBPRINT
     if (-not [string]::IsNullOrWhiteSpace($pfxPath)) {
         if (-not (Test-Path -LiteralPath $pfxPath -PathType Leaf)) {
             throw "FUSE_SIGNING_PFX_PATH does not point to an existing file."
         }
+        $signtool = Find-SignTool
         $resolvedPfx = (Resolve-Path -LiteralPath $pfxPath).Path
-        foreach ($file in $TargetPaths) {
-            $leaf = Split-Path -Leaf $file
-            Write-Host "[SIGN] PFX Authenticode (signtool) -> $leaf"
-            $signArgs = New-Object System.Collections.Generic.List[string]
-            $signArgs.AddRange([string[]]@("sign", "/fd", "SHA256", "/tr", $TsUrl, "/td", "SHA256", "/f", $resolvedPfx))
-            if (-not [string]::IsNullOrWhiteSpace($env:FUSE_SIGNING_PFX_PASSWORD)) {
-                $signArgs.Add("/p")
-                $signArgs.Add($env:FUSE_SIGNING_PFX_PASSWORD)
+        $importParams = @{
+            FilePath          = $resolvedPfx
+            CertStoreLocation = "Cert:\CurrentUser\My"
+        }
+        if (-not [string]::IsNullOrWhiteSpace($env:FUSE_SIGNING_PFX_PASSWORD)) {
+            $importParams["Password"] = ConvertTo-SecureString -String $env:FUSE_SIGNING_PFX_PASSWORD -AsPlainText -Force
+        }
+        $preExisting = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($existing in (Get-ChildItem -Path "Cert:\CurrentUser\My" -ErrorAction SilentlyContinue)) {
+            [void]$preExisting.Add([string]$existing.Thumbprint)
+        }
+        $importedCerts = @()
+        try {
+            $importedCerts = @(Import-PfxCertificate @importParams)
+            $signingCert = $importedCerts | Where-Object { $_.HasPrivateKey } | Select-Object -First 1
+            if (-not $signingCert) {
+                $signingCert = $importedCerts | Select-Object -First 1
             }
-            $signArgs.Add($file)
-            & $signtool @($signArgs.ToArray())
-            if ($LASTEXITCODE -ne 0) {
-                throw "signtool.exe failed with exit code $LASTEXITCODE while signing $leaf"
+            $importedThumb = if ($signingCert) { [string]$signingCert.Thumbprint } else { "" }
+            if ($importedThumb -notmatch '^[0-9a-fA-F]{40,64}$') {
+                throw "Imported PFX certificate did not return a valid thumbprint."
+            }
+            foreach ($file in $TargetPaths) {
+                $leaf = Split-Path -Leaf $file
+                Write-Host "[SIGN] PFX Authenticode (transient Cert:\CurrentUser\My /sha1) -> $leaf"
+                $signArgs = @("sign", "/fd", "SHA256", "/tr", $TsUrl, "/td", "SHA256", "/s", "My", "/sha1", $importedThumb, $file)
+                & $signtool @signArgs
+                if ($LASTEXITCODE -ne 0) {
+                    throw "signtool.exe failed with exit code $LASTEXITCODE while signing $leaf"
+                }
+            }
+        } finally {
+            foreach ($cert in $importedCerts) {
+                $thumb = [string]$cert.Thumbprint
+                if (-not [string]::IsNullOrWhiteSpace($thumb) -and -not $preExisting.Contains($thumb)) {
+                    $certItemPath = "Cert:\CurrentUser\My\$thumb"
+                    if (Test-Path -LiteralPath $certItemPath) {
+                        Remove-Item -LiteralPath $certItemPath -Force -ErrorAction SilentlyContinue
+                    }
+                }
             }
         }
         return
@@ -192,6 +219,12 @@ function Invoke-PfxOrThumbprintSigning([string[]]$TargetPaths, [string]$TsUrl) {
     if ($thumbprint -notmatch '^[0-9a-fA-F]{40,64}$') {
         throw "FUSE_SIGNING_CERT_THUMBPRINT must be a valid 40-64 character hex digest."
     }
+    if (-not [string]::IsNullOrWhiteSpace($env:FUSE_SIGNING_CERT_STORE)) {
+        if ($env:FUSE_SIGNING_CERT_STORE -notmatch '^[A-Za-z0-9_\\.-]{1,64}$') {
+            throw "Invalid FUSE_SIGNING_CERT_STORE: must match ^[A-Za-z0-9_\\.-]{1,64}$."
+        }
+    }
+    $signtool = Find-SignTool
     foreach ($file in $TargetPaths) {
         $leaf = Split-Path -Leaf $file
         Write-Host "[SIGN] Certificate store Authenticode (signtool) -> $leaf"
