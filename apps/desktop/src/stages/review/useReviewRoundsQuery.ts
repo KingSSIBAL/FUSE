@@ -74,6 +74,12 @@ async function resolveRoundPairs(params: {
               uid_r: toId(row.unique_id_r ?? row.join_key_r),
               src_l: row.source_dataset_l || 'default',
               src_r: row.source_dataset_r || 'default',
+              ...(typeof row.match_weight === 'number' && Number.isFinite(row.match_weight)
+                ? { matchWeight: row.match_weight }
+                : {}),
+              ...(typeof row.match_probability === 'number' && Number.isFinite(row.match_probability)
+                ? { matchProbability: row.match_probability }
+                : {}),
             };
           })
           .filter((x) => Boolean(x.uid_l && x.uid_r && (set.has(x.uid_l) || set.has(x.uid_r)))),

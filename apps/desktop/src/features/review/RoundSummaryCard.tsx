@@ -1,8 +1,23 @@
 import React from 'react';
-import { Alert, Badge, Button, Group, Paper, SimpleGrid, Stack, Text, Title, Tooltip } from '@mantine/core';
+import {
+  Alert,
+  Badge,
+  Button,
+  Group,
+  Paper,
+  SimpleGrid,
+  Stack,
+  Switch,
+  Text,
+  Title,
+  Tooltip,
+} from '@mantine/core';
 import { AlertTriangle, ArrowRight, CheckCircle2, RefreshCw, RotateCcw, Sparkles } from 'lucide-react';
+import type { OasisActiveInferenceMetrics } from '@/api/generated/model';
 import { isLowFlipRate } from '@/state/useReviewStore';
 import { HoldoutWorksheetControls } from './HoldoutAndBridgeControls';
+import { BayesMonotonicityAlert, OasisMetricsReadout } from './ReviewDiagnosticControls';
+import type { BayesFactorMonotonicityState } from './reviewDiagnostics';
 
 function formatRoundHoldoutCi(
   f1: number,
@@ -47,6 +62,9 @@ export interface RoundSummaryData {
   nPerBand?: number | undefined;
   deltaF1?: number | undefined;
   isRetrained?: boolean | undefined;
+  oasisMetrics?: OasisActiveInferenceMetrics | null | undefined;
+  bayesMonotonicity?: BayesFactorMonotonicityState | null | undefined;
+  cleanlabExcludedCount?: number | undefined;
 }
 
 export function RoundSummaryCard({
@@ -59,6 +77,9 @@ export function RoundSummaryCard({
   hasFreshClusters = false,
   isHoldout = false,
   roundId,
+  excludeSuspectedOnRetrain = false,
+  onExcludeSuspectedOnRetrainChange,
+  roundSamplingSlot,
   onImportAnnotations,
   onNextRound,
   onApplyModel,
@@ -74,6 +95,9 @@ export function RoundSummaryCard({
   hasFreshClusters?: boolean | undefined;
   isHoldout?: boolean | undefined;
   roundId?: string | null | undefined;
+  excludeSuspectedOnRetrain?: boolean | undefined;
+  onExcludeSuspectedOnRetrainChange?: ((checked: boolean) => void) | undefined;
+  roundSamplingSlot?: React.ReactNode | undefined;
   onImportAnnotations?: (() => void) | undefined;
   onNextRound: () => void;
   onApplyModel: () => void;
@@ -157,6 +181,11 @@ export function RoundSummaryCard({
                 Holdout Dataset (Quarantined from Training)
               </Badge>
             )}
+            {!isHoldout && (summary.cleanlabExcludedCount ?? 0) > 0 && (
+              <Badge color="blue" variant="light" size="xs" data-testid="cleanlab-excluded-badge">
+                Cleanlab excluded {summary.cleanlabExcludedCount} suspected mislabels
+              </Badge>
+            )}
           </Group>
           <Badge variant="light" className="tabular-nums" aria-label={`${addedFmt} labels incorporated`}>
             +{addedFmt} Labels Incorporated
@@ -194,6 +223,10 @@ export function RoundSummaryCard({
             </Paper>
           ))}
         </SimpleGrid>
+        {!isHoldout && summary.oasisMetrics && <OasisMetricsReadout metrics={summary.oasisMetrics} />}
+        {!isHoldout && summary.bayesMonotonicity && (
+          <BayesMonotonicityAlert monotonicity={summary.bayesMonotonicity} />
+        )}
         {isStab && (
           <Alert
             color="teal"
@@ -242,53 +275,67 @@ export function RoundSummaryCard({
               </Tooltip>
             </Group>
           ) : Boolean(onRetrain) && !summary.isRetrained ? (
-            <Button
-              size="xs"
-              data-testid="retrain-round-btn"
-              loading={isRetraining}
-              leftSection={<RefreshCw size={14} />}
-              onClick={onRetrain}
-            >
-              {isRetraining ? 'Retraining...' : 'Retrain Model'}
-            </Button>
+            <Group gap="sm" wrap="wrap">
+              {onExcludeSuspectedOnRetrainChange && (
+                <Switch
+                  size="xs"
+                  label="Exclude Cleanlab suspected mislabels on retrain"
+                  checked={excludeSuspectedOnRetrain}
+                  onChange={(e) => onExcludeSuspectedOnRetrainChange(e.currentTarget.checked)}
+                  data-testid="exclude-cleanlab-retrain-switch"
+                />
+              )}
+              <Button
+                size="xs"
+                data-testid="retrain-round-btn"
+                loading={isRetraining}
+                leftSection={<RefreshCw size={14} />}
+                onClick={onRetrain}
+              >
+                {isRetraining ? 'Retraining...' : 'Retrain Model'}
+              </Button>
+            </Group>
           ) : (
-            <Group gap="xs">
-              <Button
-                size="xs"
-                variant="default"
-                loading={isStartingNext}
-                disabled={isStartingNext}
-                rightSection={<ArrowRight size={14} />}
-                onClick={onNextRound}
-              >
-                Next Review Batch
-              </Button>
-              <Button
-                size="xs"
-                data-testid="apply-model-btn"
-                loading={isApplying}
-                disabled={isApplying}
-                leftSection={<RotateCcw size={14} />}
-                onClick={onApplyModel}
-              >
-                {isApplying
-                  ? 'Scoring & Clustering...'
-                  : isAlreadyApplied
-                    ? `Score & Cluster Model v${summary.modelVersion}`
-                    : `Apply & Cluster Model v${summary.modelVersion}`}
-              </Button>
-              {hasFreshClusters && onViewClusters && !isApplying && (
+            <Stack gap="xs" align="flex-end">
+              {roundSamplingSlot}
+              <Group gap="xs">
                 <Button
                   size="xs"
                   variant="default"
-                  data-testid="view-clusters-review-btn"
+                  loading={isStartingNext}
+                  disabled={isStartingNext}
                   rightSection={<ArrowRight size={14} />}
-                  onClick={onViewClusters}
+                  onClick={onNextRound}
                 >
-                  View Clusters
+                  Next Review Batch
                 </Button>
-              )}
-            </Group>
+                <Button
+                  size="xs"
+                  data-testid="apply-model-btn"
+                  loading={isApplying}
+                  disabled={isApplying}
+                  leftSection={<RotateCcw size={14} />}
+                  onClick={onApplyModel}
+                >
+                  {isApplying
+                    ? 'Scoring & Clustering...'
+                    : isAlreadyApplied
+                      ? `Score & Cluster Model v${summary.modelVersion}`
+                      : `Apply & Cluster Model v${summary.modelVersion}`}
+                </Button>
+                {hasFreshClusters && onViewClusters && !isApplying && (
+                  <Button
+                    size="xs"
+                    variant="default"
+                    data-testid="view-clusters-review-btn"
+                    rightSection={<ArrowRight size={14} />}
+                    onClick={onViewClusters}
+                  >
+                    View Clusters
+                  </Button>
+                )}
+              </Group>
+            </Stack>
           )}
         </Group>
       </Stack>

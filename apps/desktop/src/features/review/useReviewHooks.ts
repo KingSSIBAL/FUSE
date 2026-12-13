@@ -5,7 +5,7 @@ import {
   issueToolTicketApiV1ReviewToolTicketGet,
   retrainRoundApiV1ReviewRoundsRoundIdRetrainPost
 } from '@/api/generated/endpoints';
-import type { IssueToolTicketApiV1ReviewToolTicketGetQueueSource } from '@/api/generated/model';
+import type { IssueToolTicketApiV1ReviewToolTicketGetQueueSource, JobSubmitResponse } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -163,7 +163,9 @@ export function useRetrainRound(onComplete?: () => void) {
     runSeqRef.current += 1;
   }, []);
   const m = useMutation({
-    mutationFn: async (roundId: string) => {
+    mutationFn: async (arg: string | { roundId: string; excludeSuspectedMislabels?: boolean }) => {
+      const roundId = typeof arg === 'string' ? arg : arg.roundId;
+      const excludeSuspected = typeof arg === 'string' ? false : Boolean(arg.excludeSuspectedMislabels);
       const activeClient = clientRef.current;
       if (!activeClient) throw new Error('FUSE Engine is not connected');
       const startEpoch = projEpochRef.current;
@@ -175,10 +177,14 @@ export function useRetrainRound(onComplete?: () => void) {
       try {
         let job_id: string;
         try {
-          ({ job_id } = unwrap(await retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(
-            roundId,
-            { client: activeClient }
-          )));
+          ({ job_id } = excludeSuspected
+            ? unwrap(
+                await activeClient.requestRaw<JobSubmitResponse>(
+                  `/api/v1/review/rounds/${encodeURIComponent(roundId)}/retrain`,
+                  { method: 'POST', params: { exclude_suspected_mislabels: true } },
+                ),
+              )
+            : unwrap(await retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(roundId, { client: activeClient })));
         }
         catch (err: unknown) { if (isStaleOrCancelled()) return; throw err; }
         if (isStaleOrCancelled()) return;

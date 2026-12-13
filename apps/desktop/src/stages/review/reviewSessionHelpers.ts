@@ -1,5 +1,6 @@
 import type {
   ModelVersionSummary,
+  OasisActiveInferenceMetrics,
   PagedResponseModelVersionSummary,
   ReviewRoundDetailResponse,
 } from '@/api/generated/model';
@@ -44,6 +45,7 @@ export interface ActiveRoundData {
   current_f1?: number | undefined;
   delta_f1?: number | undefined;
   threshold_weight_drift?: number | undefined;
+  oasis_metrics?: OasisActiveInferenceMetrics | null | undefined;
 }
 
 export const toId = (v: unknown): string => (typeof v === 'string' || typeof v === 'number' ? String(v) : '');
@@ -217,6 +219,7 @@ export function buildInitialActiveRoundData(
     precision_ci_95: samePrev ? prev.precision_ci_95 : null,
     recall_ci_95: samePrev ? prev.recall_ci_95 : null,
     threshold_weight_drift: 0,
+    oasis_metrics: active.oasis_metrics ?? null,
   };
   return { data, targetModelVer, modelInVer, modelOutVer, rawLabeled };
 }

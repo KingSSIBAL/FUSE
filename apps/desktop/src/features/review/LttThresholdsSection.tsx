@@ -14,6 +14,7 @@ import {
 } from '@mantine/core';
 import { AlertTriangle, CheckCircle2, ShieldCheck } from 'lucide-react';
 import type { LttThresholdsResponse } from '@/api/generated/model';
+import type { CertifiedLttThresholds } from './reviewDiagnostics';
 
 function fmtPct(val: number | null | undefined): string {
   return val === null || val === undefined ? '—' : `${(val * 100).toFixed(2)}%`;
@@ -21,6 +22,7 @@ function fmtPct(val: number | null | undefined): string {
 
 interface LttThresholdsSectionProps {
   lttData: LttThresholdsResponse | null;
+  persistedLtt?: CertifiedLttThresholds | null | undefined;
   alphaFdr: number;
   alphaFnr: number;
   delta: number;
@@ -38,6 +40,7 @@ interface LttThresholdsSectionProps {
 
 export function LttThresholdsSection({
   lttData,
+  persistedLtt = null,
   alphaFdr,
   alphaFnr,
   delta,
@@ -67,9 +70,10 @@ export function LttThresholdsSection({
             <Title order={4} size="h5">
               3-Zone LTT Thresholds
             </Title>
-            {lttData?.certified && lttData.persisted && (
+            {(Boolean(lttData?.certified && lttData.persisted) || persistedLtt !== null) && (
               <Badge size="xs" color="blue" leftSection={<CheckCircle2 size={11} aria-hidden="true" />}>
                 Certified &amp; Saved
+                {persistedLtt ? ` (${persistedLtt.tauLo.toFixed(2)}–${persistedLtt.tauHi.toFixed(2)})` : ''}
               </Badge>
             )}
           </Group>

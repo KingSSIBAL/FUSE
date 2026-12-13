@@ -1,25 +1,42 @@
-import React, { useCallback, useRef, useState } from 'react';
+import React, { useCallback, useContext, useMemo, useRef, useState } from 'react';
 import { Stack } from '@mantine/core';
+import { QueryClientContext, useQuery } from '@tanstack/react-query';
 import { unwrap } from '@/api/client';
 import {
   calibrateBetaApiV1ReviewCalibrateBetaPost,
   certifyLttThresholdsEndpointApiV1ReviewLttThresholdsPost,
   getLabelNoiseApiV1ReviewLabelNoiseGet,
+  getProjectConfigApiV1ProjectsConfigGet,
+  listModelsApiV1TrainingModelsGet,
 } from '@/api/generated/endpoints';
 import type {
   BetaCalibrationResponse,
   LabelNoiseResponse,
   LttThresholdsResponse,
+  ModelVersionSummary,
 } from '@/api/generated/model';
+import { queryKeys } from '@/api/queryKeys';
 import { useEngine } from '@/context/EngineContext';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
 import { showToast } from '@/lib/toast';
+import { useUIStore } from '@/state/useUIStore';
 import { BetaCalibrationSection } from './BetaCalibrationSection';
 import { LabelNoiseSection } from './LabelNoiseSection';
 import { LttThresholdsSection } from './LttThresholdsSection';
+import { BayesMonotonicityAlert } from './ReviewDiagnosticControls';
+import {
+  findActiveModelVersion,
+  parseBayesFactorMonotonicity,
+  parseBetaCalibrationStatus,
+  parseCleanlabExcludedCount,
+  parseLttThresholds,
+} from './reviewDiagnostics';
 
 export function CalibrationAndLttPanel(): React.JSX.Element {
   const { client } = useEngine();
+  const qc = useContext(QueryClientContext);
+  const currentProjectId = useUIStore((s) => s.currentProjectId);
+  const activeVerNum = useUIStore((s) => s.projectMetadata?.activeModelVersion);
   const [noiseData, setNoiseData] = useState<LabelNoiseResponse | null>(null);
   const [suspectedOnly, setSuspectedOnly] = useState(true);
   const [noiseLoading, setNoiseLoading] = useState(false);
@@ -85,13 +102,14 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
       );
       if (isStale()) return;
       setBetaData(data);
+      void qc?.invalidateQueries({ queryKey: queryKeys.training.models() });
       showToast.success('Noise-aware Beta calibration updated.');
     } catch (e: unknown) {
       if (!isStale()) showToast.problem('Beta calibration failed', e);
     } finally {
       if (!isStale()) setBetaLoading(false);
     }
-  }, [captureGuard, client, excludeSuspected, maxEta]);
+  }, [captureGuard, client, excludeSuspected, maxEta, qc]);
 
   const handleCertifyLtt = useCallback(async () => {
     if (!client) return;
@@ -114,22 +132,66 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
       );
       if (isStale()) return;
       setLttData(data);
-      if (data.certified) showToast.success('Certified 3-zone LTT thresholds persisted.');
+      if (data.certified) {
+        void qc?.invalidateQueries({ queryKey: queryKeys.training.models() });
+        void qc?.invalidateQueries({ queryKey: queryKeys.projects.config(currentProjectId ?? undefined) });
+        showToast.success('Certified 3-zone LTT thresholds persisted.');
+      }
     } catch (e: unknown) {
       if (!isStale()) showToast.problem('LTT threshold certification failed', e);
     } finally {
       if (!isStale()) setLttLoading(false);
     }
-  }, [alphaFdr, alphaFnr, captureGuard, client, delta, gridSteps, useBeta]);
+  }, [alphaFdr, alphaFnr, captureGuard, client, currentProjectId, delta, gridSteps, qc, useBeta]);
+
+  const { data: modelsRes } = useQuery({
+    queryKey: [...queryKeys.training.models(), currentProjectId ?? 'none'],
+    queryFn: async (): Promise<ModelVersionSummary[]> => {
+      if (!client) return [];
+      const res = unwrap(await listModelsApiV1TrainingModelsGet(undefined, { client }));
+      return Array.isArray(res) ? res : Array.isArray(res?.rows) ? res.rows : [];
+    },
+    enabled: Boolean(client),
+  });
+
+  const { data: projectCfg } = useQuery({
+    queryKey: queryKeys.projects.config(currentProjectId ?? undefined),
+    queryFn: async () => (client ? unwrap(await getProjectConfigApiV1ProjectsConfigGet({ client })) : null),
+    enabled: Boolean(client),
+  });
+
+  const activeModel = useMemo(
+    () =>
+      findActiveModelVersion(
+        modelsRes ?? [],
+        activeVerNum != null ? `v${String(activeVerNum)}` : undefined,
+      ),
+    [modelsRes, activeVerNum],
+  );
+  const persistedBeta = useMemo(() => parseBetaCalibrationStatus(activeModel?.metrics), [activeModel?.metrics]);
+  const persistedLtt = useMemo(
+    () => parseLttThresholds({ config: projectCfg, activeModelMetrics: activeModel?.metrics, sessionLtt: lttData }),
+    [projectCfg, activeModel?.metrics, lttData],
+  );
+  const bayesMonotonicity = useMemo(
+    () => parseBayesFactorMonotonicity(activeModel?.metrics),
+    [activeModel?.metrics],
+  );
+  const cleanlabExcludedCount = useMemo(
+    () => parseCleanlabExcludedCount(activeModel?.metrics),
+    [activeModel?.metrics],
+  );
 
   const visibleNoiseItems = (noiseData?.items ?? []).filter((it) => !suspectedOnly || Boolean(it.suspected_mislabel));
 
   return (
     <Stack gap="md" data-testid="calibration-ltt-panel">
+      <BayesMonotonicityAlert monotonicity={bayesMonotonicity} />
       <LabelNoiseSection
         noiseData={noiseData}
         visibleNoiseItems={visibleNoiseItems}
         suspectedOnly={suspectedOnly}
+        cleanlabExcludedCount={cleanlabExcludedCount}
         loading={noiseLoading}
         disabled={!client}
         onSuspectedOnlyChange={setSuspectedOnly}
@@ -137,6 +199,7 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
       />
       <BetaCalibrationSection
         betaData={betaData}
+        persistedBeta={persistedBeta}
         maxEta={maxEta}
         excludeSuspected={excludeSuspected}
         loading={betaLoading}
@@ -147,6 +210,7 @@ export function CalibrationAndLttPanel(): React.JSX.Element {
       />
       <LttThresholdsSection
         lttData={lttData}
+        persistedLtt={persistedLtt}
         alphaFdr={alphaFdr}
         alphaFnr={alphaFnr}
         delta={delta}
