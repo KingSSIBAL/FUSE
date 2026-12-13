@@ -23,15 +23,7 @@ verify-formal:
     uv run --directory engine --with z3-solver --with scipy --with mpmath --with sympy --with networkx python ../tools/verify_math_formal.py
 
 py-lint:
-    uv run --frozen --directory engine ruff check . ../tools ../packaging
-    uv run --frozen --directory engine ruff format --check . ../tools ../packaging
-    uv run --frozen --directory engine ruff check tests --config ruff-private-imports.toml
-    uv run --frozen --directory engine mypy src tests ../tools ../packaging
-    uv run --frozen --directory engine lint-imports
-    uv run --frozen --directory engine deptry src
-    uv run --frozen --directory engine vulture src ../tools
-    uv run --frozen --directory engine python ../tools/check_splink_compat.py
-    uv run --frozen --directory engine python ../tools/check_academic_site.py
+    uv run --frozen --directory engine python -c "import concurrent.futures, shutil, subprocess, sys; cmds = [('ruff check', [shutil.which('ruff') or 'ruff', 'check', '.', '../tools', '../packaging']), ('ruff format', [shutil.which('ruff') or 'ruff', 'format', '--check', '.', '../tools', '../packaging']), ('ruff private-imports', [shutil.which('ruff') or 'ruff', 'check', 'tests', '--config', 'ruff-private-imports.toml']), ('mypy', [shutil.which('mypy') or 'mypy', 'src', 'tests', '../tools', '../packaging']), ('lint-imports', [shutil.which('lint-imports') or 'lint-imports']), ('deptry', [shutil.which('deptry') or 'deptry', 'src']), ('vulture', [shutil.which('vulture') or 'vulture', 'src', '../tools']), ('splink-compat', [sys.executable, '../tools/check_splink_compat.py']), ('academic-site', [sys.executable, '../tools/check_academic_site.py'])]; ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(cmds)); res = list(ex.map(lambda nc: (nc[0], subprocess.run(nc[1], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')), cmds)); ex.shutdown(wait=True); [print(f'[FAIL] {n} (rc={r.returncode})' + chr(10) + r.stdout.rstrip()) if r.returncode else print(f'[PASS] {n}') for n, r in res]; sys.exit(1 if any(r.returncode for _, r in res) else 0)"
 
 py-fast: py-lint
     uv run --frozen --directory engine pytest -n auto --maxprocesses=6 --dist=loadscope tests/unit -m "not cold_start" --tb=short -q
@@ -47,15 +39,13 @@ drift:
     uv run --frozen --directory engine python ../tools/check_drift.py
 
 ui-fast:
-    pnpm --dir apps/desktop typecheck
-    pnpm --dir apps/desktop lint
-    pnpm --dir apps/desktop exec knip
+    node -e 'const {spawn}=require(`child_process`);const sh=process.platform===`win32`;const lint=process.env.FUSE_ESLINT_UNCACHED===`1`?`lint:uncached`:`lint`;const jobs=[[`typecheck`,[`typecheck`]],[lint,[lint]],[`knip`,[`exec`,`knip`]]];Promise.all(jobs.map(([name,args])=>new Promise((resolve)=>{const out=[];const p=spawn(sh?`cmd.exe`:`pnpm`,sh?[`/d`,`/s`,`/c`,`pnpm.cmd`,`--dir`,`apps/desktop`,...args]:[`--dir`,`apps/desktop`,...args]);p.stdout.on(`data`,(d)=>out.push(d));p.stderr.on(`data`,(d)=>out.push(d));p.on(`error`,(e)=>resolve({name,code:1,out:String(e)}));p.on(`close`,(c)=>resolve({name,code:c??1,out:Buffer.concat(out).toString(`utf8`)}))}))).then((res)=>{let fail=0;for(const r of res){console.log((r.code?`[FAIL] `:`[PASS] `)+r.name);if(r.code&&r.out)console.log(r.out.trimEnd());if(r.code)fail=1}process.exit(fail)})'
 
 ui: ui-fast
     pnpm --dir apps/desktop run test:coverage
     pnpm --dir apps/desktop exec vitest run --config e2e-tauri/vitest.config.ts
     pnpm --dir apps/desktop build
-    $py = if (Test-Path "engine/.venv/Scripts/python.exe") { "engine/.venv/Scripts/python.exe" } else { "python" }; & $py tools/check_drift.py --bundle-only
+    node -e 'const fs=require(`fs`),cp=require(`child_process`);const cands=process.platform===`win32`?[`engine/.venv/Scripts/python.exe`,`python`]:[`engine/.venv/bin/python`,`python3`,`python`];const py=cands.find((p)=>p.includes(`/`)?fs.existsSync(p):cp.spawnSync(p,[`--version`]).status===0);if(!py){console.error(`python not found`);process.exit(1)}process.exit(cp.spawnSync(py,[`tools/check_drift.py`,`--bundle-only`],{stdio:`inherit`}).status??1)'
 
 _rust-static:
     cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
@@ -71,7 +61,7 @@ _with-rust-dist +$steps:
         foreach ($s in $env:steps.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) { \
             if ($s -eq 'clippy') { cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export -- -D warnings } \
             elseif ($s -eq 'test') { cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features ts-export } \
-            elseif ($s -eq 'llvm-cov') { cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export --fail-under-lines 90 }; \
+            elseif ($s -eq 'llvm-cov') { if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) { cargo llvm-cov nextest --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export --fail-under-lines 90 } else { cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export --fail-under-lines 90 } }; \
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
         } \
     } finally { if ($isStub) { Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue } }
@@ -79,6 +69,8 @@ _with-rust-dist +$steps:
 rust-fast: _rust-static (_with-rust-dist "clippy")
 
 rust-cov: (_with-rust-dist "llvm-cov")
+
+rust-ci: _rust-static (_with-rust-dist "clippy llvm-cov")
 
 verify-rust: (_with-rust-dist "clippy test")
 
@@ -129,6 +121,11 @@ verify-py +$paths:
 verify-ui +$paths:
     $items = @($env:paths.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries) | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); pnpm --dir apps/desktop typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm --dir apps/desktop exec eslint @items --max-warnings=0 --no-warn-ignored; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; pnpm --dir apps/desktop exec vitest related --run --passWithNoTests @items; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+[unix]
+mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="" $workers="4" $diff="" $shard="":
+    pwsh -NoLogo -NoProfile -File tools/run_mutation.ps1
+
+[windows]
 mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="" $workers="4" $diff="" $shard="":
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tools/run_mutation.ps1; exit $LASTEXITCODE
 
