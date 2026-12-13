@@ -38,6 +38,7 @@ class ClusterSummary:
     max_cluster_size: int = 0
     total_records: int = 0
     method: str = "connected_components"
+    threshold_preset: str | None = None
 
 
 def _discover_entity_input_tables(
