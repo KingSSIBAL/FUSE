@@ -1,0 +1,605 @@
+"""Unit tests for PR 3.1b coverage-guided fork mutation executor, cr_cov_select routing, and run_mutation.ps1 dedup."""
+
+from __future__ import annotations
+
+import importlib
+import importlib.util
+import json
+import os
+import shutil
+import signal
+import sqlite3
+import subprocess
+import sys
+import threading
+import time
+from contextlib import closing
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import pytest
+from cosmic_ray.work_item import TestOutcome as CrTestOutcome
+from cosmic_ray.work_item import WorkerOutcome
+
+if TYPE_CHECKING:
+    from _pytest.monkeypatch import MonkeyPatch
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_tool(name: str, filename: str) -> Any:
+    spec = importlib.util.spec_from_file_location(name, _REPO_ROOT / "tools" / filename)
+    assert spec is not None
+    assert spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _pwsh_cmd(*extra_args: str) -> list[str]:
+    exe = shutil.which("pwsh") or "powershell.exe"
+    cmd = [exe, "-NoLogo", "-NoProfile"]
+    if sys.platform == "win32":
+        cmd.extend(["-ExecutionPolicy", "Bypass"])
+    cmd.extend(extra_args)
+    return cmd
+
+
+def _create_synthetic_pkg(tmp_path: Path) -> tuple[Path, Path, Path]:
+    eng = tmp_path / "engine"
+    pkg = eng / "src" / "sample_fork_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("PKG_FLAG = True\n", encoding="utf-8")
+    (pkg / "sibling.py").write_text("SIBLING_VAL = 7\n", encoding="utf-8")
+    mod_file = pkg / "calc.py"
+    mod_file.write_text(
+        "from pathlib import Path\n"
+        "from sample_fork_pkg.sibling import SIBLING_VAL\n\n"
+        "def add_with_sibling(x: int) -> int:\n"
+        "    return x + SIBLING_VAL\n\n"
+        "def is_enabled() -> bool:\n"
+        "    return True\n\n"
+        "def own_file() -> str:\n"
+        "    return str(Path(__file__).resolve())\n",
+        encoding="utf-8",
+    )
+    tests_dir = eng / "tests"
+    tests_dir.mkdir(parents=True)
+    test_file = tests_dir / "test_calc.py"
+    test_file.write_text(
+        "import subprocess, sys\n"
+        "from sample_fork_pkg import PKG_FLAG, calc\n\n"
+        "def test_add_and_file() -> None:\n"
+        "    assert calc.add_with_sibling(3) == 10\n"
+        "    assert calc.own_file().endswith('calc.py')\n"
+        "    assert PKG_FLAG is True\n\n"
+        "def test_enabled_only() -> None:\n"
+        "    assert calc.is_enabled() is True\n\n"
+        "def test_subprocess_sees_overlay() -> None:\n"
+        "    proc = subprocess.run(\n"
+        "        [sys.executable, '-c', 'from sample_fork_pkg import calc; print(calc.is_enabled())'],\n"
+        "        capture_output=True, text=True, check=True,\n"
+        "    )\n"
+        "    assert proc.stdout.strip() == 'True'\n",
+        encoding="utf-8",
+    )
+    return (eng, mod_file, test_file)
+
+
+def _clear_fork_unsafe_modules(monkeypatch: MonkeyPatch) -> None:
+    for mod_name in ("duckdb", "pyarrow"):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+
+def test_fork_safety_invariant_fails_closed_when_multithreaded(monkeypatch: MonkeyPatch) -> None:
+    """Verify assert_fork_safe, preimport_fork_safe_modules, and run_fork_pool reject >1 thread and duckdb/pyarrow."""
+    fork_mod = _load_tool("fuse_test_fork_safety", "run_mutation_fork.py")
+    assert threading.active_count() == 1
+    assert "splink" not in fork_mod.FORK_PREIMPORT_MODULES
+
+    # Reject C++ thread-pool modules (duckdb/pyarrow) before fork
+    _clear_fork_unsafe_modules(monkeypatch)
+    fork_mod.assert_fork_safe()
+    for bad_mod in ("duckdb", "pyarrow"):
+        monkeypatch.setitem(sys.modules, bad_mod, object())
+        with pytest.raises(RuntimeError, match=f"fork-unsafe modules loaded.*{bad_mod}"):
+            fork_mod.assert_fork_safe()
+        monkeypatch.delitem(sys.modules, bad_mod, raising=False)
+
+    # Fresh interpreter preimport leaves duckdb, pyarrow, and fused_engine unloaded with 1 thread
+    probe = (
+        "import importlib.util, json, sys, threading; "
+        f"spec = importlib.util.spec_from_file_location('rmf', {str(_REPO_ROOT / 'tools/run_mutation_fork.py')!r}); "
+        "m = importlib.util.module_from_spec(spec); sys.modules['rmf'] = m; spec.loader.exec_module(m); "
+        "m.preimport_fork_safe_modules(); "
+        "print(json.dumps({'threads': threading.active_count(), 'duckdb': 'duckdb' in sys.modules, "
+        "'pyarrow': 'pyarrow' in sys.modules, 'fused': any(k == 'fused_engine' or k.startswith('fused_engine.') for k in sys.modules)}))"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.strip()) == {"threads": 1, "duckdb": False, "pyarrow": False, "fused": False}
+
+    ready = threading.Event()
+    release = threading.Event()
+
+    def _bg() -> None:
+        ready.set()
+        release.wait(timeout=5.0)
+
+    worker = threading.Thread(target=_bg, daemon=True)
+    worker.start()
+    try:
+        assert ready.wait(timeout=2.0)
+        assert threading.active_count() > 1
+        with pytest.raises(RuntimeError, match="active threads"):
+            fork_mod.assert_fork_safe()
+        with pytest.raises(RuntimeError, match="active threads"):
+            fork_mod.preimport_fork_safe_modules()
+
+        fork_called = False
+
+        def _fake_fork() -> int:
+            nonlocal fork_called
+            fork_called = True
+            return 12345
+
+        monkeypatch.setattr(os, "fork", _fake_fork, raising=False)
+        item = fork_mod.ForkWorkItem(job_id="j1", mutations=(), targets=("tests/test_x.py",))
+        with pytest.raises(RuntimeError, match="active threads"):
+            fork_mod.run_fork_pool([item], engine_root=_REPO_ROOT / "engine", timeout=15.0, workers=1)
+        assert fork_called is False
+    finally:
+        release.set()
+        worker.join(timeout=2.0)
+
+
+def test_sigalrm_timeout_unwinds_and_returns_killed_verdict(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify SIGALRM timeout unwinds even through broad except Exception handlers and reports KILLED/timeout."""
+    fork_mod = _load_tool("fuse_test_fork_sigalrm", "run_mutation_fork.py")
+    assert fork_mod.compute_alarm_seconds(2.1) == 15
+    assert fork_mod.compute_alarm_seconds(15.0) == 15
+    assert fork_mod.compute_alarm_seconds(22.1) == 23
+
+    eng, mod_file, _ = _create_synthetic_pkg(tmp_path)
+    spec = fork_mod.ForkMutationSpec(
+        module_path=mod_file.relative_to(eng), operator_name="core/ReplaceTrueWithFalse", occurrence=0, operator_args={}
+    )
+    item = fork_mod.ForkWorkItem(job_id="j_to", mutations=(spec,), targets=("tests/test_calc.py",))
+
+    registered: dict[str, Any] = {"handler": None, "alarms": [], "restored": False}
+    prev_sentinel = object()
+
+    def _fake_signal(sig: int, handler: Any) -> Any:
+        assert sig == 14
+        if handler is prev_sentinel:
+            registered["restored"] = True
+            return registered["handler"]
+        registered["handler"] = handler
+        return prev_sentinel
+
+    def _fake_alarm(secs: int) -> int:
+        registered["alarms"].append(secs)
+        return 0
+
+    def _hanging_runner(argv: list[str]) -> int:
+        registered["argv"] = list(argv)
+        try:
+            registered["handler"](14, None)
+        except Exception:
+            return 0
+        return 0
+
+    monkeypatch.setattr(signal, "SIGALRM", 14, raising=False)
+    monkeypatch.setattr(signal, "signal", _fake_signal)
+    monkeypatch.setattr(signal, "alarm", _fake_alarm, raising=False)
+
+    verdict = fork_mod.run_mutant_in_process(item, engine_root=eng, timeout=18.2, pytest_runner=_hanging_runner)
+    assert verdict["worker_outcome"] == WorkerOutcome.NORMAL.value
+    assert verdict["test_outcome"] == CrTestOutcome.KILLED.value
+    assert verdict["output"] == "timeout"
+    assert "-    return True" in str(verdict["diff"])
+    assert any(a.startswith("--basetemp=") and a.endswith("pytest-tmp") for a in registered["argv"])
+    assert registered["alarms"] == [19, 0]
+    assert registered["restored"] is True
+
+
+def test_parse_child_verdict_handles_normal_abnormal_malformed_and_timeout() -> None:
+    """Verify pipe verdict decoding maps normal, empty/crashed, malformed, and timeout cases accurately."""
+    fork_mod = _load_tool("fuse_test_fork_verdict", "run_mutation_fork.py")
+
+    ok_raw = json.dumps(
+        {"worker_outcome": "normal", "test_outcome": "killed", "output": "1 failed", "diff": "-a\n+b"}
+    ).encode("utf-8")
+    res_ok = fork_mod.parse_child_verdict(ok_raw, wait_status=0, timed_out=False)
+    assert res_ok.worker_outcome == WorkerOutcome.NORMAL
+    assert res_ok.test_outcome == CrTestOutcome.KILLED
+    assert res_ok.is_killed is True
+    assert res_ok.diff == "-a\n+b"
+
+    res_empty = fork_mod.parse_child_verdict(b"", wait_status=11, timed_out=False)
+    assert res_empty.worker_outcome == WorkerOutcome.ABNORMAL
+    assert res_empty.test_outcome is None
+    assert "wait_status=11" in str(res_empty.output)
+
+    res_bad = fork_mod.parse_child_verdict(b"{not-json", wait_status=1, timed_out=False)
+    assert res_bad.worker_outcome == WorkerOutcome.ABNORMAL
+    assert "malformed" in str(res_bad.output)
+
+    res_to = fork_mod.parse_child_verdict(b"", wait_status=9, timed_out=True)
+    assert res_to.worker_outcome == WorkerOutcome.NORMAL
+    assert res_to.test_outcome == CrTestOutcome.KILLED
+    assert res_to.output == "timeout"
+
+
+class _FakeForkHarness:
+    """Deterministic POSIX fork/pipe/killpg simulator for testing run_fork_pool on any OS."""
+
+    def __init__(self, items: list[Any], payloads: dict[str, bytes | None]) -> None:
+        self._items = items
+        self._payloads = payloads
+        self._orig_pipe = os.pipe
+        self.pid_seq = 5000
+        self.last_w = -1
+        self.live: set[int] = set()
+        self.max_live = 0
+        self.signals: list[tuple[int, int]] = []
+        self.open_w: dict[int, int] = {}
+        self.hang_fds: set[int] = set()
+
+    def pipe(self) -> tuple[int, int]:
+        r_fd, w_fd = self._orig_pipe()
+        self.last_w = w_fd
+        return (r_fd, w_fd)
+
+    def fork(self) -> int:
+        self.pid_seq += 1
+        pid = self.pid_seq
+        jid = self._items[pid - 5001].job_id
+        data = self._payloads[jid]
+        if data is None:
+            self.open_w[pid] = os.dup(self.last_w)
+        elif data:
+            os.write(self.last_w, data)
+        self.live.add(pid)
+        self.max_live = max(self.max_live, len(self.live))
+        return pid
+
+    def wait_readable(self, fds: list[int], timeout: float) -> list[int]:
+        ready = [fd for fd in fds if fd not in self.hang_fds]
+        if not ready and timeout > 0:
+            time.sleep(min(timeout, 0.02))
+        return ready
+
+    def killpg(self, pid: int, sig: int) -> None:
+        self.signals.append((pid, sig))
+        if (dup_w := self.open_w.pop(pid, None)) is not None:
+            os.close(dup_w)
+
+    def waitpid(self, pid: int, flags: int) -> tuple[int, int]:
+        if flags != 0 and pid in self.open_w:
+            return (0, 0)
+        self.live.discard(pid)
+        return (pid, 0)
+
+
+def test_run_fork_pool_concurrency_abnormal_and_deadline_sigkill(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify run_fork_pool caps concurrency, marks empty-pipe crashes ABNORMAL, and sends SIGTERM->SIGKILL on hang."""
+    fork_mod = _load_tool("fuse_test_fork_pool", "run_mutation_fork.py")
+    items = [
+        fork_mod.ForkWorkItem(job_id="j_kill", mutations=(), targets=("t.py",)),
+        fork_mod.ForkWorkItem(job_id="j_surv", mutations=(), targets=("t.py",)),
+        fork_mod.ForkWorkItem(job_id="j_crash", mutations=(), targets=("t.py",)),
+        fork_mod.ForkWorkItem(job_id="j_hang", mutations=(), targets=("t.py",)),
+    ]
+    payloads: dict[str, bytes | None] = {
+        "j_kill": json.dumps(
+            {"worker_outcome": "normal", "test_outcome": "killed", "output": "fail", "diff": "d"}
+        ).encode(),
+        "j_surv": json.dumps(
+            {"worker_outcome": "normal", "test_outcome": "survived", "output": "ok", "diff": "d"}
+        ).encode(),
+        "j_crash": b"",
+        "j_hang": None,
+    }
+    harness = _FakeForkHarness(items, payloads)
+    _clear_fork_unsafe_modules(monkeypatch)
+    monkeypatch.setattr(os, "fork", harness.fork, raising=False)
+    monkeypatch.setattr(os, "pipe", harness.pipe)
+    monkeypatch.setattr(os, "killpg", harness.killpg, raising=False)
+    monkeypatch.setattr(os, "waitpid", harness.waitpid)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(fork_mod, "_KILL_GRACE_SECONDS", 0.05)
+
+    orig_spawn = fork_mod._spawn_child
+
+    def _wrapped_spawn(item: Any, **kwargs: Any) -> Any:
+        ch = orig_spawn(item, **kwargs)
+        if item.job_id == "j_hang":
+            harness.hang_fds.add(ch.read_fd)
+        return ch
+
+    monkeypatch.setattr(fork_mod, "_spawn_child", _wrapped_spawn)
+    monkeypatch.setattr(fork_mod, "_wait_readable", harness.wait_readable)
+
+    results = fork_mod.run_fork_pool(items, engine_root=tmp_path, timeout=15.0, workers=2, hard_timeout=0.05)
+    assert harness.max_live <= 2
+    assert results["j_kill"].test_outcome == CrTestOutcome.KILLED
+    assert results["j_surv"].test_outcome == CrTestOutcome.SURVIVED
+    assert results["j_crash"].worker_outcome == WorkerOutcome.ABNORMAL
+    assert results["j_hang"].test_outcome == CrTestOutcome.KILLED
+    assert results["j_hang"].output == "timeout"
+    assert any(sig == int(signal.SIGTERM) for _, sig in harness.signals)
+    assert not harness.live
+
+
+def _clear_synthetic_modules() -> None:
+    for name in [
+        k for k in sys.modules if k == "sample_fork_pkg" or k.startswith("sample_fork_pkg.") or k.endswith("test_calc")
+    ]:
+        sys.modules.pop(name, None)
+
+
+def test_in_memory_overlay_patches_module_and_subprocess_without_disk_writes(tmp_path: Path) -> None:
+    """Verify AST overlay kills in-process and test-spawned subprocess mutants without editing files on disk."""
+    fork_mod = _load_tool("fuse_test_fork_overlay", "run_mutation_fork.py")
+    eng, mod_file, _ = _create_synthetic_pkg(tmp_path)
+    orig_bytes = mod_file.read_bytes()
+    bool_spec = fork_mod.ForkMutationSpec(
+        module_path=mod_file.relative_to(eng), operator_name="core/ReplaceTrueWithFalse", occurrence=0, operator_args={}
+    )
+    try:
+        kill_item = fork_mod.ForkWorkItem(
+            job_id="j_bool", mutations=(bool_spec,), targets=("tests/test_calc.py::test_enabled_only",)
+        )
+        v_kill = fork_mod.run_mutant_in_process(kill_item, engine_root=eng, timeout=15.0)
+        assert v_kill["worker_outcome"] == WorkerOutcome.NORMAL.value
+        assert v_kill["test_outcome"] == CrTestOutcome.KILLED.value
+        assert mod_file.read_bytes() == orig_bytes
+        _clear_synthetic_modules()
+
+        subproc_item = fork_mod.ForkWorkItem(
+            job_id="j_subproc", mutations=(bool_spec,), targets=("tests/test_calc.py::test_subprocess_sees_overlay",)
+        )
+        v_sub = fork_mod.run_mutant_in_process(subproc_item, engine_root=eng, timeout=15.0)
+        assert v_sub["worker_outcome"] == WorkerOutcome.NORMAL.value
+        assert v_sub["test_outcome"] == CrTestOutcome.KILLED.value
+        assert mod_file.read_bytes() == orig_bytes
+        _clear_synthetic_modules()
+
+        surv_item = fork_mod.ForkWorkItem(
+            job_id="j_surv", mutations=(bool_spec,), targets=("tests/test_calc.py::test_add_and_file",)
+        )
+        v_surv = fork_mod.run_mutant_in_process(surv_item, engine_root=eng, timeout=15.0)
+        assert v_surv["worker_outcome"] == WorkerOutcome.NORMAL.value
+        assert v_surv["test_outcome"] == CrTestOutcome.SURVIVED.value
+    finally:
+        _clear_synthetic_modules()
+
+
+def test_in_memory_overlay_package_notest_and_reload(tmp_path: Path) -> None:
+    """Verify __init__.py overlay preserves sibling imports, out-of-range occurrence gives NO_TEST, and reload works."""
+    fork_mod = _load_tool("fuse_test_fork_overlay_pkg", "run_mutation_fork.py")
+    eng, mod_file, _ = _create_synthetic_pkg(tmp_path)
+    pkg_init = mod_file.with_name("__init__.py")
+    orig_init_bytes = pkg_init.read_bytes()
+    bool_spec = fork_mod.ForkMutationSpec(
+        module_path=mod_file.relative_to(eng), operator_name="core/ReplaceTrueWithFalse", occurrence=0, operator_args={}
+    )
+    try:
+        pkg_item = fork_mod.ForkWorkItem(
+            job_id="j_pkg",
+            mutations=(
+                fork_mod.ForkMutationSpec(
+                    module_path=pkg_init.relative_to(eng),
+                    operator_name="core/ReplaceTrueWithFalse",
+                    occurrence=0,
+                    operator_args={},
+                ),
+            ),
+            targets=("tests/test_calc.py::test_add_and_file",),
+        )
+        v_pkg = fork_mod.run_mutant_in_process(pkg_item, engine_root=eng, timeout=15.0)
+        assert v_pkg["test_outcome"] == CrTestOutcome.KILLED.value
+        assert pkg_init.read_bytes() == orig_init_bytes
+        _clear_synthetic_modules()
+
+        notest_item = fork_mod.ForkWorkItem(
+            job_id="j_none",
+            mutations=(
+                fork_mod.ForkMutationSpec(
+                    module_path=mod_file.relative_to(eng),
+                    operator_name="core/ReplaceTrueWithFalse",
+                    occurrence=99,
+                    operator_args={},
+                ),
+            ),
+            targets=("tests/test_calc.py",),
+        )
+        v_none = fork_mod.run_mutant_in_process(notest_item, engine_root=eng, timeout=15.0)
+        assert v_none["worker_outcome"] == WorkerOutcome.NO_TEST.value
+        assert v_none["test_outcome"] is None
+
+        src_dir = str((eng / "src").resolve())
+        sys.path.insert(0, src_dir)
+        try:
+            calc_mod = importlib.import_module("sample_fork_pkg.calc")
+            assert calc_mod.is_enabled() is True
+            changes, ok = fork_mod.build_mutated_sources((bool_spec,), eng)
+            assert ok is True
+            finder, evicted = fork_mod.install_mutation_overlay(changes, eng)
+            try:
+                reloaded = importlib.import_module("sample_fork_pkg.calc")
+                assert reloaded.is_enabled() is False
+                reloaded2 = importlib.reload(reloaded)
+                assert reloaded2.is_enabled() is False
+            finally:
+                fork_mod._remove_overlay(finder, evicted)
+        finally:
+            if src_dir in sys.path:
+                sys.path.remove(src_dir)
+    finally:
+        _clear_synthetic_modules()
+
+
+def test_execute_fork_plan_closes_workdb_before_preimport_and_persists_results(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify execute_fork_plan closes WorkDB before preimport/fork and writes collected verdicts back."""
+    fork_mod = _load_tool("fuse_test_fork_lifecycle", "run_mutation_fork.py")
+    from cosmic_ray.work_db import WorkDB, use_db
+    from cosmic_ray.work_item import MutationSpec, WorkItem, WorkResult
+
+    db = tmp_path / "session.sqlite"
+    with use_db(db, WorkDB.Mode.create) as wdb:
+        wdb.add_work_item(
+            WorkItem.single(
+                "job1",
+                MutationSpec(
+                    module_path="src/fused_engine/governor.py",
+                    operator_name="core/ReplaceTrueWithFalse",
+                    occurrence=0,
+                    start_pos=(1, 0),
+                    end_pos=(1, 4),
+                ),
+            )
+        )
+
+    events: list[str] = []
+
+    def _fake_preimport() -> None:
+        # Confirm WorkDB SQLite file has no lingering write lock before pre-importing
+        with closing(sqlite3.connect(db, timeout=0.1)) as con:
+            con.execute("BEGIN IMMEDIATE")
+            con.rollback()
+        events.append("preimport")
+
+    def _fake_pool(items: list[Any], **kwargs: Any) -> dict[str, WorkResult]:
+        assert len(items) == 1
+        assert kwargs["workers"] == 3
+        events.append("pool")
+        return {
+            "job1": WorkResult(
+                worker_outcome=WorkerOutcome.NORMAL, test_outcome=CrTestOutcome.KILLED, output="ok", diff="d"
+            )
+        }
+
+    monkeypatch.setattr(fork_mod, "preimport_fork_safe_modules", _fake_preimport)
+    monkeypatch.setattr(fork_mod, "run_fork_pool", _fake_pool)
+
+    targeted, fallback = fork_mod.execute_fork_plan(
+        db,
+        {"job1": ["tests/unit/test_core_runtime.py::test_a"]},
+        fallback_tests=["tests/unit/test_core_runtime.py"],
+        engine_root=_REPO_ROOT / "engine",
+        timeout=20.0,
+        workers=3,
+        resolve_targets_fn=lambda sel, fb, _root: (list(sel), True) if sel else (list(fb), False),
+    )
+    assert (targeted, fallback) == (1, 0)
+    assert events == ["preimport", "pool"]
+    with use_db(db, WorkDB.Mode.open) as wdb:
+        stored = dict(wdb.results)
+    assert stored["job1"].test_outcome == CrTestOutcome.KILLED
+
+
+def test_cr_cov_select_executor_routing_and_cache_key_sensitivity(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify --executor auto|fork|http|local routing and run_mutation_fork.py cache key sensitivity."""
+    sel = _load_tool("fuse_test_cov_select_fork", "cr_cov_select.py")
+
+    # Without os.fork (Windows)
+    monkeypatch.delattr(os, "fork", raising=False)
+    assert sel.resolve_executor("auto", []) == "local"
+    assert sel.resolve_executor("auto", ["http://127.0.0.1:9999"]) == "http"
+    assert sel.resolve_executor("local", ["http://127.0.0.1:9999"]) == "local"
+    with pytest.raises(RuntimeError, match="requires POSIX"):
+        sel.resolve_executor("fork", [])
+    with pytest.raises(RuntimeError, match="requires at least one --worker-url"):
+        sel.resolve_executor("http", [])
+    with pytest.raises(ValueError, match="Unsupported executor"):
+        sel.resolve_executor("bogus", [])
+
+    # With os.fork (Linux)
+    monkeypatch.setattr(os, "fork", lambda: 0, raising=False)
+    assert sel.resolve_executor("auto", []) == "fork"
+    assert sel.resolve_executor("auto", ["http://127.0.0.1:9999"]) == "http"
+    assert sel.resolve_executor("fork", []) == "fork"
+
+    # Verify execute_plan delegates to fork executor when resolved to 'fork'
+    captured: dict[str, Any] = {}
+
+    class _FakeForkMod:
+        @staticmethod
+        def execute_fork_plan(*args: Any, **kwargs: Any) -> tuple[int, int]:
+            captured["args"] = args
+            captured["kwargs"] = kwargs
+            return (7, 2)
+
+    monkeypatch.setattr(sel, "_load_fork_executor", lambda: _FakeForkMod())
+    assert sel.execute_plan(
+        tmp_path / "db.sqlite",
+        {},
+        python_exe=sys.executable,
+        fallback_tests=["tests/unit/test_sqlutil.py"],
+        engine_root=_REPO_ROOT / "engine",
+        timeout=30.0,
+        worker_urls=[],
+        executor="auto",
+        workers=3,
+    ) == (7, 2)
+    assert captured["kwargs"]["workers"] == 3
+
+    # Cache key must change when tools/run_mutation_fork.py changes
+    eng = tmp_path / "engine"
+    (eng / "src/fused_engine").mkdir(parents=True)
+    (eng / "src/fused_engine/m.py").write_text("X = 1\n", encoding="utf-8")
+    (eng / "tests/unit").mkdir(parents=True)
+    (eng / "tests/unit/test_m.py").write_text("def test_x(): pass\n", encoding="utf-8")
+    (tmp_path / "tools").mkdir(parents=True)
+    (tmp_path / "tools/cr_cov_select.py").write_text("# v1\n", encoding="utf-8")
+    fork_script = tmp_path / "tools/run_mutation_fork.py"
+    fork_script.write_text("# fork v1\n", encoding="utf-8")
+    k1 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/m.py", ["tests/unit/test_m.py"])
+    fork_script.write_text("# fork v2\n", encoding="utf-8")
+    k2 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/m.py", ["tests/unit/test_m.py"])
+    assert k1 != k2
+
+
+def test_run_mutation_ps1_prepass_dedup_linux_fork_hook_and_modmap_hygiene() -> None:
+    """Verify run_mutation.ps1 parses cleanly, deduplicates pre-passes, dispatches Linux fork, and has zero duplicate test paths."""
+    ps1_path = _REPO_ROOT / "tools/run_mutation.ps1"
+    ps1_src = ps1_path.read_text(encoding="utf-8")
+
+    # Wave B.2 pre-pass dedup + cleanup
+    assert "$covPrepassCache = @{}" in ps1_src
+    assert "$covCacheDirs = [System.Collections.Generic.List[string]]::new()" in ps1_src
+    assert "$uniqueTestTokens = @($testTokens | Sort-Object -Unique)" in ps1_src
+    assert "Reusing cached coverage pre-pass" in ps1_src
+    assert "foreach ($cd in $covCacheDirs)" in ps1_src
+
+    # Linux fork dispatch & Windows http-worker preservation
+    assert '$useForkExecutor = (-not $script:IsWin) -and ($env:FUSE_MUTATION_EXECUTOR -ne "http")' in ps1_src
+    assert "if (-not $useForkExecutor -and $wCount -gt 1 -and -not $workersStarted)" in ps1_src
+    assert '"--executor", $executorArg' in ps1_src
+    assert '"--workers", "$wCount"' in ps1_src
+
+    # PowerShell syntax check & zero duplicate test paths across all resolved modules
+    parse_cmd = (
+        f"$errs = $null; [void][System.Management.Automation.Language.Parser]::ParseFile("
+        f"{str(ps1_path)!r}, [ref]$null, [ref]$errs); "
+        "if ($errs.Count -gt 0) { $errs | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }"
+    )
+    proc_parse = subprocess.run(_pwsh_cmd("-Command", parse_cmd), capture_output=True, text=True, check=False)
+    assert proc_parse.returncode == 0, proc_parse.stderr
+
+    proc_map = subprocess.run(
+        _pwsh_cmd("-File", str(ps1_path), "-DumpModuleMap"), capture_output=True, text=True, check=False
+    )
+    assert proc_map.returncode == 0, proc_map.stderr
+    modmap: dict[str, str] = json.loads(proc_map.stdout)
+    for mod, test_str in modmap.items():
+        toks = test_str.split()
+        assert len(toks) == len(set(toks)), f"Duplicate test path in {mod}: {toks}"
+    review_toks = modmap["api/routers/review"].split()
+    assert "tests/unit/api/test_review_labels.py" in review_toks
+    assert "tests/unit/test_review_labels.py" in review_toks
