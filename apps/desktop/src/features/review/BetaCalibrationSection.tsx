@@ -2,6 +2,7 @@ import React from 'react';
 import { Badge, Button, Group, NumberInput, Paper, SimpleGrid, Stack, Switch, Table, Text, Title } from '@mantine/core';
 import { CheckCircle2, Sliders } from 'lucide-react';
 import type { BetaCalibrationResponse } from '@/api/generated/model';
+import type { BetaCalibrationStatus } from './reviewDiagnostics';
 
 function fmtPct(val: number | null): string {
   return val === null ? '—' : `${(val * 100).toFixed(2)}%`;
@@ -9,6 +10,7 @@ function fmtPct(val: number | null): string {
 
 interface BetaCalibrationSectionProps {
   betaData: BetaCalibrationResponse | null;
+  persistedBeta?: BetaCalibrationStatus | null | undefined;
   maxEta: number;
   excludeSuspected: boolean;
   loading: boolean;
@@ -20,6 +22,7 @@ interface BetaCalibrationSectionProps {
 
 export function BetaCalibrationSection({
   betaData,
+  persistedBeta = null,
   maxEta,
   excludeSuspected,
   loading,
@@ -29,6 +32,26 @@ export function BetaCalibrationSection({
   onFitBeta,
 }: BetaCalibrationSectionProps): React.JSX.Element {
   const bins = betaData?.reliability_bins ?? [];
+  const isPersistedActive = Boolean(betaData?.persisted || persistedBeta);
+  const effBeta = betaData
+    ? {
+        a: betaData.a,
+        b: betaData.b,
+        c: betaData.c,
+        eta: betaData.eta,
+        eceBefore: betaData.ece_before,
+        eceAfter: betaData.ece_after,
+      }
+    : persistedBeta
+      ? {
+          a: persistedBeta.a,
+          b: persistedBeta.b,
+          c: persistedBeta.c,
+          eta: persistedBeta.eta,
+          eceBefore: persistedBeta.eceBefore,
+          eceAfter: persistedBeta.eceAfter,
+        }
+      : null;
   return (
     <Paper withBorder p="md" radius="md">
       <Stack gap="sm">
@@ -38,9 +61,14 @@ export function BetaCalibrationSection({
             <Title order={4} size="h5">
               Noise-Aware Beta Calibration
             </Title>
-            {betaData?.persisted && (
-              <Badge size="xs" color="blue" leftSection={<CheckCircle2 size={11} aria-hidden="true" />}>
-                Saved to Model
+            {isPersistedActive && (
+              <Badge
+                size="xs"
+                color="blue"
+                leftSection={<CheckCircle2 size={11} aria-hidden="true" />}
+                data-testid="beta-calibration-active-badge"
+              >
+                Beta Calibration Active
               </Badge>
             )}
           </Group>
@@ -73,7 +101,7 @@ export function BetaCalibrationSection({
             onChange={(e) => onExcludeSuspectedChange(e.currentTarget.checked)}
           />
         </Group>
-        {betaData && (
+        {effBeta && (
           <Stack gap="xs" data-testid="beta-readout">
             <SimpleGrid cols={{ base: 2, sm: 4 }} spacing="xs">
               <Paper withBorder p="xs">
@@ -81,7 +109,7 @@ export function BetaCalibrationSection({
                   Beta (a, b, c)
                 </Text>
                 <Text size="xs" fw={700} ff="monospace">
-                  {betaData.a.toFixed(3)}, {betaData.b.toFixed(3)}, {betaData.c.toFixed(3)}
+                  {effBeta.a.toFixed(3)}, {effBeta.b.toFixed(3)}, {effBeta.c.toFixed(3)}
                 </Text>
               </Paper>
               <Paper withBorder p="xs">
@@ -89,7 +117,7 @@ export function BetaCalibrationSection({
                   Estimated Noise η
                 </Text>
                 <Text size="xs" fw={700} ff="monospace">
-                  {fmtPct(betaData.eta)}
+                  {fmtPct(effBeta.eta)}
                 </Text>
               </Paper>
               <Paper withBorder p="xs">
@@ -97,17 +125,20 @@ export function BetaCalibrationSection({
                   ECE (Before → After)
                 </Text>
                 <Text size="xs" fw={700} ff="monospace">
-                  {betaData.ece_before.toFixed(4)} → {betaData.ece_after.toFixed(4)}
+                  {effBeta.eceBefore !== null ? effBeta.eceBefore.toFixed(4) : '—'} →{' '}
+                  {effBeta.eceAfter !== null ? effBeta.eceAfter.toFixed(4) : '—'}
                 </Text>
               </Paper>
-              <Paper withBorder p="xs">
-                <Text size="xs" c="dimmed">
-                  Brier (Before → After)
-                </Text>
-                <Text size="xs" fw={700} ff="monospace">
-                  {betaData.brier_before.toFixed(4)} → {betaData.brier_after.toFixed(4)}
-                </Text>
-              </Paper>
+              {betaData && (
+                <Paper withBorder p="xs">
+                  <Text size="xs" c="dimmed">
+                    Brier (Before → After)
+                  </Text>
+                  <Text size="xs" fw={700} ff="monospace">
+                    {betaData.brier_before.toFixed(4)} → {betaData.brier_after.toFixed(4)}
+                  </Text>
+                </Paper>
+              )}
             </SimpleGrid>
             {bins.length > 0 && (
               <Table withTableBorder fz="xs">

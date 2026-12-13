@@ -1,7 +1,9 @@
 import React from 'react';
-import { Badge, Button, Group, Menu, Progress, Text, Title, Tooltip } from '@mantine/core';
+import { Badge, Button, Group, Menu, Progress, Switch, Text, Title, Tooltip } from '@mantine/core';
 import { Check, CheckSquare, Columns, Eye, EyeOff, Maximize2, Minimize2 } from 'lucide-react';
 import { HoldoutSampleButton } from './HoldoutAndBridgeControls';
+import { LttZoneBadge } from './ReviewDiagnosticControls';
+import type { BetaCalibrationStatus, CertifiedLttThresholds } from './reviewDiagnostics';
 
 export function ReviewHeaderBar(p: {
   isFocusMode: boolean;
@@ -22,6 +24,11 @@ export function ReviewHeaderBar(p: {
   onToggleFocus: () => void;
   onHoldoutReady: (rid?: string | null) => void;
   onError: (msg: string) => void;
+  activePairProbability?: number | null | undefined;
+  certifiedLtt?: CertifiedLttThresholds | null | undefined;
+  betaCalibration?: BetaCalibrationStatus | null | undefined;
+  applyBetaInPreview?: boolean | undefined;
+  onApplyBetaInPreviewChange?: ((checked: boolean) => void) | undefined;
 }): React.JSX.Element {
   const {
     isFocusMode,
@@ -42,8 +49,14 @@ export function ReviewHeaderBar(p: {
     onToggleFocus,
     onHoldoutReady,
     onError,
+    activePairProbability,
+    certifiedLtt = null,
+    betaCalibration = null,
+    applyBetaInPreview = false,
+    onApplyBetaInPreviewChange,
   } = p;
   const safeLabeled = Math.min(Math.max(0, labelledCount), Math.max(0, totalPairs));
+  const scoresVisible = !isBlindLocked && !hideScores;
   return (
     <Group justify="space-between" wrap="wrap" gap="sm" className="w-full">
       <Group gap="sm">
@@ -70,6 +83,28 @@ export function ReviewHeaderBar(p: {
             {isFocusMode && showQueueControls && totalPairs > 0 && queueSource && (
               <Badge variant="light" color="gray" size="xs" data-testid="focus-queue-source-badge">
                 source: {queueSource}
+              </Badge>
+            )}
+            <LttZoneBadge
+              probability={activePairProbability}
+              ltt={certifiedLtt}
+              scoresVisible={showQueueControls && totalPairs > 0 && scoresVisible}
+            />
+            {showQueueControls &&
+              totalPairs > 0 &&
+              scoresVisible &&
+              applyBetaInPreview &&
+              !certifiedLtt &&
+              activePairProbability !== null &&
+              activePairProbability !== undefined &&
+              Number.isFinite(activePairProbability) && (
+                <Badge size="xs" color="blue" variant="light" data-testid="beta-calibrated-prob-badge">
+                  Calibrated p: {(activePairProbability * 100).toFixed(1)}%
+                </Badge>
+              )}
+            {showQueueControls && !isBlindLocked && betaCalibration && (
+              <Badge size="xs" color="blue" variant="light" data-testid="beta-calibration-active-badge">
+                Beta Calibration Active
               </Badge>
             )}
           </Group>
@@ -99,6 +134,15 @@ export function ReviewHeaderBar(p: {
       </Group>
       {showQueueControls && (
         <Group gap="xs">
+          {!isBlindLocked && betaCalibration && onApplyBetaInPreviewChange && (
+            <Switch
+              size="xs"
+              label="Apply Beta in preview"
+              checked={applyBetaInPreview}
+              onChange={(e) => onApplyBetaInPreviewChange(e.currentTarget.checked)}
+              data-testid="apply-beta-preview-switch"
+            />
+          )}
           {!isFocusMode && totalPairs > 0 && !isHoldout && !isBridgeMode && (
             <HoldoutSampleButton onHoldoutReady={onHoldoutReady} onError={onError} />
           )}
