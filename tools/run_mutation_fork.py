@@ -645,9 +645,18 @@ def _reset_events_mod(mod: Any) -> bool:
     return False
 
 
+def _job_manager_has_active_state(mgr: Any) -> bool:
+    worker_thread = getattr(mgr, "_worker_thread", None)
+    if worker_thread is not None and worker_thread.is_alive():
+        return True
+    return any(bool(getattr(mgr, attr, None)) for attr in ("_job_stores", "_pending_ids", "_active_ctx"))
+
+
 def _reset_job_manager_mod(mod: Any) -> bool:
     if (mgr := getattr(mod, "job_manager", None)) is None:
         return False
+    if _job_manager_has_active_state(mgr) and callable(shutdown_fn := getattr(mgr, "shutdown", None)):
+        shutdown_fn(permanent=False)
     if callable(reset_fn := getattr(mgr, "reset", None)):
         reset_fn()
     worker_thread = getattr(mgr, "_worker_thread", None)
