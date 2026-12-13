@@ -14,6 +14,7 @@ import shlex
 import sqlite3
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from contextlib import closing, suppress
 from pathlib import Path, PurePosixPath
@@ -38,7 +39,7 @@ _SIMPLE_MULTILINE_NODES = (
     ast.Delete,
 )
 _UNCOVERED_MSG = "uncovered line (pre-pass --cov-context=test)"
-_FAILED_NODE_RE = re.compile(r"^FAILED\s+(\S+)", re.MULTILINE)
+_FAILED_NODE_RE = re.compile(r"^FAILED\s+(.+?)(?:\s+-\s+.*)?$", re.MULTILINE)
 
 
 def mutant_history_key(rel_module_path: str, operator_name: str, occurrence: int) -> str:
@@ -60,6 +61,18 @@ def load_kill_history(path: Path | None) -> dict[str, str]:
     return {k: v for k, v in raw.items() if isinstance(k, str) and isinstance(v, str) and k and v}
 
 
+def _replace_kill_history_best_effort(tmp_path: Path, dest: Path) -> None:
+    for attempt in range(3):
+        try:
+            tmp_path.replace(dest)
+            return
+        except OSError:
+            if attempt < 2:
+                time.sleep(0.02 * (attempt + 1))
+    with suppress(OSError):
+        tmp_path.unlink(missing_ok=True)
+
+
 def save_kill_history(path: Path | None, updates: Mapping[str, str]) -> None:
     """Merge new killing-test entries into kill-history JSON on disk atomically via temp file + os.replace."""
     clean_updates = {str(k): str(v) for k, v in updates.items() if k and v}
@@ -74,7 +87,7 @@ def save_kill_history(path: Path | None, updates: Mapping[str, str]) -> None:
         with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             json.dump(merged, handle, sort_keys=True, indent=2)
             handle.write("\n")
-        tmp_path.replace(path)
+        _replace_kill_history_best_effort(tmp_path, path)
     except BaseException:
         with suppress(OSError):
             tmp_path.unlink(missing_ok=True)
@@ -440,10 +453,14 @@ def _format_target(node_or_file: str, engine_root: Path, *, use_abs: bool) -> st
     return f"{abs_file}::{rest}" if sep else abs_file
 
 
-def _killer_matches_fallback(killer: str, fallback_tests: Sequence[str], known_tests: AbstractSet[str] | None) -> bool:
-    if known_tests is not None and killer not in known_tests:
+def _killer_matches_fallback(
+    killer: str, fallback_tests: Sequence[str], known_tests: AbstractSet[str] | None, engine_root: Path
+) -> bool:
+    if not known_tests or killer not in known_tests:
         return False
     file_part = killer.replace("\\", "/").partition("::")[0].lstrip("./")
+    if not file_part or not (engine_root / file_part).is_file():
+        return False
     for raw_fb in fallback_tests:
         fb = raw_fb.replace("\\", "/").rstrip("/").lstrip("./")
         if file_part == fb or file_part.startswith(f"{fb}/"):
@@ -462,7 +479,7 @@ def _resolve_targets(
 ) -> tuple[list[str], bool]:
     if not selected:
         base = list(fallback_tests)
-        if fallback_killer and _killer_matches_fallback(fallback_killer, fallback_tests, known_tests):
+        if fallback_killer and _killer_matches_fallback(fallback_killer, fallback_tests, known_tests, engine_root):
             base = list(dict.fromkeys([fallback_killer, *base]))
         return ([_format_target(t, engine_root, use_abs=use_abs) for t in base], False)
     formatted = [_format_target(n, engine_root, use_abs=use_abs) for n in selected]
@@ -493,21 +510,27 @@ def _load_pending_history_keys(db_path: Path, engine_root: Path) -> dict[str, st
     }
 
 
+def _add_junit_known_tests(known: set[str], durations: Mapping[str, float], engine_root: Path) -> None:
+    for key in durations:
+        if "::" not in key:
+            continue
+        mod_cls, _, name = key.partition("::")
+        parts = mod_cls.split(".")
+        for cut in range(len(parts), 0, -1):
+            file_rel = "/".join(parts[:cut]) + ".py"
+            if not (engine_root / file_rel).is_file():
+                continue
+            cls_tail = parts[cut:]
+            known.add("::".join([file_rel, *cls_tail, name]))
+
+
 def _collect_known_tests(
-    cov_map: Mapping[str, Mapping[int, set[str]]], durations: Mapping[str, float]
+    cov_map: Mapping[str, Mapping[int, set[str]]], durations: Mapping[str, float], engine_root: Path
 ) -> set[str] | None:
     known = {
         _strip_context_phase(ctx) for line_map in cov_map.values() for ctxs in line_map.values() for ctx in ctxs if ctx
     }
-    for key in durations:
-        if "::" in key:
-            mod_cls, _, name = key.partition("::")
-            parts = mod_cls.split(".")
-            for cut in range(len(parts), 0, -1):
-                file_rel = "/".join(parts[:cut]) + ".py"
-                cls_tail = parts[cut:]
-                node = "::".join([file_rel, *cls_tail, name])
-                known.add(node)
+    _add_junit_known_tests(known, durations, engine_root)
     return known or None
 
 
@@ -515,7 +538,7 @@ def _extract_killing_test_from_output(output: str | None) -> str | None:
     if not output:
         return None
     match = _FAILED_NODE_RE.search(output)
-    return match.group(1) if match is not None else None
+    return match.group(1).strip() if match is not None else None
 
 
 def _build_fallback_killers(
@@ -524,6 +547,7 @@ def _build_fallback_killers(
     kill_history: Mapping[str, str] | None,
     fallback_tests: Sequence[str],
     known_tests: AbstractSet[str] | None,
+    engine_root: Path,
 ) -> dict[str, str]:
     if not kill_history:
         return {}
@@ -532,7 +556,7 @@ def _build_fallback_killers(
         if (
             plan.get(jid) is None
             and (killer := kill_history.get(hkey))
-            and _killer_matches_fallback(killer, fallback_tests, known_tests)
+            and _killer_matches_fallback(killer, fallback_tests, known_tests, engine_root)
         ):
             out[jid] = killer
     return out
@@ -744,7 +768,7 @@ def execute_plan(
         raise ValueError(f"workers must be >= 1, got {workers}")
     mode = resolve_executor(executor, worker_urls)
     job_keys = _load_pending_history_keys(db_path, engine_root) if (kill_history or kill_history_path) else {}
-    fallback_killers = _build_fallback_killers(plan, job_keys, kill_history, fallback_tests, known_tests)
+    fallback_killers = _build_fallback_killers(plan, job_keys, kill_history, fallback_tests, known_tests, engine_root)
     if mode == "fork":
         return _execute_fork_mode(
             db_path,
@@ -811,7 +835,7 @@ def main(argv: list[str] | None = None) -> int:
     cov_map = load_coverage_contexts(args.coverage, engine_root)
     durations = load_junit_durations(args.junit)
     kill_history = load_kill_history(args.kill_history)
-    known_tests = _collect_known_tests(cov_map, durations)
+    known_tests = _collect_known_tests(cov_map, durations, engine_root)
     uncovered, plan = mark_uncovered_survived(
         args.db, cov_map, engine_root=engine_root, durations=durations, kill_history=kill_history
     )

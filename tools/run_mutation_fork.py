@@ -19,13 +19,14 @@ import threading
 import time
 import traceback
 from collections import deque
-from contextlib import contextmanager, redirect_stderr, redirect_stdout, suppress
+from collections.abc import Mapping
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterator, Sequence
     from importlib.machinery import ModuleSpec
 
     from cosmic_ray.work_item import WorkResult
@@ -140,6 +141,7 @@ class _ActiveSchemataWorker:
     deadline: float
     ready: bool = False
     in_flight: ForkWorkItem | None = None
+    shutdown_requested: bool = False
 
 
 class _KillTrackerPlugin:
@@ -481,6 +483,27 @@ def _run_pytest_with_alarm(argv: list[str], alarm_sec: int, runner: Callable[[li
     return (rc, buf.getvalue()[-_MAX_OUTPUT_CHARS:])
 
 
+def _verdict_for_pytest_rc(
+    rc: int, tracker: _KillTrackerPlugin | None, output: str, diff: str
+) -> dict[str, str | None]:
+    from cosmic_ray.work_item import TestOutcome, WorkerOutcome
+
+    if rc == 0:
+        w_out, t_out = WorkerOutcome.NORMAL, TestOutcome.SURVIVED
+    elif rc in (1, 2):
+        w_out, t_out = WorkerOutcome.NORMAL, TestOutcome.KILLED
+    else:
+        w_out, t_out = WorkerOutcome.ABNORMAL, TestOutcome.INCOMPETENT
+    killer = tracker.killing_test if (tracker is not None and t_out == TestOutcome.KILLED) else None
+    return {
+        "worker_outcome": w_out.value,
+        "test_outcome": t_out.value,
+        "killing_test": killer,
+        "output": output,
+        "diff": diff,
+    }
+
+
 def run_mutant_in_process(
     item: ForkWorkItem,
     *,
@@ -535,15 +558,7 @@ def run_mutant_in_process(
                 *item.targets,
             ]
             rc, output = _run_pytest_with_alarm(argv, compute_alarm_seconds(timeout), runner)
-        outcome = TestOutcome.SURVIVED if rc == 0 else TestOutcome.KILLED
-        killer = tracker.killing_test if (tracker is not None and outcome == TestOutcome.KILLED) else None
-        return {
-            "worker_outcome": WorkerOutcome.NORMAL.value,
-            "test_outcome": outcome.value,
-            "killing_test": killer,
-            "output": output,
-            "diff": diff,
-        }
+        return _verdict_for_pytest_rc(rc, tracker, output, diff)
     except _MutantTimeoutError:
         return {
             "worker_outcome": WorkerOutcome.NORMAL.value,
@@ -565,29 +580,156 @@ def run_mutant_in_process(
             os.chdir(prev_cwd)
 
 
-def _clear_callable_cache(obj: Any) -> None:
+def _clear_callable_cache(obj: Any) -> bool:
+    failed = False
     for candidate in (obj, getattr(obj, "__func__", None)):
         clear_fn = getattr(candidate, "cache_clear", None)
         if callable(clear_fn):
-            with suppress(Exception):
+            try:
                 clear_fn()
+            except Exception:
+                failed = True
+    return failed
 
 
-def _clear_module_lru_caches(mod: Any) -> None:
+def _clear_module_lru_caches(mod: Any) -> bool:
+    mod_dict = getattr(mod, "__dict__", None)
+    if not isinstance(mod_dict, dict):
+        return False
     mod_name = getattr(mod, "__name__", None)
-    for val in vars(mod).values():
-        _clear_callable_cache(val)
+    failed = False
+    for val in tuple(mod_dict.values()):
+        failed = _clear_callable_cache(val) or failed
         if isinstance(val, type) and getattr(val, "__module__", None) == mod_name:
-            for attr in vars(val).values():
-                _clear_callable_cache(attr)
+            for attr in tuple(vars(val).values()):
+                failed = _clear_callable_cache(attr) or failed
+    return failed
 
 
-def _set_active_mutant_id(module_name: str, mid: int) -> None:
-    os.environ[_SCHEMATA_ENV_VAR] = str(mid)
+def _clear_all_lru_caches(module_name: str) -> bool:
+    failed = False
+    for name, mod in list(sys.modules.items()):
+        if name == "fused_engine" or name.startswith("fused_engine.") or name == module_name:
+            failed = _clear_module_lru_caches(mod) or failed
+    return failed
+
+
+def _clear_locked_collection(mod: Any, attr: str, lock_attr: str) -> bool:
+    col = getattr(mod, attr, None)
+    if col is not None and callable(getattr(col, "clear", None)):
+        lock = getattr(mod, lock_attr, None)
+        with lock if lock is not None else nullcontext():
+            col.clear()
+    return False
+
+
+def _reset_cache_mod(mod: Any) -> bool:
+    if callable(inv := getattr(mod, "invalidate_cache_sync", None)):
+        inv()
+    lock = getattr(mod, "_LOCK", None)
+    with lock if lock is not None else nullcontext():
+        for attr in ("_CACHE", "_NS_GEN"):
+            if (col := getattr(mod, attr, None)) is not None and callable(getattr(col, "clear", None)):
+                col.clear()
+        if hasattr(mod, "_GEN"):
+            mod._GEN = 0
+    return False
+
+
+def _reset_events_mod(mod: Any) -> bool:
+    if (bus := getattr(mod, "event_bus", None)) is not None:
+        if callable(reset_fn := getattr(bus, "reset", None)):
+            reset_fn()
+        if callable(set_proj := getattr(bus, "set_active_project", None)):
+            set_proj(None, clear_buffer=True)
+    return False
+
+
+def _reset_job_manager_mod(mod: Any) -> bool:
+    if (mgr := getattr(mod, "job_manager", None)) is None:
+        return False
+    if callable(reset_fn := getattr(mgr, "reset", None)):
+        reset_fn()
+    worker_thread = getattr(mgr, "_worker_thread", None)
+    return bool(worker_thread is not None and worker_thread.is_alive())
+
+
+def _reset_libraries_mod(mod: Any) -> bool:
+    lock = getattr(mod, "_G_FAC_LOCK", None)
+    with lock if lock is not None else nullcontext():
+        fac = getattr(mod, "_G_FAC", None)
+        if hasattr(mod, "_G_FAC"):
+            mod._G_FAC = None
+    if fac is not None:
+        kw = getattr(fac, "kw", None)
+        bind = kw.get("bind") if isinstance(kw, Mapping) else getattr(fac, "bind", None)
+        if bind is not None and callable(getattr(bind, "dispose", None)):
+            bind.dispose()
+    return False
+
+
+def _has_leaked_process_locks(mod: Any) -> bool:
+    locks = getattr(mod, "_PROCESS_LOCKS", None)
+    if locks is None:
+        return False
+    guard = getattr(mod, "_PROCESS_LOCKS_GUARD", None)
+    with guard if guard is not None else nullcontext():
+        return bool(locks)
+
+
+def _call_if_present(mod: Any, attr: str, *args: Any) -> bool:
+    if callable(fn := getattr(mod, attr, None)):
+        fn(*args)
+    return False
+
+
+_ENGINE_STATE_RESETS: tuple[tuple[str, Callable[[Any], bool]], ...] = (
+    ("fused_engine.cache", _reset_cache_mod),
+    ("fused_engine.jobs.context", lambda m: _clear_locked_collection(m, "_SQL_TRACE_BUFFER", "_SQL_TRACE_LOCK")),
+    (
+        "fused_engine.api.routers.dashboard_holdout_context.labels",
+        lambda m: _clear_locked_collection(m, "_HOLDOUT_SCORED_CACHE", "_HOLDOUT_CACHE_LOCK"),
+    ),
+    (
+        "fused_engine.api.routers.predict.preflight",
+        lambda m: _clear_locked_collection(m, "_ACTIVE_PREFLIGHT_CURSORS", "_PREFLIGHT_LOCK"),
+    ),
+    ("fused_engine.logging", lambda m: _call_if_present(m, "clear_context_vars")),
+    ("fused_engine.api.deps", lambda m: _call_if_present(m, "set_active_store", None)),
+    ("fused_engine.jobs.events", _reset_events_mod),
+    ("fused_engine.jobs.manager", _reset_job_manager_mod),
+    ("fused_engine.libraries", _reset_libraries_mod),
+    ("fused_engine.storage.locking", _has_leaked_process_locks),
+)
+
+
+def _reset_engine_state_between_mutants(module_name: str) -> bool:
+    """Reset already-loaded fused_engine caches/singletons and return True if the warm worker must recycle."""
+    should_recycle = _clear_all_lru_caches(module_name)
+    for mod_name, reset_fn in _ENGINE_STATE_RESETS:
+        mod = sys.modules.get(mod_name)
+        if mod is None:
+            continue
+        try:
+            if reset_fn(mod):
+                should_recycle = True
+        except Exception:
+            should_recycle = True
+    return should_recycle
+
+
+def _set_active_mutant_id(module_name: str, mid: int) -> bool:
     mod = sys.modules.get(module_name)
-    if mod is not None and (setter := getattr(mod, _SCHEMATA_SETTER, None)) is not None:
-        setter(mid)
-        _clear_module_lru_caches(mod)
+    setter = getattr(mod, _SCHEMATA_SETTER, None) if mod is not None else None
+    os.environ[_SCHEMATA_ENV_VAR] = "0"
+    if callable(setter):
+        setter(0)
+    should_recycle = _reset_engine_state_between_mutants(module_name)
+    if mid != 0:
+        os.environ[_SCHEMATA_ENV_VAR] = str(mid)
+        if callable(setter):
+            setter(mid)
+    return should_recycle
 
 
 def _format_failed_reports(reports: Sequence[Any]) -> str:
@@ -604,78 +746,83 @@ def _teardown_session_cleanly(session: Any) -> bool:
     return False
 
 
+def _run_schemata_targets(
+    session: Any, target_items: Sequence[Any], alarm_sec: int
+) -> tuple[str | None, str, bool, bool]:
+    from _pytest.runner import runtestprotocol
+
+    with _sigalrm_guard(alarm_sec):
+        session.shouldfail = False
+        session.shouldstop = False
+        session.testsfailed = 0
+        for idx, test_item in enumerate(target_items):
+            next_it = target_items[idx + 1] if idx + 1 < len(target_items) else None
+            reports = runtestprotocol(test_item, log=False, nextitem=next_it)
+            if any(rep.failed for rep in reports):
+                td_failed = any(getattr(rep, "when", None) == "teardown" and rep.failed for rep in reports)
+                return (str(test_item.nodeid), _format_failed_reports(reports), next_it is not None, td_failed)
+    return (None, "", False, False)
+
+
 def _execute_schemata_mutant(
     session: Any, module_name: str, mid: int, diff: str, job_id: str, target_items: Sequence[Any], alarm_sec: int
 ) -> tuple[dict[str, Any], bool]:
-    from _pytest.runner import runtestprotocol
     from cosmic_ray.work_item import TestOutcome, WorkerOutcome
 
-    killing_test: str | None = None
-    failure_output = ""
-    should_recycle = False
-    _set_active_mutant_id(module_name, mid)
+    should_recycle = _set_active_mutant_id(module_name, mid)
+    verdict: dict[str, Any]
     try:
-        with _sigalrm_guard(alarm_sec):
-            session.shouldfail = False
-            session.shouldstop = False
-            session.testsfailed = 0
-            for idx, test_item in enumerate(target_items):
-                next_it = target_items[idx + 1] if idx + 1 < len(target_items) else None
-                reports = runtestprotocol(test_item, log=False, nextitem=next_it)
-                if any(rep.failed for rep in reports):
-                    killing_test = str(test_item.nodeid)
-                    failure_output = _format_failed_reports(reports)
-                    if next_it is not None:
-                        should_recycle = _teardown_session_cleanly(session)
-                    break
-        outcome = TestOutcome.KILLED if killing_test is not None else TestOutcome.SURVIVED
-        return (
-            {
-                "job_id": job_id,
-                "worker_outcome": WorkerOutcome.NORMAL.value,
-                "test_outcome": outcome.value,
-                "killing_test": killing_test,
-                "output": failure_output,
-                "diff": diff,
-                "needs_fallback": False,
-                "recycle": should_recycle,
-            },
-            should_recycle,
+        killing_test, failure_output, needs_teardown, td_failed = _run_schemata_targets(
+            session, target_items, alarm_sec
         )
+        should_recycle = should_recycle or td_failed
+        if needs_teardown:
+            teardown_err = _teardown_session_cleanly(session)
+            should_recycle = should_recycle or teardown_err
+        outcome = TestOutcome.KILLED if killing_test is not None else TestOutcome.SURVIVED
+        verdict = {
+            "job_id": job_id,
+            "worker_outcome": WorkerOutcome.NORMAL.value,
+            "test_outcome": outcome.value,
+            "killing_test": killing_test,
+            "output": failure_output,
+            "diff": diff,
+            "needs_fallback": False,
+            "recycle": should_recycle,
+        }
     except _MutantTimeoutError:
         with suppress(Exception):
             session._setupstate.teardown_exact(None)
-        return (
-            {
-                "job_id": job_id,
-                "worker_outcome": WorkerOutcome.NORMAL.value,
-                "test_outcome": TestOutcome.KILLED.value,
-                "killing_test": None,
-                "output": "timeout",
-                "diff": diff,
-                "needs_fallback": False,
-                "recycle": True,
-            },
-            True,
-        )
+        should_recycle = True
+        verdict = {
+            "job_id": job_id,
+            "worker_outcome": WorkerOutcome.NORMAL.value,
+            "test_outcome": TestOutcome.KILLED.value,
+            "killing_test": None,
+            "output": "timeout",
+            "diff": diff,
+            "needs_fallback": False,
+            "recycle": True,
+        }
     except Exception:
         with suppress(Exception):
             session._setupstate.teardown_exact(None)
-        return (
-            {
-                "job_id": job_id,
-                "worker_outcome": WorkerOutcome.EXCEPTION.value,
-                "test_outcome": TestOutcome.INCOMPETENT.value,
-                "killing_test": None,
-                "output": traceback.format_exc()[-_MAX_OUTPUT_CHARS:],
-                "diff": diff,
-                "needs_fallback": False,
-                "recycle": True,
-            },
-            True,
-        )
+        should_recycle = True
+        verdict = {
+            "job_id": job_id,
+            "worker_outcome": WorkerOutcome.EXCEPTION.value,
+            "test_outcome": TestOutcome.INCOMPETENT.value,
+            "killing_test": None,
+            "output": traceback.format_exc()[-_MAX_OUTPUT_CHARS:],
+            "diff": diff,
+            "needs_fallback": False,
+            "recycle": True,
+        }
     finally:
-        _set_active_mutant_id(module_name, 0)
+        if _set_active_mutant_id(module_name, 0):
+            should_recycle = True
+    verdict["recycle"] = should_recycle
+    return (verdict, should_recycle)
 
 
 class _SchemataPytestPlugin:
@@ -821,12 +968,16 @@ def _decode_verdict_dict(parsed: Mapping[str, Any]) -> tuple[WorkResult, str | N
     return (res, killer)
 
 
-def _parse_verdict_and_kill(raw: bytes, *, wait_status: int, timed_out: bool) -> tuple[WorkResult, str | None]:
+def _parse_verdict_and_kill(
+    raw: bytes, *, wait_status: int, timed_out: bool, diff: str = ""
+) -> tuple[WorkResult, str | None]:
     from cosmic_ray.work_item import TestOutcome, WorkerOutcome, WorkResult
 
     if timed_out:
         return (
-            WorkResult(worker_outcome=WorkerOutcome.NORMAL, test_outcome=TestOutcome.KILLED, output="timeout", diff=""),
+            WorkResult(
+                worker_outcome=WorkerOutcome.NORMAL, test_outcome=TestOutcome.KILLED, output="timeout", diff=diff
+            ),
             None,
         )
     if not raw:
@@ -834,6 +985,7 @@ def _parse_verdict_and_kill(raw: bytes, *, wait_status: int, timed_out: bool) ->
             WorkResult(
                 worker_outcome=WorkerOutcome.ABNORMAL,
                 output=f"forked child exited abnormally without verdict (wait_status={wait_status})",
+                diff=diff,
             ),
             None,
         )
@@ -847,14 +999,15 @@ def _parse_verdict_and_kill(raw: bytes, *, wait_status: int, timed_out: bool) ->
             WorkResult(
                 worker_outcome=WorkerOutcome.ABNORMAL,
                 output=f"malformed child verdict ({exc}; wait_status={wait_status})",
+                diff=diff,
             ),
             None,
         )
 
 
-def parse_child_verdict(raw: bytes, *, wait_status: int, timed_out: bool) -> WorkResult:
+def parse_child_verdict(raw: bytes, *, wait_status: int, timed_out: bool, diff: str = "") -> WorkResult:
     """Convert raw child pipe bytes and wait status into a Cosmic Ray WorkResult."""
-    return _parse_verdict_and_kill(raw, wait_status=wait_status, timed_out=timed_out)[0]
+    return _parse_verdict_and_kill(raw, wait_status=wait_status, timed_out=timed_out, diff=diff)[0]
 
 
 def _signal_process_group(pid: int, sig: int) -> None:
@@ -1189,6 +1342,7 @@ def _dispatch_to_idle_workers(
         if not worker.ready or worker.in_flight is not None or worker.cmd_fd < 0:
             continue
         if not queue:
+            worker.shutdown_requested = True
             _close_worker_cmd(worker)
             continue
         item = queue.popleft()
@@ -1255,6 +1409,7 @@ def _drain_schemata_worker(
     results: dict[str, WorkResult],
     killing_tests_out: dict[str, str] | None,
     needs_fallback: list[ForkWorkItem],
+    diffs_by_job: Mapping[str, str],
 ) -> bool:
     """Drain one readable warm worker; return True if module-level collection failed and must abort."""
     eof = _drain_fd_into(worker.res_fd, worker.buf)
@@ -1270,13 +1425,16 @@ def _drain_schemata_worker(
         if should_recycle:
             recycle = True
     if recycle or eof:
-        unexpected_idle_eof = eof and not recycle and worker.ready and worker.in_flight is None and worker.cmd_fd >= 0
+        unexpected_idle_eof = (
+            eof and not recycle and worker.ready and worker.in_flight is None and not worker.shutdown_requested
+        )
         active.pop(worker.res_fd, None)
         status = _close_and_reap_worker(worker, force_kill=recycle and not eof)
         if not worker.ready or unexpected_idle_eof:
             return True
         if worker.in_flight is not None:
-            results[worker.in_flight.job_id] = parse_child_verdict(b"", wait_status=status, timed_out=False)
+            jid = worker.in_flight.job_id
+            results[jid] = parse_child_verdict(b"", wait_status=status, timed_out=False, diff=diffs_by_job.get(jid, ""))
             worker.in_flight = None
     return False
 
@@ -1285,16 +1443,19 @@ def _has_active_deadline(worker: _ActiveSchemataWorker) -> bool:
     return not worker.ready or worker.in_flight is not None or worker.cmd_fd < 0
 
 
-def _reap_expired_schemata_workers(active: dict[int, _ActiveSchemataWorker], results: dict[str, WorkResult]) -> bool:
+def _reap_expired_schemata_workers(
+    active: dict[int, _ActiveSchemataWorker], results: dict[str, WorkResult], diffs_by_job: Mapping[str, str]
+) -> bool:
     now = time.monotonic()
     expired = [w for w in active.values() if _has_active_deadline(w) and now >= w.deadline]
     for worker in expired:
         active.pop(worker.res_fd, None)
         status = _close_and_reap_worker(worker, force_kill=True)
-        if not worker.ready:
+        if not worker.ready or (worker.in_flight is None and not worker.shutdown_requested):
             return True
         if worker.in_flight is not None:
-            results[worker.in_flight.job_id] = parse_child_verdict(b"", wait_status=status, timed_out=True)
+            jid = worker.in_flight.job_id
+            results[jid] = parse_child_verdict(b"", wait_status=status, timed_out=True, diff=diffs_by_job.get(jid, ""))
             worker.in_flight = None
     return False
 
@@ -1388,11 +1549,16 @@ def _run_schemata_module_pool(
             for fd in _wait_readable(tuple(active.keys()), _schemata_wait_timeout(active)):
                 ready_w = active.get(fd)
                 if ready_w is not None and _drain_schemata_worker(
-                    ready_w, active, results=results, killing_tests_out=killing_tests_out, needs_fallback=needs_fallback
+                    ready_w,
+                    active,
+                    results=results,
+                    killing_tests_out=killing_tests_out,
+                    needs_fallback=needs_fallback,
+                    diffs_by_job=compiled.diffs_by_job,
                 ):
                     _abort_schemata_pool(active, queue, needs_fallback)
                     break
-            if active and _reap_expired_schemata_workers(active, results):
+            if active and _reap_expired_schemata_workers(active, results, compiled.diffs_by_job):
                 _abort_schemata_pool(active, queue, needs_fallback)
     finally:
         for worker in list(active.values()):
