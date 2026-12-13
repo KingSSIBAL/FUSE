@@ -119,17 +119,57 @@ pub fn default_evergreen_install_dirs() -> Vec<PathBuf> {
         .collect()
 }
 
-/// Query a Windows registry key for its `pv` value using `reg.exe` without opening a console window.
+/// Default Windows system root fallback when `SystemRoot` is absent or invalid.
+const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
+
+/// Resolve a trusted Windows executable under `%SystemRoot%` (falling back to `C:\Windows`).
 #[must_use]
-pub fn query_registry_pv(key: &str) -> Option<String> {
-    let mut cmd = Command::new("reg.exe");
+pub fn resolve_system_binary_with(system_root: Option<&str>, segments: &[&str]) -> PathBuf {
+    let root = system_root
+        .map(str::trim)
+        .filter(|val| !val.is_empty() && (!cfg!(windows) || Path::new(val).is_absolute()))
+        .unwrap_or(DEFAULT_WINDOWS_SYSTEM_ROOT);
+    let mut path = PathBuf::from(root);
+    for seg in segments {
+        path.push(seg);
+    }
+    path
+}
+
+/// Resolve `%SystemRoot%\System32\reg.exe` by full path to eliminate app-dir binary planting.
+#[must_use]
+pub fn resolve_reg_exe_path() -> PathBuf {
+    let sys_root = std::env::var("SystemRoot").ok();
+    resolve_system_binary_with(sys_root.as_deref(), &["System32", "reg.exe"])
+}
+
+/// Resolve `%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe` by full path.
+#[must_use]
+pub fn resolve_powershell_exe_path() -> PathBuf {
+    let sys_root = std::env::var("SystemRoot").ok();
+    resolve_system_binary_with(
+        sys_root.as_deref(),
+        &["System32", "WindowsPowerShell", "v1.0", "powershell.exe"],
+    )
+}
+
+/// Build a hidden `reg.exe query <key> /v pv` command targeting `%SystemRoot%\System32\reg.exe`.
+#[must_use]
+pub fn build_reg_query_command(key: &str) -> Command {
+    let mut cmd = Command::new(resolve_reg_exe_path());
     cmd.args(["query", key, "/v", "pv"])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
-    let output = cmd.output().ok()?;
+    cmd
+}
+
+/// Query a Windows registry key for its `pv` value using `reg.exe` without opening a console window.
+#[must_use]
+pub fn query_registry_pv(key: &str) -> Option<String> {
+    let output = build_reg_query_command(key).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -196,7 +236,7 @@ pub fn format_missing_webview2_message(exe_dir: Option<&Path>) -> String {
 /// or injection hazards while preserving `#![forbid(unsafe_code)]`.
 #[must_use]
 pub fn build_missing_webview2_dialog_command(title: &str, message: &str) -> Command {
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = Command::new(resolve_powershell_exe_path());
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -285,4 +325,80 @@ pub fn ensure_webview2_available() -> Result<WebView2Runtime, String> {
         },
         show_missing_webview2_dialog,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_system_binary_uses_system_root_and_falls_back_to_c_windows() {
+        let reg = resolve_system_binary_with(Some(r"D:\WinSys"), &["System32", "reg.exe"]);
+        assert_eq!(
+            reg,
+            PathBuf::from(r"D:\WinSys").join("System32").join("reg.exe")
+        );
+
+        let ps = resolve_system_binary_with(
+            Some(r"  C:\Windows  "),
+            &["System32", "WindowsPowerShell", "v1.0", "powershell.exe"],
+        );
+        assert_eq!(
+            ps,
+            PathBuf::from(r"C:\Windows")
+                .join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        );
+
+        let fallback_none = resolve_system_binary_with(None, &["System32", "reg.exe"]);
+        assert_eq!(
+            fallback_none,
+            PathBuf::from(r"C:\Windows")
+                .join("System32")
+                .join("reg.exe")
+        );
+
+        let fallback_blank = resolve_system_binary_with(Some("   "), &["System32", "reg.exe"]);
+        assert_eq!(
+            fallback_blank,
+            PathBuf::from(r"C:\Windows")
+                .join("System32")
+                .join("reg.exe")
+        );
+
+        #[cfg(windows)]
+        {
+            let fallback_rel =
+                resolve_system_binary_with(Some(r".\planted"), &["System32", "reg.exe"]);
+            assert_eq!(
+                fallback_rel,
+                PathBuf::from(r"C:\Windows")
+                    .join("System32")
+                    .join("reg.exe")
+            );
+        }
+    }
+
+    #[test]
+    fn commands_target_full_system32_executables() {
+        let reg_cmd = build_reg_query_command(EVERGREEN_REGISTRY_KEYS[0]);
+        assert_eq!(reg_cmd.get_program(), resolve_reg_exe_path().as_os_str());
+        let reg_path = Path::new(reg_cmd.get_program());
+        assert!(reg_path.ends_with(Path::new("System32").join("reg.exe")));
+
+        let ps_cmd = build_missing_webview2_dialog_command("title", "msg");
+        assert_eq!(
+            ps_cmd.get_program(),
+            resolve_powershell_exe_path().as_os_str()
+        );
+        let ps_path = Path::new(ps_cmd.get_program());
+        assert!(ps_path.ends_with(
+            Path::new("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        ));
+    }
 }

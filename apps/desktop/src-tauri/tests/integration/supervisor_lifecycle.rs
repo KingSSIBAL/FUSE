@@ -357,3 +357,40 @@ fn test_supervisor_rejects_pre_shutdown_and_missing_python_binary() -> TestResul
     let _ = fs::remove_dir_all(&dir);
     res
 }
+
+#[test]
+fn test_supervisor_enforces_pythondontwritebytecode_env() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("py_no_bytecode")?;
+    let out_file = dir.join("captured_bytecode.txt");
+    let fake_py = write_platform_script(
+        &dir,
+        "capture_bytecode",
+        &format!(
+            "@echo off\r\n>\"{}\" echo(%PYTHONDONTWRITEBYTECODE%\r\necho boom 1>&2\r\nexit /b 2\r\n",
+            out_file.display()
+        ),
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$PYTHONDONTWRITEBYTECODE\" > \"{}\"\necho boom >&2\nexit 2\n",
+            out_file.display()
+        ),
+    )?;
+    let _log_guard = EnvVarGuard::set("FUSE_LOG_DIR", dir.join("logs"));
+    let _data_guard = EnvVarGuard::set("FUSED_DATA_DIR", dir.join("data"));
+    let _parent_override = EnvVarGuard::set("PYTHONDONTWRITEBYTECODE", "0");
+    let res = {
+        let _py_guard = EnvVarGuard::set("FUSED_PYTHON_PATH", &fake_py);
+        Supervisor::start()
+    };
+    match res {
+        Err(SupervisorError::PrematureExit { .. }) => {}
+        Ok(_) => return Err("Expected PrematureExit".into()),
+        Err(other) => return Err(format!("Expected PrematureExit, got: {other}").into()),
+    }
+    let captured = fs::read_to_string(&out_file)?;
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(captured.trim(), "1");
+    Ok(())
+}

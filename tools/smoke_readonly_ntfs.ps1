@@ -181,6 +181,7 @@ try {
     Write-Host "Read-only NTFS sidecar verified: FUSED_READY (port=$ReadyPort), /api/v1/projects/datasets, clean exit."
 
     # 2. Desktop FUSE.exe smoke test under read-only NTFS install dir (zero portable.flag).
+    # Intentionally strip PYTHONDONTWRITEBYTECODE so Rust Supervisor proves it enforces zero bytecode writes on its own.
     $AppPsi = New-Object System.Diagnostics.ProcessStartInfo
     $AppPsi.FileName = $InstallExe
     $AppPsi.WorkingDirectory = $InstallDir
@@ -190,7 +191,7 @@ try {
     $AppPsi.EnvironmentVariables["FUSED_DATA_DIR"] = $ExternalData
     $AppPsi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = $ExternalWv2
     $AppPsi.EnvironmentVariables["FUSE_RESOURCES_DIR"] = $InstallRes
-    $AppPsi.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1"
+    $AppPsi.EnvironmentVariables.Remove("PYTHONDONTWRITEBYTECODE")
     $AppPsi.EnvironmentVariables["PYTHONUTF8"] = "1"
     $AppPsi.EnvironmentVariables["PYTHONNOUSERSITE"] = "1"
 
