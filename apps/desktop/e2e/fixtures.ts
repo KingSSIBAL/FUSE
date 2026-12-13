@@ -96,12 +96,35 @@ async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<bool
   });
 }
 
+function isProcessGroupAlive(pid: number): boolean {
+  try {
+    process.kill(-pid, 0);
+    return true;
+  } catch (err) {
+    return err instanceof Error && 'code' in err && err.code === 'EPERM';
+  }
+}
+
+async function waitForGroupExit(child: ChildProcess, pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if ((child.exitCode !== null || child.signalCode !== null) && !isProcessGroupAlive(pid)) {
+      return true;
+    }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return (child.exitCode !== null || child.signalCode !== null) && !isProcessGroupAlive(pid);
+}
+
 async function terminateProcessTree(child: ChildProcess): Promise<void> {
-  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
+  if (child.pid === undefined) {
     return;
   }
   const pid = child.pid;
   if (process.platform === 'win32') {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
     await new Promise<void>((resolve) => {
       execFile('taskkill', ['/T', '/F', '/PID', String(pid)], { windowsHide: true }, () => {
         resolve();
@@ -119,35 +142,49 @@ async function terminateProcessTree(child: ChildProcess): Promise<void> {
     return;
   }
 
-  try {
-    process.kill(-pid, 'SIGTERM');
-  } catch {
+  if (child.exitCode === null && child.signalCode === null) {
     try {
-      child.kill('SIGTERM');
-    } catch {
-      // Ignore if already terminated.
-    }
-  }
-  const exitedGracefully = await waitForExit(child, 3_000);
-  if (!exitedGracefully) {
-    try {
-      process.kill(-pid, 'SIGKILL');
+      process.kill(-pid, 'SIGTERM');
     } catch {
       try {
-        child.kill('SIGKILL');
+        child.kill('SIGTERM');
       } catch {
         // Ignore if already terminated.
       }
     }
-    await waitForExit(child, 2_000);
+  } else if (isProcessGroupAlive(pid)) {
+    try {
+      process.kill(-pid, 'SIGTERM');
+    } catch {
+      // Ignore if already terminated.
+    }
+  }
+
+  const exitedGracefully = await waitForGroupExit(child, pid, 3_000);
+  if (!exitedGracefully) {
+    try {
+      process.kill(-pid, 'SIGKILL');
+    } catch {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore if already terminated.
+        }
+      }
+    }
+    await waitForGroupExit(child, pid, 2_000);
   }
 }
 
 function killProcessTreeSync(child: ChildProcess): void {
-  if (child.exitCode !== null || child.signalCode !== null || child.pid === undefined) {
+  if (child.pid === undefined) {
     return;
   }
   if (process.platform === 'win32') {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      return;
+    }
     try {
       execFileSync('taskkill', ['/T', '/F', '/PID', String(child.pid)], {
         windowsHide: true,
@@ -161,10 +198,12 @@ function killProcessTreeSync(child: ChildProcess): void {
   try {
     process.kill(-child.pid, 'SIGKILL');
   } catch {
-    try {
-      child.kill('SIGKILL');
-    } catch {
-      // Ignore if already terminated.
+    if (child.exitCode === null && child.signalCode === null) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore if already terminated.
+      }
     }
   }
 }
@@ -241,7 +280,6 @@ export const test = base.extend<object, { workerBackend: WorkerBackend }>({
         await waitForBackendHealth(`${backendUrl}/api/v1/health`, child, formatLogs);
         await use({ port, url: backendUrl, token, tmpDir, dataDir, logDir });
       } finally {
-        process.off('exit', onProcessExit);
         await fetch(`${backendUrl}/api/v1/projects/close`, {
           method: 'POST',
           headers: { Authorization: `Bearer ${token}` },
@@ -253,6 +291,7 @@ export const test = base.extend<object, { workerBackend: WorkerBackend }>({
         } catch {
           // Best-effort cleanup if Windows holds a transient file handle on exit.
         }
+        process.off('exit', onProcessExit);
       }
     },
     { scope: 'worker', auto: true },

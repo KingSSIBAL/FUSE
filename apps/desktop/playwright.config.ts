@@ -1,8 +1,8 @@
 import net from 'node:net';
 import { defineConfig, devices } from '@playwright/test';
 
-async function getFreePort(exclude?: string): Promise<string> {
-  const port = await new Promise<string>((resolve, reject) => {
+async function getFreePort(): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
     const srv = net.createServer();
     srv.unref();
     srv.on('error', reject);
@@ -18,7 +18,6 @@ async function getFreePort(exclude?: string): Promise<string> {
       });
     });
   });
-  return port === exclude ? getFreePort(exclude) : port;
 }
 
 const rawFrontendPort = process.env.FUSED_FRONTEND_PORT;
