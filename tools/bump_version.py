@@ -7,6 +7,7 @@ import difflib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -37,6 +38,7 @@ TRACKED_VERSION_FILES: tuple[str, ...] = (
     "CITATION.cff",
     "SECURITY.md",
     "THIRD_PARTY_NOTICES.txt",
+    ".github/ISSUE_TEMPLATE/bug_report.yml",
     "site/index.html",
     "site/methodology.html",
     "site/systems.html",
@@ -159,6 +161,15 @@ def _bump_third_party_notices(text: str, version: str, label: str) -> str:
     return _sub_required(updated, r"(tag\s+`v)\d+\.\d+\.\d+(`)", rf"\g<1>{version}\g<2>", label)
 
 
+def _bump_bug_report_yml(text: str, version: str, label: str) -> str:
+    updated = _sub_required(
+        text, r"(description:\s*e\.g\.,\s*v)\d+\.\d+\.\d+(\s+portable)", rf"\g<1>{version}\g<2>", label, count=1
+    )
+    return _sub_required(
+        updated, r'(placeholder:\s*"v)\d+\.\d+\.\d+(\s+\(portable)', rf"\g<1>{version}\g<2>", label, count=1
+    )
+
+
 def _bump_site_html(text: str, version: str, release_date: str, label: str) -> str:
     year = release_date[:4]
     updated = _sub_required(text, r'(class="version-pill">v)\d+\.\d+\.\d+(<)', rf"\g<1>{version}\g<2>", label)
@@ -235,6 +246,7 @@ def _updaters(version: str, release_date: str) -> dict[str, Callable[[str, str],
         "CITATION.cff": lambda t, lbl: _bump_citation_cff(t, version, release_date, lbl),
         "SECURITY.md": lambda t, lbl: _bump_security_md(t, version, lbl),
         "THIRD_PARTY_NOTICES.txt": lambda t, lbl: _bump_third_party_notices(t, version, lbl),
+        ".github/ISSUE_TEMPLATE/bug_report.yml": lambda t, lbl: _bump_bug_report_yml(t, version, lbl),
         "site/index.html": lambda t, lbl: _bump_site_html(t, version, release_date, lbl),
         "site/methodology.html": lambda t, lbl: _bump_site_html(t, version, release_date, lbl),
         "site/systems.html": lambda t, lbl: _bump_site_html(t, version, release_date, lbl),
@@ -319,15 +331,28 @@ def format_dry_run_diff(planned: list[PlannedUpdate]) -> str:
     return "".join(chunks)
 
 
+def _resolve_powershell_executable() -> str:
+    if sys.platform == "win32":
+        system_root = os.environ.get("SYSTEMROOT") or r"C:\Windows"
+        win_ps = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        if win_ps.is_file():
+            return str(win_ps)
+    resolved = shutil.which("pwsh") or shutil.which("powershell.exe")
+    if resolved is None:
+        raise FileNotFoundError("Could not locate PowerShell executable (powershell.exe or pwsh).")
+    return resolved
+
+
 def run_client_generation(repo_root: Path) -> None:
     script = repo_root / "scripts/generate_client.ps1"
     if not script.is_file():
         raise FileNotFoundError(f"Client generation script missing: {script}")
-    subprocess.run(  # noqa: S603
-        ["powershell", "-ExecutionPolicy", "Bypass", "-File", str(script)],  # noqa: S607
-        cwd=repo_root,
-        check=True,
-    )
+    ps_exe = _resolve_powershell_executable()
+    cmd = [ps_exe, "-NoLogo", "-NoProfile"]
+    if Path(ps_exe).name.lower() == "powershell.exe":
+        cmd.extend(["-ExecutionPolicy", "Bypass"])
+    cmd.extend(["-File", str(script)])
+    subprocess.run(cmd, cwd=repo_root, check=True)  # noqa: S603
 
 
 def bump_version(

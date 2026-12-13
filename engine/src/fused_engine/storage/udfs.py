@@ -55,13 +55,33 @@ def _ok(con: duckdb.DuckDBPyConnection, q: str) -> bool:
     return False
 
 
-def register_phonetic_udfs(con: duckdb.DuckDBPyConnection) -> None:
+def _load_verified_splink_udfs(con: duckdb.DuckDBPyConnection) -> None:
+    import duckdb as _duckdb
+
+    from fused_engine.storage import duckdb_runtime as _rt
     from fused_engine.storage import store as _store_mod
 
+    if _ok(con, "SELECT double_metaphone('Smith');"):
+        return
+    ext_dir = _store_mod._find_bundled_extension_dir()
+    if ext_dir is None or not (ef := ext_dir / "splink_udfs.duckdb_extension").is_file():
+        return
+    ver, plat_dir = _duckdb.__version__, _rt.duckdb_platform_dir()
+    _rt.verify_bundled_extension_sha256(
+        ef,
+        ver=ver,
+        plat_dir=plat_dir,
+        app_dir=_rt._fused_appdir(),
+        from_env=_rt.is_env_extension_dir(ext_dir, ver, plat_dir),
+    )
+    _ok(con, f"LOAD {sql_str(ef.as_posix())};")
+
+
+def register_phonetic_udfs(con: duckdb.DuckDBPyConnection) -> None:
     with suppress(Exception):
         con.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
-    if not _ok(con, "SELECT double_metaphone('Smith');"):
-        d = _store_mod._find_bundled_extension_dir()
-        f = d / "splink_udfs.duckdb_extension" if d else None
-        if f and f.is_file():
-            _ok(con, f"LOAD {sql_str(f.as_posix())};")
+    try:
+        _load_verified_splink_udfs(con)
+    finally:
+        with suppress(Exception):
+            con.execute("SET allow_community_extensions = false;")

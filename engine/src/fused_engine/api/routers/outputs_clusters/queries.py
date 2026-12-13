@@ -98,6 +98,67 @@ def _classify_page_topology_rows(rows: list[dict[str, Any]]) -> dict[str, int]:
     return elig_sizes
 
 
+def _page_edge_sql_parts(
+    q_tbl: str, m_uid: str, sp_info: tuple[list[str], str, str, str]
+) -> tuple[str | None, str, str, str]:
+    p_cols, sp_ref, sp_l, sp_r = sp_info
+    mw_col, mp_sql = _page_edge_prob_sql(p_cols)
+    mw_where = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) >= ? AND " if mw_col else ""
+    cte = (
+        f"WITH page_members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cid, {m_uid} AS uid "  # noqa: S608
+        f"FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))) "
+    )
+    from_where = (
+        f"FROM {sp_ref} s JOIN page_members m1 ON {sp_l} = m1.uid "
+        f"JOIN page_members m2 ON {sp_r} = m2.uid AND m1.cid = m2.cid "
+        f"WHERE {mw_where}{sp_l} != {sp_r}"
+    )
+    return mw_col, mp_sql, cte, from_where
+
+
+def _count_page_cluster_edges(
+    con: DuckCon, cte: str, from_where: str, cids: list[str], mw_col: str | None, threshold: float
+) -> dict[str, int]:
+    params: list[Any] = [cids, threshold] if mw_col else [cids]
+    q = f"{cte}SELECT m1.cid, COUNT(*)::BIGINT {from_where} GROUP BY m1.cid"
+    return {str(cid_r): int(cnt or 0) for cid_r, cnt in con.execute(q, params).fetchall()}
+
+
+def _partition_bounded_page_cids(
+    elig_sizes: Mapping[str, int], edge_counts: Mapping[str, int]
+) -> tuple[set[str], list[str]]:
+    oversized: set[str] = set()
+    fetchable: list[str] = []
+    for cid in elig_sizes:
+        cnt = edge_counts.get(cid, 0)
+        if cnt > MAX_KTRUSS_EDGES:
+            oversized.add(cid)
+        elif cnt > 0:
+            fetchable.append(cid)
+    return oversized, fetchable
+
+
+def _fetch_bounded_page_edges(
+    con: DuckCon,
+    cte: str,
+    from_where: str,
+    sp_l: str,
+    sp_r: str,
+    mp_sql: str,
+    fetch_cids: list[str],
+    mw_col: str | None,
+    threshold: float,
+) -> dict[str, list[tuple[str, str, float]]]:
+    edges_by_cid: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
+    if not fetch_cids:
+        return edges_by_cid
+    q = f"{cte}SELECT m1.cid, CAST({sp_l} AS VARCHAR), CAST({sp_r} AS VARCHAR), {mp_sql}::DOUBLE {from_where}"
+    params: list[Any] = [fetch_cids, threshold] if mw_col else [fetch_cids]
+    for cid_r, ul, ur, mp in con.execute(q, params).fetchall():
+        edges_by_cid[str(cid_r)].append((str(ul), str(ur), float(mp) if mp is not None else 0.0))
+    return edges_by_cid
+
+
 def _enrich_page_cluster_topology(
     con: DuckCon,
     rows: list[dict[str, Any]],
@@ -111,21 +172,16 @@ def _enrich_page_cluster_topology(
     elig_sizes = _classify_page_topology_rows(rows)
     if not elig_sizes:
         return
-    p_cols, sp_ref, sp_l, sp_r = sp_info
-    mw_col, mp_sql = _page_edge_prob_sql(p_cols)
-    mw_where = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) >= ? AND " if mw_col else ""
-    q = (
-        f"WITH page_members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cid, {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))) "  # noqa: S608
-        f"SELECT m1.cid, CAST({sp_l} AS VARCHAR), CAST({sp_r} AS VARCHAR), {mp_sql}::DOUBLE "
-        f"FROM {sp_ref} s JOIN page_members m1 ON {sp_l} = m1.uid JOIN page_members m2 ON {sp_r} = m2.uid AND m1.cid = m2.cid "
-        f"WHERE {mw_where}{sp_l} != {sp_r}"
-    )
-    params: list[Any] = [list(elig_sizes), threshold] if mw_col else [list(elig_sizes)]
-    edges_by_cid: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
-    for cid_r, ul, ur, mp in con.execute(q, params).fetchall():
-        edges_by_cid[str(cid_r)].append((str(ul), str(ur), float(mp) if mp is not None else 0.0))
+    _, _, sp_l, sp_r = sp_info
+    mw_col, mp_sql, cte, from_where = _page_edge_sql_parts(q_tbl, m_uid, sp_info)
+    edge_counts = _count_page_cluster_edges(con, cte, from_where, list(elig_sizes), mw_col, threshold)
+    oversized_cids, fetch_cids = _partition_bounded_page_cids(elig_sizes, edge_counts)
+    edges_by_cid = _fetch_bounded_page_edges(con, cte, from_where, sp_l, sp_r, mp_sql, fetch_cids, mw_col, threshold)
     for r in rows:
-        if (cid := str(r["cluster_id"])) in elig_sizes:
+        cid = str(r["cluster_id"])
+        if cid in oversized_cids:
+            r["is_ktruss_hairball"], r["maxst_bottleneck_confidence"] = True, 0.0
+        elif cid in elig_sizes:
             r["is_ktruss_hairball"], r["maxst_bottleneck_confidence"] = compute_cluster_topology_diagnostics(
                 elig_sizes[cid], edges_by_cid.get(cid, []), seed=seed
             )
