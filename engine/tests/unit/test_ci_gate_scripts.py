@@ -1465,8 +1465,13 @@ def test_shard_py_tests_covers_all_files_deterministically_without_overlap(tmp_p
     assert sharder.main(["--root", str(syn_eng), "--shard", "1", "--total", "4"]) == 0
     with pytest.raises(ValueError, match="total_shards"):
         sharder.partition_shards(syn_eng, syn_files, 0)
-    with pytest.raises(SystemExit):
-        sharder.main(["--root", str(syn_eng), "--shard", "5", "--total", "4"])
+    for bad_argv in (
+        ["--root", str(syn_eng), "--shard", "0", "--total", "4"],
+        ["--root", str(syn_eng), "--shard", "5", "--total", "4"],
+        ["--root", str(syn_eng), "--shard", "1", "--total", "0"],
+    ):
+        with pytest.raises(SystemExit):
+            sharder.main(bad_argv)
 
 
 def test_ci_verify_py_shards_defer_coverage_floor_to_combine() -> None:
@@ -1611,36 +1616,24 @@ def test_ci_verify_aggregator_script_semantics() -> None:
         assert proc.returncode == expected_rc, f"{event_name}: rc={proc.returncode} stderr={proc.stderr}"
 
 
-def test_shard_py_tests_weighted_rebalance_and_marker_pruning(tmp_path: Path) -> None:
-    """Verify weighted LPT sharding prunes deselected markers, weights integration/SBOM/cold_start, and balances."""
+def test_shard_py_tests_measured_durations_and_overhead_balance(tmp_path: Path) -> None:
+    """Verify duration-weighted LPT balances real shards, isolates SBOM from Shard 1 cold_start, and falls back to size."""
     sharder = _load_tool("fuse_test_shard_py_tests_weighted", "shard_py_tests.py")
     eng_root = _REPO_ROOT / "engine"
     files = sharder.collect_test_files(eng_root)
     buckets = sharder.partition_shards(eng_root, files, 4)
 
-    acc_path = Path("tests/integration/test_accuracy_baselines.py")
-    acc_weight, _ = sharder._estimate_file_weight(eng_root, acc_path)
-    assert acc_weight < (eng_root / acc_path).stat().st_size
+    sbom_rel = "tests/unit/test_generate_sbom.py"
+    assert sbom_rel not in buckets[0]
+    assert sharder.file_weight_ms(eng_root, Path(sbom_rel)) > 14_000
 
-    sbom_path = Path("tests/unit/test_generate_sbom.py")
-    sbom_weight, _ = sharder._estimate_file_weight(eng_root, sbom_path)
-    assert sbom_weight > (eng_root / sbom_path).stat().st_size + 100_000
-
-    loads = [sum(sharder._estimate_file_weight(eng_root, Path(p))[0] for p in b) for b in buckets]
-    loads[0] += 70_000  # Shard 1 cold_start overhead
+    loads = [sum(sharder.file_weight_ms(eng_root, Path(p)) for p in b) for b in buckets]
+    assert max(loads) / min(loads) <= 1.15
+    loads[0] += 45_000  # Shard 1 cold_start overhead
     assert max(loads) / min(loads) < 1.05
 
     syn_eng = tmp_path / "engine"
     (syn_eng / "tests/unit").mkdir(parents=True)
-    (syn_eng / "tests/integration").mkdir(parents=True)
-    skip_mod = syn_eng / "tests/unit/test_only_accuracy.py"
-    skip_mod.write_text("import pytest\n@pytest.mark.accuracy\ndef test_a():\n    assert True\n", encoding="utf-8")
-    mod_skip = syn_eng / "tests/unit/test_contract_mod.py"
-    mod_skip.write_text(
-        "import pytest\npytestmark = pytest.mark.contract\ndef test_c():\n    assert True\n", encoding="utf-8"
-    )
-    int_mod = syn_eng / "tests/integration/test_heavy.py"
-    int_mod.write_text("def test_one():\n    assert True\n" + ("# pad\n" * 200), encoding="utf-8")
-    assert sharder._estimate_file_weight(syn_eng, Path("tests/unit/test_only_accuracy.py"))[0] == 500
-    assert sharder._estimate_file_weight(syn_eng, Path("tests/unit/test_contract_mod.py"))[0] == 500
-    assert sharder._estimate_file_weight(syn_eng, Path("tests/integration/test_heavy.py"))[0] > 4000
+    unlisted = syn_eng / "tests/unit/test_unlisted_new.py"
+    unlisted.write_bytes(b"a" * 4321)
+    assert sharder.file_weight_ms(syn_eng, Path("tests/unit/test_unlisted_new.py")) == 4321
