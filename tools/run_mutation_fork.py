@@ -30,15 +30,9 @@ if TYPE_CHECKING:
 
     from cosmic_ray.work_item import WorkResult
 
-FORK_PREIMPORT_MODULES: tuple[str, ...] = (
-    "pytest",
-    "pydantic",
-    "sqlglot",
-    "fastapi",
-    "sqlalchemy",
-    "hypothesis",
-    "splink",
-)
+# Exclude splink/duckdb/pyarrow: importing splink transitively loads duckdb's C++ worker thread pool (unsafe across fork).
+FORK_PREIMPORT_MODULES: tuple[str, ...] = ("pytest", "pydantic", "sqlglot", "fastapi", "sqlalchemy", "hypothesis")
+FORK_UNSAFE_MODULES: tuple[str, ...] = ("duckdb", "pyarrow")
 
 _MIN_ALARM_SECONDS = 15
 _PARENT_TIMEOUT_GRACE_SECONDS = 5.0
@@ -132,10 +126,13 @@ class _ActiveChild:
 
 
 def assert_fork_safe() -> None:
-    """Fail closed if background threads exist before os.fork()."""
+    """Fail closed if background threads exist or C++ thread-pool modules are loaded before os.fork()."""
     active = threading.active_count()
     if active != 1:
         raise RuntimeError(f"Refusing to os.fork() with {active} active threads; expected 1")
+    loaded_unsafe = [name for name in FORK_UNSAFE_MODULES if name in sys.modules]
+    if loaded_unsafe:
+        raise RuntimeError(f"Refusing to os.fork() with fork-unsafe modules loaded: {', '.join(loaded_unsafe)}")
 
 
 def preimport_fork_safe_modules() -> None:
@@ -307,9 +304,10 @@ def _remove_overlay(finder: _OverlayFinder, evicted_names: Sequence[str]) -> Non
 @contextmanager
 def _active_mutation_overlay(
     file_changes: Mapping[Path, tuple[str, str]], engine_root: Path, overlay_base_dir: Path | None
-) -> Iterator[None]:
+) -> Iterator[Path]:
     overrides = _overrides_for_changes(file_changes, engine_root)
     overlay_dir = _write_subprocess_overlay_dir(overrides, base_dir=overlay_base_dir)
+    basetemp = overlay_dir / "pytest-tmp"
     prev_pypath = os.environ.get("PYTHONPATH")
     pypath_entries = [str(overlay_dir), str((engine_root / "src").resolve()), str(engine_root.resolve())]
     if prev_pypath:
@@ -317,7 +315,7 @@ def _active_mutation_overlay(
     os.environ["PYTHONPATH"] = os.pathsep.join(pypath_entries)
     finder, evicted = install_mutation_overlay(file_changes, engine_root)
     try:
-        yield
+        yield basetemp
     finally:
         if prev_pypath is None:
             os.environ.pop("PYTHONPATH", None)
@@ -387,7 +385,7 @@ def run_mutant_in_process(
             return {"worker_outcome": WorkerOutcome.NO_TEST.value, "test_outcome": None, "output": "", "diff": ""}
         diff = make_unified_diff(file_changes, engine_root)
         _configure_child_env(engine_root)
-        with _active_mutation_overlay(file_changes, engine_root, overlay_base_dir):
+        with _active_mutation_overlay(file_changes, engine_root, overlay_base_dir) as basetemp:
             target_cwd = engine_root.resolve()
             if prev_cwd.resolve() != target_cwd:
                 os.chdir(target_cwd)
@@ -400,6 +398,7 @@ def run_mutant_in_process(
                 "no:cov",
                 "-p",
                 "no:cacheprovider",
+                f"--basetemp={basetemp}",
                 "-x",
                 "-q",
                 "--tb=no",

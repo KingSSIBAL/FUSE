@@ -87,11 +87,38 @@ def _create_synthetic_pkg(tmp_path: Path) -> tuple[Path, Path, Path]:
     return (eng, mod_file, test_file)
 
 
+def _clear_fork_unsafe_modules(monkeypatch: MonkeyPatch) -> None:
+    for mod_name in ("duckdb", "pyarrow"):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+
+
 def test_fork_safety_invariant_fails_closed_when_multithreaded(monkeypatch: MonkeyPatch) -> None:
-    """Verify assert_fork_safe, preimport_fork_safe_modules, and run_fork_pool refuse to fork with >1 thread."""
+    """Verify assert_fork_safe, preimport_fork_safe_modules, and run_fork_pool reject >1 thread and duckdb/pyarrow."""
     fork_mod = _load_tool("fuse_test_fork_safety", "run_mutation_fork.py")
     assert threading.active_count() == 1
+    assert "splink" not in fork_mod.FORK_PREIMPORT_MODULES
+
+    # Reject C++ thread-pool modules (duckdb/pyarrow) before fork
+    _clear_fork_unsafe_modules(monkeypatch)
     fork_mod.assert_fork_safe()
+    for bad_mod in ("duckdb", "pyarrow"):
+        monkeypatch.setitem(sys.modules, bad_mod, object())
+        with pytest.raises(RuntimeError, match=f"fork-unsafe modules loaded.*{bad_mod}"):
+            fork_mod.assert_fork_safe()
+        monkeypatch.delitem(sys.modules, bad_mod, raising=False)
+
+    # Fresh interpreter preimport leaves duckdb, pyarrow, and fused_engine unloaded with 1 thread
+    probe = (
+        "import importlib.util, json, sys, threading; "
+        f"spec = importlib.util.spec_from_file_location('rmf', {str(_REPO_ROOT / 'tools/run_mutation_fork.py')!r}); "
+        "m = importlib.util.module_from_spec(spec); sys.modules['rmf'] = m; spec.loader.exec_module(m); "
+        "m.preimport_fork_safe_modules(); "
+        "print(json.dumps({'threads': threading.active_count(), 'duckdb': 'duckdb' in sys.modules, "
+        "'pyarrow': 'pyarrow' in sys.modules, 'fused': any(k == 'fused_engine' or k.startswith('fused_engine.') for k in sys.modules)}))"
+    )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.strip()) == {"threads": 1, "duckdb": False, "pyarrow": False, "fused": False}
 
     ready = threading.Event()
     release = threading.Event()
@@ -155,7 +182,8 @@ def test_sigalrm_timeout_unwinds_and_returns_killed_verdict(tmp_path: Path, monk
         registered["alarms"].append(secs)
         return 0
 
-    def _hanging_runner(_argv: list[str]) -> int:
+    def _hanging_runner(argv: list[str]) -> int:
+        registered["argv"] = list(argv)
         try:
             registered["handler"](14, None)
         except Exception:
@@ -171,6 +199,7 @@ def test_sigalrm_timeout_unwinds_and_returns_killed_verdict(tmp_path: Path, monk
     assert verdict["test_outcome"] == CrTestOutcome.KILLED.value
     assert verdict["output"] == "timeout"
     assert "-    return True" in str(verdict["diff"])
+    assert any(a.startswith("--basetemp=") and a.endswith("pytest-tmp") for a in registered["argv"])
     assert registered["alarms"] == [19, 0]
     assert registered["restored"] is True
 
@@ -274,6 +303,7 @@ def test_run_fork_pool_concurrency_abnormal_and_deadline_sigkill(tmp_path: Path,
         "j_hang": None,
     }
     harness = _FakeForkHarness(items, payloads)
+    _clear_fork_unsafe_modules(monkeypatch)
     monkeypatch.setattr(os, "fork", harness.fork, raising=False)
     monkeypatch.setattr(os, "pipe", harness.pipe)
     monkeypatch.setattr(os, "killpg", harness.killpg, raising=False)
