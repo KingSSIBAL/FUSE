@@ -1,0 +1,27 @@
+# cargo-nextest configuration for FUSE Rust workspace (Wave B.4).
+# Orders fast unit + mock integration tests ahead of heavy real-sidecar IPC tests
+# so mutation runs fail fast on the first failing test.
+
+[profile.default]
+fail-fast = true
+slow-timeout = { period = "30s", terminate-after = 4 }
+
+[profile.mutation]
+inherits = "default"
+fail-fast = true
+retries = 0
+slow-timeout = { period = "15s", terminate-after = 2 }
+
+# Run fast lib unit tests first, then mock integration suite, then heavy real-sidecar IPC last.
+[[profile.mutation.overrides]]
+filter = 'kind(lib)'
+priority = 10
+
+[[profile.mutation.overrides]]
+filter = 'binary(integration)'
+priority = 5
+
+[[profile.mutation.overrides]]
+filter = 'binary(ipc_real_sidecar)'
+priority = -10
+slow-timeout = { period = "30s", terminate-after = 2 }

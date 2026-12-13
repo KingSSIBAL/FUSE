@@ -2,8 +2,8 @@
 //! exponential backoff, circuit breaker, and live-hang grace window.
 
 use crate::common::TestResult;
-use fuse_desktop_lib::supervisor::GRACEFUL_SHUTDOWN_WAIT;
-use fuse_desktop_lib::{
+use fuse_shell_core::supervisor::GRACEFUL_SHUTDOWN_WAIT;
+use fuse_shell_core::{
     run_health_watchdog_with_liveness, WatchdogExitReason, WATCHDOG_LIVE_HANG_TIMEOUT,
 };
 use std::sync::mpsc::sync_channel;

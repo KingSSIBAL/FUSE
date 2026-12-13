@@ -2,10 +2,10 @@
 //! concurrency/pagination, and close-guard endpoint re-read semantics.
 
 use crate::common::{MockHttpResponse, MockHttpServer, TestResult};
-use fuse_desktop_lib::supervisor::{
+use fuse_shell_core::supervisor::{
     cancel_and_drain_jobs, fetch_active_jobs, try_fetch_active_jobs, ActiveJobSummary,
 };
-use fuse_desktop_lib::{
+use fuse_shell_core::{
     evaluate_close_guard, evaluate_close_guard_with_provider, CloseGuardOutcome,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};

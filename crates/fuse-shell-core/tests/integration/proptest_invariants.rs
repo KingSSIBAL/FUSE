@@ -3,17 +3,14 @@
 //! 2. Native Rust diagnostics & boot-log PII/token scrubbing (`0` canary leaks) + `ENGINE_LOG_TAIL_BYTES` bounds.
 //! 3. `build_diagnostics_bundle` hostile output path rejection (empty, dirs, non-`.zip`, reserved/whitespace stems, `..`, UNC).
 
-use crate::common::{
-    read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, MockHttpServer,
-    TestResult, ENV_LOCK,
-};
-use fuse_desktop_lib::diagnostics::{
+use crate::common::{read_zip_entries, unique_temp_dir, MockHttpServer, TestResult, ENV_LOCK};
+use fuse_shell_core::diagnostics::{
     read_log_tail, scrub_json_log_line, scrub_sensitive_text, ENGINE_LOG_TAIL_BYTES,
 };
-use fuse_desktop_lib::supervisor::{
+use fuse_shell_core::supervisor::{
     drain_stderr_capped, parse_handshake_line, SupervisorError, MAX_HANDSHAKE_STDERR_LINES,
 };
-use fuse_desktop_lib::{
+use fuse_shell_core::{
     build_diagnostics_bundle, is_valid_diagnostics_zip_path, run_health_watchdog_with_liveness,
     WatchdogExitReason,
 };
@@ -508,9 +505,6 @@ fn test_diagnostics_bundle_native_redacts_canaries_end_to_end() -> TestResult {
     let _env_lock = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let Some(python) = require_python_interpreter()? else {
-        return Ok(());
-    };
     let dir = unique_temp_dir("e2e_redaction")?;
     let logs_dir = dir.join("logs");
     fs::create_dir_all(&logs_dir)?;
@@ -529,7 +523,7 @@ fn test_diagnostics_bundle_native_redacts_canaries_end_to_end() -> TestResult {
     drop(reject_srv);
     assert_eq!(built?, out_zip);
 
-    let entries = read_zip_entries_with_py(&python, &out_zip)?;
+    let entries = read_zip_entries(&out_zip)?;
     let elog = entries
         .get("fused_engine.log")
         .ok_or("missing fused_engine.log")?;

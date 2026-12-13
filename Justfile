@@ -7,7 +7,7 @@ fast: py-fast drift ui-fast rust-fast
 check: py drift ui rust
 
 audit:
-    cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --locked check --hide-inclusion-graph advisories licenses bans sources
+    cargo deny --config apps/desktop/src-tauri/deny.toml --locked check --hide-inclusion-graph advisories licenses bans sources
     uv run --frozen --directory engine pip-audit --local --desc off
     pnpm audit --prod --audit-level=high
 
@@ -26,14 +26,14 @@ py-lint:
     uv run --frozen --directory engine python -c "import concurrent.futures, shutil, subprocess, sys; cmds = [('ruff check', [shutil.which('ruff') or 'ruff', 'check', '.', '../tools', '../packaging']), ('ruff format', [shutil.which('ruff') or 'ruff', 'format', '--check', '.', '../tools', '../packaging']), ('ruff private-imports', [shutil.which('ruff') or 'ruff', 'check', 'tests', '--config', 'ruff-private-imports.toml']), ('mypy', [shutil.which('mypy') or 'mypy', 'src', 'tests', '../tools', '../packaging']), ('lint-imports', [shutil.which('lint-imports') or 'lint-imports']), ('deptry', [shutil.which('deptry') or 'deptry', 'src']), ('vulture', [shutil.which('vulture') or 'vulture', 'src', '../tools']), ('splink-compat', [sys.executable, '../tools/check_splink_compat.py']), ('academic-site', [sys.executable, '../tools/check_academic_site.py'])]; ex = concurrent.futures.ThreadPoolExecutor(max_workers=len(cmds)); res = list(ex.map(lambda nc: (nc[0], subprocess.run(nc[1], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding='utf-8', errors='replace')), cmds)); ex.shutdown(wait=True); [print(f'[FAIL] {n} (rc={r.returncode})' + chr(10) + r.stdout.rstrip()) if r.returncode else print(f'[PASS] {n}') for n, r in res]; sys.exit(1 if any(r.returncode for _, r in res) else 0)"
 
 py-fast: py-lint
-    uv run --frozen --directory engine pytest -n auto --maxprocesses=6 --dist=loadscope tests/unit -m "not cold_start" --tb=short -q
+    uv run --frozen --directory engine pytest -n auto --maxprocesses=6 --dist=worksteal tests/unit -m "not cold_start" --tb=short -q
     uv run --frozen --directory engine pytest tests/unit -m "cold_start" --tb=short -q
 
 py: py-lint
     # Run cold-start timing test serially so xdist worker contention doesn't skew <1.8s boot check
-    uv run --frozen --directory engine pytest -n auto --maxprocesses=6 --dist=loadscope tests/unit tests/integration -m "not lowmem and not accuracy and not contract and not cold_start" --cov=fused_engine --cov-branch --tb=short -q
+    uv run --frozen --directory engine pytest -n auto --maxprocesses=6 --dist=worksteal tests/unit tests/integration -m "not lowmem and not accuracy and not contract and not cold_start" --cov=fused_engine --cov-branch --tb=short -q
     uv run --frozen --directory engine pytest tests/unit -m "cold_start" --cov=fused_engine --cov-branch --cov-append --cov-fail-under=90 --tb=short -q
-    uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=loadscope tests/contract -m "contract" --tb=short -q
+    uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=worksteal tests/contract -m "contract" --tb=short -q
 
 drift:
     uv run --frozen --directory engine python ../tools/check_drift.py
@@ -48,10 +48,10 @@ ui: ui-fast
     node -e 'const fs=require(`fs`),cp=require(`child_process`);const cands=process.platform===`win32`?[`engine/.venv/Scripts/python.exe`,`python`]:[`engine/.venv/bin/python`,`python3`,`python`];const py=cands.find((p)=>p.includes(`/`)?fs.existsSync(p):cp.spawnSync(p,[`--version`]).status===0);if(!py){console.error(`python not found`);process.exit(1)}process.exit(cp.spawnSync(py,[`tools/check_drift.py`,`--bundle-only`],{stdio:`inherit`}).status??1)'
 
 _rust-static:
-    cargo fmt --manifest-path apps/desktop/src-tauri/Cargo.toml --check
-    cargo fetch --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --target x86_64-pc-windows-msvc
-    cargo deny --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --offline check --hide-inclusion-graph licenses bans
-    cargo machete apps/desktop/src-tauri
+    cargo fmt --all --check
+    cargo fetch --locked --target x86_64-pc-windows-msvc
+    cargo deny --config apps/desktop/src-tauri/deny.toml --locked --offline check --hide-inclusion-graph licenses bans
+    cargo machete
 
 _with-rust-dist +$steps:
     $hadDist = Test-Path "apps/desktop/dist"; \
@@ -59,9 +59,9 @@ _with-rust-dist +$steps:
     $isStub = (-not $hadDist) -and (-not (Test-Path "apps/desktop/dist/assets")); \
     try { \
         foreach ($s in $env:steps.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) { \
-            if ($s -eq 'clippy') { cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export -- -D warnings } \
-            elseif ($s -eq 'test') { cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --features ts-export } \
-            elseif ($s -eq 'llvm-cov') { if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) { cargo llvm-cov nextest --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export --fail-under-lines 90 } else { cargo llvm-cov --manifest-path apps/desktop/src-tauri/Cargo.toml --locked --all-targets --features ts-export --fail-under-lines 90 } }; \
+            if ($s -eq 'clippy') { cargo clippy --workspace --locked --all-targets -- -D warnings; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo clippy --package fuse-desktop --locked --all-targets --features ts-export -- -D warnings } \
+            elseif ($s -eq 'test') { cargo test --package fuse-shell-core --locked; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo test --package fuse-desktop --locked --features ts-export } \
+            elseif ($s -eq 'llvm-cov') { cargo llvm-cov clean --workspace; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) { cargo llvm-cov nextest --package fuse-shell-core --locked --all-targets --no-report --no-clean; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo llvm-cov nextest --package fuse-desktop --locked --all-targets --features ts-export --no-report --no-clean } else { cargo llvm-cov --package fuse-shell-core --locked --all-targets --no-report --no-clean; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo llvm-cov --package fuse-desktop --locked --all-targets --features ts-export --no-report --no-clean }; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; cargo llvm-cov report --fail-under-lines 90 }; \
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE } \
         } \
     } finally { if ($isStub) { Remove-Item -Recurse -Force "apps/desktop/dist" -ErrorAction SilentlyContinue } }
@@ -132,52 +132,95 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
 mutate-ui $files="":
     if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $items = @($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); foreach ($ex in @('!src/**/*.test.ts', '!src/**/*.test.tsx')) { if ($items -notcontains $ex) { $items += $ex } }; $mutateList = $items -join ','; pnpm --dir apps/desktop exec stryker run --mutate "$mutateList" }
 
-mutate-rust $diff="" $jobs="4" $extra="":
-    $rawDiff = $env:diff; $rawExtra = $env:extra; $wJobs = 0; \
-    if (-not [int]::TryParse($env:jobs, [ref]$wJobs) -or $wJobs -lt 1 -or $wJobs -gt 16) { Write-Error "Invalid jobs count (must be 1..16): $($env:jobs)"; exit 1 }; \
-    $prevCases = $env:PROPTEST_CASES; $hadPrev = Test-Path Env:PROPTEST_CASES; \
-    $prevPy = $env:FUSED_PYTHON_PATH; $hadPy = Test-Path Env:FUSED_PYTHON_PATH; \
-    $prevStub = $env:FUSE_ALLOW_STUB_DIST; $hadStub = Test-Path Env:FUSE_ALLOW_STUB_DIST; \
-    $tmpDiff = $null; \
-    try { \
-        $env:PROPTEST_CASES = "32"; \
-        $env:FUSE_ALLOW_STUB_DIST = "1"; \
-        if (-not $hadPy -and (Test-Path -LiteralPath "engine/.venv/Scripts/python.exe" -PathType Leaf)) { $env:FUSED_PYTHON_PATH = (Resolve-Path "engine/.venv/Scripts/python.exe").Path }; \
-        $extraTokens = if (-not [string]::IsNullOrWhiteSpace($rawExtra)) { @($rawExtra.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) } else { @() }; \
-        $argsList = @("mutants", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml"); \
-        if ($extraTokens -notcontains "--in-place") { $argsList += @("-j", "$wJobs") }; \
-        if (-not [string]::IsNullOrWhiteSpace($rawDiff)) { \
-            if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $argsList += @("--in-diff", (Resolve-Path -LiteralPath $rawDiff).Path) } else { \
-                if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }; \
-                $tmpDiff = Join-Path $env:TEMP ("mutants-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".diff"); \
-                $diffLines = & git diff $rawDiff; if ($LASTEXITCODE -ne 0) { Write-Error "git diff failed for ref: $rawDiff"; exit 1 }; \
-                [System.IO.File]::WriteAllLines($tmpDiff, @($diffLines), [System.Text.UTF8Encoding]::new($false)); \
-                $argsList += @("--in-diff", $tmpDiff) \
-            } \
-        }; \
-        if ($extraTokens.Count -gt 0) { $argsList += $extraTokens }; \
-        & cargo @argsList; $rc = $LASTEXITCODE; \
-        if ($rc -eq 0) { exit 0 }; \
-        if (($rc -in @(2, 3)) -and (Test-Path -LiteralPath "mutants.out/outcomes.json" -PathType Leaf)) { \
-            $data = Get-Content -LiteralPath "mutants.out/outcomes.json" -Raw | ConvertFrom-Json; \
-            $caught = 0; $timeout = 0; $missed = 0; $unviable = 0; \
-            foreach ($o in $data.outcomes) { \
-                switch ($o.summary) { \
-                    "CaughtMutant" { $caught++ } \
-                    "Timeout" { $timeout++ } \
-                    "MissedMutant" { $missed++ } \
-                    "Unviable" { $unviable++ } \
-                } \
-            }; \
-            $tested = $caught + $timeout + $missed; \
-            $killRate = if ($tested -gt 0) { [math]::Round(100.0 * ($caught + $timeout) / $tested, 2) } else { 100.0 }; \
-            Write-Output "cargo-mutants summary: caught=$caught timeout=$timeout missed=$missed unviable=$unviable kill_rate=$killRate% (threshold >= 90%)"; \
-            if ($tested -gt 0 -and $killRate -ge 90.0) { exit 0 } else { exit 1 } \
-        }; \
-        exit $rc \
-    } finally { \
-        if ($hadPrev) { $env:PROPTEST_CASES = $prevCases } else { Remove-Item Env:PROPTEST_CASES -ErrorAction SilentlyContinue }; \
-        if ($hadPy) { $env:FUSED_PYTHON_PATH = $prevPy } else { Remove-Item Env:FUSED_PYTHON_PATH -ErrorAction SilentlyContinue }; \
-        if ($hadStub) { $env:FUSE_ALLOW_STUB_DIST = $prevStub } else { Remove-Item Env:FUSE_ALLOW_STUB_DIST -ErrorAction SilentlyContinue }; \
-        if ($tmpDiff) { Remove-Item -LiteralPath $tmpDiff -Force -ErrorAction SilentlyContinue } \
+_mutate_rust_ps := '''
+$ErrorActionPreference = "Stop"
+$scope = $env:scope; $rawDiff = $env:diff; $rawExtra = $env:extra; $wJobs = 0
+if (-not [int]::TryParse($env:jobs, [ref]$wJobs) -or $wJobs -lt 1 -or $wJobs -gt 16) { Write-Error "Invalid jobs count (must be 1..16): $($env:jobs)"; exit 1 }
+$isWin = [System.Environment]::OSVersion.Platform -eq [System.PlatformID]::Win32NT
+$prevCases = $env:PROPTEST_CASES; $hadPrev = Test-Path Env:PROPTEST_CASES
+$prevPy = $env:FUSED_PYTHON_PATH; $hadPy = Test-Path Env:FUSED_PYTHON_PATH
+$prevStub = $env:FUSE_ALLOW_STUB_DIST; $hadStub = Test-Path Env:FUSE_ALLOW_STUB_DIST
+$tmpDiff = $null
+$winCoreRe = "\b(?:create_kill_on_close_job|assign_process_to_job|query_registry_pv|show_missing_webview2_dialog|resolve_system_binary_with)\b"
+try {
+    $env:PROPTEST_CASES = "32"
+    $env:FUSE_ALLOW_STUB_DIST = "1"
+    if ($isWin -and -not $hadPy -and (Test-Path -LiteralPath "engine/.venv/Scripts/python.exe" -PathType Leaf)) { $env:FUSED_PYTHON_PATH = (Resolve-Path "engine/.venv/Scripts/python.exe").Path }
+    $extraTokens = if (-not [string]::IsNullOrWhiteSpace($rawExtra)) { @($rawExtra.Split(" ", [System.StringSplitOptions]::RemoveEmptyEntries)) } else { @() }
+    $diffArgs = @()
+    if (-not [string]::IsNullOrWhiteSpace($rawDiff)) {
+        if (-not $rawDiff.Contains("..") -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $diffArgs = @("--in-diff", (Resolve-Path -LiteralPath $rawDiff).Path) } else {
+            if ($rawDiff -cnotmatch "^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$") { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }
+            $tmpDiff = Join-Path ([System.IO.Path]::GetTempPath()) ("mutants-" + [guid]::NewGuid().ToString("N").Substring(0, 8) + ".diff")
+            $diffLines = & git diff $rawDiff; if ($LASTEXITCODE -ne 0) { Write-Error "git diff failed for ref: $rawDiff"; exit 1 }
+            [System.IO.File]::WriteAllLines($tmpDiff, @($diffLines), [System.Text.UTF8Encoding]::new($false))
+            $diffArgs = @("--in-diff", $tmpDiff)
+        }
     }
+    $toolArgs = if (Get-Command cargo-nextest -ErrorAction SilentlyContinue) { @("--cargo-test-arg=--profile", "--cargo-test-arg=mutation") } else { @("--test-tool", "cargo") }
+    $runs = switch ($scope) {
+        "core" { @( @{ Name = "fuse-shell-core"; OutRoot = $null; Args = @("--package", "fuse-shell-core", "--exclude-re", $winCoreRe) } ) }
+        "win"  { @(
+            @{ Name = "fuse-desktop"; OutRoot = "mutants.out/win-desktop"; Args = @("--package", "fuse-desktop", "--features", "ts-export") },
+            @{ Name = "fuse-shell-core-win"; OutRoot = "mutants.out/win-core"; Args = @("--package", "fuse-shell-core", "--re", $winCoreRe) }
+        ) }
+        default { @(
+            @{ Name = "fuse-shell-core"; OutRoot = "mutants.out/core"; Args = @("--package", "fuse-shell-core") },
+            @{ Name = "fuse-desktop"; OutRoot = "mutants.out/desktop"; Args = @("--package", "fuse-desktop", "--features", "ts-export") }
+        ) }
+    }
+    $caught = 0; $timeout = 0; $missed = 0; $unviable = 0; $sawNonZero = $false
+    $isListOnly = ($extraTokens -contains "--list") -or ($extraTokens -contains "--list-files")
+    foreach ($run in $runs) {
+        $argsList = @("mutants") + $run.Args + $toolArgs
+        $outJson = if ($run.OutRoot) { Join-Path $run.OutRoot "mutants.out/outcomes.json" } else { "mutants.out/outcomes.json" }
+        if (-not $isListOnly) { Remove-Item -LiteralPath $outJson -Force -ErrorAction SilentlyContinue }
+        if ($run.OutRoot) {
+            if (-not $isListOnly) { New-Item -ItemType Directory -Path $run.OutRoot -Force | Out-Null }
+            $argsList += @("-o", $run.OutRoot)
+        }
+        if ($extraTokens -notcontains "--in-place") { $argsList += @("-j", "$wJobs") }
+        if ($diffArgs.Count -gt 0) { $argsList += $diffArgs }
+        if ($extraTokens.Count -gt 0) { $argsList += $extraTokens }
+        & cargo @argsList; $rc = $LASTEXITCODE
+        if ($rc -notin @(0, 2, 3)) { exit $rc }
+        if ($rc -ne 0) { $sawNonZero = $true }
+        if (-not $isListOnly -and (Test-Path -LiteralPath $outJson -PathType Leaf)) {
+            $data = Get-Content -LiteralPath $outJson -Raw | ConvertFrom-Json
+            foreach ($o in $data.outcomes) {
+                switch ($o.summary) {
+                    "CaughtMutant" { $caught++ }
+                    "Timeout" { $timeout++ }
+                    "MissedMutant" { $missed++ }
+                    "Unviable" { $unviable++ }
+                }
+            }
+        }
+    }
+    if (-not $sawNonZero) { exit 0 }
+    $tested = $caught + $timeout + $missed
+    $killRate = if ($tested -gt 0) { [math]::Round(100.0 * ($caught + $timeout) / $tested, 2) } else { 100.0 }
+    Write-Output "cargo-mutants ($scope) summary: caught=$caught timeout=$timeout missed=$missed unviable=$unviable kill_rate=$killRate% (threshold >= 90%)"
+    if ($tested -gt 0 -and $killRate -ge 90.0) { exit 0 } else { exit 1 }
+} finally {
+    if ($hadPrev) { $env:PROPTEST_CASES = $prevCases } else { Remove-Item Env:PROPTEST_CASES -ErrorAction SilentlyContinue }
+    if ($hadPy) { $env:FUSED_PYTHON_PATH = $prevPy } else { Remove-Item Env:FUSED_PYTHON_PATH -ErrorAction SilentlyContinue }
+    if ($hadStub) { $env:FUSE_ALLOW_STUB_DIST = $prevStub } else { Remove-Item Env:FUSE_ALLOW_STUB_DIST -ErrorAction SilentlyContinue }
+    if ($tmpDiff) { Remove-Item -LiteralPath $tmpDiff -Force -ErrorAction SilentlyContinue }
+}
+'''
+
+[unix]
+_mutate-rust-exec $scope $diff $jobs $extra:
+    #!/usr/bin/env pwsh
+    {{_mutate_rust_ps}}
+
+[windows]
+_mutate-rust-exec $scope $diff $jobs $extra:
+    @{{_mutate_rust_ps}}
+
+mutate-rust-core $diff="" $jobs="2" $extra="": (_mutate-rust-exec "core" diff jobs extra)
+
+mutate-rust-win $diff="" $jobs="1" $extra="": (_mutate-rust-exec "win" diff jobs extra)
+
+mutate-rust $diff="" $jobs="4" $extra="": (_mutate-rust-exec "all" diff jobs extra)

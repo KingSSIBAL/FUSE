@@ -5,9 +5,9 @@ use crate::common::{
     read_zip_entries, unique_temp_dir, EnvVarGuard, MockHttpResponse, MockHttpServer, TestResult,
     ENV_LOCK,
 };
-use fuse_desktop_lib::diagnostics::{scrub_json_log_line, scrub_sensitive_text};
-use fuse_desktop_lib::supervisor::{check_health, SupervisorError};
-use fuse_desktop_lib::{
+use fuse_shell_core::diagnostics::{scrub_json_log_line, scrub_sensitive_text};
+use fuse_shell_core::supervisor::{check_health, SupervisorError};
+use fuse_shell_core::{
     build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, record_startup_error,
     ENGINE_LOG_TAIL_BYTES,
 };

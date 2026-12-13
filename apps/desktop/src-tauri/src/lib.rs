@@ -3,16 +3,13 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
-pub mod boot_log;
+pub use fuse_shell_core::{boot_log, diagnostics, paths, sidecar_http, webview2_check};
+
 pub mod close_guard;
-pub mod diagnostics;
 pub mod ipc;
-pub mod paths;
-pub mod sidecar_http;
 pub mod state;
 pub mod supervisor;
 pub mod watchdog;
-pub mod webview2_check;
 
 pub use boot_log::{format_epoch_utc, format_utc_now, install_panic_hook, record_startup_error};
 pub use close_guard::{

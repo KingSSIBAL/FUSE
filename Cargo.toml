@@ -1,5 +1,6 @@
 [workspace]
 members = [
+    "crates/fuse-shell-core",
     "apps/desktop/src-tauri",
 ]
 resolver = "2"

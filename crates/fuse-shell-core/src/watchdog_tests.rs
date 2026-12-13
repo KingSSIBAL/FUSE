@@ -3,6 +3,7 @@
 use super::*;
 use std::cell::RefCell;
 use std::sync::mpsc::sync_channel;
+use std::sync::Arc;
 
 #[test]
 fn watchdog_stop_guard_signals_channel_on_drop() {
