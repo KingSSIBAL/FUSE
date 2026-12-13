@@ -801,6 +801,7 @@ def test_schemata_persistent_pool_crash_respawn_and_abort(tmp_path: Path, monkey
     assert results["j1"].test_outcome == CrTestOutcome.KILLED
     assert kills["j1"] == "tests/test_a.py::test_1"
     assert results["j2"].worker_outcome == WorkerOutcome.ABNORMAL
+    assert results["j2"].diff == "d2"
     assert [it.job_id for it in fb] == ["j3"]
 
     bad_harness = _FakeSchemataPoolHarness(fork_mod, ready_ok=False)
@@ -885,7 +886,9 @@ def test_kill_history_persistence_corrupt_recovery_and_target_ordering(tmp_path:
     )
     assert ordered_noncov == ["tests/unit/test_sample.py::test_fast", "tests/unit/test_sample.py::test_slow"]
 
-    # Fallback prepend deduplicates and guards against unknown/out-of-scope killers
+    # Fallback prepend deduplicates and guards against unknown/out-of-scope/deleted killers
+    (eng / "tests/unit").mkdir(parents=True)
+    (eng / "tests/unit/test_sample.py").write_text("def test_x(): pass\n", encoding="utf-8")
     fb_targets, is_targeted = sel._resolve_targets(
         None,
         ["tests/unit/test_sample.py"],
@@ -908,8 +911,6 @@ def test_kill_history_persistence_corrupt_recovery_and_target_ordering(tmp_path:
     assert fb_stale == ["tests/unit/test_sample.py"]
 
     # Cache key changes when tools/cr_schemata.py changes
-    (eng / "tests/unit").mkdir(parents=True)
-    (eng / "tests/unit/test_sample.py").write_text("def test_x(): pass\n", encoding="utf-8")
     (tmp_path / "tools").mkdir(parents=True)
     schemata_script = tmp_path / "tools/cr_schemata.py"
     schemata_script.write_text("# v1\n", encoding="utf-8")
@@ -1086,3 +1087,451 @@ def test_schemata_pool_reaps_hung_shutdown_worker(tmp_path: Path, monkeypatch: M
     assert fb == []
     assert results["j1"].test_outcome == CrTestOutcome.KILLED
     assert harness.reaped == [(7001, True)]
+
+
+def test_schemata_resets_engine_caches_sql_traces_and_cross_module_lru(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify warm schemata workers clear fused_engine.cache, _SQL_TRACE_BUFFER, and cross-module @lru_cache."""
+    import types
+    from functools import lru_cache
+
+    from fused_engine import cache as engine_cache
+    from fused_engine.jobs import context as jobs_ctx
+
+    fork_mod = _load_tool("fuse_test_fork_engine_reset", "run_mutation_fork.py")
+    sch_mod = _load_tool("fuse_test_sch_engine_reset", "cr_schemata.py")
+
+    # Synthetic cross-module @lru_cache living in a loaded fused_engine.* module (NOT the mutated module)
+    cross_mod = types.ModuleType("fused_engine._test_cross_lru_probe")
+
+    @lru_cache(maxsize=16)
+    def _cross_cached(v: int) -> int:
+        return v
+
+    cross_mod._cross_cached = _cross_cached  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fused_engine._test_cross_lru_probe", cross_mod)
+
+    eng = tmp_path / "engine"
+    pkg = eng / "src" / "state_sch_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    mod_file = pkg / "worker_mod.py"
+    mod_file.write_text(
+        "import sys\n"
+        "from fused_engine import cache as engine_cache\n"
+        "from fused_engine.jobs import context as jobs_ctx\n\n"
+        "@engine_cache.cache(namespace='probe')\n"
+        "def cached_sum(x: int) -> int:\n"
+        "    return x + 5\n\n"
+        "def record_if_enabled(enabled: bool) -> None:\n"
+        "    if enabled:\n"
+        "        jobs_ctx._record_trace('j_probe', 1.0, 'ok', raw_sql='SELECT 1')\n\n"
+        "def cached_cross(x: int) -> int:\n"
+        "    return int(sys.modules['fused_engine._test_cross_lru_probe']._cross_cached(x))\n",
+        encoding="utf-8",
+    )
+    tests_dir = eng / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "test_state.py").write_text(
+        "from fused_engine.jobs import context as jobs_ctx\n"
+        "from state_sch_pkg import worker_mod\n\n"
+        "def test_cache_and_trace() -> None:\n"
+        "    assert worker_mod.cached_sum(10) == 15\n"
+        "    worker_mod.record_if_enabled(True)\n"
+        "    assert len(jobs_ctx.get_recent_sql_traces()) == 1\n"
+        "    assert worker_mod.cached_cross(7) == 7\n",
+        encoding="utf-8",
+    )
+    rel = mod_file.relative_to(eng)
+    items = [
+        # Mutant 1: populates engine_cache._CACHE, _SQL_TRACE_BUFFER, and cross-module @lru_cache
+        fork_mod.ForkWorkItem(
+            job_id="j_warm_state",
+            mutations=(
+                fork_mod.ForkMutationSpec(
+                    module_path=rel, operator_name="core/ReplaceTrueWithFalse", occurrence=0, operator_args={}
+                ),
+            ),
+            targets=("tests/test_state.py::test_cache_and_trace",),
+        ),
+        # Mutant 2: mutates cached_sum (+ -> -); MUST NOT hit cached 15 from Mutant 1
+        fork_mod.ForkWorkItem(
+            job_id="j_cache_mut",
+            mutations=(
+                fork_mod.ForkMutationSpec(
+                    module_path=rel, operator_name="core/ReplaceBinaryOperator_Add_Sub", occurrence=0, operator_args={}
+                ),
+            ),
+            targets=("tests/test_state.py::test_cache_and_trace",),
+        ),
+        # Mutant 3: negates `if enabled:` (AddNot); MUST NOT survive via stale _SQL_TRACE_BUFFER entry from Mutant 1
+        fork_mod.ForkWorkItem(
+            job_id="j_trace_mut",
+            mutations=(
+                fork_mod.ForkMutationSpec(module_path=rel, operator_name="core/AddNot", occurrence=0, operator_args={}),
+            ),
+            targets=("tests/test_state.py::test_cache_and_trace",),
+        ),
+    ]
+    compiled = sch_mod.compile_module_schemata(mod_file, items, engine_root=eng)
+    verdicts: dict[str, dict[str, Any]] = {}
+    queue = iter(items)
+    try:
+        fork_mod.run_schemata_worker_loop(
+            compiled,
+            collect_targets=("tests/test_state.py",),
+            engine_root=eng,
+            timeout=15.0,
+            next_item_fn=lambda: next(queue, None),
+            emit_verdict_fn=lambda v: verdicts.__setitem__(str(v["job_id"]), v),
+        )
+        assert verdicts["j_cache_mut"]["test_outcome"] == CrTestOutcome.KILLED.value
+        assert verdicts["j_trace_mut"]["test_outcome"] == CrTestOutcome.KILLED.value
+        assert engine_cache.get_cache_size() == 0
+        assert jobs_ctx.get_recent_sql_traces() == []
+        assert _cross_cached.cache_info().currsize == 0
+    finally:
+        for name in [
+            k for k in sys.modules if k == "state_sch_pkg" or k.startswith("state_sch_pkg.") or k.endswith("test_state")
+        ]:
+            sys.modules.pop(name, None)
+
+
+def test_reset_engine_state_recycles_on_leaked_locks_or_broken_reset(monkeypatch: MonkeyPatch) -> None:
+    """Verify _reset_engine_state_between_mutants triggers worker recycle on leaked locks or reset errors without importing."""
+    import types
+
+    fork_mod = _load_tool("fuse_test_fork_reset_guards", "run_mutation_fork.py")
+
+    # Unloaded module must never be imported
+    unloaded = "fused_engine.api.routers.predict.preflight"
+    monkeypatch.delitem(sys.modules, unloaded, raising=False)
+    assert fork_mod._reset_engine_state_between_mutants("nonexistent_mod") is False
+    assert unloaded not in sys.modules
+
+    # Leaked _PROCESS_LOCKS signals should_recycle=True
+    fake_locking = types.ModuleType("fused_engine.storage.locking")
+    fake_locking._PROCESS_LOCKS = {Path("proj/.fuse.lock"): object()}  # type: ignore[attr-defined]
+    fake_locking._PROCESS_LOCKS_GUARD = threading.Lock()  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fused_engine.storage.locking", fake_locking)
+    assert fork_mod._reset_engine_state_between_mutants("nonexistent_mod") is True
+    fake_locking._PROCESS_LOCKS.clear()
+    assert fork_mod._reset_engine_state_between_mutants("nonexistent_mod") is False
+
+    # Broken reset helper triggers recycle cleanly instead of raising
+    fake_logging = types.ModuleType("fused_engine.logging")
+
+    def _boom() -> None:
+        raise RuntimeError("mutant broke clear_context_vars")
+
+    fake_logging.clear_context_vars = _boom  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "fused_engine.logging", fake_logging)
+    assert fork_mod._reset_engine_state_between_mutants("nonexistent_mod") is True
+    monkeypatch.delitem(sys.modules, "fused_engine.logging")
+
+    # Verify remaining module resets (holdout cache, preflight cursors, deps store, event_bus, job_manager, libraries)
+    disposed: list[bool] = []
+    calls: list[str] = []
+
+    class _FakeBind:
+        def dispose(self) -> None:
+            disposed.append(True)
+
+    class _FakeFac:
+        def __init__(self) -> None:
+            self.kw = {"bind": _FakeBind()}
+
+    class _FakeBus:
+        def reset(self) -> None:
+            calls.append("bus.reset")
+
+        def set_active_project(self, pid: Any, *, clear_buffer: bool = True) -> None:
+            calls.append(f"bus.proj:{pid}:{clear_buffer}")
+
+    class _FakeMgr:
+        _worker_thread = None
+
+        def reset(self) -> None:
+            calls.append("mgr.reset")
+
+    fake_holdout = types.ModuleType("fused_engine.api.routers.dashboard_holdout_context.labels")
+    fake_holdout._HOLDOUT_SCORED_CACHE = {("k",): []}  # type: ignore[attr-defined]
+    fake_holdout._HOLDOUT_CACHE_LOCK = threading.Lock()  # type: ignore[attr-defined]
+    fake_preflight = types.ModuleType("fused_engine.api.routers.predict.preflight")
+    fake_preflight._ACTIVE_PREFLIGHT_CURSORS = {1: object()}  # type: ignore[attr-defined]
+    fake_preflight._PREFLIGHT_LOCK = threading.Lock()  # type: ignore[attr-defined]
+    fake_deps = types.ModuleType("fused_engine.api.deps")
+    fake_deps.set_active_store = lambda s: calls.append(f"deps:{s}")  # type: ignore[attr-defined]
+    fake_events = types.ModuleType("fused_engine.jobs.events")
+    fake_events.event_bus = _FakeBus()  # type: ignore[attr-defined]
+    fake_mgr = types.ModuleType("fused_engine.jobs.manager")
+    fake_mgr.job_manager = _FakeMgr()  # type: ignore[attr-defined]
+    fake_libs = types.ModuleType("fused_engine.libraries")
+    fake_libs._G_FAC = _FakeFac()  # type: ignore[attr-defined]
+    fake_libs._G_FAC_LOCK = threading.Lock()  # type: ignore[attr-defined]
+
+    for mname, fmod in (
+        ("fused_engine.api.routers.dashboard_holdout_context.labels", fake_holdout),
+        ("fused_engine.api.routers.predict.preflight", fake_preflight),
+        ("fused_engine.api.deps", fake_deps),
+        ("fused_engine.jobs.events", fake_events),
+        ("fused_engine.jobs.manager", fake_mgr),
+        ("fused_engine.libraries", fake_libs),
+    ):
+        monkeypatch.setitem(sys.modules, mname, fmod)
+
+    assert fork_mod._reset_engine_state_between_mutants("nonexistent_mod") is False
+    assert fake_holdout._HOLDOUT_SCORED_CACHE == {}
+    assert fake_preflight._ACTIVE_PREFLIGHT_CURSORS == {}
+    assert fake_libs._G_FAC is None
+    assert disposed == [True]
+    assert calls == ["deps:None", "bus.reset", "bus.proj:None:True", "mgr.reset"]
+
+
+def test_stale_kill_history_phantom_junit_and_pytest_error_codes_fail_closed(tmp_path: Path) -> None:
+    """Verify deleted/phantom killers fail closed and pytest exit codes 3/4/5 map to ABNORMAL/INCOMPETENT."""
+    sel = _load_tool("fuse_test_cov_fail_closed", "cr_cov_select.py")
+    fork_mod = _load_tool("fuse_test_fork_rc_map", "run_mutation_fork.py")
+
+    eng = tmp_path / "engine"
+    (eng / "tests/unit").mkdir(parents=True)
+    (eng / "tests/unit/test_m.py").write_text("class TestSub:\n    def test_ok(self): pass\n", encoding="utf-8")
+
+    # Fail closed when known_tests is None or empty
+    assert sel._killer_matches_fallback("tests/unit/test_m.py::test_ok", ["tests/unit"], None, eng) is False
+    assert sel._killer_matches_fallback("tests/unit/test_m.py::test_ok", ["tests/unit"], set(), eng) is False
+    # Fail closed when killer file does not exist on disk even if present in known_tests
+    deleted = "tests/unit/test_deleted.py::test_old"
+    assert sel._killer_matches_fallback(deleted, ["tests/unit"], {deleted}, eng) is False
+
+    # _collect_known_tests rejects phantom TestSub.py paths synthesized from JUnit classnames
+    known = sel._collect_known_tests({}, {"tests.unit.test_m.TestSub::test_ok": 0.05}, eng)
+    assert known == {"tests/unit/test_m.py::TestSub::test_ok"}
+    assert "tests/unit/test_m/TestSub.py::test_ok" not in known
+
+    # run_mutant_in_process maps rc 0->SURVIVED, 1/2->KILLED, 3/4/5->ABNORMAL/INCOMPETENT
+    eng2, mod_file, _ = _create_synthetic_pkg(tmp_path / "rc_case")
+    spec = fork_mod.ForkMutationSpec(
+        module_path=mod_file.relative_to(eng2),
+        operator_name="core/ReplaceTrueWithFalse",
+        occurrence=0,
+        operator_args={},
+    )
+    item = fork_mod.ForkWorkItem(job_id="j_rc", mutations=(spec,), targets=("tests/test_calc.py",))
+
+    expected = {
+        0: (WorkerOutcome.NORMAL.value, CrTestOutcome.SURVIVED.value),
+        1: (WorkerOutcome.NORMAL.value, CrTestOutcome.KILLED.value),
+        2: (WorkerOutcome.NORMAL.value, CrTestOutcome.KILLED.value),
+        3: (WorkerOutcome.ABNORMAL.value, CrTestOutcome.INCOMPETENT.value),
+        4: (WorkerOutcome.ABNORMAL.value, CrTestOutcome.INCOMPETENT.value),
+        5: (WorkerOutcome.ABNORMAL.value, CrTestOutcome.INCOMPETENT.value),
+    }
+    for rc, (exp_worker, exp_test) in expected.items():
+        verdict = fork_mod.run_mutant_in_process(item, engine_root=eng2, timeout=15.0, pytest_runner=lambda _a, c=rc: c)
+        assert (verdict["worker_outcome"], verdict["test_outcome"]) == (exp_worker, exp_test), f"rc={rc}"
+
+
+def test_schemata_pool_broken_pipe_aborts_without_respawn_and_timeout_preserves_diff(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify BrokenPipeError on idle worker aborts to fallback without infinite respawn and hard timeout keeps diff."""
+    fork_mod = _load_tool("fuse_test_fork_broken_pipe", "run_mutation_fork.py")
+    sch_mod = _load_tool("fuse_test_sch_broken_pipe", "cr_schemata.py")
+    compiled = sch_mod.CompiledSchemata(
+        module_name="sample_pkg.mod",
+        abs_path=tmp_path / "mod.py",
+        is_pkg=False,
+        schemata_source="X = 1\n",
+        mutant_id_by_job={"j1": 1, "j2": 2},
+        diffs_by_job={"j1": "diff-j1", "j2": "diff-j2"},
+        fallback_job_ids=(),
+    )
+    items = [
+        fork_mod.ForkWorkItem(job_id="j1", mutations=(), targets=("tests/test_a.py::test_1",)),
+        fork_mod.ForkWorkItem(job_id="j2", mutations=(), targets=("tests/test_a.py::test_2",)),
+    ]
+
+    harness = _FakeSchemataPoolHarness(fork_mod, ready_ok=True)
+
+    def _broken_write(fd: int, _payload: bytes) -> None:
+        res_fd = harness._cmd_to_res[fd]
+        harness._closed.add(res_fd)
+        raise BrokenPipeError("worker died before command")
+
+    harness.attach(monkeypatch)
+    monkeypatch.setattr(fork_mod, "_write_all", _broken_write)
+    results: dict[str, Any] = {}
+    fb = fork_mod._run_schemata_module_pool(
+        compiled,
+        items,
+        engine_root=tmp_path,
+        timeout=15.0,
+        workers=1,
+        hard_timeout=5.0,
+        results=results,
+        killing_tests_out=None,
+        pool_overlay_root=tmp_path,
+    )
+    assert harness.spawn_count == 1
+    assert results == {}
+    assert [it.job_id for it in fb] == ["j1", "j2"]
+
+    # Hard-timeout verdict preserves compiled.diffs_by_job[job_id]
+    active_w = fork_mod._ActiveSchemataWorker(
+        pid=9999, cmd_fd=10, res_fd=11, buf=bytearray(), deadline=time.monotonic() - 1.0, ready=True, in_flight=items[0]
+    )
+    active_map = {11: active_w}
+    to_results: dict[str, Any] = {}
+    monkeypatch.setattr(fork_mod, "_close_and_reap_worker", lambda _w, *, force_kill: 9)
+    assert fork_mod._reap_expired_schemata_workers(active_map, to_results, compiled.diffs_by_job) is False
+    assert to_results["j1"].test_outcome == CrTestOutcome.KILLED
+    assert to_results["j1"].diff == "diff-j1"
+
+
+def test_schemata_last_target_teardown_failure_recycles_and_runs_teardown_outside_alarm(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify teardown failure on the only/last target sets recycle=True and post-kill teardown runs after alarm(0)."""
+    fork_mod = _load_tool("fuse_test_fork_last_td", "run_mutation_fork.py")
+    sch_mod = _load_tool("fuse_test_sch_last_td", "cr_schemata.py")
+    eng = tmp_path / "engine"
+    pkg = eng / "src" / "td_last_pkg"
+    pkg.mkdir(parents=True)
+    (pkg / "__init__.py").write_text("", encoding="utf-8")
+    mod_file = pkg / "flag.py"
+    mod_file.write_text("def ok() -> bool:\n    return True\n", encoding="utf-8")
+    tests_dir = eng / "tests"
+    tests_dir.mkdir(parents=True)
+    (tests_dir / "test_flag.py").write_text(
+        "import pytest\n"
+        "from td_last_pkg import flag\n\n"
+        "STATE = []\n\n"
+        "@pytest.fixture\n"
+        "def dirty_td():\n"
+        "    yield\n"
+        "    if not flag.ok():\n"
+        "        STATE.append('dirty')\n"
+        "        raise RuntimeError('last-item teardown failed')\n\n"
+        "def test_only(dirty_td) -> None:\n"
+        "    assert True\n\n"
+        "def test_second() -> None:\n"
+        "    assert True\n",
+        encoding="utf-8",
+    )
+    rel = mod_file.relative_to(eng)
+    spec = fork_mod.ForkMutationSpec(
+        module_path=rel, operator_name="core/ReplaceTrueWithFalse", occurrence=0, operator_args={}
+    )
+    items = [
+        fork_mod.ForkWorkItem(job_id="j_last_td", mutations=(spec,), targets=("tests/test_flag.py::test_only",)),
+        fork_mod.ForkWorkItem(job_id="j_never_reused", mutations=(spec,), targets=("tests/test_flag.py::test_second",)),
+    ]
+    compiled = sch_mod.compile_module_schemata(mod_file, items, engine_root=eng)
+    verdicts: dict[str, dict[str, Any]] = {}
+    queue = iter(items)
+    try:
+        fork_mod.run_schemata_worker_loop(
+            compiled,
+            collect_targets=("tests/test_flag.py",),
+            engine_root=eng,
+            timeout=15.0,
+            next_item_fn=lambda: next(queue, None),
+            emit_verdict_fn=lambda v: verdicts.__setitem__(str(v["job_id"]), v),
+        )
+        assert verdicts["j_last_td"]["test_outcome"] == CrTestOutcome.KILLED.value
+        assert verdicts["j_last_td"]["recycle"] is True
+        # Loop must break after recycle=True and never run j_never_reused in the dirty worker
+        assert "j_never_reused" not in verdicts
+    finally:
+        for name in [
+            k for k in sys.modules if k == "td_last_pkg" or k.startswith("td_last_pkg.") or k.endswith("test_flag")
+        ]:
+            sys.modules.pop(name, None)
+
+    # Verify post-kill teardown executes AFTER _sigalrm_guard clears alarm(0)
+    events: list[str] = []
+
+    class _FakeReport:
+        failed = True
+        when = "call"
+        nodeid = "tests/test_x.py::test_1"
+        longreprtext = "boom"
+
+    class _FakeItem:
+        def __init__(self, nid: str) -> None:
+            self.nodeid = nid
+
+    class _FakeSession:
+        shouldfail = False
+        shouldstop = False
+        testsfailed = 0
+
+    def _fake_alarm(sec: int) -> int:
+        events.append(f"alarm:{sec}")
+        return 0
+
+    def _fake_protocol(_item: Any, *, log: bool, nextitem: Any) -> list[Any]:
+        _ = (log, nextitem)
+        events.append("runtestprotocol")
+        return [_FakeReport()]
+
+    def _fake_teardown(_sess: Any) -> bool:
+        events.append("teardown")
+        return False
+
+    monkeypatch.setattr(signal, "SIGALRM", 14, raising=False)
+    monkeypatch.setattr(signal, "signal", lambda _s, _h: None)
+    monkeypatch.setattr(signal, "alarm", _fake_alarm, raising=False)
+    monkeypatch.setattr("_pytest.runner.runtestprotocol", _fake_protocol)
+    monkeypatch.setattr(fork_mod, "_teardown_session_cleanly", _fake_teardown)
+    verdict, recycle = fork_mod._execute_schemata_mutant(
+        _FakeSession(),
+        "nonexistent_mod",
+        1,
+        "d",
+        "j_al",
+        [_FakeItem("tests/test_x.py::test_1"), _FakeItem("tests/test_x.py::test_2")],
+        15,
+    )
+    assert verdict["killing_test"] == "tests/test_x.py::test_1"
+    assert recycle is False
+    assert events == ["alarm:15", "runtestprotocol", "alarm:0", "teardown"]
+
+
+def test_extract_killing_test_preserves_spaces_and_save_kill_history_retries_permission_error(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify parametrized node IDs with spaces extract intact and save_kill_history survives Windows PermissionError."""
+    sel = _load_tool("fuse_test_cov_spaces_perm", "cr_cov_select.py")
+
+    out_with_err = "FAILED tests/unit/test_foo.py::test_bar[case with spaces] - AssertionError: mismatch\n1 failed\n"
+    assert sel._extract_killing_test_from_output(out_with_err) == "tests/unit/test_foo.py::test_bar[case with spaces]"
+    out_tb_no = "FAILED tests/unit/test_foo.py::test_bar[case with spaces]\r\n1 failed in 0.1s\r\n"
+    assert sel._extract_killing_test_from_output(out_tb_no) == "tests/unit/test_foo.py::test_bar[case with spaces]"
+
+    # Transient PermissionError succeeds on retry
+    hist = tmp_path / "kill-history.json"
+    orig_replace = Path.replace
+    attempts = {"n": 0}
+
+    def _flaky_replace(self: Path, target: Path) -> Path:
+        attempts["n"] += 1
+        if attempts["n"] < 3:
+            raise PermissionError("WinError 5 transient")
+        return orig_replace(self, target)
+
+    monkeypatch.setattr(Path, "replace", _flaky_replace)
+    monkeypatch.setattr(sel.time, "sleep", lambda _s: None)
+    sel.save_kill_history(hist, {"m|op|0": "tests/unit/test_foo.py::test_bar[case with spaces]"})
+    assert attempts["n"] == 3
+    assert sel.load_kill_history(hist) == {"m|op|0": "tests/unit/test_foo.py::test_bar[case with spaces]"}
+
+    # Persistent PermissionError does not crash and cleans up temp files
+    def _always_denied(self: Path, _target: Path) -> Path:
+        raise PermissionError("WinError 5 persistent")
+
+    monkeypatch.setattr(Path, "replace", _always_denied)
+    sel.save_kill_history(hist, {"m|op|1": "tests/unit/test_foo.py::test_other"})
+    assert list(tmp_path.glob(".kill-hist-*.tmp")) == []
