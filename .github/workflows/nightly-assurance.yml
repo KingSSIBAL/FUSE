@@ -44,6 +44,18 @@ jobs:
       - name: Install Python dependencies
         run: uv sync --directory engine --frozen
 
+      - name: Cache Linux DuckDB extensions
+        id: duckdb-ext-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: resources/duckdb_extensions/v1.5.6/linux_amd64
+          key: duckdb-ext-v1.5.6-${{ runner.os }}-${{ hashFiles('engine/uv.lock') }}
+
+      - name: Install Linux DuckDB extensions (excel, splink_udfs)
+        if: steps.duckdb-ext-cache.outputs.cache-hit != 'true'
+        run: |
+          uv run --frozen --directory engine python -c 'import duckdb, pathlib; c = duckdb.connect(":memory:", config={"extension_directory": str(pathlib.Path("../resources/duckdb_extensions").resolve())}); c.execute("INSTALL excel"); c.execute("INSTALL splink_udfs FROM community")'
+
       - name: Run deep Hypothesis property and stateful suites
         env:
           HYPOTHESIS_PROFILE: "nightly"
@@ -101,6 +113,18 @@ jobs:
 
       - name: Install Python dependencies
         run: uv sync --directory engine --frozen
+
+      - name: Cache Linux DuckDB extensions
+        id: duckdb-ext-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: resources/duckdb_extensions/v1.5.6/linux_amd64
+          key: duckdb-ext-v1.5.6-${{ runner.os }}-${{ hashFiles('engine/uv.lock') }}
+
+      - name: Install Linux DuckDB extensions (excel, splink_udfs)
+        if: steps.duckdb-ext-cache.outputs.cache-hit != 'true'
+        run: |
+          uv run --frozen --directory engine python -c 'import duckdb, pathlib; c = duckdb.connect(":memory:", config={"extension_directory": str(pathlib.Path("../resources/duckdb_extensions").resolve())}); c.execute("INSTALL excel"); c.execute("INSTALL splink_udfs FROM community")'
 
       - name: Cache per-module Python mutation results
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

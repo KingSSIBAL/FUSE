@@ -34,45 +34,49 @@ interface ProblemDetailsBody {
   request_id?: string;
 }
 
-const WIN32_LOCK_PROBE_SCRIPT = [
-  'import ctypes, msvcrt, os, sys',
-  'from ctypes import wintypes',
-  'mode = sys.argv[1]',
-  'lock_path = sys.argv[2]',
+const LOCK_PROBE_SCRIPT = [
+  'import os, sys, portalocker',
+  'mode, lock_path = sys.argv[1], sys.argv[2]',
   'os.makedirs(os.path.dirname(lock_path), exist_ok=True)',
-  'fh = open(lock_path, "a+b")',
-  'handle = msvcrt.get_osfhandle(fh.fileno())',
-  'class OVERLAPPED(ctypes.Structure):',
-  '    _fields_ = [("Internal", ctypes.c_void_p), ("InternalHigh", ctypes.c_void_p), ("Offset", wintypes.DWORD), ("OffsetHigh", wintypes.DWORD), ("hEvent", wintypes.HANDLE)]',
-  'ov = OVERLAPPED()',
-  'ok = ctypes.windll.kernel32.LockFileEx(wintypes.HANDLE(handle), wintypes.DWORD(0x03), wintypes.DWORD(0), wintypes.DWORD(0xFFFF0000), wintypes.DWORD(0), ctypes.byref(ov))',
-  'if not ok:',
-  '    fh.close()',
+  'lk = portalocker.Lock(lock_path, mode="a+", flags=portalocker.LOCK_EX | portalocker.LOCK_NB)',
+  'try:',
+  '    lk.acquire(timeout=0, check_interval=0.01, fail_when_locked=True)',
+  'except (portalocker.exceptions.BaseLockException, OSError):',
   '    sys.exit(2)',
   'if mode == "probe":',
-  '    ctypes.windll.kernel32.UnlockFileEx(wintypes.HANDLE(handle), wintypes.DWORD(0), wintypes.DWORD(0xFFFF0000), wintypes.DWORD(0), ctypes.byref(ov))',
-  '    fh.close()',
+  '    lk.release()',
   '    sys.exit(0)',
   'sys.stdout.write("LOCKED\\n")',
   'sys.stdout.flush()',
-  'sys.stdin.read()',
+  'try:',
+  '    sys.stdin.read()',
+  'finally:',
+  '    lk.release()',
 ].join('\n');
 
 function resolvePythonExecutable(): string {
-  const engineVenvPython = path.resolve(process.cwd(), '../../engine/.venv/Scripts/python.exe');
+  const rel =
+    process.platform === 'win32'
+      ? '../../engine/.venv/Scripts/python.exe'
+      : '../../engine/.venv/bin/python';
+  const engineVenvPython = path.resolve(process.cwd(), rel);
   if (fs.existsSync(engineVenvPython)) {
     return engineVenvPython;
   }
-  return 'python';
+  return process.platform === 'win32' ? 'python' : 'python3';
 }
 
 function canAcquireExclusiveLock(lockFilePath: string): boolean {
   const pythonExe = resolvePythonExecutable();
-  const res = spawnSync(pythonExe, ['-c', WIN32_LOCK_PROBE_SCRIPT, 'probe', lockFilePath], {
-    stdio: 'ignore',
+  const res = spawnSync(pythonExe, ['-c', LOCK_PROBE_SCRIPT, 'probe', lockFilePath], {
+    stdio: 'pipe',
     windowsHide: true,
   });
-  return res.status === 0;
+  if (res.status === 0) return true;
+  if (res.status === 2) return false;
+  throw new Error(
+    `Lock probe failed unexpectedly (status=${String(res.status)}): ${res.stderr.toString('utf8')}`,
+  );
 }
 
 async function spawnExclusiveLockHolder(lockFilePath: string): Promise<{
@@ -80,7 +84,7 @@ async function spawnExclusiveLockHolder(lockFilePath: string): Promise<{
   release: () => Promise<void>;
 }> {
   const pythonExe = resolvePythonExecutable();
-  const child = spawn(pythonExe, ['-c', WIN32_LOCK_PROBE_SCRIPT, 'hold', lockFilePath], {
+  const child = spawn(pythonExe, ['-c', LOCK_PROBE_SCRIPT, 'hold', lockFilePath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   });
