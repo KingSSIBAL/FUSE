@@ -30,6 +30,7 @@ from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import job_manager
 from fused_engine.schemas import FuseBaseModel
 from fused_engine.sqlutil import resolve_resources_dir, sql_str
+from fused_engine.storage import locking as locking_mod
 from fused_engine.storage.database import create_sqlite_engine, init_db
 from fused_engine.storage.store import ProjectStore, duckdb_platform_dir
 
@@ -310,11 +311,22 @@ _ = _fused_schemas
 _register_fuse_model_strategies()
 
 
+def _release_leaked_test_locks(locks_before: set[Path]) -> None:
+    """Release any in-process .fuse.lock handles acquired during a test whose ProjectStore was not closed."""
+    with locking_mod._PROCESS_LOCKS_GUARD:
+        for path in [p for p in locking_mod._PROCESS_LOCKS if p not in locks_before]:
+            if (lk := locking_mod._PROCESS_LOCKS.pop(path, None)) is not None:
+                with suppress(Exception):
+                    lk.release()
+
+
 @pytest.fixture(autouse=True)
 def isolate_engine_test_state() -> Generator[None, None, None]:
     """Isolate cache, active store, background jobs, default auth token, and guard against repo DB leaks."""
     engine_dir = Path(__file__).resolve().parent.parent
     repo_root = engine_dir.parent
+    with locking_mod._PROCESS_LOCKS_GUARD:
+        locks_before = set(locking_mod._PROCESS_LOCKS)
     with pytest.MonkeyPatch.context() as mp:
         if not (os.environ.get("FUSED_TOKEN") or "").strip():
             mp.setenv("FUSED_TOKEN", _DEFAULT_TEST_TOKEN)
@@ -327,6 +339,7 @@ def isolate_engine_test_state() -> Generator[None, None, None]:
                 with suppress(Exception):
                     leftover.close()
             set_active_store(None)
+            _release_leaked_test_locks(locks_before)
             invalidate_cache_sync()
             for folder in (engine_dir, repo_root):
                 leaked = [
@@ -442,6 +455,9 @@ def app(_shared_app: FastAPI, temp_project_store: ProjectStore) -> Generator[Fas
         yield _shared_app
     finally:
         _shared_app.dependency_overrides.clear()
+        if (current := get_optional_store()) is not None and current is not temp_project_store:
+            with suppress(Exception):
+                current.close()
         set_active_store(None)
 
 
