@@ -17,6 +17,7 @@ from fused_engine.splink_layer import cluster as splink_cluster
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.models import Job
 from fused_engine.storage.store import ProjectStore
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1035,7 +1036,7 @@ def test_bipartite_sbl_augmenting_path_counterexamples_and_hairball_fallback(mon
 
 
 @given(case=_bipartite_graph_case())
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_bipartite_sbl_exact_matches_bruteforce_property(
     case: tuple[int, int, float, list[tuple[int, int, float]]],
 ) -> None:

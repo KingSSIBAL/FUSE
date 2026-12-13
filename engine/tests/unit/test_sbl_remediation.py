@@ -15,11 +15,12 @@ from fused_engine.splink_layer.cluster import (
     compute_splink_graph_metrics,
 )
 from fused_engine.sqlutil.identifiers import injective_pair_key_sql, injective_uid_sql
+from tests.conftest import capped_examples
 
 _DELIM_ALPHABET = st.text(alphabet="ab01:|_- ", min_size=0, max_size=6)
 
 
-@settings(max_examples=80, deadline=None)
+@settings(max_examples=capped_examples(80), deadline=None)
 @given(
     pairs=st.lists(
         st.tuples(_DELIM_ALPHABET, _DELIM_ALPHABET),

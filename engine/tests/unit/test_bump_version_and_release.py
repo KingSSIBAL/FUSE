@@ -61,6 +61,15 @@ def _snapshot_bytes(root: Path, rel_paths: tuple[str, ...]) -> dict[str, bytes]:
     return {rel: (root / rel).read_bytes() for rel in rel_paths}
 
 
+def _pwsh_cmd(*extra_args: str) -> list[str]:
+    exe = shutil.which("pwsh") or "powershell.exe"
+    cmd = [exe, "-NoLogo", "-NoProfile"]
+    if sys.platform == "win32":
+        cmd.extend(["-ExecutionPolicy", "Bypass"])
+    cmd.extend(extra_args)
+    return cmd
+
+
 def _clean_signing_env(extra: dict[str, str] | None = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k not in _SIGNING_ENV_KEYS}
     if extra:
@@ -323,29 +332,14 @@ def test_sign_artifacts_ps1_ast_parse_dry_run_and_require_signature_guard(tmp_pa
         f"'{script}', [ref]$null, [ref]$errs); "
         f"if ($errs.Count -gt 0) {{ $errs | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}"
     )
-    ast_proc = subprocess.run(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", parse_cmd],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    ast_proc = subprocess.run(_pwsh_cmd("-Command", parse_cmd), capture_output=True, text=True, check=False)
     assert ast_proc.returncode == 0, ast_proc.stderr
 
     dummy_exe = tmp_path / "FUSE-0.7.0-win-x64-setup.exe"
     dummy_exe.write_bytes(b"MZ" + b"\x00" * 128)
 
     dry_proc = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-Paths",
-            str(dummy_exe),
-        ],
+        _pwsh_cmd("-File", str(script), "-Paths", str(dummy_exe)),
         capture_output=True,
         text=True,
         env=_clean_signing_env(),
@@ -354,86 +348,17 @@ def test_sign_artifacts_ps1_ast_parse_dry_run_and_require_signature_guard(tmp_pa
     assert dry_proc.returncode == 0, dry_proc.stderr
     assert "[DRY-RUN]" in dry_proc.stdout
 
-    req_proc = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-Paths",
-            str(dummy_exe),
-            "-RequireSignature",
-        ],
-        capture_output=True,
-        text=True,
-        env=_clean_signing_env(),
-        check=False,
-    )
-    assert req_proc.returncode != 0
-    assert "Authenticode verification failed" in req_proc.stderr
-
-    verify_proc = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-Paths",
-            str(dummy_exe),
-            "-VerifyOnly",
-        ],
-        capture_output=True,
-        text=True,
-        env=_clean_signing_env(),
-        check=False,
-    )
-    assert verify_proc.returncode != 0
-    assert "Authenticode verification failed" in verify_proc.stderr
-
     dummy_msi = tmp_path / "FUSE-0.7.0-win-x64.msi"
     dummy_msi.write_bytes(b"MSI" + b"\x00" * 128)
     multi_dry_cmd = f"& '{script}' -Paths @('{dummy_exe}', '{dummy_msi}'); exit $LASTEXITCODE"
     multi_dry = subprocess.run(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", multi_dry_cmd],
-        capture_output=True,
-        text=True,
-        env=_clean_signing_env(),
-        check=False,
+        _pwsh_cmd("-Command", multi_dry_cmd), capture_output=True, text=True, env=_clean_signing_env(), check=False
     )
     assert multi_dry.returncode == 0, multi_dry.stderr
     assert "skipping signing for 2 file(s):" in multi_dry.stdout
 
-    multi_verify_cmd = f"& '{script}' -Paths @('{dummy_exe}', '{dummy_msi}') -VerifyOnly; exit $LASTEXITCODE"
-    multi_verify = subprocess.run(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", multi_verify_cmd],
-        capture_output=True,
-        text=True,
-        env=_clean_signing_env(),
-        check=False,
-    )
-    assert multi_verify.returncode != 0
-    assert dummy_exe.name in multi_verify.stderr
-    assert dummy_msi.name in multi_verify.stderr
-    assert "was not found" not in multi_verify.stderr
-
     partial_azure = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-Paths",
-            str(dummy_exe),
-        ],
+        _pwsh_cmd("-File", str(script), "-Paths", str(dummy_exe)),
         capture_output=True,
         text=True,
         env=_clean_signing_env({"AZURE_SIGNING_ENDPOINT": "https://eus.codesigning.azure.net/"}),
@@ -442,7 +367,42 @@ def test_sign_artifacts_ps1_ast_parse_dry_run_and_require_signature_guard(tmp_pa
     assert partial_azure.returncode != 0
     assert "Incomplete Azure Trusted Signing configuration" in partial_azure.stderr
 
+    if sys.platform == "win32":
+        req_proc = subprocess.run(
+            _pwsh_cmd("-File", str(script), "-Paths", str(dummy_exe), "-RequireSignature"),
+            capture_output=True,
+            text=True,
+            env=_clean_signing_env(),
+            check=False,
+        )
+        assert req_proc.returncode != 0
+        assert "Authenticode verification failed" in req_proc.stderr
 
+        verify_proc = subprocess.run(
+            _pwsh_cmd("-File", str(script), "-Paths", str(dummy_exe), "-VerifyOnly"),
+            capture_output=True,
+            text=True,
+            env=_clean_signing_env(),
+            check=False,
+        )
+        assert verify_proc.returncode != 0
+        assert "Authenticode verification failed" in verify_proc.stderr
+
+        multi_verify_cmd = f"& '{script}' -Paths @('{dummy_exe}', '{dummy_msi}') -VerifyOnly; exit $LASTEXITCODE"
+        multi_verify = subprocess.run(
+            _pwsh_cmd("-Command", multi_verify_cmd),
+            capture_output=True,
+            text=True,
+            env=_clean_signing_env(),
+            check=False,
+        )
+        assert multi_verify.returncode != 0
+        assert dummy_exe.name in multi_verify.stderr
+        assert dummy_msi.name in multi_verify.stderr
+        assert "was not found" not in multi_verify.stderr
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Authenticode Security module check is Windows-only")
 def test_sign_artifacts_ps1_survives_poisoned_psmodulepath(tmp_path: Path) -> None:
     """sign_artifacts.ps1 loads $PSHOME's Security module even when PSModulePath shadows it (pwsh -> powershell.exe)."""
     script = _REPO_ROOT / "tools/sign_artifacts.ps1"
@@ -464,18 +424,7 @@ def test_sign_artifacts_ps1_survives_poisoned_psmodulepath(tmp_path: Path) -> No
     poisoned_env["PSModulePath"] = f"{fake_mod_root};{existing_mp}" if existing_mp else str(fake_mod_root)
 
     proc = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(script),
-            "-Paths",
-            str(dummy_exe),
-            "-VerifyOnly",
-        ],
+        _pwsh_cmd("-File", str(script), "-Paths", str(dummy_exe), "-VerifyOnly"),
         capture_output=True,
         text=True,
         env=poisoned_env,
@@ -541,10 +490,5 @@ def test_wave3_build_portable_versioned_wiring_and_ast() -> None:
             f"'{script}', [ref]$null, [ref]$errs); "
             f"if ($errs.Count -gt 0) {{ $errs | ForEach-Object {{ Write-Error $_.Message }}; exit 1 }}"
         )
-        proc = subprocess.run(
-            ["powershell.exe", "-NoLogo", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", parse_cmd],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
+        proc = subprocess.run(_pwsh_cmd("-Command", parse_cmd), capture_output=True, text=True, check=False)
         assert proc.returncode == 0, proc.stderr

@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any
 import pytest
 
 from fused_engine.splink_layer import cluster
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     import duckdb
@@ -184,7 +185,7 @@ def test_prop_sbl_two_source_mixed_threshold_matches_bruteforce_oracle() -> None
     try:
 
         @given(inst=_bipartite_instance())
-        @settings(max_examples=35, deadline=None)
+        @settings(max_examples=capped_examples(35), deadline=None)
         def _check(inst: tuple[list[tuple[str, str, float]], float]) -> None:
             edges, tau = inst
             l_nodes = sorted({u for u, _, _ in edges})

@@ -23,6 +23,7 @@ from fused_engine.review.calibration import (
 )
 from fused_engine.storage.models import Label, LabelSet, ModelVersion
 from fused_engine.storage.store import ProjectStore
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -288,7 +289,7 @@ async def test_pr43_13_and_120_and_55_review_labels_api_guards_and_splits(
 
 
 @given(n_pos=st.integers(min_value=5, max_value=30), n_neg=st.integers(min_value=5, max_value=30))
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=capped_examples(20), deadline=None)
 def test_property_calibrated_confident_joint_sums_to_one(n_pos: int, n_neg: int) -> None:
     """Property: Calibrated confident joint matrix entries are non-negative and sum to 1.0."""
     oof_p = [0.1] * n_neg + [0.9] * n_pos

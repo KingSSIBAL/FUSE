@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,12 +15,15 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import coverage
 import pytest
 import yaml
+from hypothesis import settings as hyp_settings
 
 from fused_engine import __version__
 from fused_engine.schemas import HealthResponse
 from fused_engine.storage.models import Meta
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from _pytest.capture import CaptureFixture
@@ -38,18 +42,18 @@ def _load_tool(name: str, filename: str) -> Any:
     return mod
 
 
+def _pwsh_cmd(*extra_args: str) -> list[str]:
+    exe = shutil.which("pwsh") or "powershell.exe"
+    cmd = [exe, "-NoLogo", "-NoProfile"]
+    if sys.platform == "win32":
+        cmd.extend(["-ExecutionPolicy", "Bypass"])
+    cmd.extend(extra_args)
+    return cmd
+
+
 def _load_ps1_modmap() -> dict[str, list[str]]:
     proc = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(_REPO_ROOT / "tools/run_mutation.ps1"),
-            "-DumpModuleMap",
-        ],
+        _pwsh_cmd("-File", str(_REPO_ROOT / "tools/run_mutation.ps1"), "-DumpModuleMap"),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -585,10 +589,14 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
     modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
-    ui_items: list[dict[str, str]] = wf["jobs"]["mutate-ui"]["strategy"]["matrix"]["include"]
-    rust_shards: list[str] = wf["jobs"]["mutate-rust"]["strategy"]["matrix"]["shard"]
     assert 0 < len(matrix_items) <= 18
-    assert 1 + len(matrix_items) + len(ui_items) + len(rust_shards) <= 25
+    win_jobs = sum(
+        len(m["include"]) if "include" in m else (len(m["shard"]) if "shard" in m else 1)
+        for job in wf["jobs"].values()
+        if "windows" in str(job.get("runs-on", "")).lower()
+        for m in (job.get("strategy", {}).get("matrix", {}),)
+    )
+    assert win_jobs <= 25
 
     review_shards = {str(it["shard"]) for it in matrix_items if it["module"] == "review"}
     assert review_shards == {"0/2", "1/2"}
@@ -935,8 +943,175 @@ def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Pa
     with pytest.raises(RuntimeError, match="Runtime dependency footprint"):
         drift.check_runtime_footprint(_REPO_ROOT, ceiling_bytes=1024)
 
-    # verify-py PR workflow runs cold-start and runtime footprint gates
+    # verify-py PR workflow runs cold-start (directly or via `just ... py`) and runtime footprint gates
     ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     py_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py"]["steps"])
-    assert '-m "cold_start"' in py_runs
+    justfile_text = (_REPO_ROOT / "Justfile").read_text(encoding="utf-8")
+    py_recipe = re.search(r"^py:.*?(?=^\S|\Z)", justfile_text, flags=re.MULTILINE | re.DOTALL)
+    has_direct_cold_start = '-m "cold_start"' in py_runs
+    has_just_py_cold_start = (
+        bool(re.search(r"\bjust\b.*\bpy\b", py_runs))
+        and py_recipe is not None
+        and '-m "cold_start"' in py_recipe.group(0)
+    )
+    assert has_direct_cold_start or has_just_py_cold_start
     assert "check_drift.py --runtime-footprint" in py_runs
+
+
+def test_check_drift_split_flags_and_orval_stdlib_only(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify --openapi-only, --orval-only (stdlib-only under python -S), and --sbom-only CLI flags."""
+    drift = _load_tool("fuse_test_check_drift_split", "check_drift.py")
+    calls: list[str] = []
+    monkeypatch.setattr(drift, "check_openapi_freshness", lambda: calls.append("openapi"))
+    monkeypatch.setattr(drift, "check_orval_drift", lambda: calls.append("orval"))
+    monkeypatch.setattr(drift, "check_sbom_smoke", lambda: calls.append("sbom"))
+    monkeypatch.setattr(drift, "check_contracts_and_sbom", lambda: calls.append("full"))
+
+    drift._main(["--openapi-only"])
+    drift._main(["--orval-only"])
+    drift._main(["--sbom-only"])
+    drift._main([])
+    assert calls == ["openapi", "orval", "sbom", "full"]
+
+    # Verify --orval-only runs cleanly with `python -S` (stdlib-only, no third-party site-packages).
+    desktop = tmp_path / "apps/desktop"
+    (desktop / "src/api/generated").mkdir(parents=True)
+    (desktop / "src/api/client.ts").write_text("export const client = {};\n", encoding="utf-8")
+    (desktop / "orval.config.ts").write_text("export default { fused: { output: {} } };\n", encoding="utf-8")
+    (desktop / "src/api/generated/endpoints.msw.ts").write_text("// msw\n", encoding="utf-8")
+    (tmp_path / "openapi.json").write_text("{}\n", encoding="utf-8")
+    tools_dir = (_REPO_ROOT / "tools").resolve()
+    script = (
+        "import pathlib, sys\n"
+        f"sys.path.insert(0, {str(tools_dir)!r})\n"
+        "import check_drift\n"
+        "def fake_run(cmd, check=False):\n"
+        "    out = pathlib.Path(cmd[-1]).parent / 'generated'\n"
+        "    out.mkdir(parents=True, exist_ok=True)\n"
+        "    (out / 'endpoints.msw.ts').write_text('// msw\\n', encoding='utf-8')\n"
+        "check_drift.subprocess.run = fake_run\n"
+        f"check_drift.check_orval_drift(pathlib.Path({str(tmp_path)!r}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-S", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_capped_examples_respects_active_hypothesis_profile() -> None:
+    """Verify capped_examples scales down under mutate/dev profiles and preserves caps under ci/nightly."""
+    prev_default = hyp_settings.default
+    try:
+        hyp_settings.load_profile("mutate")
+        assert capped_examples(80) == 5
+        assert capped_examples(3) == 3
+
+        hyp_settings.load_profile("dev")
+        assert capped_examples(80) == 50
+        assert capped_examples(20) == 20
+
+        hyp_settings.load_profile("ci")
+        assert capped_examples(80) == 80
+
+        hyp_settings.load_profile("nightly")
+        assert capped_examples(80) == 80
+    finally:
+        if prev_default is not None:
+            hyp_settings.register_profile("_restore_prev", parent=prev_default)
+            hyp_settings.load_profile("_restore_prev")
+
+
+def test_cr_cov_select_uncovered_survived_and_test_selection(tmp_path: Path) -> None:
+    """Verify PR 3.1a marks uncovered mutants SURVIVED and orders covering tests fastest-first."""
+    sel = _load_tool("fuse_test_cr_cov_select", "cr_cov_select.py")
+    eng = tmp_path / "engine"
+    mod_file = eng / "src/fused_engine/sample_mod.py"
+    mod_file.parent.mkdir(parents=True)
+    mod_file.write_text(
+        "CONST_VAL = 42\n"
+        "def compute(x: int) -> int:\n"
+        "    if x > 0:\n"
+        "        return (\n"
+        "            x + CONST_VAL\n"
+        "        )\n"
+        "    return -1\n",
+        encoding="utf-8",
+    )
+
+    cov_file = tmp_path / ".coverage"
+    cd = coverage.CoverageData(basename=str(cov_file))
+    cd.set_context("")
+    cd.add_lines({str(mod_file.resolve()): [1, 2]})
+    cd.set_context("tests/unit/test_sample_mod.py::test_slow|run")
+    cd.add_lines({str(mod_file.resolve()): [3, 4]})
+    cd.set_context("tests/unit/test_sample_mod.py::test_fast|run")
+    cd.add_lines({str(mod_file.resolve()): [3, 4]})
+    cd.write()
+
+    junit_file = tmp_path / "junit.xml"
+    junit_file.write_text(
+        '<testsuite><testcase classname="tests.unit.test_sample_mod" name="test_slow" time="0.90"/>'
+        '<testcase classname="tests.unit.test_sample_mod" name="test_fast" time="0.05"/></testsuite>',
+        encoding="utf-8",
+    )
+
+    db = tmp_path / "cr.sqlite"
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE work_items (job_id TEXT PRIMARY KEY)")
+        con.execute(
+            "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, "
+            "operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, "
+            "end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, "
+            "output TEXT, test_outcome TEXT, diff TEXT)"
+        )
+        for jid, sr in (("j_const", 1), ("j_covered", 3), ("j_multiline", 5), ("j_uncovered", 7)):
+            con.execute("INSERT INTO work_items VALUES (?)", (jid,))
+            con.execute(
+                "INSERT INTO mutation_specs VALUES (?, 'src/fused_engine/sample_mod.py', 'core/Add', '{}', 0, ?, 0, ?, 1, NULL)",
+                (jid, sr, sr),
+            )
+        con.commit()
+
+    cov_map = sel.load_coverage_contexts(cov_file, eng)
+    durations = sel.load_junit_durations(junit_file)
+    uncovered_cnt, plan = sel.mark_uncovered_survived(db, cov_map, engine_root=eng, durations=durations)
+    expected_nodes = ["tests/unit/test_sample_mod.py::test_fast", "tests/unit/test_sample_mod.py::test_slow"]
+    assert uncovered_cnt == 1
+    assert plan["j_const"] is None
+    assert plan["j_covered"] == expected_nodes
+    assert plan["j_multiline"] == expected_nodes
+    assert "j_uncovered" not in plan
+
+    with closing(sqlite3.connect(db)) as con:
+        row = con.execute(
+            "SELECT worker_outcome, test_outcome FROM work_results WHERE job_id = 'j_uncovered'"
+        ).fetchone()
+    assert row == ("NORMAL", "SURVIVED")
+
+
+def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
+    """Verify per-module mutation cache key changes on source, test, or shard changes."""
+    sel = _load_tool("fuse_test_cr_cov_select_hash", "cr_cov_select.py")
+    eng = tmp_path / "engine"
+    mod_file = eng / "src/fused_engine/sample_mod.py"
+    mod_file.parent.mkdir(parents=True)
+    mod_file.write_text("X = 1\n", encoding="utf-8")
+    test_file = eng / "tests/unit/test_sample_mod.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_ok(): pass\n", encoding="utf-8")
+    (eng / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (tmp_path / "tools").mkdir(parents=True)
+    (tmp_path / "tools/cr_filter_annotations.py").write_text("# f\n", encoding="utf-8")
+    (tmp_path / "tools/cr_cov_select.py").write_text("# c\n", encoding="utf-8")
+
+    k1 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    k2 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    k_shard = sel.compute_module_cache_key(
+        tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"], shard="0/2"
+    )
+    assert k1 == k2
+    assert k1 != k_shard
+    mod_file.write_text("X = 2\n", encoding="utf-8")
+    k3 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    assert k3 != k1

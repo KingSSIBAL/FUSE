@@ -8,6 +8,8 @@ import random
 import threading
 from typing import TYPE_CHECKING, Any
 
+from tests.conftest import capped_examples
+
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
 
@@ -269,7 +271,7 @@ def test_pr43_21_pool_rubin_rules_extreme_finite_floats() -> None:
         st.floats(min_value=0.0, max_value=1e308, allow_nan=False, allow_infinity=False), min_size=2, max_size=6
     ),
 )
-@settings(max_examples=50, deadline=None)
+@settings(max_examples=capped_examples(50), deadline=None)
 def test_pr43_21_prop_pool_rubin_rules_strict_json_extreme_ranges(estimates: list[float], within: list[float]) -> None:
     """PR43-21 property: pool_rubin_rules never overflows and always emits strict JSON across extreme float64 inputs."""
     n = min(len(estimates), len(within))

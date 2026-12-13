@@ -18,6 +18,7 @@ from fused_engine.review.oasis import (
     update_oasis_f1_propensities,
 )
 from fused_engine.review.sampling import apportion_batch_quotas, sample_review_batch_cte
+from tests.conftest import capped_examples
 
 
 def test_pr43_14_oasis_holdout_probability_mismatch_and_zero_label_covered_band() -> None:
@@ -178,7 +179,7 @@ def test_pr43_95_and_131_sampling_non_finite_guards() -> None:
     w2=st.floats(min_value=0.0, max_value=1e200, allow_nan=False, allow_infinity=False),
     bs=st.integers(min_value=1, max_value=100),
 )
-@settings(max_examples=30, deadline=None)
+@settings(max_examples=capped_examples(30), deadline=None)
 def test_property_apportion_batch_quotas_sums_to_batch_size(w0: float, w1: float, w2: float, bs: int) -> None:
     """Property: apportion_batch_quotas sums exactly to batch_size even for huge finite weights."""
     quotas, ws = apportion_batch_quotas(bs, w0, w1, w2)
