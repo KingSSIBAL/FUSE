@@ -141,9 +141,8 @@ def _existing_edges_select_sql(
             if use_cmp
             else "r.bare_uid"
         )
-        clauses.append(
-            f"NOT EXISTS (SELECT 1 FROM _fused_inc_rescored_uids r WHERE {u_l} = {r_col} OR {u_r} = {r_col})"  # noqa: S608
-        )
+        clauses.append(f"NOT EXISTS (SELECT 1 FROM _fused_inc_rescored_uids r WHERE {u_l} = {r_col})")  # noqa: S608
+        clauses.append(f"NOT EXISTS (SELECT 1 FROM _fused_inc_rescored_uids r WHERE {u_r} = {r_col})")  # noqa: S608
     if has_overlay:
         o_l = (
             _normalize_uid_col_sql("o.qual_uid_l", source_canon_map, lower_pfx=True, is_ms=is_ms)

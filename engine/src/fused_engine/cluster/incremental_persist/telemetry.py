@@ -102,16 +102,20 @@ def _collect_overlay_touched_cids(
     return touched
 
 
-def _load_prev_cluster_metrics(store: ProjectStore, model_version: str) -> tuple[dict[str, Any] | None, int | None]:
+def _load_prev_cluster_metrics(
+    store: ProjectStore, model_version: str
+) -> tuple[dict[str, Any] | None, int | None, float | None]:
     if not hasattr(store, "get_sqlite_session"):
-        return None, None
+        return None, None, None
     with contextlib.suppress(Exception), store.get_sqlite_session() as sess:
         mv = resolve_model_version(sess, model_version)
-        if mv is None or not isinstance(mj := mv.metrics_json, Mapping):
-            return None, None
+        if mv is None:
+            return None, None, None
+        mv_thr = _finite_conf(mv.threshold_weight)
+        mj: Mapping[str, Any] = mv.metrics_json or {}
         prev_cm = dict(cm) if isinstance(cm := mj.get("cluster_metrics"), Mapping) else None
-        return prev_cm, _resolve_hairball_cutoff(None, mj)
-    return None, None
+        return prev_cm, _resolve_hairball_cutoff(None, mj), mv_thr
+    return None, None, None
 
 
 def _finite_conf(raw: object) -> float | None:

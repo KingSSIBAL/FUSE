@@ -499,3 +499,94 @@ def test_incremental_topology_edge_cases_and_validation() -> None:
         assert topo_thr["c_pair"]["maxst_bottleneck_confidence"] == 0.0
     finally:
         con.close()
+
+
+def test_persist_incremental_omitted_threshold_uses_model_version_and_avoids_nl_join(tmp_path: Path) -> None:
+    """Omitting threshold_weight in persist_incremental_results honors ModelVersion.threshold_weight (e.g. 5.0) and filters rescored UIDs via hash anti-joins."""
+    with ProjectStore(tmp_path / "inc_topo_mv_thr") as store:
+        store.initialize_layout("IncTopoMvThr")
+        with store.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=5.0, metrics_json={}))
+        con = store.get_duckdb_cursor()
+        try:
+            # c_thr starts as 4 nodes: a0..a2 triangle at w=6.0 (p=0.98) + a3 joined at w=6.0 to a0..a2 (clean K4),
+            # plus sub-threshold noise edges (w=2.0, p=0.40) to a4 inside c_thr that MUST be ignored at threshold=5.0!
+            con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR)")
+            con.executemany(
+                "INSERT INTO clusters VALUES (?, ?)", [("c_thr", f"a{i}") for i in range(4)] + [("c_other", "z0")]
+            )
+            edges = [
+                *_clique_weighted_edges("a", 0, 3, 6.0, 0.98),
+                ("a0", "a3", 6.0, 0.98),
+                ("a1", "a3", 2.0, 0.40),
+                ("a2", "a3", 2.0, 0.40),
+            ]
+            con.execute(
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+            )
+            con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?)", edges)
+
+            # Stage a4 connecting cleanly at w=6.0 to a0, a1, a2, a3 (persist=False), mirroring HTTP incremental job
+            r_stage = match_incremental_subgraph(
+                con,
+                store,
+                [
+                    {
+                        "unique_id": "a4",
+                        "candidate_links": [
+                            {"target_uid": "a0", "match_weight": 6.0},
+                            {"target_uid": "a1", "match_weight": 6.0},
+                            {"target_uid": "a2", "match_weight": 6.0},
+                            {"target_uid": "a3", "match_weight": 6.0},
+                        ],
+                    }
+                ],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=5.0,
+                model_version="v0001",
+                persist=False,
+            )
+            assert r_stage["cluster_topology"]["c_thr"]["n_edges"] == 8
+            assert r_stage["cluster_topology"]["c_thr"]["maxst_bottleneck_confidence"] == pytest.approx(0.98, abs=1e-2)
+
+            # Persist WITHOUT passing threshold_weight (exact HTTP caller pattern in outputs_export/incremental.py)
+            tele: dict[str, Any] = {}
+            persist_incremental_results(
+                con,
+                store,
+                [],
+                [],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                model_version="v0001",
+                telemetry_out=tele,
+            )
+            # If threshold_weight had silently defaulted to 0.0, n_edges would be 10 (including the two w=2.0 edges)
+            # and density would be 1.0 instead of 0.8!
+            assert tele["cluster_topology"]["c_thr"]["size"] == 5
+            assert tele["cluster_topology"]["c_thr"]["n_edges"] == 8
+            assert tele["cluster_topology"]["c_thr"]["density"] == pytest.approx(0.8, abs=1e-4)
+            assert tele["cluster_topology"]["c_thr"]["is_ktruss_hairball"] is False
+            assert tele["cluster_topology"]["c_thr"]["maxst_bottleneck_confidence"] == pytest.approx(0.98, abs=1e-2)
+            cm = _load_cluster_metrics(store, "v0001")
+            assert cm["ktruss_hairball_count"] == 0
+            assert cm["min_maxst_confidence"] == pytest.approx(0.98, abs=1e-2)
+
+            # Verify split NOT EXISTS rescored-UID filter plans zero BLOCKWISE_NL_JOIN in DuckDB
+            con.execute("CREATE TEMP TABLE _fused_inc_rescored_uids (qual_uid VARCHAR, bare_uid VARCHAR)")
+            con.execute("INSERT INTO _fused_inc_rescored_uids VALUES ('a3', 'a3')")
+            plan_rows = con.execute(
+                "EXPLAIN SELECT e.unique_id_l, e.unique_id_r FROM scored_pairs e "
+                "WHERE NOT EXISTS (SELECT 1 FROM _fused_inc_rescored_uids r WHERE CAST(e.unique_id_l AS VARCHAR) = r.bare_uid) "
+                "AND NOT EXISTS (SELECT 1 FROM _fused_inc_rescored_uids r WHERE CAST(e.unique_id_r AS VARCHAR) = r.bare_uid)"
+            ).fetchall()
+            plan_text = "\n".join(str(cell) for row in plan_rows for cell in row)
+            assert "BLOCKWISE_NL_JOIN" not in plan_text
+            # Exercise the live rescored-UID path in compute_incremental_cluster_topology as well
+            topo_rescored = compute_incremental_cluster_topology(
+                con, "clusters", ["c_thr"], existing_edges_table="scored_pairs", threshold_weight=5.0
+            )
+            assert topo_rescored["c_thr"]["n_edges"] == 6
+        finally:
+            con.close()

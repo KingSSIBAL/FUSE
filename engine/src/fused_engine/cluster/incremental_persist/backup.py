@@ -269,21 +269,20 @@ def _needs_persist_rollback(backup: _PersistBackupState) -> bool:
 
 def _compute_persist_topology_update(
     con: duckdb.DuckDBPyConnection,
-    store: ProjectStore,
     clusters_table: str,
     touched_cids: set[str],
     *,
     existing_edges_table: str,
-    model_version: str,
     cfg: Mapping[str, Any] | None,
     source_canon_map: Mapping[str, str],
     is_ms: bool,
     threshold_weight: float,
     seed: int,
-) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
+    prev_cm: dict[str, Any] | None,
+    mv_hb: int | None,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None]:
     if not touched_cids:
-        return {}, None, None
-    prev_cm, mv_hb = _load_prev_cluster_metrics(store, model_version)
+        return {}, None
     hb_limit = _resolve_hairball_cutoff(cfg, None, mv_hb)
     topo_by_cid = compute_incremental_cluster_topology(
         con,
@@ -300,7 +299,7 @@ def _compute_persist_topology_update(
     updated_cm = _merge_incremental_cluster_metrics(
         con, clusters_table, prev_cm or {}, topo_by_cid, touched_cids, hb_limit=hb_limit
     )
-    return topo_by_cid, updated_cm, prev_cm
+    return topo_by_cid, updated_cm
 
 
 def _record_persist_tombstones_and_telemetry(
@@ -381,7 +380,7 @@ def persist_incremental_results(
     telemetry_out: dict[str, Any] | None = None,
     seed: int | None = None,
     min_match_weight: float | None = None,
-    threshold_weight: float = 0.0,
+    threshold_weight: float | None = None,
 ) -> None:
     from fused_engine.cluster import incremental as _inc_mod
 
@@ -429,18 +428,22 @@ def persist_incremental_results(
                 else base_pair_sz
             )
             eff_seed = su.resolve_project_seed(cfg, seed)
-            topo_by_cid, updated_cm, prev_cm = _compute_persist_topology_update(
+            prev_cm, mv_hb, mv_thr = _load_prev_cluster_metrics(store, model_version)
+            eff_threshold = (
+                float(threshold_weight) if threshold_weight is not None else (mv_thr if mv_thr is not None else 0.0)
+            )
+            topo_by_cid, updated_cm = _compute_persist_topology_update(
                 con,
-                store,
                 clusters_table,
                 touched_cids,
                 existing_edges_table=existing_edges_table,
-                model_version=model_version,
                 cfg=cfg,
                 source_canon_map=source_canon_map,
                 is_ms=is_ms,
-                threshold_weight=threshold_weight,
+                threshold_weight=eff_threshold,
                 seed=eff_seed,
+                prev_cm=prev_cm,
+                mv_hb=mv_hb,
             )
             eff_nb, eff_nbo = (base_pair_sz[0], base_pair_sz[1]) if base_pair_sz else (n_base_records, None)
             eff_nc, eff_nco = (curr_pair_sz[0], curr_pair_sz[1]) if curr_pair_sz else (n_curr_records, None)
@@ -455,7 +458,7 @@ def persist_incremental_results(
                     seed=eff_seed,
                     backup=backup,
                     min_match_weight=min_match_weight,
-                    threshold_weight=threshold_weight,
+                    threshold_weight=eff_threshold,
                     link_only=bool(is_lo_cfg and base_pair_sz and curr_pair_sz),
                     n_base_other=eff_nbo,
                     n_curr_other=eff_nco,
