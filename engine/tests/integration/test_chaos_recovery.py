@@ -113,6 +113,8 @@ done = threading.Event()
 err_box = []
 
 def _exec(ctx):
+    job_id_holder[0] = ctx.job_id
+    armed.set()
     try:
         fn(ctx)
     except BaseException as exc:
@@ -120,8 +122,7 @@ def _exec(ctx):
     finally:
         done.set()
 
-armed.set()
-job_id_holder[0] = jm.submit_job(store, kind, params, _exec)
+jm.submit_job(store, kind, params, _exec)
 done.wait(timeout=30.0)
 if err_box:
     sys.stderr.write(f"STAGE_ERROR: {err_box[0]}\n")
