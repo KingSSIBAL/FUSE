@@ -42,10 +42,16 @@ def _beta_probability_sql(col_map: Mapping[str, str], a: float, b: float, c: flo
         raw_p = f"CAST({su.escape_identifier(mp_col)} AS DOUBLE)"
     elif (mw_col := col_map.get("match_weight")) is not None:
         q_mw = su.escape_identifier(mw_col)
-        raw_p = f"(1.0 / (1.0 + POW(2.0, -LEAST(1000.0, GREATEST(-1000.0, CAST({q_mw} AS DOUBLE))))))"
+        mw_c = f"CAST({q_mw} AS DOUBLE)"
+        raw_p = (
+            f"(CASE WHEN {q_mw} IS NOT NULL AND isfinite({mw_c}) "
+            f"THEN 1.0 / (1.0 + POW(2.0, -LEAST(1000.0, GREATEST(-1000.0, {mw_c})))) "
+            f"ELSE 0.5::DOUBLE END)"
+        )
     else:
         raw_p = "0.5::DOUBLE"
-    p_clip = f"LEAST(1.0 - 1e-6, GREATEST(1e-6, COALESCE({raw_p}, 0.5::DOUBLE)))"
+    safe_p = f"(CASE WHEN {raw_p} IS NOT NULL AND isfinite({raw_p}) THEN {raw_p} ELSE 0.5::DOUBLE END)"
+    p_clip = f"LEAST(1.0 - 1e-6, GREATEST(1e-6, {safe_p}))"
     logit = f"GREATEST(-500.0, LEAST(500.0, ({a!r}::DOUBLE * LN({p_clip})) - ({b!r}::DOUBLE * LN(1.0 - {p_clip})) + {c!r}::DOUBLE))"
     return f"(1.0 / (1.0 + EXP(-({logit})))) AS {su.escape_identifier('calibrated_probability')}"
 

@@ -44,19 +44,17 @@ def compute_preview_calibrated_probs(
     *,
     use_beta_calibration: bool,
 ) -> list[float | None]:
-    """Return calibrated probabilities for preview rows when enabled and beta_calibration params exist."""
+    """Return calibrated probabilities for preview rows using live ModelVersion beta_calibration params."""
     if not use_beta_calibration or not arrow_rows:
         return [None] * len(arrow_rows)
-    stored = [_finite_opt(row.get("calibrated_probability")) for row in arrow_rows]
-    if all(v is not None for v in stored):
-        return stored
     mv = _resolve_target_model(store, effective_ver)
+    if mv is None:
+        return [_finite_opt(row.get("calibrated_probability")) for row in arrow_rows]
     beta_params = extract_beta_calibration_params(mv)
     if beta_params is None:
-        return stored
+        return [None] * len(arrow_rows)
     raw_probs = [float(row["match_probability"]) for row in arrow_rows]
-    computed = apply_beta_calibration(raw_probs, *beta_params)
-    return [sv if sv is not None else cv for sv, cv in zip(stored, computed, strict=True)]
+    return list(apply_beta_calibration(raw_probs, *beta_params))
 
 
 def _lookup_pair_record(

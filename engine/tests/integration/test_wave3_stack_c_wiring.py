@@ -554,14 +554,18 @@ async def test_beta_calibration_on_demand_preview_and_error_edges(
     assert extract_beta_calibration_params(dummy_bool) is None
 
     mw_pq = tmp_path / "mw_only.parquet"
-    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [2.0]}), mw_pq)
+    pq.write_table(pa.table({"unique_id_l": [1, 3], "unique_id_r": [2, 4], "match_weight": [2.0, float("nan")]}), mw_pq)
     con = store.get_duckdb_connection()
     annotate_parquet_with_beta_calibration(con, mw_pq, (a_val, b_val, c_val))
     annotate_parquet_with_beta_calibration(con, tmp_path / "does_not_exist.parquet", (a_val, b_val, c_val))
     out_tbl = pq.read_table(mw_pq)
     assert "calibrated_probability" in out_tbl.schema.names
     expected_mw_cal = apply_beta_calibration([1.0 / (1.0 + 2.0**-2.0)], a_val, b_val, c_val)[0]
+    expected_nan_cal = apply_beta_calibration([0.5], a_val, b_val, c_val)[0]
     assert float(out_tbl["calibrated_probability"][0].as_py()) == pytest.approx(expected_mw_cal, rel=1e-5, abs=1e-6)
+    nan_cal = float(out_tbl["calibrated_probability"][1].as_py())
+    assert math.isfinite(nan_cal)
+    assert nan_cal == pytest.approx(expected_nan_cal, rel=1e-5, abs=1e-6)
 
 
 def test_ltt_preset_resolution_edges() -> None:
@@ -582,3 +586,160 @@ def test_ltt_preset_resolution_edges() -> None:
             resolve_ltt_threshold_preset(bad_cfg, "ltt_auto_accept")
         assert exc.value.status_code == 409
         assert exc.value.code == "LTT_NOT_CERTIFIED"
+
+
+@pytest.mark.asyncio
+async def test_beta_refit_overrides_stale_preannotated_parquet_in_pairs_preview(
+    api_client: tuple[AsyncClient, ProjectStore],
+) -> None:
+    ac, store = api_client
+    with store.get_sqlite_session() as sess:
+        mv = sess.scalar(select(ModelVersion).where(ModelVersion.applied.is_(True)))
+        assert mv is not None
+        ver = mv.version
+        mv.metrics_json = {**(mv.metrics_json or {}), "beta_calibration": {"a": 1.1, "b": 0.9, "c": -0.2}}
+        flag_modified(mv, "metrics_json")
+        sess.add(mv)
+        sess.commit()
+
+    run_job_sync(
+        store,
+        "score_full",
+        {"model_version": ver, "mode": "full", "use_beta_calibration": True},
+        run_predict_job,
+        job_id="j_predict_refit_beta",
+    )
+
+    # Refit Beta calibration parameters on the SAME model version without re-running predict
+    a2, b2, c2 = 2.1, 0.4, 0.75
+    with store.get_sqlite_session() as sess:
+        mv_refit = sess.get(ModelVersion, ver)
+        assert mv_refit is not None
+        mv_refit.metrics_json = {**(mv_refit.metrics_json or {}), "beta_calibration": {"a": a2, "b": b2, "c": c2}}
+        flag_modified(mv_refit, "metrics_json")
+        sess.add(mv_refit)
+        sess.commit()
+
+    r_prev = await ac.get(
+        "/api/v1/predict/pairs", headers=_AUTH_HEADERS, params={"model_version": ver, "use_beta_calibration": "true"}
+    )
+    assert r_prev.status_code == 200
+    rows = r_prev.json()["rows"]
+    assert rows
+    for row in rows:
+        expected_v2 = apply_beta_calibration([float(row["match_probability"])], a2, b2, c2)[0]
+        assert row["calibrated_probability"] == pytest.approx(expected_v2, rel=1e-5, abs=1e-6)
+
+
+def test_cleanlab_handles_missing_gamma_row_and_pipe_composite_uids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with ProjectStore.open_project(tmp_path / "cleanlab_pipe_and_dims") as store:
+        con = store.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE norm_pipe (unique_id VARCHAR, first_name VARCHAR, surname VARCHAR); "
+            "INSERT INTO norm_pipe VALUES "
+            "('a|1', 'Alice', 'Smith'), ('a|2', 'Alice', 'Smith'), "
+            "('b|1', 'Bob', 'Jones'), ('b|2', 'Bob', 'Jones'), "
+            "('c|1', 'Cara', 'Lee'), ('c|2', 'Cara', 'Lee');"
+        )
+        store.write_config(
+            {
+                **store.read_config(),
+                "sources": [{"name": "pipe"}],
+                "link_mode": "dedupe_only",
+                "blocking": ["l.surname = r.surname"],
+                "comparisons": default_people_comparisons(("first_name", "surname")),
+                "seed": 42,
+            }
+        )
+        run_job_sync(
+            store,
+            "train_em",
+            {"kind": "em", "max_pairs": 1000, "seed": 42, "training_rule": "l.surname = r.surname"},
+            run_training_job,
+            job_id="j_em_pipe",
+        )
+        with store.get_sqlite_session() as sess:
+            sess.add(LabelSet(id="ls_pipe", name="PipeLabels", kind="human"))
+            sess.flush()
+            sess.add_all(
+                [
+                    Label(
+                        id="lp1",
+                        label_set_id="ls_pipe",
+                        uid_l="a|1",
+                        uid_r="a|2",
+                        src_l="pipe",
+                        src_r="pipe",
+                        clerical_match_score=1.0,
+                        reviewer="t",
+                        queue_source="manual",
+                    ),
+                    Label(
+                        id="lp2",
+                        label_set_id="ls_pipe",
+                        uid_l="b|1",
+                        uid_r="b|2",
+                        src_l="pipe",
+                        src_r="pipe",
+                        clerical_match_score=1.0,
+                        reviewer="t",
+                        queue_source="manual",
+                    ),
+                    Label(
+                        id="lp3",
+                        label_set_id="ls_pipe",
+                        uid_l="a|1",
+                        uid_r="b|1",
+                        src_l="pipe",
+                        src_r="pipe",
+                        clerical_match_score=0.0,
+                        reviewer="t",
+                        queue_source="manual",
+                    ),
+                    Label(
+                        id="lp4",
+                        label_set_id="ls_pipe",
+                        uid_l="c|1",
+                        uid_r="c|2",
+                        src_l="pipe",
+                        src_r="pipe",
+                        clerical_match_score=0.0,
+                        reviewer="t",
+                        queue_source="manual",
+                    ),
+                ]
+            )
+            sess.commit()
+
+        # Simulate one pair failing wide scoring ({}) while others return gamma_* vectors
+        monkeypatch.setattr(
+            "fused_engine.training.cleanlab_filter.score_pairs_wide",
+            lambda _con, _s, _td, pairs, **_kw: [
+                {} if i == 0 else {"gamma_first_name": 1.0, "gamma_surname": 1.0, "match_weight": 5.0}
+                for i in range(len(pairs))
+            ],
+        )
+        seen_dims: list[int] = []
+
+        def _fake_cl(feats: list[tuple[float, ...]], _labels: list[int], **_kw: Any) -> tuple[list[bool], list[float]]:
+            seen_dims.extend(len(row) for row in feats)
+            # Exclude only the last pair ('c|1', 'c|2') which contains '|' in both UIDs
+            return [True, True, True, False], [0.9, 0.9, 0.9, 0.05]
+
+        monkeypatch.setattr("fused_engine.training.cleanlab_filter.detect_noisy_labels_confident_learning", _fake_cl)
+
+        run_job_sync(
+            store,
+            "train_retrain_round",
+            {"kind": "retrain_round", "label_set_id": "ls_pipe", "exclude_suspected_mislabels": True, "seed": 42},
+            run_retrain_round_job,
+            job_id="j_retrain_pipe",
+        )
+        assert seen_dims == [2, 2, 2, 2]
+        with store.get_sqlite_session() as sess:
+            mv = sess.scalar(select(ModelVersion).where(ModelVersion.kind == "labels"))
+            assert mv is not None
+            assert mv.metrics_json["cleanlab_excluded_count"] == 1
+            assert mv.label_count == 3

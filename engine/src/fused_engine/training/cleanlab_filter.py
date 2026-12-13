@@ -68,40 +68,53 @@ def _lookup_record(
     return by_src.get((s_low, uid)) or by_src.get((s_can, uid)) or by_uid.get(uid)
 
 
-def _extract_cleanlab_features(scored_row: Mapping[str, Any]) -> tuple[float, ...]:
-    gamma_cols = sorted(k for k in scored_row if k.lower().startswith("gamma_"))
-    if gamma_cols:
-        return tuple(
-            float(v)
-            if isinstance(v := scored_row.get(k), (int, float)) and not isinstance(v, bool) and math.isfinite(float(v))
-            else 0.0
-            for k in gamma_cols
-        )
-    raw_mw = scored_row.get("match_weight")
-    mw = (
-        float(raw_mw)
-        if isinstance(raw_mw, (int, float)) and not isinstance(raw_mw, bool) and math.isfinite(float(raw_mw))
-        else 0.0
+def _finite_float_or_zero(val: Any) -> float:
+    return (
+        float(val) if isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(float(val)) else 0.0
     )
-    return (mw,)
+
+
+def _extract_batch_cleanlab_features(scored_rows: list[dict[str, Any]]) -> list[tuple[float, ...]]:
+    gamma_cols = sorted({k for row in scored_rows for k in row if k.lower().startswith("gamma_")})
+    if gamma_cols:
+        return [tuple(_finite_float_or_zero(row.get(k)) for k in gamma_cols) for row in scored_rows]
+    return [(_finite_float_or_zero(row.get("match_weight")),) for row in scored_rows]
 
 
 def _remove_excluded_label_keys(
-    con: Any, labels_tbl: str, cols: list[str], ul_col: str, ur_col: str, excluded_keys: list[str]
+    con: Any,
+    labels_tbl: str,
+    cols: list[str],
+    ul_col: str,
+    ur_col: str,
+    excluded_tuples: list[tuple[str, str, str, str]],
 ) -> None:
     excl_alias = f"_fuse_cl_excl_{uuid.uuid4().hex[:8]}"
     q_tbl = su.escape_identifier(labels_tbl)
+    q_excl = su.escape_identifier(excl_alias)
     q_ul, q_ur = su.escape_identifier(ul_col), su.escape_identifier(ur_col)
-    sel_cols = ", ".join(su.escape_identifier(c) for c in cols)
-    key_expr = (
-        f"COALESCE(CAST({q_ul} AS VARCHAR), '') || '|' || COALESCE(CAST(source_dataset_l AS VARCHAR), '') "
-        f"|| '|' || COALESCE(CAST({q_ur} AS VARCHAR), '') || '|' || COALESCE(CAST(source_dataset_r AS VARCHAR), '')"
+    sel_cols = ", ".join(f"t.{su.escape_identifier(c)}" for c in cols)
+    con.register(
+        excl_alias,
+        pa.table(
+            {
+                "_ul": [t[0] for t in excluded_tuples],
+                "_sl": [t[1] for t in excluded_tuples],
+                "_ur": [t[2] for t in excluded_tuples],
+                "_sr": [t[3] for t in excluded_tuples],
+            }
+        ),
     )
-    con.register(excl_alias, pa.table({"_ek": excluded_keys}))
     try:
         con.execute(
             f"CREATE OR REPLACE TABLE {q_tbl} AS "  # noqa: S608
-            f"SELECT {sel_cols} FROM {q_tbl} WHERE ({key_expr}) NOT IN (SELECT _ek FROM {su.escape_identifier(excl_alias)})"
+            f"SELECT {sel_cols} FROM {q_tbl} AS t "
+            f"WHERE NOT EXISTS ("
+            f"SELECT 1 FROM {q_excl} AS e "
+            f"WHERE COALESCE(CAST(t.{q_ul} AS VARCHAR), '') = e._ul "
+            f"AND COALESCE(CAST(t.source_dataset_l AS VARCHAR), '') = e._sl "
+            f"AND COALESCE(CAST(t.{q_ur} AS VARCHAR), '') = e._ur "
+            f"AND COALESCE(CAST(t.source_dataset_r AS VARCHAR), '') = e._sr)"
         )
     finally:
         with contextlib.suppress(Exception):
@@ -136,7 +149,7 @@ def filter_suspected_mislabels_in_table(
     uid_base = str(settings_dict.get("unique_id_column_name") or "unique_id")
     by_src, by_uid = _fetch_records_map(con, aligned_tables, uids_needed, uid_base)
     rec_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
-    matched_keys: list[str] = []
+    matched_keys: list[tuple[str, str, str, str]] = []
     matched_labels: list[int] = []
     for ul, sl, ur, sr, score in raw_rows:
         rec_l = _lookup_record(by_src, by_uid, str(sl), str(ul))
@@ -144,17 +157,17 @@ def filter_suspected_mislabels_in_table(
         if rec_l is None or rec_r is None:
             continue
         rec_pairs.append((rec_l, rec_r))
-        matched_keys.append(f"{ul}|{sl}|{ur}|{sr}")
+        matched_keys.append((str(ul), str(sl), str(ur), str(sr)))
         matched_labels.append(1 if float(score) >= CLERICAL_MATCH_THRESHOLD else 0)
     if not rec_pairs:
         return 0
     scored = score_pairs_wide(con, dict(settings_dict), temp_dir, rec_pairs, input_tables=aligned_tables, cfg=cfg)
-    features = [_extract_cleanlab_features(row) for row in scored]
+    features = _extract_batch_cleanlab_features(scored)
     keep_mask, _ = detect_noisy_labels_confident_learning(features, matched_labels, seed=seed)
-    excluded_keys = [k for k, keep in zip(matched_keys, keep_mask, strict=True) if not keep]
-    if not excluded_keys:
+    excluded_tuples = [k for k, keep in zip(matched_keys, keep_mask, strict=True) if not keep]
+    if not excluded_tuples:
         return 0
-    if len(excluded_keys) >= len(raw_rows):
+    if len(excluded_tuples) >= len(raw_rows):
         raise FuseProblemError(
             422,
             "Cleanlab suspected-mislabel exclusion filtered out all usable labels.",
@@ -162,5 +175,5 @@ def filter_suspected_mislabels_in_table(
             code="CLEANLAB_NO_USABLE_LABELS",
             remediation="Inspect suspected mislabels or disable exclude_suspected_mislabels before retraining.",
         )
-    _remove_excluded_label_keys(con, labels_tbl, cols, ul_col, ur_col, excluded_keys)
-    return len(excluded_keys)
+    _remove_excluded_label_keys(con, labels_tbl, cols, ul_col, ur_col, excluded_tuples)
+    return len(excluded_tuples)
