@@ -520,3 +520,207 @@ describe('useReviewMutations: null-client guards', () => {
     expect(props.setIsApplying).toHaveBeenLastCalledWith(false);
   });
 });
+
+describe('useReviewMutations: handleStartRound options, re-entrancy, label-set selection & stale guards', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('p_start_mut');
+    useReviewStore.getState().resetReviewStore();
+    useJobProgressStore.getState().resetProgress();
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('sends default cte/non-ltt body, supports oasis+ltt overrides, clears resume & holdout state, and selects human/custom label sets', async () => {
+    const roundBodies: Array<Record<string, unknown>> = [];
+    let labelSetMode: 'custom' | 'no_kind' | 'imported_only' = 'custom';
+    let createdLabelSets = 0;
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/review/label-sets', () => {
+        if (labelSetMode === 'custom') {
+          return HttpResponse.json([
+            { id: 'ls_imp', kind: 'imported' },
+            { id: 'ls_hold', kind: 'holdout' },
+            { id: 'ls_custom', kind: 'custom' },
+          ]);
+        }
+        if (labelSetMode === 'no_kind') {
+          return HttpResponse.json([
+            { id: 'ls_hold', kind: 'holdout' },
+            { id: 'ls_plain' },
+          ]);
+        }
+        return HttpResponse.json([{ id: 'ls_imp', kind: 'imported' }]);
+      }),
+      http.post('http://127.0.0.1:8001/api/v1/review/label-sets', () => {
+        createdLabelSets += 1;
+        return HttpResponse.json({ id: 'ls_created' });
+      }),
+      http.post('http://127.0.0.1:8001/api/v1/review/rounds', async ({ request }) => {
+        roundBodies.push((await request.json()) as Record<string, unknown>);
+        return HttpResponse.json({ id: `r_${roundBodies.length}` });
+      }),
+    );
+
+    useReviewStore.getState().setActiveRound('r_prev', 'ls_prev', ['default:1:default:2']);
+    useReviewStore.getState().setRoundResumeState('p_start_mut::r_prev', {
+      resumedIdx: 1,
+      priorLabeled: 1,
+      decidedIdx: [0],
+    });
+
+    const { wrapper, props } = makeCtx({
+      preferHoldoutRef: { current: true },
+    });
+    const { result } = renderHook(() => useReviewMutations(props), { wrapper });
+
+    // Default call: no sampling_strategy or ltt_clerical_only, picks non-holdout/non-imported custom set,
+    // resets store (including roundResumeByKey) & preferHoldoutRef, increments startRoundSeqRef
+    await act(async () => {
+      await result.current.handleStartRound();
+    });
+    expect(props.startRoundSeqRef.current).toBe(1);
+    expect(props.setRoundsError).toHaveBeenCalledWith(null);
+    expect(props.preferHoldoutRef.current).toBe(false);
+    expect(useReviewStore.getState().activeRoundId).toBeNull();
+    expect(useReviewStore.getState().roundResumeByKey).toEqual({});
+    expect(roundBodies[0]).toEqual({ label_set_id: 'ls_custom' });
+
+    // Missing kind fallback + oasis & lttClericalOnly opts
+    labelSetMode = 'no_kind';
+    await act(async () => {
+      await result.current.handleStartRound({ samplingStrategy: 'oasis', lttClericalOnly: true });
+    });
+    expect(roundBodies[1]).toEqual({
+      label_set_id: 'ls_plain',
+      sampling_strategy: 'oasis',
+      ltt_clerical_only: true,
+    });
+
+    // Imported-only list forces creating a new human label set
+    labelSetMode = 'imported_only';
+    await act(async () => {
+      await result.current.handleStartRound();
+    });
+    expect(createdLabelSets).toBe(1);
+    expect(roundBodies[2]).toEqual({ label_set_id: 'ls_created' });
+  });
+});
+
+describe('useReviewMutations: handleStartRound re-entrancy & stale guards', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+    useUIStore.getState().setSelectedProject('p_start_mut');
+    useReviewStore.getState().resetReviewStore();
+    useJobProgressStore.getState().resetProgress();
+  });
+  afterEach(() => vi.restoreAllMocks());
+
+  it('enforces re-entrancy lock and stale guards across seqRef, startRoundSeqRef, project switch, unmount, and stale errors', async () => {
+    let listCalls = 0;
+    let createRoundCalls = 0;
+    let resolveList: ((res: Response) => void) | undefined;
+    let rejectList: ((err: unknown) => void) | undefined;
+    let resolveCreateSet: ((res: Response) => void) | undefined;
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/review/label-sets', () => {
+        listCalls += 1;
+        return new Promise<Response>((res, rej) => {
+          resolveList = res;
+          rejectList = rej;
+        });
+      }),
+      http.post('http://127.0.0.1:8001/api/v1/review/label-sets', () =>
+        new Promise<Response>((res) => {
+          resolveCreateSet = res;
+        }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/review/rounds', () => {
+        createRoundCalls += 1;
+        return HttpResponse.json({ id: 'r_should_not_run' });
+      }),
+    );
+
+    // 1) Re-entrancy guard blocks concurrent call while startingRoundRef is true, and seqRef bump makes it stale
+    const ctx1 = makeCtx();
+    const h1 = renderHook(() => useReviewMutations(ctx1.props), { wrapper: ctx1.wrapper });
+    let p1: Promise<void> | undefined;
+    act(() => {
+      p1 = h1.result.current.handleStartRound();
+      void h1.result.current.handleStartRound();
+    });
+    await waitFor(() => expect(listCalls).toBe(1));
+    expect(ctx1.props.startingRoundRef.current).toBe(true);
+    ctx1.props.seqRef.current += 1;
+    await act(async () => {
+      resolveList?.(HttpResponse.json([{ id: 'ls_h', kind: 'human' }]));
+      await p1;
+    });
+    expect(createRoundCalls).toBe(0);
+    // finally skipped because guard !== seqRef.current
+    expect(ctx1.props.startingRoundRef.current).toBe(true);
+    expect(ctx1.props.setIsStartingRound).not.toHaveBeenCalledWith(false);
+    h1.unmount();
+
+    // 2) Stale after createLabelSet (startRoundSeqRef bumped)
+    const ctx2 = makeCtx();
+    const h2 = renderHook(() => useReviewMutations(ctx2.props), { wrapper: ctx2.wrapper });
+    let p2: Promise<void> | undefined;
+    act(() => {
+      p2 = h2.result.current.handleStartRound();
+    });
+    await waitFor(() => expect(listCalls).toBe(2));
+    act(() => {
+      resolveList?.(HttpResponse.json([]));
+    });
+    await waitFor(() => expect(typeof resolveCreateSet).toBe('function'));
+    ctx2.props.startRoundSeqRef.current += 1;
+    await act(async () => {
+      resolveCreateSet?.(HttpResponse.json({ id: 'ls_stale' }));
+      await p2;
+    });
+    expect(createRoundCalls).toBe(0);
+    expect(ctx2.props.startingRoundRef.current).toBe(true);
+    expect(ctx2.props.setIsStartingRound).not.toHaveBeenCalledWith(false);
+    h2.unmount();
+
+    // 3) Unmounted (mountedRef=false) aborts before round creation, resets ref, skips setIsStartingRound(false)
+    const ctx3 = makeCtx();
+    const h3 = renderHook(() => useReviewMutations(ctx3.props), { wrapper: ctx3.wrapper });
+    let p3: Promise<void> | undefined;
+    act(() => {
+      p3 = h3.result.current.handleStartRound();
+    });
+    await waitFor(() => expect(listCalls).toBe(3));
+    ctx3.props.mountedRef.current = false;
+    await act(async () => {
+      resolveList?.(HttpResponse.json([{ id: 'ls_h', kind: 'human' }]));
+      await p3;
+    });
+    expect(createRoundCalls).toBe(0);
+    expect(ctx3.props.startingRoundRef.current).toBe(false);
+    expect(ctx3.props.setIsStartingRound).not.toHaveBeenCalledWith(false);
+    h3.unmount();
+
+    // 4) Project switch before rejection suppresses setRoundsError(err) and skips finally reset
+    const ctx4 = makeCtx();
+    const h4 = renderHook(() => useReviewMutations(ctx4.props), { wrapper: ctx4.wrapper });
+    let p4: Promise<void> | undefined;
+    act(() => {
+      p4 = h4.result.current.handleStartRound();
+    });
+    await waitFor(() => expect(listCalls).toBe(4));
+    act(() => {
+      useUIStore.getState().setSelectedProject('p_switched_away');
+    });
+    await act(async () => {
+      rejectList?.(new Error('late failure'));
+      await p4;
+    });
+    expect(ctx4.props.setRoundsError).toHaveBeenCalledTimes(1);
+    expect(ctx4.props.setRoundsError).toHaveBeenCalledWith(null);
+    expect(ctx4.props.startingRoundRef.current).toBe(true);
+    h4.unmount();
+  });
+});

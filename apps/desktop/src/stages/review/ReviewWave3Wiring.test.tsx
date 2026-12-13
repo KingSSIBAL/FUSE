@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { screen, waitFor } from '@testing-library/react';
+import { act, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'vitest-axe';
 import { http, HttpResponse } from 'msw';
@@ -9,6 +9,7 @@ import { CalibrationAndLttPanel } from '@/features/review/CalibrationAndLttPanel
 import { useReviewStore } from '@/state/useReviewStore';
 import { useUIStore } from '@/state/useUIStore';
 import { ReviewView } from '../ReviewView';
+import { useReviewSession } from './useReviewRoundLoader';
 
 function seedReviewWave3Project(): void {
   useUIStore.getState().resetUIStore();
@@ -466,5 +467,49 @@ describe('Wave 3 score-pair fallback, Beta uncertified readout, and LTT refresh 
 
     await user.click(screen.getByRole('tab', { name: 'Interactive Queue' }));
     expect(await screen.findByTestId('ltt-clerical-only-switch')).toBeInstanceOf(HTMLElement);
+  });
+});
+
+describe('Wave 3 useReviewSession project-switch reset', () => {
+  beforeEach(() => {
+    seedReviewWave3Project();
+  });
+
+  it('resets Wave 3 session toggles to defaults when switching projects in useReviewSession', () => {
+    const ref: { current: ReturnType<typeof useReviewSession> | null } = { current: null };
+    function SessionProbe(): null {
+      ref.current = useReviewSession({
+        client: null,
+        endpoint: null,
+        engineStatus: 'online',
+        isFocusMode: false,
+        currentTab: 'queue',
+      });
+      return null;
+    }
+
+    renderWithProviders(<SessionProbe />);
+    expect(ref.current).not.toBeNull();
+
+    act(() => {
+      ref.current?.setSamplingStrategy('oasis');
+      ref.current?.setLttClericalOnly(true);
+      ref.current?.setExcludeSuspectedOnRetrain(true);
+      ref.current?.setApplyBetaInPreview(true);
+    });
+
+    expect(ref.current?.samplingStrategy).toBe('oasis');
+    expect(ref.current?.lttClericalOnly).toBe(true);
+    expect(ref.current?.excludeSuspectedOnRetrain).toBe(true);
+    expect(ref.current?.applyBetaInPreview).toBe(true);
+
+    act(() => {
+      useUIStore.getState().setSelectedProject('proj_w3_switched');
+    });
+
+    expect(ref.current?.samplingStrategy).toBe('cte');
+    expect(ref.current?.lttClericalOnly).toBe(false);
+    expect(ref.current?.excludeSuspectedOnRetrain).toBe(false);
+    expect(ref.current?.applyBetaInPreview).toBe(false);
   });
 });
