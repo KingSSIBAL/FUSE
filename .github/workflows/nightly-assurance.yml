@@ -174,12 +174,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: "state-jobs", target: "src/state/jobStoreUtils.ts,src/state/useJobProgressStore.ts,src/state/useJobStore.ts" }
-          - { label: "state-ui-review", target: "src/state/reviewPairUtils.ts,src/state/useReviewStore.ts,src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts,src/state/useUIStore.ts" }
-          - { label: "state-persist-lib", target: "src/state/workspacePersistence.ts,src/lib/columnUtils.ts" }
-          - { label: "hooks", target: "src/hooks/**/*.ts" }
-          - { label: "api", target: "src/api/client.ts,src/api/sse.ts" }
-          - { label: "review-bridge", target: "src/features/review/SltIframeBridge.tsx,src/features/review/labelValidator.ts" }
+          - { label: "state-jobs", target: "src/state/jobStoreUtils.ts,src/state/useJobProgressStore.ts,src/state/useJobStore.ts", test_files: "" }
+          - { label: "state-ui-review", target: "src/state/reviewPairUtils.ts,src/state/useReviewStore.ts,src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts,src/state/useUIStore.ts", test_files: "" }
+          - { label: "state-persist-lib", target: "src/state/workspacePersistence.ts,src/lib/columnUtils.ts", test_files: "" }
+          - { label: "hooks", target: "src/hooks/**/*.ts", test_files: "" }
+          - { label: "api", target: "src/api/client.ts,src/api/sse.ts", test_files: "src/api/*.test.ts,src/api/*.test.tsx,src/hooks/useJobEventSync*.test.ts,src/context/EngineContext.test.tsx,src/lib/toast.test.ts" }
+          - { label: "review-bridge", target: "src/features/review/SltIframeBridge.tsx,src/features/review/labelValidator.ts", test_files: "" }
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -212,6 +212,7 @@ jobs:
         shell: bash
         env:
           MUTATE_TARGET: ${{ matrix.target }}
+          TEST_FILES: ${{ matrix.test_files }}
           DIFF_REF: ${{ inputs.diff_ref }}
         run: |
           set -euo pipefail
@@ -240,7 +241,11 @@ jobs:
             fi
             mutate_arg="${mutate_arg},!src/**/*.test.ts,!src/**/*.test.tsx"
           fi
-          pnpm --dir apps/desktop exec stryker run --mutate "${mutate_arg}"
+          stryker_args=(--mutate "${mutate_arg}")
+          if [ -n "${TEST_FILES}" ]; then
+            stryker_args+=(--testFiles "${TEST_FILES}")
+          fi
+          pnpm --dir apps/desktop exec stryker run "${stryker_args[@]}"
 
   mutate-rust-core:
     name: Rust Core Mutation (${{ matrix.shard }}, Linux x64)

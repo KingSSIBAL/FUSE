@@ -151,10 +151,22 @@ def _record_span(spans: dict[int, tuple[int, int]], start: int, end: int) -> Non
             spans[ln] = (start, end)
 
 
+def _header_span(node: ast.AST) -> tuple[int, int] | None:
+    body = getattr(node, "body", None)
+    ln = getattr(node, "lineno", None)
+    if not body or ln is None:
+        return None
+    first_body = getattr(body[0], "lineno", None)
+    if first_body is None or first_body - 1 <= ln:
+        return None
+    return (ln, first_body - 1)
+
+
 def _target_span(node: ast.AST) -> tuple[int, int] | None:
-    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
-        ln, first_body = getattr(node, "lineno", None), getattr(node.body[0], "lineno", None)
-        return (ln, first_body - 1) if ln is not None and first_body is not None and first_body - 1 > ln else None
+    if isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.With, ast.AsyncWith, ast.ExceptHandler)
+    ):
+        return _header_span(node)
     target: ast.AST | None = None
     if isinstance(node, _SIMPLE_MULTILINE_NODES):
         target = node
@@ -169,7 +181,7 @@ def _target_span(node: ast.AST) -> tuple[int, int] | None:
 
 
 def build_simple_stmt_spans(source_path: Path) -> dict[int, tuple[int, int]]:
-    """Map lines inside multi-line simple statements or branch headers to their enclosing span."""
+    """Map lines inside multi-line simple statements, decorators, or compound headers to their enclosing span."""
     if not source_path.is_file():
         return {}
     raw = source_path.read_bytes().removeprefix(b"\xef\xbb\xbf")
@@ -178,7 +190,67 @@ def build_simple_stmt_spans(source_path: Path) -> dict[int, tuple[int, int]]:
     for node in ast.walk(tree):
         if (span := _target_span(node)) is not None:
             _record_span(spans, span[0], span[1])
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                d_end = getattr(dec, "end_lineno", None)
+                if d_end is not None and d_end > dec.lineno:
+                    _record_span(spans, dec.lineno, d_end)
     return spans
+
+
+def _add_line_range(out: set[int], start: int, end: int | None) -> None:
+    out.update(range(start, max(start, start if end is None else end) + 1))
+
+
+def _add_decorator_and_header_lines(node: ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef, out: set[int]) -> None:
+    for dec in node.decorator_list:
+        _add_line_range(out, dec.lineno, getattr(dec, "end_lineno", None))
+    first_body = getattr(node.body[0], "lineno", node.lineno) if node.body else node.lineno
+    _add_line_range(out, node.lineno, max(node.lineno, first_body - 1))
+
+
+def _collect_compound_import_lines(stmt: ast.stmt, out: set[int]) -> bool:
+    if isinstance(stmt, ast.Match):
+        _add_line_range(out, stmt.lineno, getattr(stmt.subject, "end_lineno", stmt.lineno))
+        for case in stmt.cases:
+            _add_line_range(out, case.pattern.lineno, getattr(case.guard or case.pattern, "end_lineno", None))
+            _collect_import_lines(case.body, out)
+        return True
+    if not isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While, ast.With, ast.AsyncWith, ast.Try, ast.TryStar)):
+        return False
+    first_body = getattr(stmt.body[0], "lineno", stmt.lineno) if stmt.body else stmt.lineno
+    _add_line_range(out, stmt.lineno, max(stmt.lineno, first_body - 1))
+    _collect_import_lines(stmt.body, out)
+    for attr in ("orelse", "finalbody"):
+        if branch := getattr(stmt, attr, None):
+            _collect_import_lines(branch, out)
+    for handler in getattr(stmt, "handlers", ()):
+        h_body = getattr(handler.body[0], "lineno", handler.lineno) if handler.body else handler.lineno
+        _add_line_range(out, handler.lineno, max(handler.lineno, h_body - 1))
+        _collect_import_lines(handler.body, out)
+    return True
+
+
+def _collect_import_lines(stmts: Sequence[ast.stmt], out: set[int]) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            _add_decorator_and_header_lines(stmt, out)
+        elif isinstance(stmt, ast.ClassDef):
+            _add_decorator_and_header_lines(stmt, out)
+            _collect_import_lines(stmt.body, out)
+        elif not _collect_compound_import_lines(stmt, out):
+            _add_line_range(out, stmt.lineno, getattr(stmt, "end_lineno", None))
+
+
+def build_import_time_lines(source_path: Path) -> set[int]:
+    """Return 1-based line numbers executed once at module import or class definition time."""
+    if not source_path.is_file():
+        return set()
+    raw = source_path.read_bytes().removeprefix(b"\xef\xbb\xbf")
+    tree = ast.parse(raw, filename=str(source_path))
+    lines: set[int] = set()
+    _collect_import_lines(tree.body, lines)
+    return lines
 
 
 def _collect_range_contexts(line_map: Mapping[int, set[str]], start: int, end: int) -> set[str]:
@@ -209,6 +281,15 @@ def _contexts_for_spec(
     return set()
 
 
+def _overlaps_import_lines(
+    rel_path: str, start_row: int, end_row: int, *, engine_root: Path, import_cache: dict[str, set[int]]
+) -> bool:
+    if rel_path not in import_cache:
+        import_cache[rel_path] = build_import_time_lines(engine_root / rel_path)
+    imp_lines = import_cache[rel_path]
+    return any(ln in imp_lines for ln in range(start_row, max(start_row, end_row) + 1))
+
+
 def select_tests_for_work_item(
     specs: Sequence[tuple[str, int, int]],
     cov_map: Mapping[str, Mapping[int, set[str]]],
@@ -216,17 +297,23 @@ def select_tests_for_work_item(
     *,
     engine_root: Path,
     stmt_cache: dict[str, dict[int, tuple[int, int]]],
+    import_cache: dict[str, set[int]] | None = None,
 ) -> list[str] | None:
-    """Return [] if uncovered, None if import-time fallback needed, or fastest-first node IDs."""
+    """Return [] if uncovered, None if import-time/setup fallback needed, or fastest-first node IDs."""
+    imp_cache = import_cache if import_cache is not None else {}
     contexts: set[str] = set()
+    import_time = False
     for mod_path, start_row, end_row in specs:
         rel = _canon_engine_rel(mod_path, engine_root)
-        contexts.update(
-            _contexts_for_spec(rel, start_row, end_row, cov_map, engine_root=engine_root, stmt_cache=stmt_cache)
-        )
+        spec_ctxs = _contexts_for_spec(rel, start_row, end_row, cov_map, engine_root=engine_root, stmt_cache=stmt_cache)
+        contexts.update(spec_ctxs)
+        if spec_ctxs and _overlaps_import_lines(
+            rel, start_row, end_row, engine_root=engine_root, import_cache=imp_cache
+        ):
+            import_time = True
     if not contexts:
         return []
-    if "" in contexts:
+    if "" in contexts or import_time or any(c.endswith("|setup") for c in contexts):
         return None
     return sorted(
         {_strip_context_phase(c) for c in contexts if c}, key=lambda nid: (_duration_for_node(nid, durations), nid)
@@ -243,6 +330,7 @@ def mark_uncovered_survived(
     """Record uncovered pending mutants as SURVIVED in Cosmic Ray DB; return (uncovered_count, plan)."""
     dur_map = durations or {}
     stmt_cache: dict[str, dict[int, tuple[int, int]]] = {}
+    import_cache: dict[str, set[int]] = {}
     with closing(sqlite3.connect(db_path)) as con:
         rows = con.execute(
             "SELECT m.job_id, m.module_path, m.start_pos_row, m.end_pos_row "
@@ -258,7 +346,7 @@ def mark_uncovered_survived(
         plan: dict[str, list[str] | None] = {}
         for jid, specs in by_job.items():
             selected = select_tests_for_work_item(
-                specs, cov_map, dur_map, engine_root=engine_root, stmt_cache=stmt_cache
+                specs, cov_map, dur_map, engine_root=engine_root, stmt_cache=stmt_cache, import_cache=import_cache
             )
             if selected == []:
                 uncovered_rows.append((jid, "NORMAL", _UNCOVERED_MSG, "SURVIVED", ""))

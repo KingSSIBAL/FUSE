@@ -1232,6 +1232,92 @@ def test_cr_cov_select_uncovered_survived_and_test_selection(tmp_path: Path) -> 
     assert row == ("NORMAL", "SURVIVED")
 
 
+def test_cr_cov_select_lazy_import_setup_fallback_and_multiline_headers(tmp_path: Path) -> None:
+    """Verify lazy-import definitions, |setup fixture helpers, and multi-line decorator/with/except spans."""
+    sel = _load_tool("fuse_test_cr_cov_select_lazy", "cr_cov_select.py")
+    eng = tmp_path / "engine"
+    mod_file = eng / "src/fused_engine/lazy_router.py"
+    mod_file.parent.mkdir(parents=True)
+    mod_file.write_text(
+        "DEFAULT_LIMIT = 10\n"  # L1: module-level const (lazy |run ctx)
+        "if False:\n"  # L2: module-level dead branch
+        "    DEAD_CONST = 99\n"  # L3: uncovered top-level line -> still SURVIVED
+        "def fixture_helper() -> int:\n"  # L4: def header
+        "    return 1\n"  # L5: function body run in |setup -> full fallback
+        "@router.post(\n"  # L6: multi-line decorator start (covered under |setup only)
+        "    '/items',\n"  # L7: multi-line decorator continuation (unmarked by cov)
+        "    status_code=201,\n"  # L8: multi-line decorator continuation
+        ")\n"  # L9
+        "def create_item(limit: int = DEFAULT_LIMIT) -> int:\n"  # L10: def header + default arg
+        "    try:\n"  # L11
+        "        with (\n"  # L12: multi-line with header start (covered under |run)
+        "            open_a(),\n"  # L13: multi-line with continuation (unmarked)
+        "        ):\n"  # L14
+        "            return limit + 1\n"  # L15: normal |run body -> targeted
+        "    except (\n"  # L16: multi-line except header start (covered under |run)
+        "        ValueError,\n"  # L17: multi-line except continuation (unmarked)
+        "    ):\n"  # L18
+        "        return 0\n",  # L19
+        encoding="utf-8",
+    )
+
+    cov_file = tmp_path / ".coverage"
+    cd = coverage.CoverageData(basename=str(cov_file))
+    # Module lazily imported during test_first|setup (NO '' context anywhere!)
+    cd.set_context("tests/unit/test_lazy_router.py::test_first|setup")
+    cd.add_lines({str(mod_file.resolve()): [4, 5, 6, 10]})
+    cd.set_context("tests/unit/test_lazy_router.py::test_first|run")
+    cd.add_lines({str(mod_file.resolve()): [1]})
+    cd.set_context("tests/unit/test_lazy_router.py::test_create|run")
+    cd.add_lines({str(mod_file.resolve()): [11, 12, 15, 16, 19]})
+    cd.write()
+
+    db = tmp_path / "cr_lazy.sqlite"
+    jobs = (
+        ("j_const_lazy_run", 1, 1),
+        ("j_dead_top", 3, 3),
+        ("j_setup_helper", 5, 5),
+        ("j_dec_start", 6, 10),
+        ("j_dec_cont", 8, 8),
+        ("j_with_cont", 13, 13),
+        ("j_body_run", 15, 15),
+        ("j_except_cont", 17, 17),
+    )
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE work_items (job_id TEXT PRIMARY KEY)")
+        con.execute(
+            "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, "
+            "operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, "
+            "end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, "
+            "output TEXT, test_outcome TEXT, diff TEXT)"
+        )
+        for jid, sr, er in jobs:
+            con.execute("INSERT INTO work_items VALUES (?)", (jid,))
+            con.execute(
+                "INSERT INTO mutation_specs VALUES (?, 'src/fused_engine/lazy_router.py', 'core/Add', '{}', 0, ?, 0, ?, 1, NULL)",
+                (jid, sr, er),
+            )
+        con.commit()
+
+    cov_map = sel.load_coverage_contexts(cov_file, eng)
+    uncovered_cnt, plan = sel.mark_uncovered_survived(db, cov_map, engine_root=eng)
+    assert uncovered_cnt == 1
+    assert "j_dead_top" not in plan
+    # Lazy import definitions (both |run and |setup) and |setup fixture helpers fall back to full suite
+    assert plan["j_const_lazy_run"] is None
+    assert plan["j_setup_helper"] is None
+    assert plan["j_dec_start"] is None
+    assert plan["j_dec_cont"] is None
+    # Multi-line with/except continuations and normal body lines stay accurately targeted
+    expected_create = ["tests/unit/test_lazy_router.py::test_create"]
+    assert plan["j_with_cont"] == expected_create
+    assert plan["j_body_run"] == expected_create
+    assert plan["j_except_cont"] == expected_create
+
+
 def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
     """Verify per-module mutation cache key changes on source, test, or shard changes."""
     sel = _load_tool("fuse_test_cr_cov_select_hash", "cr_cov_select.py")

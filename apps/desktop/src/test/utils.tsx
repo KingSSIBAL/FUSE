@@ -3,7 +3,7 @@ import { render, type RenderOptions, type RenderResult } from '@testing-library/
 import { MantineProvider } from '@mantine/core';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { EngineProvider } from '@/context/EngineContext';
-import { type EngineEndpoint } from '@/api/client';
+import { type EngineEndpoint } from '@/api/types';
 
 export const TEST_ENDPOINT: EngineEndpoint = {
   port: 8001,

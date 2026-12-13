@@ -1,6 +1,6 @@
 import { faker } from '@faker-js/faker';
 import { HttpResponse } from 'msw';
-import type { ProblemDetails } from '@/api/client';
+import type { ProblemDetails } from '@/api/types';
 import type {
   BenchmarkDatasetInfo,
   BenchmarkErrorPair,

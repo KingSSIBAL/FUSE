@@ -219,6 +219,22 @@ mod tests {
             );
             assert!(dir.join("startup_error.log").is_file());
             assert!(dir.join("sidecar_boot.log.dir").is_dir());
+
+            // Verify dated-name validation rejects bad separators and pruning removes N - keep files at once.
+            assert!(is_dated_boot_log("sidecar_boot.log.2026-10-01"));
+            assert!(!is_dated_boot_log("sidecar_boot.log.2026X10-01"));
+            assert!(!is_dated_boot_log("sidecar_boot.log.2026-10X01"));
+            for day in 10..=12 {
+                fs::write(dir.join(format!("sidecar_boot.log.2026-10-{day:02}")), "x")?;
+            }
+            prune_old_boot_logs(&dir, 7);
+            let remaining = fs::read_dir(&dir)?
+                .filter_map(Result::ok)
+                .filter(|e| e.path().is_file())
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| is_dated_boot_log(n))
+                .count();
+            assert_eq!(remaining, 7);
             Ok(())
         })();
         let _ = fs::remove_dir_all(&dir);

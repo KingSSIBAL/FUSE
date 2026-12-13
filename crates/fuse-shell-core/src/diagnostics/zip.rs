@@ -345,6 +345,13 @@ mod tests {
             bytes[eocd_off + 8],
             bytes[eocd_off + 9],
         ]));
+        let cd_size = usize::try_from(u32::from_le_bytes([
+            bytes[eocd_off + 12],
+            bytes[eocd_off + 13],
+            bytes[eocd_off + 14],
+            bytes[eocd_off + 15],
+        ]))
+        .map_err(|_| "cd_size overflow".to_string())?;
         let cd_offset = usize::try_from(u32::from_le_bytes([
             bytes[eocd_off + 16],
             bytes[eocd_off + 17],
@@ -352,6 +359,9 @@ mod tests {
             bytes[eocd_off + 19],
         ]))
         .map_err(|_| "cd_offset overflow".to_string())?;
+        if cd_offset.checked_add(cd_size) != Some(eocd_off) {
+            return Err("cd_size mismatch".to_string());
+        }
 
         let mut pos = cd_offset;
         let mut out = Vec::with_capacity(entry_count);

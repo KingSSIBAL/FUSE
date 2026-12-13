@@ -157,3 +157,91 @@ pub fn cancel_and_drain_jobs(
         std::thread::sleep(rem.min(Duration::from_millis(100)));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn spawn_scripted_http(
+        responses: Vec<(u16, String)>,
+    ) -> (u16, Arc<AtomicUsize>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_bg = Arc::clone(&hits);
+        let handle = std::thread::spawn(move || {
+            for (status, body) in responses {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                hits_bg.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (port, hits, handle)
+    }
+
+    #[test]
+    fn check_health_distinguishes_200_from_503_and_closed_port() {
+        let (port, _, handle) = spawn_scripted_http(vec![
+            (503, r#"{"status":"starting"}"#.to_string()),
+            (200, r#"{"status":"ok"}"#.to_string()),
+        ]);
+        assert!(!check_health(port));
+        assert!(check_health(port));
+        let _ = handle.join();
+        assert!(!check_health(port));
+    }
+
+    #[test]
+    fn fetch_jobs_by_status_stops_on_exact_full_page_and_paginates_when_more_exist() {
+        let full_items: Vec<String> = (0..ACTIVE_JOBS_PAGE_LIMIT)
+            .map(|i| format!(r#"{{"id":"j{i}","kind":"train","status":"running"}}"#))
+            .collect();
+        let full_body = format!(
+            r#"{{"rows":[{}],"total":{ACTIVE_JOBS_PAGE_LIMIT}}}"#,
+            full_items.join(",")
+        );
+        // Exact page boundary (fetched == 1000, total == 1000) must stop after 1 request,
+        // whereas offset * fetched == 0 < 1000 would issue an extra request and fail.
+        let (port_exact, hits_exact, h_exact) = spawn_scripted_http(vec![(200, full_body)]);
+        let ep_exact = EngineEndpoint {
+            port: port_exact,
+            token: "tok".to_string(),
+            base_url: format!("http://127.0.0.1:{port_exact}/api/v1"),
+            pid: 0,
+            version: "0.8.0".to_string(),
+        };
+        let rows = fetch_jobs_by_status(&ep_exact, "running", Duration::from_secs(2));
+        assert_eq!(rows.as_ref().map(Vec::len), Some(ACTIVE_JOBS_PAGE_LIMIT));
+        assert_eq!(hits_exact.load(Ordering::SeqCst), 1);
+        let _ = h_exact.join();
+
+        // Short page (1 < 1000) with larger total still terminates on first page without extra round-trip.
+        let short_body =
+            r#"{"rows":[{"id":"j0","kind":"train","status":"running"}],"total":5}"#.to_string();
+        let (port_short, hits_short, h_short) = spawn_scripted_http(vec![(200, short_body)]);
+        let ep_short = EngineEndpoint {
+            port: port_short,
+            token: "tok".to_string(),
+            base_url: format!("http://127.0.0.1:{port_short}/api/v1"),
+            pid: 0,
+            version: "0.8.0".to_string(),
+        };
+        let short_rows = fetch_jobs_by_status(&ep_short, "running", Duration::from_secs(2));
+        assert_eq!(short_rows.as_ref().map(Vec::len), Some(1));
+        assert_eq!(hits_short.load(Ordering::SeqCst), 1);
+        let _ = h_short.join();
+    }
+}
