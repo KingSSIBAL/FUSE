@@ -7,9 +7,8 @@ import math
 import re
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -401,8 +400,7 @@ def _run_active_cte_sample(
     return dedup_and_format_batch([*dedup, *extra], req.sample_size) if extra else (dedup, sample_ids)
 
 
-@dataclass(frozen=True)
-class _PoolSourceMeta:
+class _PoolSourceMeta(NamedTuple):
     src_expr: str
     cols: tuple[str, ...]
     uid_l: str
@@ -411,14 +409,13 @@ class _PoolSourceMeta:
     src_r_expr: str
     mw_expr: str
     mp_expr: str
-    has_scores: bool
 
 
-def _pool_score_exprs(col_map: Mapping[str, str]) -> tuple[str, str, bool]:
+def _pool_score_exprs(col_map: Mapping[str, str]) -> tuple[str, str] | None:
     has_mw = "match_weight" in col_map
     has_mp = "match_probability" in col_map
     if not has_mw and not has_mp:
-        return "CAST(NULL AS DOUBLE)", "CAST(NULL AS DOUBLE)", False
+        return None
     if has_mw:
         mw_d = f"CAST({escape_identifier(col_map['match_weight'])} AS DOUBLE)"
         sigmoid_sql = (
@@ -427,32 +424,40 @@ def _pool_score_exprs(col_map: Mapping[str, str]) -> tuple[str, str, bool]:
         )
         if has_mp:
             mp_d = f"CAST({escape_identifier(col_map['match_probability'])} AS DOUBLE)"
-            return mw_d, f"COALESCE({mp_d}, {sigmoid_sql})", True
-        return mw_d, sigmoid_sql, True
+            return mw_d, f"COALESCE({mp_d}, {sigmoid_sql})"
+        return mw_d, sigmoid_sql
     mp_d = f"CAST({escape_identifier(col_map['match_probability'])} AS DOUBLE)"
     mw_from_mp = (
         f"CASE WHEN {mp_d} > 0.0 AND {mp_d} < 1.0 THEN log2({mp_d} / (1.0 - {mp_d})) "
         f"WHEN {mp_d} >= 1.0 THEN 500.0 ELSE -500.0 END"
     )
-    return mw_from_mp, mp_d, True
+    return mw_from_mp, mp_d
+
+
+def _pool_source_cols(con: DuckCon, pool_src: Any) -> tuple[list[str], str] | None:
+    if not pool_src:
+        return None
+    if isinstance(pool_src, list):
+        col_list = list(con.read_parquet(pool_src, union_by_name=True).columns)
+        return col_list, f"read_parquet([{', '.join(sql_str(p) for p in pool_src)}], union_by_name=true)"
+    if isinstance(pool_src, str):
+        col_list = [str(r[0]) for r in con.execute(f"DESCRIBE {escape_identifier(pool_src)}").fetchall()]
+        return col_list, escape_identifier(pool_src)
+    return None
 
 
 def _describe_pool_source(con: DuckCon, pool_src: Any, preferred_uid: str | None = None) -> _PoolSourceMeta | None:
-    if isinstance(pool_src, list):
-        if not pool_src:
-            return None
-        col_list = list(con.read_parquet(pool_src, union_by_name=True).columns)
-        src_expr = f"read_parquet([{', '.join(sql_str(p) for p in pool_src)}], union_by_name=true)"
-    elif isinstance(pool_src, str) and pool_src:
-        col_list = [str(r[0]) for r in con.execute(f"DESCRIBE {escape_identifier(pool_src)}").fetchall()]
-        src_expr = escape_identifier(pool_src)
-    else:
+    src_info = _pool_source_cols(con, pool_src)
+    if src_info is None:
         return None
+    col_list, src_expr = src_info
     col_map = {c.lower(): c for c in col_list}
-    uid_l = resolve_pair_id_col(col_list, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
-    uid_r = resolve_pair_id_col(col_list, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
-    if uid_l.lower() not in col_map or uid_r.lower() not in col_map:
+    uid_l = resolve_pair_id_col(col_list, "l", preferred_uid=preferred_uid)
+    uid_r = resolve_pair_id_col(col_list, "r", preferred_uid=preferred_uid)
+    scores = _pool_score_exprs(col_map)
+    if not uid_l or not uid_r or scores is None:
         return None
+    mw_expr, mp_expr = scores
     src_l_expr = (
         f"COALESCE(CAST({escape_identifier(col_map['source_dataset_l'])} AS VARCHAR), 'default')"
         if "source_dataset_l" in col_map
@@ -463,23 +468,19 @@ def _describe_pool_source(con: DuckCon, pool_src: Any, preferred_uid: str | None
         if "source_dataset_r" in col_map
         else "'default'"
     )
-    mw_expr, mp_expr, has_scores = _pool_score_exprs(col_map)
     return _PoolSourceMeta(
         src_expr=src_expr,
         cols=tuple(col_list),
-        uid_l=col_map[uid_l.lower()],
-        uid_r=col_map[uid_r.lower()],
+        uid_l=uid_l,
+        uid_r=uid_r,
         src_l_expr=src_l_expr,
         src_r_expr=src_r_expr,
         mw_expr=mw_expr,
         mp_expr=mp_expr,
-        has_scores=has_scores,
     )
 
 
 def _norm_src_sql(src_expr: str) -> str:
-    if src_expr.strip() == "'default'":
-        return "'default'"
     return f"COALESCE(NULLIF(regexp_replace(LOWER(TRIM(COALESCE(CAST({src_expr} AS VARCHAR), ''))), '^(?:norm_|src_|input_)+', ''), ''), 'default')"
 
 
@@ -496,12 +497,12 @@ def _extract_ltt_clerical_band(cfg: Mapping[str, Any]) -> tuple[float, float] | 
     if not isinstance(raw_lo, (int, float)) or not isinstance(raw_hi, (int, float)):
         return None
     tau_lo, tau_hi = float(raw_lo), float(raw_hi)
-    if not (math.isfinite(tau_lo) and math.isfinite(tau_hi)) or not (0.0 <= tau_lo < tau_hi <= 1.0):
+    if not (0.0 <= tau_lo < tau_hi <= 1.0):
         return None
     return tau_lo, tau_hi
 
 
-def _raise_ltt_clerical_empty(tau_lo: float, tau_hi: float) -> None:
+def _raise_ltt_clerical_empty(tau_lo: float, tau_hi: float) -> NoReturn:
     raise prob(
         status.HTTP_422_UNPROCESSABLE_CONTENT,
         "LTT_CLERICAL_ZONE_EMPTY",
@@ -519,10 +520,9 @@ def _ltt_filtered_pool_source(
         return
     tau_lo, tau_hi = band
     meta = _describe_pool_source(con, pool_src, preferred_uid=pref_uid)
-    if meta is None or not meta.has_scores:
+    if meta is None:
         _raise_ltt_clerical_empty(tau_lo, tau_hi)
-        return
-    view_name = f"_fuse_ltt_clr_{uuid.uuid4().hex[:10]}"
+    view_name = f"_fuse_ltt_clr_{uuid.uuid4().hex}"
     q_view = escape_identifier(view_name)
     cols_sql = ", ".join(escape_identifier(c) for c in meta.cols)
     p_expr = f"LEAST(1.0, GREATEST(0.0, CAST({meta.mp_expr} AS DOUBLE)))"
@@ -542,54 +542,33 @@ def _ltt_filtered_pool_source(
 
 
 @contextlib.contextmanager
-def _register_oasis_seen_uids(con: DuckCon, seen_uids: set[str]) -> Iterator[tuple[str | None, bool, bool]]:
+def _register_oasis_seen_uids(con: DuckCon, seen_uids: set[str]) -> Iterator[str | None]:
     if not seen_uids:
-        yield None, False, False
+        yield None
         return
-    entries: list[tuple[str, str, bool]] = []
-    seen_k: set[tuple[str, str, bool]] = set()
+    entries: list[dict[str, str]] = []
     for raw in seen_uids:
         s = str(raw)
         if ":" in s:
             pfx, rest = s.split(":", 1)
-            key = (f"{_canon_batch_src(pfx)}:{rest}", s, True)
+            entries.append({"tok": f"{_canon_batch_src(pfx)}:{rest}", "raw_tok": s})
         else:
-            key = (s, s, False)
-        if key not in seen_k:
-            seen_k.add(key)
-            entries.append(key)
-    tbl = f"_fuse_os_uids_{uuid.uuid4().hex[:10]}"
-    con.register(
-        tbl,
-        pa.table(
-            {
-                "tok": pa.array([e[0] for e in entries], type=pa.string()),
-                "raw_tok": pa.array([e[1] for e in entries], type=pa.string()),
-                "is_comp": pa.array([e[2] for e in entries], type=pa.bool_()),
-            }
-        ),
-    )
+            entries.append({"tok": s, "raw_tok": s})
+    tbl = f"_fuse_os_uids_{uuid.uuid4().hex}"
+    con.register(tbl, pa.Table.from_pylist(entries, schema=pa.schema([("tok", pa.string()), ("raw_tok", pa.string())])))
     try:
-        yield tbl, any(not e[2] for e in entries), any(e[2] for e in entries)
+        yield tbl
     finally:
         with contextlib.suppress(Exception):
             con.unregister(tbl)
 
 
-def _oasis_endpoint_seen_sql(uid_meta: tuple[str | None, bool, bool], uid_col: str, ns_col: str) -> str | None:
-    tbl, has_plain, has_comp = uid_meta
-    if tbl is None:
-        return None
-    q_tbl = escape_identifier(tbl)
-    clauses: list[str] = []
-    if has_plain:
-        clauses.append(f"{uid_col} IN (SELECT tok FROM {q_tbl} WHERE NOT is_comp)")  # noqa: S608
-    if has_comp:
-        clauses.append(
-            f"({uid_col} IN (SELECT raw_tok FROM {q_tbl} WHERE is_comp) "  # noqa: S608
-            f"OR ({ns_col} || ':' || {uid_col}) IN (SELECT tok FROM {q_tbl} WHERE is_comp))"
-        )
-    return "(" + " OR ".join(clauses) + ")" if clauses else None
+def _oasis_endpoint_seen_sql(uid_tbl: str, uid_col: str, ns_col: str) -> str:
+    q_tbl = escape_identifier(uid_tbl)
+    return (
+        f"({uid_col} IN (SELECT raw_tok FROM {q_tbl}) "  # noqa: S608
+        f"OR ({ns_col} || ':' || {uid_col}) IN (SELECT tok FROM {q_tbl}))"
+    )
 
 
 @contextlib.contextmanager
@@ -597,24 +576,18 @@ def _register_oasis_seen_pairs(con: DuckCon, seen_pairs: list[tuple[str, str, st
     if not seen_pairs:
         yield None
         return
-    oriented: list[tuple[str, str, str, str]] = []
-    seen_k: set[tuple[str, str, str, str]] = set()
-    for sl, ul, sr, ur in seen_pairs:
-        s1, u1, s2, u2 = _canon_batch_src(sl), str(ul), _canon_batch_src(sr), str(ur)
-        for key in ((s1, u1, s2, u2), (s2, u2, s1, u1)):
-            if key not in seen_k:
-                seen_k.add(key)
-                oriented.append(key)
-    tbl = f"_fuse_os_pairs_{uuid.uuid4().hex[:10]}"
+    oriented = [
+        {"s1": a, "u1": b, "s2": c, "u2": d}
+        for sl, ul, sr, ur in seen_pairs
+        for s1, u1, s2, u2 in ((_canon_batch_src(sl), str(ul), _canon_batch_src(sr), str(ur)),)
+        for a, b, c, d in ((s1, u1, s2, u2), (s2, u2, s1, u1))
+    ]
+    tbl = f"_fuse_os_pairs_{uuid.uuid4().hex}"
     con.register(
         tbl,
-        pa.table(
-            {
-                "s1": pa.array([r[0] for r in oriented], type=pa.string()),
-                "u1": pa.array([r[1] for r in oriented], type=pa.string()),
-                "s2": pa.array([r[2] for r in oriented], type=pa.string()),
-                "u2": pa.array([r[3] for r in oriented], type=pa.string()),
-            }
+        pa.Table.from_pylist(
+            oriented,
+            schema=pa.schema([("s1", pa.string()), ("u1", pa.string()), ("s2", pa.string()), ("u2", pa.string())]),
         ),
     )
     try:
@@ -645,21 +618,22 @@ def _sample_oasis_pass(
     seen_uids: set[str],
     seen_pairs: list[tuple[str, str, str, str]],
 ) -> list[dict[str, Any]] | None:
-    if limit_n <= 0:
-        return []
-    cand_tbl = f"_fuse_oasis_cand_{uuid.uuid4().hex[:10]}"
+    cand_tbl = f"_fuse_oasis_cand_{uuid.uuid4().hex}"
     q_cand = escape_identifier(cand_tbl)
     q_uid_l, q_uid_r = escape_identifier(meta.uid_l), escape_identifier(meta.uid_r)
     ns_l_sql, ns_r_sql = _norm_src_sql(meta.src_l_expr), _norm_src_sql(meta.src_r_expr)
     prop_tbl: str | None = None
     try:
         with (
-            _register_oasis_seen_uids(con, seen_uids) as uid_meta,
+            _register_oasis_seen_uids(con, seen_uids) as uid_tbl,
             _register_oasis_seen_pairs(con, seen_pairs) as pair_tbl,
         ):
-            l_seen = _oasis_endpoint_seen_sql(uid_meta, "u_l", "ns_l")
-            r_seen = _oasis_endpoint_seen_sql(uid_meta, "u_r", "ns_r")
-            uid_excl = f" AND NOT ({l_seen} AND {r_seen})" if (l_seen and r_seen) else ""
+            uid_excl = (
+                f" AND NOT ({_oasis_endpoint_seen_sql(uid_tbl, 'u_l', 'ns_l')} "
+                f"AND {_oasis_endpoint_seen_sql(uid_tbl, 'u_r', 'ns_r')})"
+                if uid_tbl
+                else ""
+            )
             pair_excl = _oasis_pair_excl_sql(pair_tbl)
             ord_cond = "(ns_l < ns_r OR (ns_l = ns_r AND u_l <= u_r))"
             con.execute(
@@ -689,9 +663,6 @@ def _sample_oasis_pass(
                 f"       match_weight, match_probability "
                 f"FROM dedup_p"
             )
-        cnt_row = con.execute(f"SELECT COUNT(*)::BIGINT FROM {q_cand}").fetchone()  # noqa: S608
-        if not cnt_row or int(cnt_row[0] or 0) == 0:
-            return None if (not seen_uids and not seen_pairs) else []
         prop_tbl, n_valid = compute_oasis_f1_propensities_duckdb(
             con,
             f"SELECT row_idx, match_probability FROM {q_cand}",  # noqa: S608
@@ -699,8 +670,8 @@ def _sample_oasis_pass(
             threshold_p=thr_p,
             order_by="row_idx ASC",
         )
-        if n_valid <= 0:
-            return None
+        if not n_valid:
+            return None if (not seen_uids and not seen_pairs) else []
         q_prop = escape_identifier(prop_tbl)
         u_expr = (
             f"((CAST((hash(c.source_dataset, c.unique_id, c.best_candidate_src, c.best_candidate_id, "
@@ -720,10 +691,11 @@ def _sample_oasis_pass(
         )
         return cast("list[dict[str, Any]]", sampled)
     finally:
-        for t in (cand_tbl, prop_tbl):
-            if t:
-                with contextlib.suppress(Exception):
-                    con.execute(f"DROP TABLE IF EXISTS {escape_identifier(t)}")
+        with contextlib.suppress(Exception):
+            con.execute(f"DROP TABLE IF EXISTS {q_cand}")
+        if prop_tbl:
+            with contextlib.suppress(Exception):
+                con.execute(f"DROP TABLE IF EXISTS {escape_identifier(prop_tbl)}")
 
 
 def _run_active_oasis_sample(
@@ -739,30 +711,25 @@ def _run_active_oasis_sample(
     if not math.isfinite(float(threshold_w)):
         return None
     meta = _describe_pool_source(con, pool_src, preferred_uid=pref_uid)
-    if meta is None or not meta.has_scores:
+    if meta is None:
         return None
     thr_p = match_weight_to_probability(float(threshold_w))
     batch = _sample_oasis_pass(con, meta, req.sample_size, thr_p, round_seed, seen_uids, seen_pairs)
     if batch is None:
         return None
     dedup, sample_ids = dedup_and_format_batch(batch, req.sample_size)
-    if not seen_uids or len(dedup) >= req.sample_size:
+    remaining = req.sample_size - len(dedup)
+    if not seen_uids or not remaining:
         return dedup, sample_ids
     extra_seen = [
         *seen_pairs,
         *(
-            (
-                str(r.get("source_dataset") or "default"),
-                str(r["unique_id"]),
-                str(r.get("best_candidate_src") or "default"),
-                str(r["best_candidate_id"]),
-            )
+            (str(r["source_dataset"]), str(r["unique_id"]), str(r["best_candidate_src"]), str(r["best_candidate_id"]))
             for r in dedup
-            if r.get("best_candidate_id") is not None
         ),
     ]
-    extra = _sample_oasis_pass(con, meta, req.sample_size - len(dedup), thr_p, round_seed, set(), extra_seen)
-    return dedup_and_format_batch([*dedup, *(extra or [])], req.sample_size) if extra else (dedup, sample_ids)
+    extra = _sample_oasis_pass(con, meta, remaining, thr_p, round_seed, set(), extra_seen)
+    return dedup_and_format_batch([*dedup, *extra], req.sample_size) if extra else (dedup, sample_ids)
 
 
 def _select_round_batch(
@@ -804,8 +771,11 @@ def _materialize_round_candidates_safe(
 ) -> None:
     if store.in_memory or not cand_src:
         return
-    cand_meta = _describe_pool_source(con, cand_src, preferred_uid=pref_uid)
-    if cand_meta is not None and not any(c.lower() == "match_weight" for c in cand_meta.cols):
+    src_info = _pool_source_cols(con, cand_src)
+    if src_info is None:
+        return
+    cols, _ = src_info
+    if not any(c.lower() == "match_weight" for c in cols):
         return
     anchors = [
         f"{r['source_dataset']}:{r['unique_id']}"

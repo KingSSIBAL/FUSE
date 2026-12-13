@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import contextlib
 import math
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from fastapi import HTTPException
 from hypothesis import given, settings
 from hypothesis import strategies as st
 from pydantic import ValidationError
+from sqlalchemy import text
 
 from fused_engine.api.routers.dashboard_holdout_context import HoldoutEvalContext
 from fused_engine.api.routers.dashboard_holdout_eval import compute_kish_effective_n, compute_oasis_holdout_metrics
@@ -21,11 +25,12 @@ from fused_engine.errors import FuseProblemError
 from fused_engine.review.holdout import sample_holdout_bands
 from fused_engine.review.oasis import (
     compute_oasis_f1_propensities,
+    compute_oasis_f1_propensities_duckdb,
     estimate_active_inference_metrics,
     estimate_active_inference_metrics_duckdb,
     update_oasis_f1_propensities,
 )
-from fused_engine.review.sampling import apportion_batch_quotas, sample_review_batch_cte
+from fused_engine.review.sampling import apportion_batch_quotas, materialize_round_candidates, sample_review_batch_cte
 from fused_engine.schemas import ReviewRoundCreateRequest
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
@@ -495,3 +500,963 @@ def test_oasis_prob_only_pool_seen_uid_relaxation_and_list_caching(tmp_path: Pat
     assert len(listed) == 2
     assert spy_oasis.call_count == 1
     assert sum(1 for r in listed if r.oasis_metrics is not None) == 1
+
+
+def _assert_no_oasis_temp_leaks(store: ProjectStore) -> None:
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        leaked = con.execute(
+            "SELECT table_name FROM duckdb_tables() WHERE temporary AND table_name LIKE '_fuse_oasis_%'"
+        ).fetchall()
+        leaked_views = con.execute(
+            "SELECT view_name FROM duckdb_views() WHERE temporary AND view_name LIKE '_fuse_ltt_clr_%'"
+        ).fetchall()
+    assert leaked == []
+    assert leaked_views == []
+
+
+def test_list_review_rounds_oasis_selection_priority_and_thresholds(tmp_path: Path) -> None:
+    """Verify active OASIS round selection priority (in_progress > non-aborted > newest aborted) and threshold lookup/fallback."""
+    pool_rows = [("1", "2", -0.58, 0.40), ("3", "4", 0.58, 0.60), ("5", "6", 3.0, 0.89)]
+    store = _seed_oasis_unit_store(tmp_path, "oasis_sel_prio", pool_rows)
+    assert list_review_rounds(store=store) == []
+
+    t0 = datetime.now(UTC) - timedelta(minutes=10)
+    with store.get_sqlite_session() as session:
+        session.add_all(
+            [
+                ModelVersion(
+                    version="v_hi", kind="em", settings_json={}, threshold_weight=2.0, applied=False, created_at=t0
+                ),
+                LabelSet(id="ls_prio_a", name="A", kind="human", created_at=t0),
+                LabelSet(id="ls_prio_b", name="B", kind="human", created_at=t0),
+                LabelSet(id="ls_prio_c", name="C", kind="human", created_at=t0),
+                LabelSet(id="ls_missing_mv", name="M", kind="human", created_at=t0),
+                # ls_prio_a: newest aborted, ready_to_retrain (> "in_progress"), completed, oldest in_progress -> oldest wins
+                ReviewRound(
+                    id="ra_ip",
+                    label_set_id="ls_prio_a",
+                    model_in_version="v_hi",
+                    status="in_progress",
+                    record_ids_json=["1:2"],
+                    started_at=t0,
+                ),
+                ReviewRound(
+                    id="ra_done",
+                    label_set_id="ls_prio_a",
+                    model_in_version="v_hi",
+                    status="completed",
+                    record_ids_json=["3:4"],
+                    started_at=t0 + timedelta(minutes=1),
+                ),
+                ReviewRound(
+                    id="ra_ready",
+                    label_set_id="ls_prio_a",
+                    model_in_version="v_hi",
+                    status="ready_to_retrain",
+                    record_ids_json=["5:6"],
+                    started_at=t0 + timedelta(minutes=2),
+                ),
+                ReviewRound(
+                    id="ra_abort",
+                    label_set_id="ls_prio_a",
+                    model_in_version="v_hi",
+                    status="aborted",
+                    record_ids_json=["5:6"],
+                    started_at=t0 + timedelta(minutes=3),
+                ),
+                # ls_prio_b: newest aborted, middle completed, oldest completed -> middle completed wins
+                ReviewRound(
+                    id="rb_old",
+                    label_set_id="ls_prio_b",
+                    model_in_version="v1",
+                    status="completed",
+                    record_ids_json=["1:2"],
+                    started_at=t0,
+                ),
+                ReviewRound(
+                    id="rb_mid",
+                    label_set_id="ls_prio_b",
+                    model_in_version="v1",
+                    status="completed",
+                    record_ids_json=["3:4"],
+                    started_at=t0 + timedelta(minutes=1),
+                ),
+                ReviewRound(
+                    id="rb_abort",
+                    label_set_id="ls_prio_b",
+                    model_in_version="v1",
+                    status="aborted",
+                    record_ids_json=["5:6"],
+                    started_at=t0 + timedelta(minutes=2),
+                ),
+                # ls_prio_c: all aborted -> newest aborted wins
+                ReviewRound(
+                    id="rc_old",
+                    label_set_id="ls_prio_c",
+                    model_in_version="v1",
+                    status="aborted",
+                    record_ids_json=["1:2"],
+                    started_at=t0,
+                ),
+                ReviewRound(
+                    id="rc_new",
+                    label_set_id="ls_prio_c",
+                    model_in_version="v1",
+                    status="aborted",
+                    record_ids_json=["3:4"],
+                    started_at=t0 + timedelta(minutes=1),
+                ),
+            ]
+        )
+        session.commit()
+    # Insert round referencing a missing ModelVersion (FK bypassed) to verify fallback threshold_weight=0.0
+    with store.get_sqlite_engine().begin() as raw_conn:
+        raw_conn.execute(text("PRAGMA foreign_keys = OFF"))
+        raw_conn.execute(
+            text(
+                "INSERT INTO review_rounds (id, label_set_id, status, current_index, model_in_version, record_ids_json, started_at) "
+                "VALUES ('rm_fallback', 'ls_missing_mv', 'in_progress', 0, 'v_unknown', '[\"1:2\"]', :ts)"
+            ),
+            {"ts": t0.isoformat()},
+        )
+        raw_conn.execute(text("PRAGMA foreign_keys = ON"))
+
+    by_id = {r.id: r for r in list_review_rounds(store=store)}
+    assert by_id["ra_ip"].oasis_metrics is not None
+    assert by_id["ra_done"].oasis_metrics is None
+    assert by_id["ra_ready"].oasis_metrics is None
+    assert by_id["ra_abort"].oasis_metrics is None
+    assert by_id["rb_mid"].oasis_metrics is not None
+    assert by_id["rb_old"].oasis_metrics is None
+    assert by_id["rb_abort"].oasis_metrics is None
+    assert by_id["rc_new"].oasis_metrics is not None
+    assert by_id["rc_old"].oasis_metrics is None
+    assert by_id["rm_fallback"].oasis_metrics is not None
+
+    # v_hi has threshold_weight=2.0 (thr_p=0.8): only p=0.89 is predicted positive (tp=0.89, fn=0.40+0.60=1.0)
+    assert by_id["ra_ip"].oasis_metrics.tp == pytest.approx(0.89, abs=1e-6)
+    assert by_id["ra_ip"].oasis_metrics.fn == pytest.approx(1.0, abs=1e-6)
+    # v_unknown falls back to 0.0 (thr_p=0.5): p=0.60 and p=0.89 predicted positive (tp=1.49, fn=0.40)
+    # Strictly distinguishes 0.0 from -1.0 (thr_p=0.333 -> tp=1.89) and +1.0 (thr_p=0.667 -> tp=0.89)
+    assert by_id["rm_fallback"].oasis_metrics.tp == pytest.approx(1.49, abs=1e-6)
+    assert by_id["rm_fallback"].oasis_metrics.fn == pytest.approx(0.40, abs=1e-6)
+
+
+def test_oasis_labeled_metrics_boundaries_dedup_multisource_and_cleanup(tmp_path: Path) -> None:
+    """Verify decided-label filtering, 0.5 boundary, canonical dedup, multi-source isolation, and temp table cleanup."""
+    store = _seed_oasis_unit_store(tmp_path, "oasis_lbl_edge", [("1", "2", 0.5, 0.6)])
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("DROP TABLE review_pool")
+        con.execute(
+            "CREATE TABLE review_pool (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+        )
+        con.executemany(
+            "INSERT INTO review_pool VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("src_a", "1", "src_a", "2", 1.0, 0.65),
+                ("src_b", "1", "src_b", "2", 2.5, 0.90),
+                ("src_a", "3", "src_a", "4", 2.5, 0.90),
+            ],
+        )
+    t0 = datetime.now(UTC) - timedelta(minutes=5)
+    with store.get_sqlite_session() as session:
+        session.add(LabelSet(id="ls_other", name="Other", kind="human", created_at=t0))
+        session.add(
+            ReviewRound(
+                id="r_ms",
+                label_set_id="ls_human",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=["src_a:1:src_a:2"],
+                started_at=t0,
+            )
+        )
+        session.add(
+            ReviewRound(
+                id="r_other",
+                label_set_id="ls_other",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=["src_a:3:src_a:4"],
+                started_at=t0,
+            )
+        )
+        session.flush()
+        session.add_all(
+            [
+                # Earlier label in reversed orientation with src_ prefix -> must be superseded by later canonical label
+                Label(
+                    label_set_id="ls_human",
+                    round_id="r_ms",
+                    uid_l="2",
+                    src_l="src_a",
+                    uid_r="1",
+                    src_r="norm_src_a",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="uncertain",
+                    created_at=t0,
+                ),
+                Label(
+                    label_set_id="ls_human",
+                    round_id="r_ms",
+                    uid_l="1",
+                    src_l="a",
+                    uid_r="2",
+                    src_r="a",
+                    clerical_match_score=0.5,
+                    reviewer="r",
+                    queue_source="uncertain",
+                    created_at=t0 + timedelta(seconds=10),
+                ),
+                # Label in another human label set must NOT leak into ls_human
+                Label(
+                    label_set_id="ls_other",
+                    uid_l="3",
+                    src_l="a",
+                    uid_r="4",
+                    src_r="a",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="uncertain",
+                    created_at=t0,
+                ),
+            ]
+        )
+        session.flush()
+        # Out-of-range scores (-0.1, 1.1) must be excluded by SQL filter
+        session.execute(
+            text(
+                "INSERT INTO labels (id, label_set_id, round_id, src_l, uid_l, src_r, uid_r, clerical_match_score, reviewer, queue_source, scores_visible, created_at) "
+                "VALUES ('bad_lo', 'ls_human', 'r_ms', 'a', '3', 'a', '4', -0.1, 'r', 'uncertain', 0, :ts), "
+                "('bad_hi', 'ls_human', 'r_ms', 'b', '1', 'b', '2', 1.1, 'r', 'uncertain', 0, :ts)"
+            ),
+            {"ts": t0.isoformat()},
+        )
+        session.commit()
+
+    listed = list_review_rounds(label_set_id="ls_human", store=store)
+    assert [r.id for r in listed] == ["r_ms"]
+    metrics = listed[0].oasis_metrics
+    assert metrics is not None
+    # Exactly 1 valid decided label (src_a:1-2 with score=0.5 -> y=1.0), not src_b:1-2, not ls_other, not out-of-range
+    assert metrics.sample_size == 1
+    assert metrics.population_size == 3
+    q_ref = compute_oasis_f1_propensities([0.65, 0.90, 0.90], threshold_p=0.5)[0]
+    exp_tp_pos = 2.45 + (1.0 - 0.65) / q_ref
+    exp_tp_neg = 2.45 + (0.0 - 0.65) / q_ref
+    assert metrics.tp == pytest.approx(exp_tp_pos, abs=1e-6)
+    _assert_no_oasis_temp_leaks(store)
+
+    # Flip label to 0.0 -> TP matches exact y=0.0 IPW correction (strictly > 0, killing 0.0 -> -1.0)
+    with store.get_sqlite_session() as session:
+        session.add(
+            Label(
+                label_set_id="ls_human",
+                round_id="r_ms",
+                uid_l="1",
+                src_l="a",
+                uid_r="2",
+                src_r="a",
+                clerical_match_score=0.0,
+                reviewer="r",
+                queue_source="uncertain",
+                created_at=t0 + timedelta(seconds=20),
+            )
+        )
+        session.commit()
+    metrics_neg = list_review_rounds(label_set_id="ls_human", store=store)[0].oasis_metrics
+    assert metrics_neg is not None
+    assert metrics_neg.sample_size == 1
+    assert metrics_neg.tp == pytest.approx(exp_tp_neg, abs=1e-6)
+    assert metrics_neg.tp > 0.5
+    _assert_no_oasis_temp_leaks(store)
+
+
+def test_oasis_metrics_null_pool_nonfinite_threshold_and_prob_only_fallback(tmp_path: Path) -> None:
+    """Verify OASIS handles n_pop=0, single-row pool, non-finite threshold, and missing-ID pool fallback."""
+    store = _seed_oasis_unit_store(tmp_path, "oasis_null_pop", [("1", "2", 0.5, 0.7)])
+    t0 = datetime.now(UTC)
+    with store.get_sqlite_session() as session:
+        session.add(
+            ReviewRound(
+                id="r1",
+                label_set_id="ls_human",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=["1:2"],
+                started_at=t0,
+            )
+        )
+        session.flush()
+        session.add(
+            Label(
+                label_set_id="ls_human",
+                round_id="r1",
+                uid_l="1",
+                src_l="people",
+                uid_r="2",
+                src_r="people",
+                clerical_match_score=1.0,
+                reviewer="r",
+                queue_source="uncertain",
+                created_at=t0,
+            )
+        )
+        session.commit()
+
+    # Single-row pool with 1 decided label -> n_pop == 1 must return sample_size == 1 (not None)
+    m_one = list_review_rounds(label_set_id="ls_human", store=store)[0].oasis_metrics
+    assert m_one is not None
+    assert m_one.population_size == 1
+    assert m_one.sample_size == 1
+
+    # Pool with only NULL/NaN probabilities -> n_pop == 0 -> oasis_metrics is None
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("DELETE FROM review_pool")
+        con.execute("INSERT INTO review_pool VALUES ('1', '2', NULL, CAST('nan' AS DOUBLE))")
+    assert list_review_rounds(label_set_id="ls_human", store=store)[0].oasis_metrics is None
+
+    # Pool with ONLY match_probability (no unique_id_l/r -> _describe_pool_source is None) falls back to unlabeled OASIS
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("DROP TABLE review_pool")
+        con.execute("CREATE TABLE review_pool (match_probability DOUBLE)")
+        con.execute("INSERT INTO review_pool VALUES (0.7), (0.3)")
+    m_fb = list_review_rounds(label_set_id="ls_human", store=store)[0].oasis_metrics
+    assert m_fb is not None
+    assert m_fb.sample_size == 0
+    assert m_fb.population_size == 2
+
+    # Non-finite threshold_weight on ModelVersion -> oasis_metrics is None and OASIS sampling falls back to CTE
+    with store.get_sqlite_session() as session:
+        mv = session.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.threshold_weight = float("inf")
+        session.commit()
+    assert list_review_rounds(label_set_id="ls_human", store=store)[0].oasis_metrics is None
+
+
+def test_ltt_band_variants_boundaries_and_exhausted_zone(tmp_path: Path) -> None:
+    """Verify LTT certified/tau_lo/tau_hi aliases, [0,1] boundaries, invalid upper bounds, and post-exhaustion 422."""
+    pool_rows = [("1", "2", -4.0, 0.05), ("3", "4", 0.0, 0.50), ("5", "6", 4.0, 0.95)]
+    store = _seed_oasis_unit_store(tmp_path, "oasis_ltt_var", pool_rows)
+    cfg = store.read_config()
+
+    # certified=True + tau_lo/tau_hi aliases filters strictly to ('3','4')
+    cfg["ltt"] = {"certified": True, "tau_lo": 0.20, "tau_hi": 0.80}
+    store.write_config(cfg)
+    rr1 = create_review_round(
+        ReviewRoundCreateRequest(
+            label_set_id="ls_human", sample_size=3, sampling_strategy="oasis", ltt_clerical_only=True
+        ),
+        store=store,
+    )
+    assert rr1.record_ids == ["3:4"]
+    _assert_no_oasis_temp_leaks(store)
+
+    # Second round when all clerical-zone pairs are already seen raises 422 LTT_CLERICAL_ZONE_EMPTY with formatted bounds
+    with pytest.raises(FuseProblemError) as exc_exh:
+        create_review_round(
+            ReviewRoundCreateRequest(
+                label_set_id="ls_human", sample_size=2, sampling_strategy="oasis", ltt_clerical_only=True
+            ),
+            store=store,
+        )
+    assert exc_exh.value.status_code == 422
+    assert exc_exh.value.code == "LTT_CLERICAL_ZONE_EMPTY"
+    assert "0.2000" in exc_exh.value.detail
+    assert "0.8000" in exc_exh.value.detail
+
+    # Exact [0.0, 1.0] boundary is accepted and excludes p=0.0/p=1.0
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("INSERT INTO review_pool VALUES ('7', '8', -50.0, 0.0), ('9', '10', 50.0, 1.0)")
+    with store.get_sqlite_session() as session:
+        session.add(LabelSet(id="ls_bnd", name="Bnd", kind="human", created_at=datetime.now(UTC)))
+        session.commit()
+    cfg["ltt"] = {"enabled": True, "lower_threshold": 0.0, "upper_threshold": 1.0}
+    store.write_config(cfg)
+    rr_bnd = create_review_round(
+        ReviewRoundCreateRequest(
+            label_set_id="ls_bnd", sample_size=5, sampling_strategy="oasis", ltt_clerical_only=True
+        ),
+        store=store,
+    )
+    assert set(rr_bnd.record_ids) == {"1:2", "3:4", "5:6"}
+
+    # Verify enabled=0 (int, not False) with certified=True is ACCEPTED (kills `is False` -> `== False`)
+    with store.get_sqlite_session() as session:
+        session.add(LabelSet(id="ls_int0", name="Int0", kind="human", created_at=datetime.now(UTC)))
+        session.commit()
+    cfg["ltt"] = {"enabled": 0, "certified": True, "lower_threshold": 0.20, "upper_threshold": 0.80}
+    store.write_config(cfg)
+    rr_int0 = create_review_round(
+        ReviewRoundCreateRequest(
+            label_set_id="ls_int0", sample_size=5, sampling_strategy="oasis", ltt_clerical_only=True
+        ),
+        store=store,
+    )
+    assert rr_int0.record_ids == ["3:4"]
+
+    # Invalid upper bounds / out-of-range / equal bounds / non-bool 1/0 / enabled=False with certified=True are ignored
+    invalid_ltts: list[Any] = [
+        "not_a_mapping",
+        {"enabled": 1, "lower_threshold": 0.2, "upper_threshold": 0.8},
+        {"certified": 1, "lower_threshold": 0.2, "upper_threshold": 0.8},
+        {"enabled": False, "certified": True, "tau_lo": 0.2, "tau_hi": 0.8},
+        {"enabled": True, "lower_threshold": 0.2, "upper_threshold": True},
+        {"enabled": True, "lower_threshold": 0.2, "upper_threshold": "bad"},
+        {"enabled": True, "lower_threshold": 0.5, "upper_threshold": 0.5},
+        {"enabled": True, "lower_threshold": -0.01, "upper_threshold": 0.8},
+        {"enabled": True, "lower_threshold": 0.2, "upper_threshold": 1.01},
+        {"enabled": True, "lower_threshold": float("nan"), "upper_threshold": 0.8},
+    ]
+    for idx, bad_ltt in enumerate(invalid_ltts):
+        ls_id = f"ls_bad_{idx}"
+        with store.get_sqlite_session() as session:
+            session.add(LabelSet(id=ls_id, name=ls_id, kind="human", created_at=datetime.now(UTC)))
+            session.commit()
+        cfg["ltt"] = bad_ltt
+        store.write_config(cfg)
+        rr_ok = create_review_round(
+            ReviewRoundCreateRequest(
+                label_set_id=ls_id, sample_size=5, sampling_strategy="oasis", ltt_clerical_only=True
+            ),
+            store=store,
+        )
+        assert len(rr_ok.record_ids) == 5
+
+
+def test_oasis_pass2_relaxation_colon_uids_strategy_dispatch_and_materialization(tmp_path: Path) -> None:
+    """Verify OASIS pass-2 seen_uids relaxation, colon UIDs, CTE vs OASIS dispatch, and candidate materialization."""
+    store = _seed_oasis_unit_store(tmp_path, "oasis_pass2", [("1", "2", 0.5, 0.6)])
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("CREATE TABLE norm_src_a (unique_id VARCHAR, full_name VARCHAR)")
+        con.executemany("INSERT INTO norm_src_a VALUES (?, ?)", [(f"id:{i}", f"P{i}") for i in range(1, 7)])
+        con.execute("DROP TABLE review_pool")
+        con.execute(
+            "CREATE TABLE review_pool (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+        )
+        con.executemany(
+            "INSERT INTO review_pool VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("src_a", "id:1", "src_a", "id:2", 0.2, 0.55),
+                ("src_a", "id:3", "src_a", "id:4", 0.3, 0.57),
+                ("src_a", "id:1", "src_a", "id:3", 0.4, 0.60),
+                ("src_a", "id:2", "src_a", "id:4", 0.5, 0.62),
+                ("src_a", "id:5", "src_a", "id:6", 0.6, 0.65),
+            ],
+        )
+    store.write_config(
+        {
+            "link_mode": "dedupe",
+            "seed": 42,
+            "sources": [
+                {"name": "src_a", "raw_table": "norm_src_a", "norm_table": "norm_src_a", "unique_id_col": "unique_id"}
+            ],
+        }
+    )
+    # Seed prior round containing (id:1, id:2) and (id:3, id:4) so seen_uids covers {id:1..id:4}
+    with store.get_sqlite_session() as session:
+        session.add(
+            ReviewRound(
+                id="r_prev",
+                label_set_id="ls_human",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=["src_a:id:1:src_a:id:2", "src_a:id:3:src_a:id:4"],
+                started_at=datetime.now(UTC) - timedelta(minutes=2),
+            )
+        )
+        session.commit()
+
+    # Pass 1 gets ONLY (id:5, id:6) (1 < sample_size=2); pass 2 relaxes seen_uids to pick 1 of (id:1,id:3)/(id:2,id:4)
+    with (
+        patch(
+            "fused_engine.api.routers.review_rounds.sampling.compute_oasis_f1_propensities_duckdb",
+            wraps=compute_oasis_f1_propensities_duckdb,
+        ) as spy_prop,
+        patch("fused_engine.api.routers.review.sample_review_batch_cte", wraps=sample_review_batch_cte) as spy_cte,
+    ):
+        rr2 = create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=2, sampling_strategy="oasis"), store=store
+        )
+    assert spy_prop.call_count == 2
+    assert spy_cte.call_count == 0
+    assert len(rr2.record_ids) == 2
+    assert "src_a:id:5:src_a:id:6" in rr2.record_ids
+    assert set(rr2.record_ids).isdisjoint({"src_a:id:1:src_a:id:2", "src_a:id:3:src_a:id:4"})
+    cand_path = store.project_dir / "review" / f"round_{rr2.id}_candidates.parquet"
+    assert cand_path.is_file()
+    assert pq.read_table(cand_path).num_rows > 0
+    _assert_no_oasis_temp_leaks(store)
+
+    # Round 3 requests 2 when only 1 pair remains -> pass 1 empty, pass 2 returns final remaining pair
+    rr3 = create_review_round(
+        ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=2, sampling_strategy="oasis"), store=store
+    )
+    assert len(rr3.record_ids) == 1
+    assert set(rr3.record_ids).isdisjoint(set(rr2.record_ids))
+
+    # Round 4 when ALL pairs seen -> returns empty -> 422 (must NOT fall back to CTE)
+    with (
+        patch("fused_engine.api.routers.review.sample_review_batch_cte", wraps=sample_review_batch_cte) as spy_cte_exh,
+        pytest.raises(HTTPException) as exc_422,
+    ):
+        create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=2, sampling_strategy="oasis"), store=store
+        )
+    assert exc_422.value.status_code == 422
+    assert spy_cte_exh.call_count == 0
+
+    # sampling_strategy='cte' dispatches to CTE sampler (not OASIS propensity sampler)
+    with store.get_sqlite_session() as session:
+        session.add(LabelSet(id="ls_cte", name="CTE", kind="human", created_at=datetime.now(UTC)))
+        session.commit()
+    with (
+        patch(
+            "fused_engine.api.routers.review_rounds.sampling.compute_oasis_f1_propensities_duckdb",
+            wraps=compute_oasis_f1_propensities_duckdb,
+        ) as spy_prop_cte,
+        patch("fused_engine.api.routers.review.sample_review_batch_cte", wraps=sample_review_batch_cte) as spy_cte_only,
+    ):
+        rr_cte = create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_cte", sample_size=2, sampling_strategy="cte"), store=store
+        )
+    assert len(rr_cte.record_ids) == 2
+    assert spy_cte_only.call_count == 1
+    assert spy_prop_cte.call_count == 0
+
+
+def test_oasis_parquet_union_by_name_and_coalesce(tmp_path: Path) -> None:
+    """Verify multi-parquet union_by_name pool and COALESCE(match_probability, sigmoid(match_weight))."""
+    store = _seed_oasis_unit_store(tmp_path, "oasis_pq_union", [("1", "2", 0.5, 0.6)])
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("DROP TABLE review_pool")
+    scored_dir = store.pairs_dir / "h0000000000000001" / "scored" / "v1"
+    scored_dir.mkdir(parents=True, exist_ok=True)
+    # Two parquet shards with distinct extra columns + NULL match_probability in shard 1 (tests union_by_name + COALESCE)
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id_l": ["1"],
+                "unique_id_r": ["2"],
+                "match_weight": [1.5],
+                "match_probability": pa.array([None], type=pa.float64()),
+                "extra_a": [1],
+            }
+        ),
+        scored_dir / "scored_chunk_0.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id_l": ["3"],
+                "unique_id_r": ["4"],
+                "match_weight": [-1.5],
+                "match_probability": [0.25],
+                "extra_b": [2],
+                "extra_c": ["diff_width"],
+            }
+        ),
+        scored_dir / "scored_chunk_1.parquet",
+    )
+    non_interned_oasis = "oa" + "".join(["s", "i", "s"])
+    with patch(
+        "fused_engine.api.routers.review_rounds.sampling.compute_oasis_f1_propensities_duckdb",
+        wraps=compute_oasis_f1_propensities_duckdb,
+    ) as spy_prop:
+        rr = create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=5, sampling_strategy=non_interned_oasis),  # type: ignore[arg-type]
+            store=store,
+        )
+    assert spy_prop.call_count == 1
+    assert set(rr.record_ids) == {"1:2", "3:4"}
+    assert rr.oasis_metrics is not None
+    # Seed a decided label on ('1','2') so labeled OASIS uses _describe_pool_source COALESCE(mp, sigmoid(mw))
+    with store.get_sqlite_session() as session:
+        session.add(
+            Label(
+                label_set_id="ls_human",
+                round_id=rr.id,
+                uid_l="1",
+                src_l="people",
+                uid_r="2",
+                src_r="people",
+                clerical_match_score=1.0,
+                reviewer="r",
+                queue_source="uncertain",
+                created_at=datetime.now(UTC),
+            )
+        )
+        session.commit()
+    m_coal = list_review_rounds(label_set_id="ls_human", store=store)[0].oasis_metrics
+    assert m_coal is not None
+    assert m_coal.population_size == 2
+    assert m_coal.sample_size == 1
+
+
+def test_oasis_in_memory_missing_id_prob_only_nomat_and_nan_fallback(tmp_path: Path) -> None:
+    """Verify in-memory store, missing pair ID col under LTT, prob-only no-mat, and NaN threshold CTE fallback."""
+    mem_store = ProjectStore.open_project(":memory:", project_name="mem_oasis")
+    with contextlib.closing(mem_store.get_duckdb_cursor()) as con:
+        con.execute("CREATE TABLE norm_people (unique_id VARCHAR)")
+        con.execute("INSERT INTO norm_people VALUES ('1'), ('2')")
+        con.execute("CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+        con.execute("INSERT INTO review_pool VALUES ('1', '2', 0.5)")
+    mem_store.write_config(
+        {
+            "link_mode": "dedupe",
+            "seed": 42,
+            "sources": [
+                {
+                    "name": "people",
+                    "raw_table": "norm_people",
+                    "norm_table": "norm_people",
+                    "unique_id_col": "unique_id",
+                }
+            ],
+        }
+    )
+    now = datetime.now(UTC)
+    with mem_store.get_sqlite_session() as session:
+        session.add(
+            ModelVersion(version="v1", kind="em", settings_json={}, threshold_weight=0.0, applied=True, created_at=now)
+        )
+        session.add(LabelSet(id="ls_mem", name="Mem", kind="human", created_at=now))
+        session.commit()
+    rr_mem = create_review_round(
+        ReviewRoundCreateRequest(label_set_id="ls_mem", sample_size=1, sampling_strategy="oasis"), store=mem_store
+    )
+    assert rr_mem.record_ids == ["1:2"]
+
+    # Pool missing unique_id_r with ltt_clerical_only=True raises 422 LTT_CLERICAL_ZONE_EMPTY
+    with contextlib.closing(mem_store.get_duckdb_cursor()) as con:
+        con.execute("DROP TABLE review_pool")
+        con.execute("CREATE TABLE review_pool (unique_id_l VARCHAR, match_probability DOUBLE)")
+        con.execute("INSERT INTO review_pool VALUES ('1', 0.5)")
+    mem_cfg = mem_store.read_config()
+    mem_cfg["ltt"] = {"enabled": True, "lower_threshold": 0.2, "upper_threshold": 0.8}
+    mem_store.write_config(mem_cfg)
+    with pytest.raises(FuseProblemError) as ei_noid:
+        create_review_round(
+            ReviewRoundCreateRequest(
+                label_set_id="ls_mem", sample_size=1, sampling_strategy="oasis", ltt_clerical_only=True
+            ),
+            store=mem_store,
+        )
+    assert ei_noid.value.status_code == 422
+    assert ei_noid.value.code == "LTT_CLERICAL_ZONE_EMPTY"
+
+    # Prob-only disk store must NOT materialize candidates parquet (lacks match_weight column)
+    prob_store = _seed_oasis_unit_store(tmp_path, "oasis_prob_nomat", [("1", "2", 0.5, 0.6)])
+    with contextlib.closing(prob_store.get_duckdb_cursor()) as con:
+        con.execute("DROP TABLE review_pool")
+        con.execute("CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+        con.execute("INSERT INTO review_pool VALUES ('1', '2', 0.0), ('3', '4', 0.5), ('5', '6', 1.0)")
+    rr_prob = create_review_round(
+        ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=3, sampling_strategy="oasis"), store=prob_store
+    )
+    assert set(rr_prob.record_ids) == {"1:2", "3:4", "5:6"}
+    assert not (prob_store.project_dir / "review" / f"round_{rr_prob.id}_candidates.parquet").exists()
+
+    # Non-finite threshold_weight with sampling_strategy='oasis' falls back cleanly to CTE
+    with prob_store.get_sqlite_session() as session:
+        mv = session.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.threshold_weight = float("inf")
+        session.add(LabelSet(id="ls_inf", name="Inf", kind="human", created_at=datetime.now(UTC)))
+        session.commit()
+    with (
+        patch("fused_engine.api.routers.review.sample_review_batch_cte", wraps=sample_review_batch_cte) as spy_cte_inf,
+        pytest.raises(ValueError, match="threshold_weight"),
+    ):
+        create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_inf", sample_size=1, sampling_strategy="oasis"), store=prob_store
+        )
+    assert spy_cte_inf.call_count == 1
+
+
+def test_create_review_round_model_chain_order_key_ties(tmp_path: Path) -> None:
+    """Verify _model_order_key breaks equal-timestamp ties: numeric > non-numeric, int(v10) > int(v2), lexicographic fallback."""
+    store = _seed_oasis_unit_store(tmp_path, "oasis_mv_ties", [("1", "2", 0.5, 0.6), ("3", "4", 0.4, 0.58)])
+    t_same = datetime.now(UTC)
+    with store.get_sqlite_session() as session:
+        mv1 = session.get(ModelVersion, "v1")
+        assert mv1 is not None
+        mv1.applied = False
+        session.add_all(
+            [
+                ModelVersion(
+                    version="custom_a",
+                    kind="em",
+                    settings_json={},
+                    threshold_weight=0.0,
+                    applied=True,
+                    created_at=t_same,
+                ),
+                ModelVersion(
+                    version="v2", kind="em", settings_json={}, threshold_weight=0.0, applied=False, created_at=t_same
+                ),
+                ModelVersion(
+                    version="v10", kind="em", settings_json={}, threshold_weight=0.0, applied=False, created_at=t_same
+                ),
+                ModelVersion(
+                    version="zeta", kind="em", settings_json={}, threshold_weight=0.0, applied=False, created_at=t_same
+                ),
+                LabelSet(id="ls_t1", name="T1", kind="human", created_at=t_same),
+                LabelSet(id="ls_t2", name="T2", kind="human", created_at=t_same),
+                LabelSet(id="ls_t3", name="T3", kind="human", created_at=t_same),
+            ]
+        )
+        session.flush()
+        session.add(
+            ReviewRound(
+                id="rt1",
+                label_set_id="ls_t1",
+                model_in_version="custom_a",
+                model_out_version="v2",
+                status="completed",
+                record_ids_json=[],
+                started_at=t_same,
+                finished_at=t_same,
+            )
+        )
+        session.add(
+            ReviewRound(
+                id="rt2",
+                label_set_id="ls_t2",
+                model_in_version="custom_a",
+                model_out_version="zeta",
+                status="completed",
+                record_ids_json=[],
+                started_at=t_same,
+                finished_at=t_same,
+            )
+        )
+        session.commit()
+
+    rr1 = create_review_round(ReviewRoundCreateRequest(label_set_id="ls_t1", sample_size=1), store=store)
+    assert rr1.model_in_version == "v2"
+    rr2 = create_review_round(ReviewRoundCreateRequest(label_set_id="ls_t2", sample_size=1), store=store)
+    assert rr2.model_in_version == "zeta"
+
+    with store.get_sqlite_session() as session:
+        mc = session.get(ModelVersion, "custom_a")
+        mv2 = session.get(ModelVersion, "v2")
+        assert mc is not None
+        assert mv2 is not None
+        mc.applied = False
+        mv2.applied = True
+        session.add(
+            ReviewRound(
+                id="rt3",
+                label_set_id="ls_t3",
+                model_in_version="v2",
+                model_out_version="v10",
+                status="completed",
+                record_ids_json=[],
+                started_at=t_same,
+                finished_at=t_same,
+            )
+        )
+        session.commit()
+    rr3 = create_review_round(ReviewRoundCreateRequest(label_set_id="ls_t3", sample_size=1), store=store)
+    assert rr3.model_in_version == "v10"
+
+
+def test_oasis_metrics_negative_ipw_clamp_and_holdout_only_seen_pairs(tmp_path: Path) -> None:
+    """Verify max(0.0, tp/fp/fn/total_matches) clamps negative IPW estimates and holdout-only seen_pairs skips CTE fallback."""
+    store = _seed_oasis_unit_store(
+        tmp_path,
+        "oasis_clamp",
+        [("1", "2", 3.0, 0.90), ("3", "4", 0.2, 0.55), ("5", "6", -0.2, 0.45), ("7", "8", -3.0, 0.10)],
+    )
+    t0 = datetime.now(UTC)
+    with store.get_sqlite_session() as session:
+        session.add(
+            ReviewRound(
+                id="r_cl",
+                label_set_id="ls_human",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=["1:2"],
+                started_at=t0,
+            )
+        )
+        session.flush()
+        session.add(
+            Label(
+                label_set_id="ls_human",
+                round_id="r_cl",
+                uid_l="1",
+                src_l="people",
+                uid_r="2",
+                src_r="people",
+                clerical_match_score=0.0,
+                reviewer="r",
+                queue_source="uncertain",
+                created_at=t0,
+            )
+        )
+        session.commit()
+    m_neg_tp = list_review_rounds(label_set_id="ls_human", store=store)[0].oasis_metrics
+    assert m_neg_tp is not None
+    assert m_neg_tp.tp == 0.0
+    assert m_neg_tp.total_matches == 0.0
+
+    # Single label on p=0.55 with y=1.0 drives fp negative; separate label set on p=0.45 with y=0.0 drives fn negative
+    with store.get_sqlite_session() as session:
+        session.add_all(
+            [
+                LabelSet(id="ls_fp", name="FP", kind="human", created_at=t0),
+                LabelSet(id="ls_fn", name="FN", kind="human", created_at=t0),
+            ]
+        )
+        session.flush()
+        session.add_all(
+            [
+                ReviewRound(
+                    id="r_fp",
+                    label_set_id="ls_fp",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["3:4"],
+                    started_at=t0,
+                ),
+                ReviewRound(
+                    id="r_fn",
+                    label_set_id="ls_fn",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["5:6"],
+                    started_at=t0,
+                ),
+            ]
+        )
+        session.flush()
+        session.add_all(
+            [
+                Label(
+                    label_set_id="ls_fp",
+                    round_id="r_fp",
+                    uid_l="3",
+                    src_l="people",
+                    uid_r="4",
+                    src_r="people",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="uncertain",
+                    created_at=t0,
+                ),
+                Label(
+                    label_set_id="ls_fn",
+                    round_id="r_fn",
+                    uid_l="5",
+                    src_l="people",
+                    uid_r="6",
+                    src_r="people",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="uncertain",
+                    created_at=t0,
+                ),
+            ]
+        )
+        session.commit()
+    m_fp = list_review_rounds(label_set_id="ls_fp", store=store)[0].oasis_metrics
+    m_fn = list_review_rounds(label_set_id="ls_fn", store=store)[0].oasis_metrics
+    assert m_fp is not None
+    assert m_fn is not None
+    assert m_fp.fp == 0.0
+    assert m_fn.fn == 0.0
+
+    ho_store = _seed_oasis_unit_store(tmp_path, "oasis_ho_seen", [("1", "2", 0.5, 0.6)])
+    with ho_store.get_sqlite_session() as session:
+        session.add(
+            Label(
+                label_set_id="ls_holdout",
+                uid_l="1",
+                src_l="people",
+                uid_r="2",
+                src_r="people",
+                clerical_match_score=1.0,
+                reviewer="r",
+                queue_source="holdout",
+                created_at=t0,
+            )
+        )
+        session.commit()
+    with (
+        patch("fused_engine.api.routers.review.sample_review_batch_cte", wraps=sample_review_batch_cte) as spy_cte_ho,
+        pytest.raises(HTTPException) as ei_ho,
+    ):
+        create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=1, sampling_strategy="oasis"), store=ho_store
+        )
+    assert ei_ho.value.status_code == 422
+    assert spy_cte_ho.call_count == 0
+
+
+def test_round_candidates_min_weight_anchors_and_round_seed(tmp_path: Path) -> None:
+    """Verify _round_candidates_min_weight thresholds, anchor formatting, seen_uids full-batch skip, and round_seed arithmetic."""
+    store = _seed_oasis_unit_store(tmp_path, "oasis_mat_seed", [("1", "2", 2.0, 0.8), ("3", "4", 0.5, 0.6)])
+    cfg = store.read_config()
+    cfg["seed"] = 43
+    store.write_config(cfg)
+
+    with store.get_sqlite_session() as session:
+        mv = session.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.threshold_weight = 5.0
+        session.commit()
+    with patch(
+        "fused_engine.api.routers.review_rounds.sampling.materialize_round_candidates",
+        wraps=materialize_round_candidates,
+    ) as spy_mat:
+        create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=1, sampling_strategy="oasis"), store=store
+        )
+    assert spy_mat.call_count == 1
+    assert spy_mat.call_args.kwargs["min_weight"] == pytest.approx(-4.0, abs=1e-9)
+    assert all(":" not in a for a in spy_mat.call_args.args[2])
+
+    with store.get_sqlite_session() as session:
+        mv = session.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.threshold_weight = 1.0
+        session.commit()
+    with (
+        patch(
+            "fused_engine.api.routers.review_rounds.sampling.materialize_round_candidates",
+            wraps=materialize_round_candidates,
+        ) as spy_mat2,
+        patch("fused_engine.api.routers.review.sample_review_batch_cte", wraps=sample_review_batch_cte) as spy_cte_seed,
+    ):
+        create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=1, sampling_strategy="cte"), store=store
+        )
+    assert spy_cte_seed.call_args.kwargs["seed"] == 44
+    assert spy_mat2.call_args.kwargs["min_weight"] == pytest.approx(-5.0, abs=1e-9)
+
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("DROP TABLE review_pool")
+        con.execute(
+            "CREATE TABLE review_pool (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+        )
+        con.execute("INSERT INTO review_pool VALUES ('src_a', '7', 'src_a', '8', -8.0, 0.01)")
+    with (
+        patch(
+            "fused_engine.api.routers.review_rounds.sampling.materialize_round_candidates",
+            wraps=materialize_round_candidates,
+        ) as spy_mat3,
+        patch(
+            "fused_engine.api.routers.review_rounds.sampling.compute_oasis_f1_propensities_duckdb",
+            wraps=compute_oasis_f1_propensities_duckdb,
+        ) as spy_prop3,
+    ):
+        create_review_round(
+            ReviewRoundCreateRequest(label_set_id="ls_human", sample_size=1, sampling_strategy="oasis"), store=store
+        )
+    assert spy_prop3.call_count == 1
+    assert spy_mat3.call_args.kwargs["min_weight"] == pytest.approx(-8.0 - 1e-6, abs=1e-12)
+    assert spy_mat3.call_args.args[2] == ["src_a:7"]
