@@ -229,48 +229,37 @@ def _pool_prob_source_sql(con: DuckCon, pool_src: Any) -> str | None:
     return match_probability_sql(src_expr, cols)
 
 
-def _load_active_decided_labels(
-    store: ProjectStore, label_set_id: str | None = None
-) -> list[tuple[str, str, str, str, float]]:
+def _load_active_decided_labels(store: ProjectStore, label_set_id: str) -> list[tuple[str, str, str, str, float]]:
     sql = (
         "SELECT lc.src_l, CAST(lc.uid_l AS TEXT), lc.src_r, CAST(lc.uid_r AS TEXT), lc.clerical_match_score "
         "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
-        "WHERE ls.kind != 'holdout' AND lc.clerical_match_score IS NOT NULL"
+        "WHERE ls.kind != 'holdout' AND lc.label_set_id = :lsid "
+        "AND typeof(lc.clerical_match_score) IN ('real', 'integer') "
+        "AND lc.clerical_match_score >= 0.0 AND lc.clerical_match_score <= 1.0 "
+        "ORDER BY lc.created_at DESC, lc.id DESC"
     )
-    params: dict[str, Any] = {}
-    if label_set_id:
-        sql += " AND lc.label_set_id = :lsid"
-        params["lsid"] = label_set_id
-    sql += " ORDER BY lc.created_at DESC, lc.id DESC"
     with store.get_sqlite_session() as session:
-        rows = session.execute(text(sql), params).fetchall()
+        rows = session.execute(text(sql), {"lsid": label_set_id}).fetchall()
     out: list[tuple[str, str, str, str, float]] = []
     seen: set[tuple[str, str, str, str]] = set()
     for sl, ul, sr, ur, raw_score in rows:
-        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
-            continue
-        score = float(raw_score)
-        if not math.isfinite(score) or score < 0.0 or score > 1.0:
-            continue
-        s1, u1 = _canon_batch_src(sl), str(ul)
-        s2, u2 = _canon_batch_src(sr), str(ur)
-        key = (s1, u1, s2, u2) if (s1, u1) <= (s2, u2) else (s2, u2, s1, u1)
+        a, b = sorted(((_canon_batch_src(sl), str(ul)), (_canon_batch_src(sr), str(ur))))
+        key = (*a, *b)
         if key not in seen:
             seen.add(key)
-            out.append((*key, 1.0 if score >= 0.5 else 0.0))
+            out.append((*key, 1.0 if float(raw_score) >= 0.5 else 0.0))
     return out
 
 
 def _run_oasis_metrics_with_labels(
     con: DuckCon, meta: _PoolSourceMeta, decided: list[tuple[str, str, str, str, float]], thr_p: float
 ) -> dict[str, float] | None:
-    pop_tbl = f"_fuse_oasis_pop_{uuid.uuid4().hex[:10]}"
-    lbl_tbl = f"_fuse_oasis_lbl_{uuid.uuid4().hex[:10]}"
+    pop_tbl = f"_fuse_oasis_pop_{uuid.uuid4().hex}"
+    lbl_tbl = f"_fuse_oasis_lbl_{uuid.uuid4().hex}"
     q_pop, q_lbl = escape_identifier(pop_tbl), escape_identifier(lbl_tbl)
     q_uid_l, q_uid_r = escape_identifier(meta.uid_l), escape_identifier(meta.uid_r)
     ns_l, ns_r = _norm_src_sql(meta.src_l_expr), _norm_src_sql(meta.src_r_expr)
     prop_tbl: str | None = None
-    lbl_registered = False
     try:
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE {q_pop} AS "  # noqa: S608
@@ -291,27 +280,24 @@ def _run_oasis_metrics_with_labels(
             threshold_p=thr_p,
             order_by="row_idx ASC",
         )
-        if n_pop <= 0:
+        if not n_pop:
             return None
-        lbl_rows: list[tuple[int, str, str, str, str, float]] = []
-        for idx, (s1, u1, s2, u2, y_val) in enumerate(decided):
-            lbl_rows.append((idx, s1, u1, s2, u2, y_val))
-            if (s1, u1) != (s2, u2):
-                lbl_rows.append((idx, s2, u2, s1, u1, y_val))
-        con.register(
-            lbl_tbl,
-            pa.table(
-                {
-                    "lbl_idx": pa.array([r[0] for r in lbl_rows], type=pa.int64()),
-                    "s1": pa.array([r[1] for r in lbl_rows], type=pa.string()),
-                    "u1": pa.array([r[2] for r in lbl_rows], type=pa.string()),
-                    "s2": pa.array([r[3] for r in lbl_rows], type=pa.string()),
-                    "u2": pa.array([r[4] for r in lbl_rows], type=pa.string()),
-                    "y": pa.array([r[5] for r in lbl_rows], type=pa.float64()),
-                }
-            ),
+        lbl_rows = [
+            {"lbl_idx": idx, "s1": a, "u1": b, "s2": c, "u2": d, "y": y_val}
+            for idx, (s1, u1, s2, u2, y_val) in enumerate(decided)
+            for a, b, c, d in ((s1, u1, s2, u2), (s2, u2, s1, u1))
+        ]
+        lbl_schema = pa.schema(
+            [
+                ("lbl_idx", pa.int64()),
+                ("s1", pa.string()),
+                ("u1", pa.string()),
+                ("s2", pa.string()),
+                ("u2", pa.string()),
+                ("y", pa.float64()),
+            ]
         )
-        lbl_registered = True
+        con.register(lbl_tbl, pa.Table.from_pylist(lbl_rows, schema=lbl_schema))
         q_prop = escape_identifier(prop_tbl)
         join_pred = (
             "p.u_l = l.u1 AND p.u_r = l.u2 "
@@ -319,17 +305,16 @@ def _run_oasis_metrics_with_labels(
             "AND (l.s2 = 'default' OR p.ns_r = 'default' OR p.ns_r = l.s2)"
         )
         matched = con.execute(
-            f"SELECT p.match_probability, l.y, COALESCE(pr.propensity, 1.0 / CAST({int(n_pop)} AS DOUBLE)) "  # noqa: S608
-            f"FROM {q_lbl} l "
-            f"JOIN {q_pop} p ON ({join_pred}) "
-            f"LEFT JOIN {q_prop} pr ON pr.row_idx = p.row_idx "
-            f"QUALIFY ROW_NUMBER() OVER (PARTITION BY l.lbl_idx ORDER BY p.row_idx ASC) = 1"
+            f"SELECT mp, y, prop FROM ("  # noqa: S608
+            f"  SELECT p.match_probability AS mp, l.y AS y, "
+            f"         COALESCE(pr.propensity, 1.0 / CAST({int(n_pop)} AS DOUBLE)) AS prop "
+            f"  FROM {q_lbl} l "
+            f"  JOIN {q_pop} p ON ({join_pred}) "
+            f"  LEFT JOIN {q_prop} pr ON pr.row_idx = p.row_idx "
+            f"  QUALIFY ROW_NUMBER() OVER (PARTITION BY l.lbl_idx ORDER BY p.row_idx ASC) = 1"
+            f") WHERE prop IS NOT NULL AND isfinite(prop) AND prop > 0.0"
         ).fetchall()
-        sample_rows = [
-            (float(r[0]), float(r[1]), float(r[2]))
-            for r in matched
-            if r[2] is not None and math.isfinite(float(r[2])) and float(r[2]) > 0.0
-        ]
+        sample_rows = [(float(mp), float(y_val), float(prop)) for mp, y_val, prop in matched]
         return estimate_active_inference_metrics_duckdb(
             con,
             f"SELECT match_probability FROM {q_pop}",  # noqa: S608
@@ -337,37 +322,37 @@ def _run_oasis_metrics_with_labels(
             threshold_p=thr_p,
         )
     finally:
-        if lbl_registered:
+        with contextlib.suppress(Exception):
+            con.unregister(lbl_tbl)
+        with contextlib.suppress(Exception):
+            con.execute(f"DROP TABLE IF EXISTS {q_pop}")
+        if prop_tbl:
             with contextlib.suppress(Exception):
-                con.unregister(lbl_tbl)
-        for t in (pop_tbl, prop_tbl):
-            if t:
-                with contextlib.suppress(Exception):
-                    con.execute(f"DROP TABLE IF EXISTS {escape_identifier(t)}")
+                con.execute(f"DROP TABLE IF EXISTS {escape_identifier(prop_tbl)}")
 
 
 def _compute_round_oasis_metrics(
-    store: ProjectStore, model_ver: str, threshold_w: float, *, label_set_id: str | None = None
+    store: ProjectStore, model_ver: str, threshold_w: float, label_set_id: str
 ) -> OasisActiveInferenceMetrics | None:
     if not math.isfinite(float(threshold_w)):
         return None
     thr_p = match_weight_to_probability(float(threshold_w))
     decided: list[tuple[str, str, str, str, float]] = []
     with contextlib.suppress(Exception):
-        decided = _load_active_decided_labels(store, label_set_id=label_set_id)
+        decided = _load_active_decided_labels(store, label_set_id)
     with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
         pool_src, _ = _resolve_active_pool_sources(con, store, model_ver)
         res: dict[str, float] | None = None
         if decided:
             pref_uid = preferred_uid_from_cfg(store.read_config())
             meta = _describe_pool_source(con, pool_src, preferred_uid=pref_uid)
-            if meta is not None and meta.has_scores:
+            if meta is not None:
                 res = _run_oasis_metrics_with_labels(con, meta, decided, thr_p)
         if res is None:
             if not (prob_sql := _pool_prob_source_sql(con, pool_src)):
                 return None
             res = estimate_active_inference_metrics_duckdb(con, prob_sql, [], threshold_p=thr_p)
-        if res["population_size"] <= 0.0:
+        if not res["population_size"]:
             return None
         return OasisActiveInferenceMetrics(
             precision=res["precision"],
