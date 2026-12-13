@@ -485,7 +485,9 @@ def _norm_src_sql(src_expr: str) -> str:
 
 def _extract_ltt_clerical_band(cfg: Mapping[str, Any]) -> tuple[float, float] | None:
     ltt = cfg.get("ltt")
-    if not isinstance(ltt, Mapping) or ltt.get("enabled") is False:
+    if not isinstance(ltt, Mapping) or ltt.get("enabled") is False or ltt.get("certified") is False:
+        return None
+    if not (ltt.get("enabled") is True or ltt.get("certified") is True):
         return None
     raw_lo = ltt.get("lower_threshold") if ltt.get("lower_threshold") is not None else ltt.get("tau_lo")
     raw_hi = ltt.get("upper_threshold") if ltt.get("upper_threshold") is not None else ltt.get("tau_hi")
@@ -595,23 +597,23 @@ def _register_oasis_seen_pairs(con: DuckCon, seen_pairs: list[tuple[str, str, st
     if not seen_pairs:
         yield None
         return
-    canon: list[tuple[str, str, str, str]] = []
+    oriented: list[tuple[str, str, str, str]] = []
     seen_k: set[tuple[str, str, str, str]] = set()
     for sl, ul, sr, ur in seen_pairs:
         s1, u1, s2, u2 = _canon_batch_src(sl), str(ul), _canon_batch_src(sr), str(ur)
-        key = (s1, u1, s2, u2) if (s1, u1) <= (s2, u2) else (s2, u2, s1, u1)
-        if key not in seen_k:
-            seen_k.add(key)
-            canon.append(key)
+        for key in ((s1, u1, s2, u2), (s2, u2, s1, u1)):
+            if key not in seen_k:
+                seen_k.add(key)
+                oriented.append(key)
     tbl = f"_fuse_os_pairs_{uuid.uuid4().hex[:10]}"
     con.register(
         tbl,
         pa.table(
             {
-                "s1": pa.array([r[0] for r in canon], type=pa.string()),
-                "u1": pa.array([r[1] for r in canon], type=pa.string()),
-                "s2": pa.array([r[2] for r in canon], type=pa.string()),
-                "u2": pa.array([r[3] for r in canon], type=pa.string()),
+                "s1": pa.array([r[0] for r in oriented], type=pa.string()),
+                "u1": pa.array([r[1] for r in oriented], type=pa.string()),
+                "s2": pa.array([r[2] for r in oriented], type=pa.string()),
+                "u2": pa.array([r[3] for r in oriented], type=pa.string()),
             }
         ),
     )
@@ -626,17 +628,12 @@ def _oasis_pair_excl_sql(pair_tbl: str | None) -> str:
     if pair_tbl is None:
         return ""
     q_sp = escape_identifier(pair_tbl)
-    m1 = (
-        "(u_l = sp.u1 AND u_r = sp.u2 "
+    pred = (
+        "u_l = sp.u1 AND u_r = sp.u2 "
         "AND (sp.s1 = 'default' OR ns_l = 'default' OR ns_l = sp.s1) "
-        "AND (sp.s2 = 'default' OR ns_r = 'default' OR ns_r = sp.s2))"
+        "AND (sp.s2 = 'default' OR ns_r = 'default' OR ns_r = sp.s2)"
     )
-    m2 = (
-        "(u_l = sp.u2 AND u_r = sp.u1 "
-        "AND (sp.s2 = 'default' OR ns_l = 'default' OR ns_l = sp.s2) "
-        "AND (sp.s1 = 'default' OR ns_r = 'default' OR ns_r = sp.s1))"
-    )
-    return f" AND NOT EXISTS (SELECT 1 FROM {q_sp} sp WHERE {m1} OR {m2})"  # noqa: S608
+    return f" AND NOT EXISTS (SELECT 1 FROM {q_sp} sp WHERE {pred})"  # noqa: S608
 
 
 def _sample_oasis_pass(

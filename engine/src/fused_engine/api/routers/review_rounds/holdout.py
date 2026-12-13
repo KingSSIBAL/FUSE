@@ -293,35 +293,35 @@ def _run_oasis_metrics_with_labels(
         )
         if n_pop <= 0:
             return None
+        lbl_rows: list[tuple[int, str, str, str, str, float]] = []
+        for idx, (s1, u1, s2, u2, y_val) in enumerate(decided):
+            lbl_rows.append((idx, s1, u1, s2, u2, y_val))
+            if (s1, u1) != (s2, u2):
+                lbl_rows.append((idx, s2, u2, s1, u1, y_val))
         con.register(
             lbl_tbl,
             pa.table(
                 {
-                    "lbl_idx": pa.array(list(range(len(decided))), type=pa.int64()),
-                    "s1": pa.array([r[0] for r in decided], type=pa.string()),
-                    "u1": pa.array([r[1] for r in decided], type=pa.string()),
-                    "s2": pa.array([r[2] for r in decided], type=pa.string()),
-                    "u2": pa.array([r[3] for r in decided], type=pa.string()),
-                    "y": pa.array([r[4] for r in decided], type=pa.float64()),
+                    "lbl_idx": pa.array([r[0] for r in lbl_rows], type=pa.int64()),
+                    "s1": pa.array([r[1] for r in lbl_rows], type=pa.string()),
+                    "u1": pa.array([r[2] for r in lbl_rows], type=pa.string()),
+                    "s2": pa.array([r[3] for r in lbl_rows], type=pa.string()),
+                    "u2": pa.array([r[4] for r in lbl_rows], type=pa.string()),
+                    "y": pa.array([r[5] for r in lbl_rows], type=pa.float64()),
                 }
             ),
         )
         lbl_registered = True
         q_prop = escape_identifier(prop_tbl)
-        m1 = (
-            "(p.u_l = l.u1 AND p.u_r = l.u2 "
+        join_pred = (
+            "p.u_l = l.u1 AND p.u_r = l.u2 "
             "AND (l.s1 = 'default' OR p.ns_l = 'default' OR p.ns_l = l.s1) "
-            "AND (l.s2 = 'default' OR p.ns_r = 'default' OR p.ns_r = l.s2))"
-        )
-        m2 = (
-            "(p.u_l = l.u2 AND p.u_r = l.u1 "
-            "AND (l.s2 = 'default' OR p.ns_l = 'default' OR p.ns_l = l.s2) "
-            "AND (l.s1 = 'default' OR p.ns_r = 'default' OR p.ns_r = l.s1))"
+            "AND (l.s2 = 'default' OR p.ns_r = 'default' OR p.ns_r = l.s2)"
         )
         matched = con.execute(
             f"SELECT p.match_probability, l.y, COALESCE(pr.propensity, 1.0 / CAST({int(n_pop)} AS DOUBLE)) "  # noqa: S608
             f"FROM {q_lbl} l "
-            f"JOIN {q_pop} p ON ({m1} OR {m2}) "
+            f"JOIN {q_pop} p ON ({join_pred}) "
             f"LEFT JOIN {q_prop} pr ON pr.row_idx = p.row_idx "
             f"QUALIFY ROW_NUMBER() OVER (PARTITION BY l.lbl_idx ORDER BY p.row_idx ASC) = 1"
         ).fetchall()

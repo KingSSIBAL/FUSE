@@ -288,10 +288,13 @@ def test_oasis_sampling_ltt_clerical_filter_and_empty_422(tmp_path: Path) -> Non
     assert exc_info.value.status_code == 422
     assert exc_info.value.code == "LTT_CLERICAL_ZONE_EMPTY"
 
-    # Disabled or malformed LTT configs are ignored gracefully even when ltt_clerical_only=True
+    # Disabled, uncertified, or malformed LTT configs are ignored gracefully even when ltt_clerical_only=True
     for idx, ignored_ltt in enumerate(
         (
             {"enabled": False, "lower_threshold": 0.60, "upper_threshold": 0.90, "alpha": 0.05},
+            {"enabled": True, "certified": False, "lower_threshold": 0.60, "upper_threshold": 0.90},
+            {"certified": False, "lower_threshold": 0.60, "upper_threshold": 0.90},
+            {"lower_threshold": 0.60, "upper_threshold": 0.90},
             {"enabled": True, "lower_threshold": True, "upper_threshold": 0.90},
             {"enabled": True, "lower_threshold": "bad", "upper_threshold": 0.90},
             {"enabled": True, "lower_threshold": 0.80, "upper_threshold": 0.20},
@@ -383,9 +386,9 @@ def test_list_review_rounds_oasis_nonzero_sample_size_and_retrain_flag(tmp_path:
                 Label(
                     label_set_id="ls_human",
                     round_id=rr1.id,
-                    uid_l="5",
+                    uid_l="6",
                     src_l="people",
-                    uid_r="6",
+                    uid_r="5",
                     src_r="people",
                     clerical_match_score=1.0,
                     reviewer="rev",
