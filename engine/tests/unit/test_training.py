@@ -1027,7 +1027,8 @@ def test_unsupervised_empty_metrics_param_diffs_shorthand_tf_em_probe_and_clamp_
     with t_store.get_sqlite_session() as s:
         mv1 = s.get(ModelVersion, "v1")
         assert mv1 is not None
-        assert mv1.metrics_json == {}
+        assert set(mv1.metrics_json) == {"bayes_factor_monotonicity"}
+        assert mv1.metrics_json["bayes_factor_monotonicity"]["is_monotonic"] is True
         fn_lvls = mv1.settings_json["comparisons"][0]["comparison_levels"]
         assert any(lv.get("tf_adjustment_column") == "fn" for lv in fn_lvls)
 
