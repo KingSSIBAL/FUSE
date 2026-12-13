@@ -59,9 +59,21 @@ function Test-IsAdministrator {
     return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Get-AddressHostPart([string]$RawEndpoint) {
+    if ([string]::IsNullOrWhiteSpace($RawEndpoint)) { return "" }
+    $trimmed = $RawEndpoint.Trim()
+    if ($trimmed -match '^\[([^\]]+)\](?::\d+)?$') {
+        return $Matches[1]
+    }
+    if ($trimmed -match '^(\d{1,3}(?:\.\d{1,3}){3}):\d+$') {
+        return $Matches[1]
+    }
+    return $trimmed
+}
+
 function Test-IsLoopbackOrUnspecifiedAddress([string]$Address) {
-    if ([string]::IsNullOrWhiteSpace($Address)) { return $true }
-    $clean = $Address.Trim().Trim('[', ']')
+    $clean = Get-AddressHostPart -RawEndpoint $Address
+    if ([string]::IsNullOrWhiteSpace($clean)) { return $true }
     if ($clean -in @("0.0.0.0", "::", "*", "127.0.0.1", "::1", "localhost")) {
         return $true
     }
@@ -73,6 +85,107 @@ function Test-IsLoopbackOrUnspecifiedAddress([string]$Address) {
         }
     }
     return $false
+}
+
+function Assert-ZeroEgressAuditLogs {
+    param(
+        [Parameter(Mandatory = $true)][datetime]$AuditStartUtc,
+        [Parameter(Mandatory = $true)][string[]]$TargetBinaries,
+        [Parameter(Mandatory = $true)][int[]]$TrackedPids,
+        [string]$EtwEtlPath = "",
+        [switch]$RequireEtwFile = $false
+    )
+    $pidSet = New-Object System.Collections.Generic.HashSet[int]
+    foreach ($p in $TrackedPids) {
+        if ($p -gt 0) { [void]$pidSet.Add($p) }
+    }
+    $ntSuffixes = @($TargetBinaries | ForEach-Object { $_ -replace '^[A-Za-z]:', '' } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    $violations = New-Object System.Collections.Generic.List[string]
+
+    # 1. Inspect WFP / Windows Firewall Security events (5152/5157) using PID + NT device-path suffix matching.
+    $secEvents = @(
+        Get-WinEvent -FilterHashtable @{
+            LogName   = "Security"
+            Id        = @(5152, 5157)
+            StartTime = $AuditStartUtc
+        } -ErrorAction SilentlyContinue
+    )
+    foreach ($ev in $secEvents) {
+        $xml = $null
+        try { $xml = [xml]$ev.ToXml() } catch { continue }
+        $dataMap = @{}
+        foreach ($node in @($xml.Event.EventData.Data)) {
+            if ($node.Name) { $dataMap[[string]$node.Name] = [string]$node.'#text' }
+        }
+        $evPid = 0
+        $pidMatched = ($dataMap.ContainsKey("ProcessId") -and [int]::TryParse($dataMap["ProcessId"], [ref]$evPid) -and $pidSet.Contains($evPid))
+        $appName = if ($dataMap.ContainsKey("Application")) { $dataMap["Application"] } else { "" }
+        $pathMatched = $false
+        if (-not [string]::IsNullOrWhiteSpace($appName)) {
+            foreach ($suffix in $ntSuffixes) {
+                if ($appName.EndsWith($suffix, [System.StringComparison]::OrdinalIgnoreCase) -or
+                    $appName.IndexOf($suffix, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    $pathMatched = $true
+                    break
+                }
+            }
+        }
+        if ($pidMatched -or $pathMatched) {
+            $dest = if ($dataMap.ContainsKey("DestAddress")) { $dataMap["DestAddress"] } else { "" }
+            if ([string]::IsNullOrWhiteSpace($dest) -or -not (Test-IsLoopbackOrUnspecifiedAddress -Address $dest)) {
+                $violations.Add("Security/$($ev.Id) pid=$evPid app=$appName dest=$dest")
+            }
+        }
+    }
+
+    # 2. Inspect stopped ETW Microsoft-Windows-TCPIP trace file (.etl) for non-loopback remote endpoints.
+    if ($RequireEtwFile -and (-not (Test-Path -LiteralPath $EtwEtlPath -PathType Leaf))) {
+        throw "NFR-S1 zero-egress audit FAILED: expected ETW Microsoft-Windows-TCPIP trace file missing at '$EtwEtlPath'."
+    }
+    if (-not [string]::IsNullOrWhiteSpace($EtwEtlPath) -and (Test-Path -LiteralPath $EtwEtlPath -PathType Leaf)) {
+        $etwEvents = @()
+        try {
+            $etwEvents = @(Get-WinEvent -Path $EtwEtlPath -Oldest -ErrorAction Stop)
+        } catch {
+            if ($_.Exception.Message -notmatch 'No events were found') {
+                if ($RequireEtwFile) {
+                    throw "NFR-S1 zero-egress audit FAILED: unable to read ETW trace '$EtwEtlPath': $($_.Exception.Message)"
+                }
+            }
+        }
+        foreach ($ev in $etwEvents) {
+            $evPid = if ($null -ne $ev.ProcessId) { [int]$ev.ProcessId } else { 0 }
+            $xml = $null
+            try { $xml = [xml]$ev.ToXml() } catch { continue }
+            $dataNodes = @($xml.Event.EventData.Data)
+            $pidMatched = $pidSet.Contains($evPid)
+            if (-not $pidMatched) {
+                foreach ($node in $dataNodes) {
+                    $dPid = 0
+                    if ($node.Name -match '(?i)^p(rocess)?id$' -and [int]::TryParse([string]$node.'#text', [ref]$dPid) -and $pidSet.Contains($dPid)) {
+                        $pidMatched = $true
+                        $evPid = $dPid
+                        break
+                    }
+                }
+            }
+            if (-not $pidMatched) { continue }
+            foreach ($node in $dataNodes) {
+                $name = [string]$node.Name
+                $val = [string]$node.'#text'
+                if ([string]::IsNullOrWhiteSpace($val)) { continue }
+                if ($name -match '(?i)(remote|dst|dest|peer).*addr|(?i)ipaddress') {
+                    if (-not (Test-IsLoopbackOrUnspecifiedAddress -Address $val)) {
+                        $violations.Add("ETW-TCPIP pid=$evPid $name=$val")
+                    }
+                }
+            }
+        }
+    }
+
+    if ($violations.Count -gt 0) {
+        throw ("NFR-S1 zero-egress audit FAILED ($($violations.Count) non-loopback violation(s)): " + ($violations -join "; "))
+    }
 }
 
 function Find-WebView2Binaries([string]$StagedRoot) {
@@ -265,6 +378,8 @@ try {
             "128.0.0.0-255.255.255.255",
             "::2-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
         )
+        # Mark installed before the first New-NetFirewallRule so partial failures are always cleaned in finally.
+        $FirewallRulesInstalled = $true
         foreach ($bin in $TargetBinaries) {
             $leaf = Split-Path -Leaf $bin
             foreach ($proto in @("TCP", "UDP")) {
@@ -281,7 +396,6 @@ try {
                     -Enabled True | Out-Null
             }
         }
-        $FirewallRulesInstalled = $true
         Write-Host "Installed outbound non-loopback Windows Firewall block rules (Group=$RuleGroup) for $($TargetBinaries.Count) executable(s)."
 
         if (Test-Path -LiteralPath $LogmanPath -PathType Leaf) {
@@ -294,6 +408,8 @@ try {
             } elseif ($RequireFirewallAudit) {
                 throw "Failed to start ETW Microsoft-Windows-TCPIP session '$EtwSession' (logman exit=$LASTEXITCODE)."
             }
+        } elseif ($RequireFirewallAudit) {
+            throw "logman.exe not found at '$LogmanPath'; cannot run ETW Microsoft-Windows-TCPIP audit under -RequireFirewallAudit."
         }
     } else {
         Write-Warning "Running without Administrator privileges: using live TCP/UDP socket-table auditing only. Re-run elevated with -RequireFirewallAudit for kernel Windows Firewall + ETW Microsoft-Windows-TCPIP enforcement."
@@ -502,18 +618,33 @@ try {
         [void]$AllTrackedPids.Add($AppProc.Id)
 
         $AppSw = [System.Diagnostics.Stopwatch]::StartNew()
+        $observedStagedPy = $false
         while ($AppSw.ElapsedMilliseconds -lt 10000) {
+            if ($AppProc.HasExited) {
+                $errLogPath = Join-Path $LogsDir "startup_error.log"
+                $panicLogPath = Join-Path $LogsDir "rust_panic.log"
+                $errLog = if (Test-Path -LiteralPath $errLogPath) { Get-Content -LiteralPath $errLogPath -Raw } else { "<none>" }
+                $panicLog = if (Test-Path -LiteralPath $panicLogPath) { Get-Content -LiteralPath $panicLogPath -Raw } else { "<none>" }
+                throw "Staged FUSE.exe exited prematurely (code=$($AppProc.ExitCode)) during zero-egress desktop audit. startup_error.log=$errLog rust_panic.log=$panicLog"
+            }
             $childPy = Get-StagedProcesses -RootDir $ResolvedStageDir -Names @("python")
             $appPids = New-Object System.Collections.Generic.List[int]
             [void]$appPids.Add($AppProc.Id)
             foreach ($cp in $childPy) {
+                $observedStagedPy = $true
                 [void]$appPids.Add($cp.Id)
                 if (-not $AllTrackedPids.Contains($cp.Id)) { [void]$AllTrackedPids.Add($cp.Id) }
             }
             $scoped = Get-ScopedTrackedPids -ExplicitPids @($appPids.ToArray()) -Wv2DataDir $Wv2Dir
+            foreach ($sp in $scoped) {
+                if (-not $AllTrackedPids.Contains($sp)) { [void]$AllTrackedPids.Add($sp) }
+            }
             Assert-ZeroNonLoopbackSockets -TrackedPids $scoped -StageLabel "desktop-webview2"
-            if ($childPy.Count -ge 1 -and $AppSw.ElapsedMilliseconds -ge 3000) { break }
+            if ($observedStagedPy -and $AppSw.ElapsedMilliseconds -ge 3000) { break }
             Start-Sleep -Milliseconds 200
+        }
+        if (-not $observedStagedPy) {
+            throw "Staged FUSE.exe did not spawn child python.exe within 10s during zero-egress desktop audit."
         }
         if (-not $AppProc.HasExited) {
             $AppProc.Kill()
@@ -521,21 +652,18 @@ try {
         }
     }
 
-    # 4. Inspect Windows Security / WFP blocked outbound packet events (5152/5157) when elevated.
+    # 4. Stop ETW session before post-run inspection, then audit Security 5152/5157 + ETW tcpip.etl.
+    if ($EtwSessionStarted -and (Test-Path -LiteralPath $LogmanPath -PathType Leaf)) {
+        Invoke-NativeAllowStderr { & $LogmanPath stop $EtwSession -ets | Out-Null }
+        $EtwSessionStarted = $false
+    }
     if ($IsAdmin) {
-        $blockedEvents = @(
-            Get-WinEvent -FilterHashtable @{
-                LogName   = "Security"
-                Id        = @(5152, 5157)
-                StartTime = $AuditStartUtc
-            } -ErrorAction SilentlyContinue | Where-Object {
-                $msg = $_.Message
-                ($TargetBinaries | Where-Object { $msg -and $msg.IndexOf($_, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0
-            }
-        )
-        if ($blockedEvents.Count -gt 0) {
-            throw "NFR-S1 zero-egress audit FAILED: $($blockedEvents.Count) blocked outbound non-loopback packet event(s) detected in Security log."
-        }
+        Assert-ZeroEgressAuditLogs `
+            -AuditStartUtc $AuditStartUtc `
+            -TargetBinaries @($TargetBinaries.ToArray()) `
+            -TrackedPids @($AllTrackedPids.ToArray()) `
+            -EtwEtlPath $EtwEtlPath `
+            -RequireEtwFile:$RequireFirewallAudit
     }
 
     Write-Host "Zero-egress smoke test PASSED (NFR-S1): 0 non-loopback TCP/UDP packets observed across all 12 offline workflow stages."

@@ -136,9 +136,19 @@ def test_smoke_zero_egress_ps1_coverage_and_dry_run() -> None:
         "/outputs/export",
         "/queries/execute",
         "/charts/",
+        "Assert-ZeroEgressAuditLogs",
+        "Get-WinEvent -Path $EtwEtlPath",
+        "logman.exe not found",
+        "Staged FUSE.exe exited prematurely",
+        "Staged FUSE.exe did not spawn child python.exe",
         "finally {",
     ):
         assert required_token in src, f"Missing expected zero-egress token: {required_token}"
+
+    # Firewall cleanup flag must be set BEFORE the first New-NetFirewallRule call to prevent leaks on partial error.
+    assert src.index("$FirewallRulesInstalled = $true") < src.index("New-NetFirewallRule `")
+    # ETW session must be stopped BEFORE Assert-ZeroEgressAuditLogs inspects $EtwEtlPath.
+    assert src.index("& $LogmanPath stop $EtwSession -ets") < src.index("Assert-ZeroEgressAuditLogs `")
 
     proc = subprocess.run(
         _ps51_cmd("-File", str(script), "-UseEngineVenv", "-DryRun"), capture_output=True, text=True, check=False
