@@ -16,7 +16,9 @@ import {
   buildProjectConfig,
   typedProblemResponse
 } from '@/test/mswTyped';
+import * as EngineContextMod from '@/context/EngineContext';
 import { FilePickerIngest } from './FilePickerIngest';
+import { PreIngestPreviewModal } from './PreIngestPreviewModal';
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({ open: vi.fn() }));
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: vi.fn(() => false) }));
@@ -367,5 +369,48 @@ describe('PreIngestPreviewModal validation, cell formatting, and fallback branch
     expect(await screen.findByText('ok')).toBeInstanceOf(HTMLElement);
     expect((screen.getByTestId('preview-unique-id-select') as HTMLSelectElement).value).toBe('__row');
     expect((screen.getByTestId('confirm-ingest-btn') as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('PreIngestPreviewModal direct disconnected and closed states', () => {
+  beforeEach(resetIngestEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('handles closed modal and disconnected engine error', async () => {
+    vi.spyOn(EngineContextMod, 'useEngine').mockReturnValue({
+      status: 'error',
+      endpoint: null,
+      client: null,
+      error: null,
+      retryConnect: vi.fn(async () => {}),
+      isTauriMode: false,
+    });
+    const item = { id: 'i1', name: 'offline_src', path: 'C:/offline.csv', format: 'csv' as const, sizeBytes: 10 };
+    const { rerender } = renderWithProviders(
+      <PreIngestPreviewModal
+        opened={false}
+        items={[]}
+        defaultUniqueIdCol=""
+        defaultTruthCol=""
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    expect(screen.queryByTestId('pre-ingest-preview-modal')).toBeNull();
+
+    rerender(
+      <PreIngestPreviewModal
+        opened
+        items={[item]}
+        defaultUniqueIdCol=""
+        defaultTruthCol=""
+        onConfirm={vi.fn()}
+        onCancel={vi.fn()}
+      />,
+    );
+    const alert = await screen.findByTestId('preview-error-alert');
+    expect(alert.textContent).toContain('Engine client is not connected.');
   });
 });

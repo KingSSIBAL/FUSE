@@ -355,7 +355,7 @@ describe('waitForJob SSE-connected polling suppression & fallback (PA1-A8-04)', 
     expect(jobGetCount).toBe(0);
 
     disconnect();
-    streamCtrl.close();
+    closeStreamQuietly(streamCtrl);
     await vi.advanceTimersByTimeAsync(10);
     expect(jobGetCount).toBe(1);
 
@@ -367,6 +367,14 @@ describe('waitForJob SSE-connected polling suppression & fallback (PA1-A8-04)', 
     expect(jobGetCount).toBe(2);
   });
 });
+
+function closeStreamQuietly(controller: ReadableStreamDefaultController<Uint8Array> | undefined): void {
+  try {
+    controller?.close();
+  } catch {
+    /* already closed by MSW abort */
+  }
+}
 
 describe('waitForJob SSE reconnect catch-up poll & job-scoped stream isolation', () => {
   afterEach(cleanupClientTest);
@@ -435,7 +443,7 @@ describe('waitForJob SSE reconnect catch-up poll & job-scoped stream isolation',
     expect(polledIds.filter((x) => x === 'job_outage_done')).toHaveLength(2);
 
     stopGlobal();
-    streams.forEach((c) => c.close());
+    streams.forEach(closeStreamQuietly);
   });
 
   it('settles waitForJob on isCancelled and pre-completed jobs while SSE is connected (F-088)', async () => {
@@ -489,6 +497,6 @@ describe('waitForJob SSE reconnect catch-up poll & job-scoped stream isolation',
     await expect(cancelWait).resolves.toBeUndefined();
 
     stopSse();
-    streams.forEach((c) => c.close());
+    streams.forEach(closeStreamQuietly);
   });
 });

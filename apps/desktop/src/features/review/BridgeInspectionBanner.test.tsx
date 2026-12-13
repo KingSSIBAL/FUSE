@@ -66,4 +66,37 @@ describe('BridgeInspectionBanner: candidate loading, score display, resolve & er
     rerender(<BridgeInspectionBanner bridgeId={null} onReturn={onReturn} />);
     expect(screen.queryByTestId('bridge-resolve-new-cluster-btn')).toBeNull();
   });
+
+  it('extracts { bridges } payloads without scores, resolves new_cluster, and ignores unknown bridgeId', async () => {
+    const user = userEvent.setup();
+    const onResolved = vi.fn();
+    vi.spyOn(showToast, 'success').mockReturnValue('s2');
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/outputs/bridges', () =>
+        HttpResponse.json({
+          bridges: [
+            {
+              id: 'br_2',
+              record_id: 'r2',
+              candidate_cluster_ids: ['C9'],
+            },
+          ],
+        }),
+      ),
+      http.post('http://127.0.0.1:8001/api/v1/outputs/bridges/:id/resolve', () => HttpResponse.json({ ok: true })),
+    );
+
+    const { rerender } = renderWithProviders(
+      <BridgeInspectionBanner bridgeId="br_2" scoresVisible={false} onReturn={vi.fn()} onResolved={onResolved} />,
+    );
+    await waitFor(() => expect(screen.getByTestId('bridge-attach-cluster-select').textContent).toContain('Cluster C9'));
+    await user.click(screen.getByTestId('bridge-resolve-new-cluster-btn'));
+    await waitFor(() => expect(onResolved).toHaveBeenCalledWith('br_2', 'new_cluster'));
+
+    // Unknown bridgeId yields empty candidate select
+    rerender(<BridgeInspectionBanner bridgeId="br_missing" onReturn={vi.fn()} />);
+    await waitFor(() =>
+      expect(screen.getByTestId('bridge-attach-cluster-select').textContent).toContain('No candidate clusters'),
+    );
+  });
 });

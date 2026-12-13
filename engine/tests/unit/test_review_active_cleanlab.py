@@ -829,17 +829,22 @@ def test_beta_calibration_and_ltt_permutation_hypothesis(raw_probs: list[float],
 
     rng = random.Random(seed)
     ys = [1 if p >= 0.5 else 0 for p in raw_probs]
-    a, b, c, eta = fit_noise_aware_beta_calibration(raw_probs, ys, max_eta=max_eta)
+    a, b, c, e01, e10 = cal_mod.fit_asymmetric_beta_calibration(raw_probs, ys, max_eta=max_eta)
+    a_sym, b_sym, c_sym, eta = fit_noise_aware_beta_calibration(raw_probs, ys, max_eta=max_eta)
+    assert (a_sym, b_sym, c_sym) == (a, b, c)
+    assert eta == pytest.approx(0.5 * (e01 + e10), abs=1e-12)
     assert a >= 0.0
     assert b >= 0.0
+    assert 0.0 <= e01 <= max_eta + 1e-12
+    assert 0.0 <= e10 <= max_eta + 1e-12
     assert 0.0 <= eta <= max_eta + 1e-12
     clipped = [review_mod._clip_prob(p) for p in raw_probs]
     lp = [math.log(p) for p in clipped]
     l1p = [math.log(1.0 - p) for p in clipped]
     yf = [float(y) for y in ys]
     assert (
-        cal_mod._beta_nll((a, b, c, eta), lp, l1p, yf, max_eta)
-        <= cal_mod._beta_nll((1.0, 1.0, 0.0, 0.0), lp, l1p, yf, max_eta) + 1e-7
+        cal_mod._beta_nll((a, b, c, e01, e10), lp, l1p, yf, max_eta)
+        <= cal_mod._beta_nll((1.0, 1.0, 0.0, 0.0, 0.0), lp, l1p, yf, max_eta) + 1e-7
     )
     sorted_p = sorted(raw_probs)
     cal_sorted = apply_beta_calibration(sorted_p, a, b, c)

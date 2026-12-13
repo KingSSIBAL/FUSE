@@ -246,7 +246,7 @@ def _has_non_spillable_or_heavy_op(m: MacroDefinition, expr: str) -> bool:
     with suppress(Exception):
         a = sqlglot.parse_one(expr, read="duckdb")
         fs = [(f.name if isinstance(f, exp.Anonymous) else f.sql_name()).lower() for f in a.find_all(exp.Func)]
-        ag = a.find(exp.AggFunc, exp.Pivot, exp.SortArray, exp.ArrayFilter, exp.Transform)
+        ag = a.find(exp.AggFunc, exp.Pivot, exp.ArraySort, exp.ArrayFilter, exp.Transform)
         return bool(ag or any(x in fn for fn in fs for x in NON_SPILLABLE_FUNCS))
     return False
 

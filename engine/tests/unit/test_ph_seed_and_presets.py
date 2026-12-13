@@ -102,7 +102,7 @@ def test_dba_constants_and_spillable_sqlglot_ast() -> None:
     # Act
     parsed = sqlglot.parse_one(expr_sql, read="duckdb")
     funcs = [(f.name if isinstance(f, exp.Anonymous) else f.sql_name()).lower() for f in parsed.find_all(exp.Func)]
-    non_spill = parsed.find(exp.AggFunc, exp.Pivot, exp.SortArray, exp.ArrayFilter, exp.Transform)
+    non_spill = parsed.find(exp.AggFunc, exp.Pivot, exp.ArraySort, exp.ArrayFilter, exp.Transform)
 
     # Assert
     assert STRIP_DBA_STEP == "strip_dba_boilerplate"

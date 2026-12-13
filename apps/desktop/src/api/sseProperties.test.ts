@@ -213,6 +213,14 @@ describe('connectSSE fast-check Last-Event-ID monotonicity & deduplication', () 
   });
 });
 
+function closeStreamQuietly(controller: ReadableStreamDefaultController<Uint8Array> | undefined): void {
+  try {
+    controller?.close();
+  } catch {
+    /* already closed by MSW abort */
+  }
+}
+
 describe('connectSSE global vs job-filtered connection status tracking', () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -257,7 +265,7 @@ describe('connectSSE global vs job-filtered connection status tracking', () => {
 
     stopGlobal();
     stopFiltered();
-    openStreams.forEach((c) => c.close());
+    openStreams.forEach(closeStreamQuietly);
     unsub();
     expect(isSSEConnected()).toBe(false);
     expect(observed).toEqual([true, false]);
@@ -296,11 +304,7 @@ describe('connectSSE global vs job-filtered connection status tracking', () => {
     await Promise.resolve();
     expect(isSSEConnected()).toBe(false);
     expect(statuses).not.toContain('connected');
-    try {
-      streamCtrl?.close();
-    } catch {
-      /* ignore */
-    }
+    closeStreamQuietly(streamCtrl);
 
     let resyncCtrl!: ReadableStreamDefaultController<Uint8Array>;
     const enc = new TextEncoder();
@@ -331,6 +335,6 @@ describe('connectSSE global vs job-filtered connection status tracking', () => {
       expect(seenEvents.map((e) => e.event_type)).toEqual(['job.progress', 'engine.resync', 'job.started', 'job.done']),
     );
     stopResync();
-    resyncCtrl.close();
+    closeStreamQuietly(resyncCtrl);
   });
 });

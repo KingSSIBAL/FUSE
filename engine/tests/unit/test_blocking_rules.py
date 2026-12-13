@@ -151,7 +151,8 @@ async def test_p11_or_autosplit_equijoin_anchor_and_routes(client: AsyncClient) 
     assert "l." in norm
     assert "r." in norm
     assert not norm.endswith(";")
-    assert "list_intersect" in validate_blocking_sql("list_intersect(l.p, r.p) > 0").lower()
+    norm_intersect = validate_blocking_sql("list_intersect(l.p, r.p) > 0").lower()
+    assert "list_intersect" in norm_intersect or "array_intersect" in norm_intersect
     assert "array_has_any" in validate_blocking_sql("array_has_any(l.t, r.t)").lower()
 
     v_ok = (await client.post("/api/v1/blocking/validate", json={"rule_sql": "l.a = r.a OR l.b = r.b"})).json()

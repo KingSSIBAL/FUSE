@@ -1,3 +1,4 @@
+// @vitest-environment node
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { ModelVersionSummary, ReviewRoundDetailResponse } from '@/api/generated/model';
 import { useReviewStore } from '@/state/useReviewStore';

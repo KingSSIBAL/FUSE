@@ -36,6 +36,10 @@ updates:
     cooldown:
       default-days: 7
     open-pull-requests-limit: 5
+    ignore:
+      # FUSE is pinned to React 18 + Mantine v7 (GEMINI.md §1); Mantine v9 requires React 19 (`use()`).
+      - dependency-name: "@mantine/*"
+        update-types: ["version-update:semver-major"]
     groups:
       js-minor-patch:
         update-types:

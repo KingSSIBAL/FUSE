@@ -8,7 +8,6 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
-import pyarrow.compute as pc
 
 from fused_engine.normalize.compiler import (
     _NFKC_ZERO_WIDTH_RE,
@@ -125,7 +124,12 @@ def _eval_plan_on_chunk(
         else:
             tbl = _eval_sql_run_arrow(cur, tbl, payload[0], payload[1])
     cur_col = tbl.column("__cur_val")
-    norm_col = pc.if_else(pc.is_null(raw_col), pa.scalar(None, type=cur_col.type), cur_col) if mask_nulls else cur_col
+    if mask_nulls:
+        import pyarrow.compute as pc
+
+        norm_col = pc.if_else(pc.is_null(raw_col), pa.scalar(None, type=cur_col.type), cur_col)
+    else:
+        norm_col = cur_col
     return pa.table({"__raw_val": raw_col, "__norm_val": norm_col})
 
 

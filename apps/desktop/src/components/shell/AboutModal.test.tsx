@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi, type MockInstance } from 'vitest';
 import { act, cleanup, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { MantineProvider, createTheme } from '@mantine/core';
@@ -35,7 +35,9 @@ const DARK_TEST_THEME = createTheme({
   },
 });
 
-function mockOnlineEngine(overrides: Partial<EngineContextValue> = {}): ReturnType<typeof vi.spyOn> {
+function mockOnlineEngine(
+  overrides: Partial<EngineContextValue> = {},
+): MockInstance<typeof EngineContextMod.useEngine> {
   const resolvedEndpoint =
     overrides.endpoint === undefined ? { ...TEST_ENDPOINT, version: '0.5.0' } : overrides.endpoint;
   return vi.spyOn(EngineContextMod, 'useEngine').mockReturnValue({

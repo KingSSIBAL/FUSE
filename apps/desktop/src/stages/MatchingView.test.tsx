@@ -427,3 +427,56 @@ describe('MatchingView config soft-lock UI during matching-affecting heavy jobs'
     expect(screen.queryByTestId('config-soft-lock-banner')).toBeNull();
   });
 });
+
+describe('MatchingView diagnostics fallback and job completion metadata sync', () => {
+  beforeEach(resetMatchingStore);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('redirects diagnostics tab to predict without model/predictions, hydrates clusters_count, and syncs done jobs', async () => {
+    useUIStore.getState().updateProjectMetadata({ hasModel: false, hasPredictions: false, hasClusters: false });
+    useUIStore.getState().setActiveSubStep('matching', 'diagnostics');
+    server.use(
+      http.get('*/api/v1/predict/status', () => HttpResponse.json({ scored_pairs_count: 0, clusters_count: 0 })),
+      http.get('*/api/v1/projects/config', () => HttpResponse.json(buildProjectConfig({ sources: [] }))),
+      http.get('*/api/v1/tables', () => HttpResponse.json([])),
+    );
+
+    const { unmount } = renderWithProviders(<MatchingView />);
+    expect(screen.getByRole('tab', { name: /Predict & Cluster/i }).getAttribute('aria-selected')).toBe('true');
+    expect((screen.getByRole('tab', { name: /Diagnostics \(Train or Predict first\)/i }) as HTMLButtonElement).disabled).toBe(true);
+
+    // Transition predict job to done -> sets hasPredictions
+    act(() => {
+      useJobProgressStore.getState().updateProgress({ jobId: 'j_p1', step: 'predict', progress: 0.5, status: 'running' });
+    });
+    act(() => {
+      useJobProgressStore.getState().updateProgress({ jobId: 'j_p1', step: 'predict', progress: 1, status: 'done' });
+    });
+    expect(useUIStore.getState().projectMetadata?.hasPredictions).toBe(true);
+
+    // Transition cluster job to done -> sets hasClusters + matching done
+    act(() => {
+      useJobProgressStore.getState().updateProgress({ jobId: 'j_c1', step: 'cluster', progress: 0.5, status: 'running' });
+    });
+    act(() => {
+      useJobProgressStore.getState().updateProgress({ jobId: 'j_c1', step: 'cluster', progress: 1, status: 'done' });
+    });
+    expect(useUIStore.getState().projectMetadata?.hasClusters).toBe(true);
+    unmount();
+
+    // Hydrate clusters_count > 0 from /predict/status
+    resetMatchingStore();
+    server.use(
+      http.get('*/api/v1/predict/status', () =>
+        HttpResponse.json({ scored_pairs_count: 10, clusters_count: 4, full_ready: true }),
+      ),
+      http.get('*/api/v1/projects/config', () => HttpResponse.json(buildProjectConfig({ sources: [] }))),
+      http.get('*/api/v1/tables', () => HttpResponse.json([])),
+      http.get('*/api/v1/blocking/rules', () => HttpResponse.json([])),
+    );
+    renderWithProviders(<MatchingView />);
+    await waitFor(() => expect(useUIStore.getState().projectMetadata?.hasClusters).toBe(true));
+  });
+});

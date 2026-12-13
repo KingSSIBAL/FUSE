@@ -556,7 +556,7 @@ def test_null_if_empty_string_and_substring_zero_length(norm_con: duckdb.DuckDBP
 
 
 def test_nonspillable_ast_nodes_trigger_distinct_values() -> None:
-    """Verify SortArray, ArrayFilter, and Transform AST nodes are detected as non-spillable ops."""
+    """Verify ArraySort, ArrayFilter, and Transform AST nodes are detected as non-spillable ops."""
     for fn_sql in (
         "array_to_string(list_sort(str_split({col}, ' ')), ' ')",
         "array_to_string(array_sort(str_split({col}, ' ')), ' ')",

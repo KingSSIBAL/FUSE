@@ -22,6 +22,9 @@ const CLIENT = new ApiClient({
 
 describe('useLibraries: loading, dedupe, search, add, import, export & delete', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(open).mockReset();
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     useUIStore.getState().setSelectedProject('p_lib');
   });
@@ -105,6 +108,9 @@ describe('useLibraries: loading, dedupe, search, add, import, export & delete', 
 
 describe('useLibraries: CSV import/export & project reset', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(open).mockReset();
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     useUIStore.getState().setSelectedProject('p_lib');
   });
@@ -175,6 +181,9 @@ describe('useLibraries: CSV import/export & project reset', () => {
 
 describe('useLibraries: null client, load errors, fallback responses & filtered refresh failures', () => {
   beforeEach(() => {
+    vi.mocked(isTauri).mockReturnValue(false);
+    vi.mocked(open).mockReset();
+    vi.mocked(save).mockReset();
     useUIStore.getState().resetUIStore();
     useUIStore.getState().setSelectedProject('p_lib_edge');
   });

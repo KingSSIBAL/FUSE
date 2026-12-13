@@ -82,7 +82,7 @@ fn default_version() -> String {
 pub fn generate_secret_token() -> String {
     use std::fmt::Write;
     let mut bytes = [0u8; 32];
-    rand::thread_rng().fill_bytes(&mut bytes);
+    rand::rng().fill_bytes(&mut bytes);
     bytes.iter().fold(String::with_capacity(64), |mut acc, b| {
         let _ = write!(acc, "{b:02x}");
         acc

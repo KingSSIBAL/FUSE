@@ -309,11 +309,20 @@ fn test_ipc_spawn_health_watchdog_poisoned_lock_and_stop_while_parked() -> TestR
         );
         let err_log = logs_dir.join("startup_error.log");
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while !err_log.is_file() && std::time::Instant::now() < deadline {
+        let mut body = String::new();
+        while std::time::Instant::now() < deadline {
+            if let Ok(content) = fs::read_to_string(&err_log) {
+                body = content;
+                if body.contains("Engine health watchdog halted") {
+                    break;
+                }
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let body = fs::read_to_string(&err_log)?;
-        assert!(body.contains("Engine health watchdog halted"));
+        assert!(
+            body.contains("Engine health watchdog halted"),
+            "startup_error.log body was: {body:?}"
+        );
 
         // 2. Circuit breaker trips, parks, and exits cleanly on stop signal without re-arming.
         let (app_park, _wv_park) = build_mock_app()?;
