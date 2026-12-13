@@ -365,3 +365,119 @@ def test_cr_shard_combined_with_diff_and_invalid_inputs(tmp_path: Path, capsys: 
     for bad_spec in ("3/3", "-1/2", "0/0", "1/0", "abc", "1/2/3", "", "0/2 ", "\u00b2/3"):
         assert cr_filter.main([str(db_bad), "--shard", bad_spec]) == 2
     assert _remaining_job_ids(db_bad) == {r[0] for r in rows}
+
+
+def test_cr_filter_prunes_logger_args_and_preserves_keywords_calls_and_non_loggers(tmp_path: Path) -> None:
+    """Verify real Cosmic Ray mutants in pure logger positional args are pruned while extra=, calls, and non-loggers stay."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    src = (
+        "import logging\n"
+        "logger = logging.getLogger(__name__)\n"
+        "_log = logging.getLogger('sub')\n"
+        "def compute(v: int) -> int:\n"
+        "    return v * 2\n"
+        "class Box:\n"
+        "    def __init__(self, logger_obj: logging.Logger) -> None:\n"
+        "        self.logger = logger_obj\n"
+        "    def run(self, a: int, b: int, flag: bool, client: logging.Logger) -> int:\n"
+        "        logger.debug('d %s %s', 1 + 2, not flag)\n"
+        "        _log.info('i %s', a + 3, extra={'k': 4 + 5}, stacklevel=1 + 1)\n"
+        "        self.logger.warning(f'res={compute(a > 0)} count={b + 1}')\n"
+        "        logging.getLogger(__name__).error('err %s', compute(b + 2), exc_info=True)\n"
+        "        logger.exception('walrus %s', (w := a + 4))\n"
+        "        logger.info('guard %s', compute(a + 5) if a > 0 else 0)\n"
+        "        client.info('client %s', 6 + 7)\n"
+        "        status_ok = client.error('status %s', b > 0)\n"
+        "        return w + (1 if status_ok else 0)\n"
+    )
+    mod = tmp_path / "log_mod.py"
+    mod.write_text(src, encoding="utf-8")
+    db = _init_cr_db(tmp_path, mod)
+    before_rows = _remaining_rows(db)
+
+    # Act
+    removed = cr_filter.filter_session_db(db)
+    kept = _remaining_rows(db)
+
+    # Assert: pure positional args on logger.debug/info/warning/error/exception are pruned (lines 10, 11 args, 12 `b + 1`)
+    assert removed > 0
+    assert len(kept) < len(before_rows)
+    assert all(row != 10 for row, *_ in kept)
+    # Line 11: positional `a + 3` (cols 26..31) pruned; `extra={'k': 4 + 5}` (44..49) & `stacklevel=1 + 1` (63..68) kept
+    assert not any(row == 11 and sc < 33 for row, sc, *_ in kept)
+    assert any(row == 11 and 33 <= sc < 52 for row, sc, *_ in kept)
+    assert any(row == 11 and sc >= 52 for row, sc, *_ in kept)
+    # Line 12: f-string call `compute(a > 0)` (cols 35..49) kept; non-call interpolation `b + 1` (cols 58..63) pruned
+    assert any(row == 12 and 35 <= sc <= 49 for row, sc, *_ in kept)
+    assert not any(row == 12 and sc >= 58 for row, sc, *_ in kept)
+    # Line 13: `compute(b + 2)` (cols 52..66) & `exc_info=True` (cols >= 68) kept; line 14: walrus kept; line 15: guarded call kept
+    assert any(row == 13 and 52 <= sc <= 66 for row, sc, *_ in kept)
+    assert any(row == 13 and sc >= 68 for row, sc, *_ in kept)
+    assert any(row == 14 for row, *_ in kept)
+    assert any(row == 15 for row, *_ in kept)
+    # Lines 16-17: non-logger receivers (`client.info`, `client.error`) never pruned
+    assert any(row == 16 for row, *_ in kept)
+    assert any(row == 17 for row, *_ in kept)
+
+
+def test_cr_filter_prunes_repr_string_literals_and_works_with_or_without_pep563(tmp_path: Path) -> None:
+    """Verify __repr__ string literals are pruned regardless of PEP-563 while behavioral __repr__ logic stays."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    body = (
+        "import logging\n"
+        "logger = logging.getLogger(__name__)\n"
+        "class Item:\n"
+        "    def __init__(self, x: int, mode: str) -> None:\n"
+        "        self.x = x\n"
+        "        self.mode = mode\n"
+        "    def compute(self, n: int) -> int:\n"
+        "        return self.x + n\n"
+        "    def __repr__(self) -> str:\n"
+        "        val = self.compute(1 + 2)\n"
+        "        if self.mode == 'raw':\n"
+        "            return 'Item(raw)'\n"
+        "        if self.x > 0:\n"
+        "            return f'Item(x={self.x}, val={val})'\n"
+        "        return 'Item(empty)'\n"
+        "def helper() -> str:\n"
+        "    logger.info('helper %s', 1 + 2)\n"
+        "    return 'outside'\n"
+    )
+    for use_pep563 in (False, True):
+        prefix = "from __future__ import annotations\n" if use_pep563 else ""
+        offset = 1 if use_pep563 else 0
+        mod = tmp_path / f"repr_{'pep' if use_pep563 else 'plain'}.py"
+        mod.write_text(prefix + body, encoding="utf-8")
+
+        # Act: collect spans directly and run real Cosmic Ray init + filter
+        spans = cr_filter.collect_unevaluated_spans(mod)
+        db = _init_cr_db(tmp_path, mod)
+        removed = cr_filter.filter_session_db(db)
+        kept = _remaining_rows(db)
+
+        # Assert: string literals on lines 12, 14 (f-string chunks), 15 (+offset) are in spans; compare 'raw', behavioral lines 10/11/13, and 'outside' line 18 are NOT
+        span_lines = {sp[0][0] for sp in spans}
+        assert {12 + offset, 14 + offset, 15 + offset, 17 + offset}.issubset(span_lines)
+        assert not ({10 + offset, 11 + offset, 13 + offset, 18 + offset} & span_lines)
+        assert removed > 0
+        # Real CR mutants inside __repr__ behavioral lines (10, 11, 13) and helper return (18) remain intact, while logger arg (17) is pruned
+        assert any(row == 10 + offset for row, *_ in kept)
+        assert any(row == 11 + offset for row, *_ in kept)
+        assert any(row == 13 + offset for row, *_ in kept)
+        assert not any(row == 17 + offset for row, *_ in kept)
+
+        # Synthetic mutant spans verify string-literal mutant pruning inside __repr__ vs preservation outside __repr__
+        synth_db = tmp_path / f"synth_{'pep' if use_pep563 else 'plain'}.sqlite"
+        _seed_synthetic_db(
+            synth_db,
+            [
+                ("repr_lit", str(mod), 12 + offset, 19, 12 + offset, 30),
+                ("repr_fstr_chunk", str(mod), 14 + offset, 21, 14 + offset, 28),
+                ("repr_compare_str", str(mod), 11 + offset, 24, 11 + offset, 29),
+                ("outside_str", str(mod), 18 + offset, 11, 18 + offset, 20),
+            ],
+        )
+        assert cr_filter.filter_session_db(synth_db) == 2
+        assert _remaining_job_ids(synth_db) == {"repr_compare_str", "outside_str"}
