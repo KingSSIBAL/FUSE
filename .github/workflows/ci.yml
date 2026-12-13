@@ -618,7 +618,7 @@ jobs:
           PY
 
   verify-e2e:
-    name: Verify E2E (${{ matrix.shard }}/4)
+    name: Verify E2E (${{ matrix.shard }}/2)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     needs: [changes]
@@ -630,7 +630,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: [1, 2, 3, 4]
+        shard: [1, 2]
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -702,7 +702,7 @@ jobs:
         env:
           VITE_PREVIEW: "1"
           SHARD: ${{ matrix.shard }}
-        run: pnpm --dir apps/desktop exec playwright test --shard="${SHARD}/4"
+        run: pnpm --dir apps/desktop exec playwright test --shard="${SHARD}/2"
 
       - name: Run CycloneDX SBOM gate
         if: matrix.shard == 1
