@@ -231,11 +231,11 @@ def _format_topology_entry(
 
 
 def _summarize_topology_entries(topo_by_cid: Mapping[str, Mapping[str, Any]]) -> tuple[int, float | None]:
-    ktruss_count = sum(1 for item in topo_by_cid.values() if bool(item.get("is_ktruss_hairball")))
+    ktruss_count = sum(bool(item.get("is_ktruss_hairball")) for item in topo_by_cid.values())
     multi_confs = [
         float(item["maxst_bottleneck_confidence"])
         for item in topo_by_cid.values()
-        if int(item.get("size") or 0) >= 2 and item.get("maxst_bottleneck_confidence") is not None
+        if int(item.get("size", 0)) >= 2 and item.get("maxst_bottleneck_confidence") is not None
     ]
     return ktruss_count, (min(multi_confs) if multi_confs else None)
 
@@ -243,7 +243,7 @@ def _summarize_topology_entries(topo_by_cid: Mapping[str, Mapping[str, Any]]) ->
 def _format_suspicious_topology_item(
     entry: Mapping[str, Any], *, hb_limit: int, hb_edge_limit: int
 ) -> dict[str, Any] | None:
-    sz = int(entry.get("size") or 0)
+    sz = int(entry.get("size", 0))
     raw_dens = entry.get("density")
     dens = float(raw_dens) if isinstance(raw_dens, (int, float)) and not isinstance(raw_dens, bool) else 1.0
     is_hb = bool(entry.get("is_oversized_hairball"))
@@ -287,11 +287,9 @@ def _fetch_bounded_touched_edges(
     con: duckdb.DuckDBPyConnection, cte: str, fetch_cids: list[str]
 ) -> dict[str, list[tuple[str, str, float]]]:
     edges_by_cid: dict[str, list[tuple[str, str, float]]] = defaultdict(list)
-    if not fetch_cids:
-        return edges_by_cid
     rows = con.execute(f"{cte}SELECT cid, u_l, u_r, match_probability FROM dedup_edges", [fetch_cids]).fetchall()  # noqa: S608
     for cid_r, ul, ur, mp in rows:
-        edges_by_cid[str(cid_r)].append((str(ul), str(ur), float(mp) if mp is not None else 0.0))
+        edges_by_cid[str(cid_r)].append((str(ul), str(ur), float(mp)))
     return edges_by_cid
 
 
@@ -318,7 +316,7 @@ def _evaluate_eligible_clusters(
         f"{cte}SELECT cid, COUNT(*)::BIGINT FROM dedup_edges GROUP BY cid",  # noqa: S608
         [list(elig_sizes)],
     ).fetchall()
-    edge_counts = {str(cid_r): int(cnt or 0) for cid_r, cnt in cnt_rows}
+    edge_counts = {str(cid_r): int(cnt) for cid_r, cnt in cnt_rows}
     fetch_cids: list[str] = []
     for cid, sz in elig_sizes.items():
         ec = edge_counts.get(cid, 0)
@@ -328,10 +326,10 @@ def _evaluate_eligible_clusters(
             out[cid] = _format_topology_entry(cid, sz, 0, is_oversized=(sz > hb_limit), is_ktruss=(sz >= 4), conf=0.0)
         else:
             fetch_cids.append(cid)
-    edges_by_cid = _fetch_bounded_touched_edges(con, cte, fetch_cids)
     if fetch_cids:
         from fused_engine.cluster.correlation import topology as corr_topo
 
+        edges_by_cid = _fetch_bounded_touched_edges(con, cte, fetch_cids)
         for cid in fetch_cids:
             sz, ec = elig_sizes[cid], edge_counts[cid]
             is_khb, conf = corr_topo.compute_cluster_topology_diagnostics(
@@ -384,7 +382,7 @@ def compute_incremental_cluster_topology(
     out: dict[str, dict[str, Any]] = {}
     elig_sizes: dict[str, int] = {}
     for raw_cid, raw_sz in size_rows:
-        cid, sz = str(raw_cid), int(raw_sz or 0)
+        cid, sz = str(raw_cid), int(raw_sz)
         if sz <= 1:
             out[cid] = _format_topology_entry(cid, sz, 0, is_oversized=False, is_ktruss=False, conf=1.0)
         elif sz > max_vertices:

@@ -36,6 +36,1427 @@ def _lnk(uid: str, *ws: tuple[str, float]) -> dict[str, Any]:
     return {"unique_id": uid, "candidate_links": [{"target_uid": t, "match_weight": w} for t, w in ws]}
 
 
+def test_wave4_topology_uid_sql_case_and_suspicious_reasons() -> None:
+    """Cover mixed-case prefix lowering, exact col_low set guards, 4-decimal rounding, and compound suspicious reasons."""
+    from fused_engine.cluster.incremental_subgraph import topology as topo
+
+    # Exact 2-column col_low + is_ms=False with source_dataset cols + mixed-case canonical prefix lowering
+    cmap = {"srca": "SalesA", "srcb": "SalesB"}
+    u_exact = topo._existing_edge_uid_sql(
+        {"source_dataset_l", "source_dataset_r"}, '"unique_id_l"', '"unique_id_r"', cmap, is_ms=True
+    )
+    assert "LOWER(" in u_exact[0]
+    assert "LOWER(" in u_exact[1]
+    u_ss = topo._existing_edge_uid_sql(
+        {"source_dataset_l", "source_dataset_r", "unique_id_l", "unique_id_r"},
+        '"unique_id_l"',
+        '"unique_id_r"',
+        None,
+        is_ms=False,
+    )
+    assert u_ss == ('CAST(e."unique_id_l" AS VARCHAR)', 'CAST(e."unique_id_r" AS VARCHAR)')
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE sp_one_side (unique_id_l VARCHAR, match_weight DOUBLE)")
+        assert (
+            topo._existing_edges_select_sql(
+                con, "sp_one_side", None, is_ms=False, threshold_weight=0.0, has_overlay=False, has_rescored=False
+            )
+            is None
+        )
+        # Mixed-case canon map with is_ms=True (source_dataset_l/r + without) and is_ms=False
+        con.execute(
+            "CREATE TABLE sp_mc (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO sp_mc VALUES ('SrcA', '1', 'SrcB', '2', 4.0, 0.9), ('SrcA', '3', 'SrcB', '4', 4.0, 0.8), ('SrcA', '5', 'SrcB', '6', 4.0, 0.7);"
+        )
+        con.execute(
+            "CREATE TEMP TABLE _fused_inc_rescored_uids (qual_uid VARCHAR, bare_uid VARCHAR); "
+            "INSERT INTO _fused_inc_rescored_uids VALUES ('SRCA:1', '1');"
+        )
+        con.execute(
+            "CREATE TEMP TABLE _fused_inc_edges_overlay (qual_uid_l VARCHAR, unique_id_l VARCHAR, qual_uid_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO _fused_inc_edges_overlay VALUES ('SRCB:4', '4', 'SRCA:3', '3', 5.0, 0.99);"
+        )
+        sql_mc = topo._resolve_topology_edges_sql(con, "sp_mc", cmap, is_ms=True, threshold_weight=0.0)
+        assert sql_mc is not None
+        assert sorted(con.execute(sql_mc).fetchall()) == [
+            ("salesa:5", "salesb:6", pytest.approx(0.7)),
+            ("salesb:4", "salesa:3", pytest.approx(0.99)),
+        ]
+        # Same mixed-case canon map without source_dataset cols and is_ms=False (kills use_cmp Or->And and lower_pfx)
+        con.execute(
+            "CREATE TABLE sp_mc2 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO sp_mc2 VALUES ('SrcA:1', 'SrcB:2', 4.0, 0.9), ('SrcA:3', 'SrcB:4', 4.0, 0.8), ('SrcA:5', 'SrcB:6', 4.0, 0.7);"
+        )
+        sql_mc2 = topo._existing_edges_select_sql(
+            con, "sp_mc2", cmap, is_ms=False, threshold_weight=0.0, has_overlay=True, has_rescored=True
+        )
+        assert sql_mc2 is not None
+        assert con.execute(sql_mc2).fetchall() == [("salesa:5", "salesb:6", pytest.approx(0.7))]
+        ov_sql = topo._overlay_edges_select_sql(cmap, is_ms=False, threshold_weight=0.0)
+        assert con.execute(ov_sql).fetchall() == [("salesb:4", "salesa:3", pytest.approx(0.99))]
+        # Clusters joined with is_ms=False + source_canon_map (kills L371 Or->And)
+        con.execute(
+            "CREATE TABLE cl_mc (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_mc VALUES ('c_mc', 'SrcA:5'), ('c_mc', 'SrcB:6');"
+        )
+        res_mc = topo.compute_incremental_cluster_topology(
+            con, "cl_mc", ["c_mc"], existing_edges_table="sp_mc2", is_ms=False, source_canon_map=cmap
+        )
+        assert res_mc["c_mc"]["n_edges"] == 1
+    finally:
+        con.close()
+
+    # Exact 4-decimal rounding (8/42 = 0.190476... -> 0.1905 != 0.19 != 0.19048)
+    assert topo._format_topology_entry("c74", 7, 4, is_oversized=False, is_ktruss=False, conf=0.5)["density"] == 0.1905
+    # Compound suspicious reason checks when entry already passes via is_ktruss_hairball=True
+    for sz, dens, expect_ld, expect_lg in (
+        (2, 0.1, False, False),
+        (3, 0.4, True, False),
+        (3, 0.5, False, False),
+        (20, 0.9, False, False),
+        (21, 0.9, False, True),
+    ):
+        item = topo._format_suspicious_topology_item(
+            {
+                "cluster_id": "cx",
+                "size": sz,
+                "density": dens,
+                "is_oversized_hairball": False,
+                "is_ktruss_hairball": True,
+            },
+            hb_limit=500,
+            hb_edge_limit=5000,
+        )
+        assert item is not None
+        assert ("Low internal density" in item["reason"]) is expect_ld
+        assert ("Large cluster size" in item["reason"]) is expect_lg
+
+
+def test_wave4_topology_zero_edge_and_default_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover zero-edge size/hb boundaries, sz==0/1 n_edges, default threshold=0.0, seed=42, and hb_limit=max(1, ...)."""
+    from fused_engine.cluster.incremental_subgraph import topology as topo
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_z (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_z VALUES ('c0', NULL), ('c1', 's0'), "
+            "('c_p', 'p0'), ('c_p', 'p1'), ('c_p', 'p2'), "
+            "('cz2', 'z2a'), ('cz2', 'z2b'), "
+            "('cz3', 'z3a'), ('cz3', 'z3b'), ('cz3', 'z3c'), "
+            "('cz4', 'z4a'), ('cz4', 'z4b'), ('cz4', 'z4c'), ('cz4', 'z4d'), "
+            "('cz5', 'z5a'), ('cz5', 'z5b'), ('cz5', 'z5c'), ('cz5', 'z5d'), ('cz5', 'z5e');"
+        )
+        con.execute(
+            "CREATE TABLE sp_z (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO sp_z VALUES ('p0', 'p1', 0.5, 0.72), ('p0', 'p2', -0.5, 0.30);"
+        )
+        # Default threshold_weight=0.0 includes +0.5 and excludes -0.5; c0 (sz=0) & c1 (sz=1) assert n_edges==0
+        res = topo.compute_incremental_cluster_topology(con, "cl_z", ["c0", "c1", "c_p"], existing_edges_table="sp_z")
+        assert (res["c0"]["size"], res["c0"]["n_edges"], res["c0"]["maxst_bottleneck_confidence"]) == (0, 0, 1.0)
+        assert (res["c1"]["size"], res["c1"]["n_edges"], res["c1"]["maxst_bottleneck_confidence"]) == (1, 0, 1.0)
+        assert res["c_p"]["n_edges"] == 1
+
+        # edges_sql=None and ec==0 paths across sizes 2, 3, 4, 5 with hb_limit=3
+        ev_none = topo._evaluate_eligible_clusters(
+            con,
+            '"cl_z"',
+            'CAST(c."unique_id" AS VARCHAR)',
+            {"cz3": 3, "cz4": 4, "cz5": 5},
+            None,
+            hb_limit=3,
+            hb_edge_limit=5,
+            max_vertices=10,
+            max_edges=10,
+            seed=42,
+        )
+        assert (ev_none["cz3"]["is_oversized_hairball"], ev_none["cz3"]["is_ktruss_hairball"]) == (False, False)
+        assert (ev_none["cz4"]["is_oversized_hairball"], ev_none["cz4"]["is_ktruss_hairball"]) == (True, True)
+        assert (ev_none["cz5"]["is_oversized_hairball"], ev_none["cz5"]["is_ktruss_hairball"]) == (True, True)
+
+        e_sql = topo._resolve_topology_edges_sql(con, "sp_z", None, is_ms=False, threshold_weight=0.0)
+        assert e_sql is not None
+        ev_z = topo._evaluate_eligible_clusters(
+            con,
+            '"cl_z"',
+            'CAST(c."unique_id" AS VARCHAR)',
+            {"cz2": 2, "cz3": 3, "cz4": 4, "cz5": 5},
+            e_sql,
+            hb_limit=3,
+            hb_edge_limit=5,
+            max_vertices=10,
+            max_edges=10,
+            seed=42,
+        )
+        assert (
+            ev_z["cz2"]["n_edges"],
+            ev_z["cz2"]["is_oversized_hairball"],
+            ev_z["cz2"]["is_ktruss_hairball"],
+            ev_z["cz2"]["maxst_bottleneck_confidence"],
+        ) == (0, False, False, 0.0)
+        assert (
+            ev_z["cz3"]["n_edges"],
+            ev_z["cz3"]["is_oversized_hairball"],
+            ev_z["cz3"]["is_ktruss_hairball"],
+            ev_z["cz3"]["maxst_bottleneck_confidence"],
+        ) == (0, False, False, 0.0)
+        assert (
+            ev_z["cz4"]["n_edges"],
+            ev_z["cz4"]["is_oversized_hairball"],
+            ev_z["cz4"]["is_ktruss_hairball"],
+            ev_z["cz4"]["maxst_bottleneck_confidence"],
+        ) == (0, True, True, 0.0)
+        assert (
+            ev_z["cz5"]["n_edges"],
+            ev_z["cz5"]["is_oversized_hairball"],
+            ev_z["cz5"]["is_ktruss_hairball"],
+            ev_z["cz5"]["maxst_bottleneck_confidence"],
+        ) == (0, True, True, 0.0)
+
+        # Spy default seed=42 and hb_limit=max(1, 0) == 1
+        seen: list[tuple[int, int, int]] = []
+        orig_eval = topo._evaluate_eligible_clusters
+
+        def _spy_eval(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+            seen.append((int(kwargs["hb_limit"]), int(kwargs["hb_edge_limit"]), int(kwargs["seed"])))
+            return orig_eval(*args, **kwargs)
+
+        monkeypatch.setattr(topo, "_evaluate_eligible_clusters", _spy_eval)
+        topo.compute_incremental_cluster_topology(
+            con, "cl_z", ["c_p"], existing_edges_table="sp_z", hairball_node_cutoff=0
+        )
+        assert seen == [(1, 5_000, 42)]
+    finally:
+        con.close()
+
+
+def test_wave4_coordinator_unpersisted_topology_and_drift_min_weight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover coordinator unpersisted topology CID union, keyword-only seam, drift_min_w, and fallback defaults."""
+    from fused_engine.cluster.incremental import coordinator
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO clusters VALUES ('c_sg_only', 's1'), ('c_shared', 'u1'), ('c_shared', 'u2'), "
+            "('c_ass_only', 'a1'), ('c_ass_only', 'a2'); "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('u1', 'u2', 4.0, 0.94), ('a1', 'a2', 3.0, 0.88);"
+        )
+        res_unp = coordinator._compute_unpersisted_topology_telemetry(
+            con=con,
+            clusters_table="clusters",
+            assigned=[
+                {"unique_id": "u2", "cluster_id": "c_shared"},
+                {"unique_id": "a2", "cluster_id": "c_ass_only"},
+                {"unique_id": "b1", "cluster_id": None, "status": "bridge_pending"},
+            ],
+            sg_touched_cids={"c_sg_only", "c_shared"},
+            existing_edges_table="scored_pairs",
+            is_ms=False,
+            src_canon_map={},
+            threshold_weight=0.0,
+            cfg=None,
+        )
+        assert set(res_unp["cluster_topology"]) == {"c_sg_only", "c_shared", "c_ass_only"}
+        assert res_unp["ktruss_hairball_count"] == 0
+        assert res_unp["min_maxst_confidence"] == pytest.approx(0.88, abs=1e-4)
+    finally:
+        con.close()
+
+    seen_min_w: list[float | None] = []
+
+    def _stub_persist(*_args: Any, **kwargs: Any) -> None:
+        seen_min_w.append(kwargs.get("min_match_weight"))
+
+    monkeypatch.setattr(incremental, "persist_incremental_results", _stub_persist)
+    with ProjectStore(tmp_path / "inc_coord_minw") as st:
+        st.initialize_layout("IncCoordMinW")
+        con_p = st.get_duckdb_cursor()
+        try:
+            con_p.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'u1'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+            )
+            r_exp = incremental.match_incremental_subgraph(
+                con_p,
+                st,
+                [_lnk("u2", ("u1", 4.0))],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                persist=True,
+            )
+            assert seen_min_w == [None]
+            assert r_exp["cluster_topology"] == {}
+            assert r_exp["ktruss_hairball_count"] == 0
+            assert r_exp["min_maxst_confidence"] is None
+
+            def _fake_find_missing(*_args: Any, **kwargs: Any) -> dict[str, list[dict[str, Any]]]:
+                kwargs["scored_rows_out"].append(("d", "u3", "u3", "d", "u1", "u1", 4.0, 0.94))
+                return {"u3": [{"target_uid": "u1", "match_weight": 4.0}]}
+
+            monkeypatch.setattr(coordinator, "_find_missing_link_edges", _fake_find_missing)
+            incremental.match_incremental_subgraph(
+                con_p,
+                st,
+                [{"unique_id": "u3"}],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                threshold_weight=0.0,
+                persist=True,
+            )
+            assert seen_min_w == [None, -8.0]
+        finally:
+            con_p.close()
+
+
+def test_wave4_persist_backup_restore_and_rollback_flags(tmp_path: Path) -> None:
+    """Cover backup state defaults, selective restore of drift/cluster_metrics, and SQLite rollback flags."""
+    from fused_engine.cluster.incremental_persist import backup
+    from fused_engine.storage.models import ModelVersion, resolve_model_version
+
+    empty_b = backup._PersistBackupState()
+    assert empty_b.cluster_metrics_persisted is False
+    assert backup._needs_persist_rollback(empty_b) is False
+    assert backup._needs_persist_rollback(backup._PersistBackupState(cluster_metrics_persisted=True)) is True
+
+    uow_calls = 0
+
+    class _NoUowStore:
+        pass
+
+    backup._rollback_sqlite_bridges(_NoUowStore(), backup._PersistBackupState(cluster_metrics_persisted=True))  # type: ignore[arg-type]
+
+    class _CountingStore:
+        @contextlib.contextmanager
+        def uow(self) -> Any:
+            nonlocal uow_calls
+            uow_calls += 1
+            yield None
+
+    backup._rollback_sqlite_bridges(_CountingStore(), empty_b)  # type: ignore[arg-type]
+    assert uow_calls == 0
+
+    with ProjectStore(tmp_path / "inc_backup_restore") as st:
+        st.initialize_layout("IncBackupRestore")
+        with st.uow() as sess:
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    applied=True,
+                    metrics_json={"drift_telemetry": {"steps": 9}, "cluster_metrics": {"total_clusters": 9}},
+                )
+            )
+
+        def _mv_metrics() -> dict[str, Any]:
+            with st.get_sqlite_session() as sess:
+                mv = resolve_model_version(sess, "v0001")
+                assert mv is not None
+                return dict(mv.metrics_json or {})
+
+        with st.uow() as sess:
+            backup._restore_drift_telemetry_in_session(sess, backup._PersistBackupState(drift_model_version="v0001"))
+            backup._restore_drift_telemetry_in_session(
+                sess, backup._PersistBackupState(drift_telemetry_persisted=True, drift_model_version=None)
+            )
+        assert _mv_metrics() == {"drift_telemetry": {"steps": 9}, "cluster_metrics": {"total_clusters": 9}}
+
+        # Drift-only restore with previous dict leaves cluster_metrics untouched
+        backup._rollback_sqlite_bridges(
+            st,
+            backup._PersistBackupState(
+                drift_model_version="v0001", drift_telemetry_persisted=True, prev_drift_telemetry={"steps": 1}
+            ),
+        )
+        assert _mv_metrics() == {"drift_telemetry": {"steps": 1}, "cluster_metrics": {"total_clusters": 9}}
+
+        # Drift-only restore with prev=None pops drift_telemetry only
+        backup._rollback_sqlite_bridges(
+            st,
+            backup._PersistBackupState(
+                drift_model_version="v0001", drift_telemetry_persisted=True, prev_drift_telemetry=None
+            ),
+        )
+        assert _mv_metrics() == {"cluster_metrics": {"total_clusters": 9}}
+
+        # Cluster-metrics-only restore with prev dict and then prev=None
+        backup._rollback_sqlite_bridges(
+            st,
+            backup._PersistBackupState(
+                drift_model_version="v0001", cluster_metrics_persisted=True, prev_cluster_metrics={"total_clusters": 2}
+            ),
+        )
+        assert _mv_metrics() == {"cluster_metrics": {"total_clusters": 2}}
+
+        backup._rollback_sqlite_bridges(
+            st,
+            backup._PersistBackupState(
+                drift_model_version="v0001", cluster_metrics_persisted=True, prev_cluster_metrics=None
+            ),
+        )
+        assert _mv_metrics() == {}
+
+
+def test_wave4_persist_backup_topology_update_and_threshold_defaults(tmp_path: Path) -> None:
+    """Cover _compute_persist_topology_update, _record_persist_tombstones_and_telemetry, and threshold_weight=None fallback."""
+    from fused_engine.cluster.incremental_persist import backup
+    from fused_engine.storage.models import ClusterTombstone, ModelVersion
+
+    with ProjectStore(tmp_path / "inc_backup_thr") as st:
+        st.initialize_layout("IncBackupThr")
+        with st.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=1.0, metrics_json={}))
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'u1'), ('c1', 'u2'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('u1', 'u2', 0.5, 0.7), ('u2', 'u3', -0.5, 0.3);"
+            )
+            assert backup._compute_persist_topology_update(
+                con=con,
+                clusters_table="clusters",
+                touched_cids=set(),
+                existing_edges_table="scored_pairs",
+                cfg=None,
+                source_canon_map={},
+                is_ms=False,
+                threshold_weight=0.0,
+                seed=42,
+                prev_cm=None,
+                mv_hb=None,
+            ) == ({}, None)
+
+            topo_u, cm_u = backup._compute_persist_topology_update(
+                con=con,
+                clusters_table="clusters",
+                touched_cids={"c1"},
+                existing_edges_table="scored_pairs",
+                cfg=None,
+                source_canon_map={},
+                is_ms=False,
+                threshold_weight=0.0,
+                seed=42,
+                prev_cm=None,
+                mv_hb=None,
+            )
+            assert topo_u["c1"]["n_edges"] == 1
+            assert cm_u is not None
+            assert cm_u["total_clusters"] == 1
+
+            # touched_cids_out=None path in _persist_incremental_cluster_assignments
+            backup._persist_incremental_cluster_assignments(
+                con,
+                st,
+                [{"unique_id": "u3", "cluster_id": "c1", "status": "joined"}],
+                "clusters",
+                "v0001",
+                touched_cids_out=None,
+            )
+
+            # _record_persist_tombstones_and_telemetry with job_id=None and cluster_topology=None
+            b_rec = backup._PersistBackupState()
+            tele_rec: dict[str, Any] = {}
+            backup._record_persist_tombstones_and_telemetry(
+                st,
+                [("old_c", "c1", "merge")],
+                None,
+                None,
+                b_rec,
+                job_id=None,
+                model_version="v0001",
+                telemetry_out=tele_rec,
+                cluster_topology=None,
+            )
+            assert tele_rec["cluster_topology"] == {}
+            assert tele_rec["ktruss_hairball_count"] == 0
+            with st.get_sqlite_session() as sess:
+                tb = sess.query(ClusterTombstone).filter(ClusterTombstone.old_cluster_id == "old_c").one()
+                assert tb.batch_id == f"inc_{b_rec.tok}"
+
+            # threshold_weight=None + missing MV (mv_thr=None) defaults to 0.0 (includes +0.5, excludes -0.5)
+            tele_def: dict[str, Any] = {}
+            incremental.persist_incremental_results(
+                con,
+                st,
+                [{"unique_id": "u3", "cluster_id": "c1", "status": "joined"}],
+                [],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                model_version="v0099",
+                telemetry_out=tele_def,
+                threshold_weight=None,
+            )
+            assert tele_def["cluster_topology"]["c1"]["n_edges"] == 1
+            # threshold_weight=None + mv.threshold_weight=1.0 excludes +0.5
+            tele_mv: dict[str, Any] = {}
+            incremental.persist_incremental_results(
+                con,
+                st,
+                [{"unique_id": "u3", "cluster_id": "c1", "status": "joined"}],
+                [],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                model_version="v0001",
+                telemetry_out=tele_mv,
+                threshold_weight=None,
+            )
+            assert tele_mv["cluster_topology"]["c1"]["n_edges"] == 0
+            # explicit threshold_weight=0.0 overrides mv.threshold_weight=1.0 -> includes +0.5
+            tele_exp: dict[str, Any] = {}
+            incremental.persist_incremental_results(
+                con,
+                st,
+                [{"unique_id": "u3", "cluster_id": "c1", "status": "joined"}],
+                [],
+                clusters_table="clusters",
+                existing_edges_table="scored_pairs",
+                model_version="v0001",
+                telemetry_out=tele_exp,
+                threshold_weight=0.0,
+            )
+            assert tele_exp["cluster_topology"]["c1"]["n_edges"] == 1
+        finally:
+            con.close()
+
+
+def test_wave4_telemetry_collect_overlay_and_load_prev(tmp_path: Path) -> None:
+    """Cover _collect_overlay_touched_cids (single/multi/canon) and _load_prev_cluster_metrics."""
+    from fused_engine.cluster.incremental_persist import telemetry
+    from fused_engine.storage.models import ModelVersion
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert telemetry._collect_overlay_touched_cids(con=con, is_ms=False, source_canon_map=None) == set()
+        con.execute("CREATE TEMP TABLE _fused_inc_overlay (unique_id VARCHAR, cluster_id VARCHAR)")
+        assert telemetry._collect_overlay_touched_cids(con=con, is_ms=False, source_canon_map=None) == set()
+
+        con.execute("INSERT INTO _fused_inc_overlay VALUES ('u1', 'c_new'), ('u2', NULL)")
+        assert telemetry._collect_overlay_touched_cids(con=con, is_ms=False, source_canon_map=None) == {"c_new"}
+
+        con.execute(
+            "CREATE TEMP TABLE _fused_inc_base (unique_id VARCHAR, cluster_id VARCHAR); "
+            "INSERT INTO _fused_inc_base VALUES ('u1', 'c_old'), ('u9', 'c_untouched');"
+        )
+        assert telemetry._collect_overlay_touched_cids(con=con, is_ms=False, source_canon_map=None) == {
+            "c_new",
+            "c_old",
+        }
+
+        # Case-insensitive canonical source map with is_ms=False
+        con.execute("DELETE FROM _fused_inc_overlay; DELETE FROM _fused_inc_base;")
+        con.execute("INSERT INTO _fused_inc_overlay VALUES ('SrcA:1', 'c_m1')")
+        con.execute("INSERT INTO _fused_inc_base VALUES ('sa:1', 'c_m_old')")
+        assert telemetry._collect_overlay_touched_cids(con=con, is_ms=False, source_canon_map={"srca": "sa"}) == {
+            "c_m1",
+            "c_m_old",
+        }
+
+        # Multi-source without canon map (mixed-case prefix)
+        con.execute("DELETE FROM _fused_inc_overlay; DELETE FROM _fused_inc_base;")
+        con.execute("INSERT INTO _fused_inc_overlay VALUES ('SA:7', 'c_ms1')")
+        con.execute("INSERT INTO _fused_inc_base VALUES ('sa:7', 'c_ms_old')")
+        assert telemetry._collect_overlay_touched_cids(con=con, is_ms=True, source_canon_map=None) == {
+            "c_ms1",
+            "c_ms_old",
+        }
+    finally:
+        con.close()
+
+    assert telemetry._load_prev_cluster_metrics(object(), "v0001") == (None, None, None)  # type: ignore[arg-type]
+    with ProjectStore(tmp_path / "inc_tele_load") as st:
+        st.initialize_layout("IncTeleLoad")
+        assert telemetry._load_prev_cluster_metrics(st, "v9999") == (None, None, None)
+        with st.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=2.5, metrics_json=None))
+            sess.add(
+                ModelVersion(
+                    version="v0002",
+                    kind="em",
+                    applied=False,
+                    threshold_weight=1.5,
+                    metrics_json={"cluster_metrics": {"total_clusters": 3, "hairball_node_cutoff": 250}},
+                )
+            )
+            sess.add(
+                ModelVersion(
+                    version="v0003",
+                    kind="em",
+                    applied=False,
+                    threshold_weight=0.5,
+                    metrics_json={"cluster_metrics": "not_a_dict"},
+                )
+            )
+        assert telemetry._load_prev_cluster_metrics(st, "v0001") == (None, 500, 2.5)
+        assert telemetry._load_prev_cluster_metrics(st, "v0002") == (
+            {"total_clusters": 3, "hairball_node_cutoff": 250},
+            250,
+            1.5,
+        )
+        assert telemetry._load_prev_cluster_metrics(st, "v0003") == (None, 500, 0.5)
+
+
+def test_wave4_telemetry_conf_sort_and_min_merge() -> None:
+    """Cover _finite_conf, _suspicious_sort_key, and every branch/boundary of _merge_min_maxst_confidence."""
+    from fused_engine.cluster.incremental_persist import telemetry
+
+    for bad in (None, "1.0", True, False, float("nan"), float("inf"), float("-inf")):
+        assert telemetry._finite_conf(bad) is None
+    assert telemetry._finite_conf(0) == 0.0
+    assert telemetry._finite_conf(-2.5) == -2.5
+
+    items: list[dict[str, Any]] = [
+        {
+            "cluster_id": "c_norm_b",
+            "size": 5,
+            "density": 0.9,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        {
+            "cluster_id": "c_norm_a",
+            "size": 5,
+            "density": 0.9,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        {
+            "cluster_id": "c_dens_hi",
+            "size": 5,
+            "density": 1.2,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        {
+            "cluster_id": "c_dens_none",
+            "size": 5,
+            "density": None,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        {
+            "cluster_id": "c_z_big",
+            "size": 8,
+            "density": 0.9,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        {
+            "cluster_id": "c_b_one",
+            "size": 1,
+            "density": 0.9,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        {
+            "cluster_id": "c_a_none",
+            "size": None,
+            "density": 0.9,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        {
+            "cluster_id": "c_z_zero",
+            "size": 0,
+            "density": 0.9,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        {"cluster_id": "c_kt", "size": 4, "density": 0.9, "is_oversized_hairball": False, "is_ktruss_hairball": True},
+        {
+            "cluster_id": "c_hb",
+            "size": None,
+            "density": 0.9,
+            "is_oversized_hairball": True,
+            "is_ktruss_hairball": False,
+        },
+    ]
+    ordered = [i["cluster_id"] for i in sorted(items, key=telemetry._suspicious_sort_key)]
+    assert ordered == [
+        "c_hb",
+        "c_kt",
+        "c_z_big",
+        "c_norm_a",
+        "c_norm_b",
+        "c_dens_none",
+        "c_dens_hi",
+        "c_b_one",
+        "c_a_none",
+        "c_z_zero",
+    ]
+
+    assert (
+        telemetry._merge_min_maxst_confidence(
+            prev_cm={"min_maxst_confidence": 0.3},
+            kept_susp=[],
+            removed_susp=[],
+            touched_min=0.5,
+            total_multi=0,
+            touched_multi=0,
+        )
+        is None
+    )
+    assert (
+        telemetry._merge_min_maxst_confidence(
+            prev_cm={}, kept_susp=[], removed_susp=[], touched_min=0.5, total_multi=-1, touched_multi=0
+        )
+        is None
+    )
+    assert telemetry._merge_min_maxst_confidence(
+        prev_cm={"min_maxst_confidence": 0.2},
+        kept_susp=[{"maxst_bottleneck_confidence": None}, {"maxst_bottleneck_confidence": 0.75}],
+        removed_susp=[],
+        touched_min=0.71234,
+        total_multi=1,
+        touched_multi=1,
+    ) == pytest.approx(0.7123, abs=1e-6)
+    # total_multi < touched_multi must NOT include prev_f (kills > -> !=)
+    assert telemetry._merge_min_maxst_confidence(
+        prev_cm={"min_maxst_confidence": 0.2},
+        kept_susp=[],
+        removed_susp=[],
+        touched_min=0.75,
+        total_multi=1,
+        touched_multi=2,
+    ) == pytest.approx(0.75, abs=1e-6)
+    # total_multi > touched_multi, removed cluster had higher conf -> prev_f retained
+    assert telemetry._merge_min_maxst_confidence(
+        prev_cm={"min_maxst_confidence": 0.3},
+        kept_susp=[],
+        removed_susp=[{"maxst_bottleneck_confidence": None}, {"maxst_bottleneck_confidence": 0.6}],
+        touched_min=0.8,
+        total_multi=3,
+        touched_multi=1,
+    ) == pytest.approx(0.3, abs=1e-6)
+    # removed cluster had exact prev_f + 1e-9 boundary -> prev_f dropped when cands non-empty
+    assert telemetry._merge_min_maxst_confidence(
+        prev_cm={"min_maxst_confidence": 0.5},
+        kept_susp=[],
+        removed_susp=[{"maxst_bottleneck_confidence": 0.5 + 1e-9}],
+        touched_min=0.82,
+        total_multi=3,
+        touched_multi=1,
+    ) == pytest.approx(0.82, abs=1e-6)
+    # removed cluster had min, but cands is empty -> fallback to prev_f
+    assert telemetry._merge_min_maxst_confidence(
+        prev_cm={"min_maxst_confidence": 0.3},
+        kept_susp=[],
+        removed_susp=[{"maxst_bottleneck_confidence": 0.3}],
+        touched_min=None,
+        total_multi=3,
+        touched_multi=1,
+    ) == pytest.approx(0.3, abs=1e-6)
+    assert (
+        telemetry._merge_min_maxst_confidence(
+            prev_cm={}, kept_susp=[], removed_susp=[], touched_min=None, total_multi=2, touched_multi=1
+        )
+        is None
+    )
+
+
+def test_wave4_telemetry_merge_metrics() -> None:
+    """Cover _merge_incremental_cluster_metrics arithmetic and suspicious-cluster caps."""
+    from fused_engine.cluster.incremental_persist import telemetry
+
+    con = duckdb.connect(":memory:")
+    try:
+        prev_cm = {
+            "extra_key": "keep",
+            "_cache": {"stale": True},
+            "multi_record_clusters": 5,
+            "ktruss_hairball_count": 3,
+            "min_maxst_confidence": 0.4,
+            "suspicious_clusters": [
+                {
+                    "cluster_id": "c_rem",
+                    "size": 5,
+                    "density": 0.2,
+                    "is_ktruss_hairball": True,
+                    "maxst_bottleneck_confidence": 0.4,
+                },
+                {
+                    "cluster_id": "c_kept",
+                    "size": 6,
+                    "density": 0.3,
+                    "is_ktruss_hairball": True,
+                    "maxst_bottleneck_confidence": 0.5,
+                },
+                "not_a_mapping",
+            ],
+        }
+        topo_by_cid = {
+            "c_new1": {
+                "cluster_id": "c_new1",
+                "size": 601,
+                "n_edges": 0,
+                "density": 0.0,
+                "is_oversized_hairball": True,
+                "is_ktruss_hairball": True,
+                "maxst_bottleneck_confidence": 0.6,
+            },
+            "c_new2": {
+                "cluster_id": "c_new2",
+                "size": 2,
+                "n_edges": 1,
+                "density": 1.0,
+                "is_oversized_hairball": False,
+                "is_ktruss_hairball": True,
+                "maxst_bottleneck_confidence": 0.7,
+            },
+            "c_sng": {
+                "cluster_id": "c_sng",
+                "size": 1,
+                "n_edges": 0,
+                "density": 1.0,
+                "is_oversized_hairball": False,
+                "is_ktruss_hairball": False,
+                "maxst_bottleneck_confidence": 0.1,
+            },
+        }
+        # Missing clusters table -> sz is None, uses prev_cm multi_record_clusters, hb_limit=600 -> hb_edge_limit=6000
+        merged_600 = telemetry._merge_incremental_cluster_metrics(
+            con=con,
+            clusters_table="missing_cl",
+            prev_cm=prev_cm,
+            topo_by_cid=topo_by_cid,
+            touched_all_cids={"c_rem", "c_new1", "c_new2", "c_sng"},
+            hb_limit=600,
+        )
+        assert "total_clusters" not in merged_600
+        assert "_cache" not in merged_600
+        assert merged_600["extra_key"] == "keep"
+        assert merged_600["ktruss_hairball_count"] == 4
+        assert any("> 6000 edges" in str(s.get("reason")) for s in merged_600["suspicious_clusters"])
+
+        # Existing clusters table + hb_limit=100 (hb_edge_limit=5000) + >100 suspicious cap + floor at 0
+        con.execute(
+            "CREATE TABLE cl_m (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_m VALUES ('c_new1','a'),('c_new1','b'),('c_sng','z');"
+        )
+        many_susp = [
+            {"cluster_id": f"k{i}", "size": 25, "density": 0.8, "is_ktruss_hairball": False} for i in range(105)
+        ]
+        merged_100 = telemetry._merge_incremental_cluster_metrics(
+            con=con,
+            clusters_table="cl_m",
+            prev_cm={
+                "ktruss_hairball_count": 0,
+                "suspicious_clusters": [*many_susp, {"cluster_id": "c_rem", "size": 5, "is_ktruss_hairball": True}],
+            },
+            topo_by_cid={"c_new1": topo_by_cid["c_new1"]},
+            touched_all_cids={"c_rem", "c_new1"},
+            hb_limit=100,
+        )
+        assert merged_100["total_clusters"] == 2
+        assert merged_100["singletons"] == 1
+        assert merged_100["multi_record_clusters"] == 1
+        assert len(merged_100["suspicious_clusters"]) == 100
+        assert any("> 5000 edges" in str(s.get("reason")) for s in merged_100["suspicious_clusters"])
+        assert merged_100["ktruss_hairball_count"] == 1
+
+        # Kept ktruss exceeds untouched+touched (=0) -> max picks sum(merged_susp)=1
+        merged_floor = telemetry._merge_incremental_cluster_metrics(
+            con=con,
+            clusters_table="missing_cl",
+            prev_cm={
+                "ktruss_hairball_count": 0,
+                "suspicious_clusters": [{"cluster_id": "c_kept", "size": 5, "is_ktruss_hairball": True}],
+            },
+            topo_by_cid={},
+            touched_all_cids=set(),
+            hb_limit=100,
+        )
+        assert merged_floor["ktruss_hairball_count"] == 1
+    finally:
+        con.close()
+
+
+def test_wave4_telemetry_merge_boundaries() -> None:
+    """Cover untouched_ktruss floor, missing multi_record_clusters fallback, and exact touched_multi boundaries."""
+    from fused_engine.cluster.incremental_persist import telemetry
+
+    con = duckdb.connect(":memory:")
+    try:
+        m_zero = telemetry._merge_incremental_cluster_metrics(
+            con=con,
+            clusters_table="missing_cl",
+            prev_cm={
+                "ktruss_hairball_count": 0,
+                "suspicious_clusters": [{"cluster_id": "c_rem", "size": 5, "is_ktruss_hairball": True}],
+            },
+            topo_by_cid={},
+            touched_all_cids={"c_rem"},
+            hb_limit=100,
+        )
+        assert m_zero["ktruss_hairball_count"] == 0
+
+        m_none_kt = telemetry._merge_incremental_cluster_metrics(
+            con=con,
+            clusters_table="missing_cl",
+            prev_cm={"ktruss_hairball_count": None, "multi_record_clusters": None, "min_maxst_confidence": 0.4},
+            topo_by_cid={"c2": {"cluster_id": "c2", "size": 2, "maxst_bottleneck_confidence": 0.5}},
+            touched_all_cids={"c2"},
+            hb_limit=100,
+        )
+        assert m_none_kt["ktruss_hairball_count"] == 0
+        assert m_none_kt["min_maxst_confidence"] is None
+
+        topo_mix = {
+            "c2a": {"cluster_id": "c2a", "size": 2, "maxst_bottleneck_confidence": 0.8},
+            "c2b": {"cluster_id": "c2b", "size": 2, "maxst_bottleneck_confidence": 0.9},
+            "c1": {"cluster_id": "c1", "size": 1, "maxst_bottleneck_confidence": 0.1},
+        }
+        m_eq = telemetry._merge_incremental_cluster_metrics(
+            con=con,
+            clusters_table="missing_cl",
+            prev_cm={"multi_record_clusters": 2, "min_maxst_confidence": 0.2},
+            topo_by_cid=topo_mix,
+            touched_all_cids=set(topo_mix),
+            hb_limit=100,
+        )
+        assert m_eq["min_maxst_confidence"] == pytest.approx(0.8, abs=1e-6)
+        m_gt = telemetry._merge_incremental_cluster_metrics(
+            con=con,
+            clusters_table="missing_cl",
+            prev_cm={"multi_record_clusters": 3, "min_maxst_confidence": 0.2},
+            topo_by_cid=topo_mix,
+            touched_all_cids=set(topo_mix),
+            hb_limit=100,
+        )
+        assert m_gt["min_maxst_confidence"] == pytest.approx(0.2, abs=1e-6)
+    finally:
+        con.close()
+
+
+def test_wave4_telemetry_atomic_persist(tmp_path: Path) -> None:
+    """Cover _persist_tombstones_and_drift_atomic branches."""
+    from fused_engine.cluster.incremental_persist import telemetry
+    from fused_engine.storage.models import ModelVersion, resolve_model_version
+
+    assert telemetry._persist_tombstones_and_drift_atomic(
+        object(),  # type: ignore[arg-type]
+        [("a", "b", "merge")],
+        None,
+        batch_id="b",
+        model_version="v0001",
+    ) == ([], False, False)
+    with ProjectStore(tmp_path / "inc_tele_atomic") as st:
+        st.initialize_layout("IncTeleAtomic")
+        with st.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, metrics_json=None))
+        assert telemetry._persist_tombstones_and_drift_atomic(
+            st, [], None, batch_id="b0", model_version="v0001", cluster_metrics=None
+        ) == ([], False, False)
+        assert telemetry._persist_tombstones_and_drift_atomic(
+            st, [], None, batch_id="b1", model_version="v0001", cluster_metrics={"total_clusters": 2}
+        ) == ([], False, True)
+        assert telemetry._persist_tombstones_and_drift_atomic(
+            st, [], {"steps": 1}, batch_id="b2", model_version="v0001", cluster_metrics=None
+        ) == ([], True, False)
+        ids_t, dw_t, cmw_t = telemetry._persist_tombstones_and_drift_atomic(
+            st, [("old1", "new1", "merge")], None, batch_id="b3", model_version="v0001", cluster_metrics=None
+        )
+        assert (len(ids_t), dw_t, cmw_t) == (1, False, False)
+        assert telemetry._persist_tombstones_and_drift_atomic(
+            st, [], {"steps": 2}, batch_id="b4", model_version="v9999", cluster_metrics={"total_clusters": 1}
+        ) == ([], False, False)
+        with st.get_sqlite_session() as sess:
+            mv = resolve_model_version(sess, "v0001")
+            assert mv is not None
+            assert mv.metrics_json == {"cluster_metrics": {"total_clusters": 2}, "drift_telemetry": {"steps": 1}}
+
+
+def test_wave4_topology_pure_helpers_and_formatting() -> None:
+    """Cover constants, config/cutoff parsers, formatting, summarizing, and suspicious thresholds in topology.py."""
+    from fused_engine.cluster.incremental_subgraph import topology as topo
+
+    assert (topo.MAX_KTRUSS_NODES, topo.MAX_KTRUSS_EDGES) == (2_000, 20_000)
+    assert (topo._DEFAULT_HAIRBALL_NODE_LIMIT, topo._DEFAULT_HAIRBALL_EDGE_LIMIT) == (500, 5_000)
+
+    assert topo._preferred_uid_from_cfg(None) is None
+    assert topo._preferred_uid_from_cfg("bad") is None  # type: ignore[arg-type]
+    assert topo._preferred_uid_from_cfg({"sources": [{"unique_id_col": "  rec_id  "}]}) == "rec_id"
+    assert (
+        topo._preferred_uid_from_cfg(
+            {"sources": [{"unique_id_col": "id_a"}, {"unique_id_col": "id_b"}], "unique_id_column_name": " top_id "}
+        )
+        == "top_id"
+    )
+    assert (
+        topo._preferred_uid_from_cfg(
+            {"sources": [{"unique_id_col": "  "}, "bad", {"unique_id_col": 99}], "unique_id_column_name": "  "}
+        )
+        is None
+    )
+    assert topo._preferred_uid_from_cfg({"sources": None, "unique_id_column_name": "uid"}) == "uid"
+
+    assert (
+        topo._resolve_hairball_cutoff(
+            cfg={"hairball_node_cutoff": 330}, metrics_json={"hairball_node_cutoff": 120}, override=1
+        )
+        == 1
+    )
+    assert (
+        topo._resolve_hairball_cutoff(
+            cfg={"hairball_node_cutoff": 330}, metrics_json={"hairball_node_cutoff": 120}, override=0
+        )
+        == 120
+    )
+    assert (
+        topo._resolve_hairball_cutoff(
+            cfg={"hairball_node_cutoff": 330},
+            metrics_json={"cluster_metrics": {"hairball_node_cutoff": 220}},
+            override=True,
+        )
+        == 220
+    )
+    assert topo._resolve_hairball_cutoff(cfg={"hairball_node_cutoff": 330}, metrics_json={}, override=-5) == 330
+    assert topo._resolve_hairball_cutoff(cfg="bad", metrics_json="bad", override=False) == 500  # type: ignore[arg-type]
+
+    assert (
+        topo._format_topology_entry(cid="c0", size=0, n_edges=0, is_oversized=False, is_ktruss=False, conf=1.0)[
+            "density"
+        ]
+        == 1.0
+    )
+    assert (
+        topo._format_topology_entry(cid="c1", size=1, n_edges=0, is_oversized=False, is_ktruss=False, conf=1.0)[
+            "density"
+        ]
+        == 1.0
+    )
+    assert (
+        topo._format_topology_entry(cid="c2", size=2, n_edges=0, is_oversized=False, is_ktruss=False, conf=0.0)[
+            "density"
+        ]
+        == 0.0
+    )
+    assert (
+        topo._format_topology_entry(cid="c7", size=7, n_edges=5, is_oversized=False, is_ktruss=False, conf=0.5)[
+            "density"
+        ]
+        == 0.2381
+    )
+    assert (
+        topo._format_topology_entry(cid="c3hi", size=3, n_edges=10, is_oversized=False, is_ktruss=False, conf=0.5)[
+            "density"
+        ]
+        == 1.0
+    )
+    assert (
+        topo._format_topology_entry(cid="c3lo", size=3, n_edges=-2, is_oversized=False, is_ktruss=False, conf=0.5)[
+            "density"
+        ]
+        == 0.0
+    )
+
+    assert topo._summarize_topology_entries({}) == (0, None)
+    assert topo._summarize_topology_entries(
+        {
+            "s1": {"size": 1, "is_ktruss_hairball": False, "maxst_bottleneck_confidence": 0.1},
+            "s2": {"size": 2, "is_ktruss_hairball": True, "maxst_bottleneck_confidence": 0.4},
+            "s3": {"size": 3, "is_ktruss_hairball": True, "maxst_bottleneck_confidence": None},
+            "s4": {"size": 4, "is_ktruss_hairball": False, "maxst_bottleneck_confidence": 0.5},
+        }
+    ) == (2, 0.4)
+
+    assert (
+        topo._format_suspicious_topology_item(
+            entry={
+                "cluster_id": "ok",
+                "size": 20,
+                "density": 0.5,
+                "is_oversized_hairball": False,
+                "is_ktruss_hairball": False,
+            },
+            hb_limit=500,
+            hb_edge_limit=5000,
+        )
+        is None
+    )
+    assert (
+        topo._format_suspicious_topology_item(
+            entry={
+                "cluster_id": "ok2",
+                "size": 2,
+                "density": 0.1,
+                "is_oversized_hairball": False,
+                "is_ktruss_hairball": False,
+            },
+            hb_limit=500,
+            hb_edge_limit=5000,
+        )
+        is None
+    )
+    assert (
+        topo._format_suspicious_topology_item(
+            entry={
+                "cluster_id": "ok3",
+                "size": 4,
+                "density": True,
+                "is_oversized_hairball": False,
+                "is_ktruss_hairball": False,
+            },
+            hb_limit=500,
+            hb_edge_limit=5000,
+        )
+        is None
+    )
+    low_d = topo._format_suspicious_topology_item(
+        entry={
+            "cluster_id": "ld",
+            "size": 3,
+            "density": 0.41234,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        hb_limit=500,
+        hb_edge_limit=5000,
+    )
+    assert low_d is not None
+    assert (low_d["density"], low_d["reason"]) == (0.4123, "Low internal density")
+    big = topo._format_suspicious_topology_item(
+        entry={
+            "cluster_id": "bg",
+            "size": 21,
+            "density": 0.9,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": False,
+        },
+        hb_limit=500,
+        hb_edge_limit=5000,
+    )
+    assert big is not None
+    assert big["reason"] == "Large cluster size"
+    hb_both = topo._format_suspicious_topology_item(
+        entry={"cluster_id": "hb", "density": 0.9, "is_oversized_hairball": True, "is_ktruss_hairball": True},
+        hb_limit=100,
+        hb_edge_limit=5000,
+    )
+    assert hb_both is not None
+    assert (hb_both["size"], "Oversized hairball" in hb_both["reason"], "k-Truss" in hb_both["reason"]) == (
+        0,
+        True,
+        False,
+    )
+    khb_only = topo._format_suspicious_topology_item(
+        entry={
+            "cluster_id": "kh",
+            "size": 5,
+            "density": 0.9,
+            "is_oversized_hairball": False,
+            "is_ktruss_hairball": True,
+        },
+        hb_limit=100,
+        hb_edge_limit=5000,
+    )
+    assert khb_only is not None
+    assert khb_only["reason"] == "k-Truss/Fiedler hairball structure detected"
+
+
+def test_wave4_topology_sql_builders_and_multisource_antijoin() -> None:
+    """Cover _nonempty_rel, _existing_edge_weight_sql, _existing_edge_uid_sql, overlay/rescored SQL anti-joins."""
+    from fused_engine.cluster.incremental_subgraph import topology as topo
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert topo._nonempty_rel(con, "missing_tbl") is False
+        con.execute("CREATE TABLE empty_tbl (x INT)")
+        assert topo._nonempty_rel(con, "empty_tbl") is False
+        con.execute("INSERT INTO empty_tbl VALUES (1)")
+        assert topo._nonempty_rel(con, "empty_tbl") is True
+
+        # _existing_edge_weight_sql combinations
+        assert topo._existing_edge_weight_sql({"match_weight", "match_probability"}, 0.0) is not None
+        mw_only = topo._existing_edge_weight_sql({"match_weight"}, 1.0)
+        assert mw_only is not None
+        assert "match_probability" not in mw_only[0]
+        assert topo._existing_edge_weight_sql({"match_probability"}, 0.0) is not None
+        assert topo._existing_edge_weight_sql({"match_probability"}, -1.0) is not None
+        assert topo._existing_edge_weight_sql({"match_probability"}, 0.5) is None
+        bare_w = topo._existing_edge_weight_sql(set(), 0.0)
+        assert bare_w == ("0.5::DOUBLE", "TRUE")
+
+        # Missing table, empty name, bad schema
+        assert (
+            topo._existing_edges_select_sql(
+                con=con,
+                existing_edges_table="",
+                source_canon_map=None,
+                is_ms=False,
+                threshold_weight=0.0,
+                has_overlay=False,
+                has_rescored=False,
+            )
+            is None
+        )
+        assert (
+            topo._existing_edges_select_sql(
+                con=con,
+                existing_edges_table="empty_tbl",
+                source_canon_map=None,
+                is_ms=False,
+                threshold_weight=0.0,
+                has_overlay=False,
+                has_rescored=False,
+            )
+            is None
+        )
+
+        # Multi-source with source_dataset_l/r + canon map + rescored + overlay anti-joins
+        con.execute(
+            "CREATE TABLE sp_ms (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO sp_ms VALUES ('SrcA', '1', 'SrcB', '2', 4.0, 0.9), ('SrcA', '3', 'SrcB', '4', 4.0, 0.8), ('SrcA', '5', 'SrcB', '6', 4.0, 0.7);"
+        )
+        con.execute(
+            "CREATE TEMP TABLE _fused_inc_rescored_uids (qual_uid VARCHAR, bare_uid VARCHAR); "
+            "INSERT INTO _fused_inc_rescored_uids VALUES ('SRCA:1', '1');"
+        )
+        con.execute(
+            "CREATE TEMP TABLE _fused_inc_edges_overlay (qual_uid_l VARCHAR, unique_id_l VARCHAR, qual_uid_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO _fused_inc_edges_overlay VALUES ('SRCB:4', '4', 'SRCA:3', '3', 5.0, 0.99);"
+        )
+        sql_ms = topo._resolve_topology_edges_sql(
+            con=con,
+            existing_edges_table="sp_ms",
+            source_canon_map={"srca": "sa", "srcb": "sb"},
+            is_ms=True,
+            threshold_weight=0.0,
+        )
+        assert sql_ms is not None
+        ms_rows = sorted(con.execute(sql_ms).fetchall())
+        assert ms_rows == [("sa:5", "sb:6", pytest.approx(0.7)), ("sb:4", "sa:3", pytest.approx(0.99))]
+
+        # Overlay-only (missing existing table) with is_ms=False + canon_map and is_ms=True + no canon_map
+        ov_only = topo._resolve_topology_edges_sql(
+            con=con,
+            existing_edges_table="no_such_tbl",
+            source_canon_map={"srca": "sa", "srcb": "sb"},
+            is_ms=False,
+            threshold_weight=0.0,
+        )
+        assert ov_only is not None
+        assert con.execute(ov_only).fetchall() == [("sb:4", "sa:3", pytest.approx(0.99))]
+
+        # is_ms=True without source_dataset_l/r and is_ms=False with canon_map on _existing_edge_uid_sql
+        u_ms_nods = topo._existing_edge_uid_sql(
+            col_low={"unique_id_l", "unique_id_r"},
+            q_el='"unique_id_l"',
+            q_er='"unique_id_r"',
+            source_canon_map=None,
+            is_ms=True,
+        )
+        assert "LOWER(" in u_ms_nods[0]
+        u_ss_canon = topo._existing_edge_uid_sql(
+            col_low={"unique_id_l", "unique_id_r"},
+            q_el='"unique_id_l"',
+            q_er='"unique_id_r"',
+            source_canon_map={"srca": "sa"},
+            is_ms=False,
+        )
+        assert "LOWER(" in u_ss_canon[0]
+        # Single-source overlay + bare rescored anti-join
+        con.execute("DELETE FROM _fused_inc_rescored_uids; INSERT INTO _fused_inc_rescored_uids VALUES ('u1', 'u1');")
+        con.execute(
+            "DELETE FROM _fused_inc_edges_overlay; INSERT INTO _fused_inc_edges_overlay VALUES ('u3', 'u3', 'u2', 'u2', 4.0, 0.95);"
+        )
+        con.execute(
+            "CREATE TABLE sp_ss (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO sp_ss VALUES ('u1', 'u2', 4.0, 0.8), ('u2', 'u3', 4.0, 0.5), ('u4', 'u5', 4.0, 0.7);"
+        )
+        sql_ss = topo._resolve_topology_edges_sql(
+            con=con, existing_edges_table="sp_ss", source_canon_map=None, is_ms=False, threshold_weight=0.0
+        )
+        assert sql_ss is not None
+        assert sorted(con.execute(sql_ss).fetchall()) == [
+            ("u3", "u2", pytest.approx(0.95)),
+            ("u4", "u5", pytest.approx(0.7)),
+        ]
+    finally:
+        con.close()
+
+
+def test_wave4_topology_evaluate_and_entrypoint_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _fetch_bounded_touched_edges, _evaluate_eligible_clusters caps/hb limits, and compute_incremental_cluster_topology boundaries."""
+    from fused_engine.cluster.incremental_subgraph import topology as topo
+
+    con = duckdb.connect(":memory:")
+    try:
+        # Validation guards + exact >= 1 boundary
+        with pytest.raises(ValueError, match="finite"):
+            topo.compute_incremental_cluster_topology(
+                con=con, clusters_table="cl", touched_cluster_ids=["c1"], threshold_weight=True
+            )
+        with pytest.raises(ValueError, match="max_vertices"):
+            topo.compute_incremental_cluster_topology(
+                con=con, clusters_table="cl", touched_cluster_ids=["c1"], max_vertices=True
+            )
+        with pytest.raises(ValueError, match="max_vertices"):
+            topo.compute_incremental_cluster_topology(
+                con=con, clusters_table="cl", touched_cluster_ids=["c1"], max_edges=True
+            )
+        with pytest.raises(ValueError, match="max_vertices"):
+            topo.compute_incremental_cluster_topology(
+                con=con, clusters_table="cl", touched_cluster_ids=["c1"], max_edges=0
+            )
+        assert (
+            topo.compute_incremental_cluster_topology(
+                con=con, clusters_table="missing", touched_cluster_ids=[""], max_vertices=1, max_edges=1
+            )
+            == {}
+        )
+
+        # _fetch_bounded_touched_edges parses edge weights
+        fetched = topo._fetch_bounded_touched_edges(
+            con,
+            "WITH dedup_edges AS (SELECT 'c1' AS cid, 'a' AS u_l, 'b' AS u_r, 0.75::DOUBLE AS match_probability WHERE 'c1' IN (SELECT UNNEST(?::VARCHAR[]))) ",
+            ["c1"],
+        )
+        assert fetched["c1"] == [("a", "b", 0.75)]
+
+        # Cluster with id fallback column, source_dataset column under is_ms=False, and size boundaries 1..4
+        con.execute(
+            "CREATE TABLE cl_b (cluster_id VARCHAR, id VARCHAR, source_dataset VARCHAR); "
+            "INSERT INTO cl_b VALUES "
+            "('c1', 's0', 'src1'), "
+            "('c2', 'p0', 'src1'), ('c2', 'p1', 'src1'), "
+            "('c3', 't0', 'src1'), ('c3', 't1', 'src1'), ('c3', 't2', 'src1'), "
+            "('c4', 'q0', 'src1'), ('c4', 'q1', 'src1'), ('c4', 'q2', 'src1'), ('c4', 'q3', 'src1');"
+        )
+        con.execute(
+            "CREATE TABLE sp_b (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO sp_b VALUES ('p0', 'p1', 0.5, 0.72), ('t0', 't1', -0.5, 0.3), "
+            "('t0', 't2', 3.0, 0.9), ('t1', 't2', 3.0, 0.9), ('t0', 't1', 3.0, 0.9);"
+        )
+        res_def = topo.compute_incremental_cluster_topology(
+            con=con,
+            clusters_table="cl_b",
+            touched_cluster_ids=["c1", "c2", "c3", "c4"],
+            existing_edges_table="sp_b",
+            max_vertices=3,
+            max_edges=3,
+        )
+        assert res_def["c1"]["maxst_bottleneck_confidence"] == 1.0
+        assert (res_def["c2"]["n_edges"], res_def["c2"]["maxst_bottleneck_confidence"]) == (
+            1,
+            pytest.approx(0.72, abs=1e-4),
+        )
+        assert (res_def["c3"]["n_edges"], res_def["c3"]["is_oversized_hairball"]) == (3, False)
+        assert (res_def["c4"]["is_oversized_hairball"], res_def["c4"]["is_ktruss_hairball"]) == (True, True)
+
+        # hairball_node_cutoff=0 clamps to 1 -> size-2 cluster is_oversized=True
+        res_hb0 = topo.compute_incremental_cluster_topology(
+            con=con,
+            clusters_table="cl_b",
+            touched_cluster_ids=["c2"],
+            existing_edges_table="sp_b",
+            hairball_node_cutoff=0,
+        )
+        assert res_hb0["c2"]["is_oversized_hairball"] is True
+
+        # _evaluate_eligible_clusters exact boundaries: edges_sql=None, ec==0, ec==max_edges, ec>max_edges, hb_limit/hb_edge_limit
+        ev_none = topo._evaluate_eligible_clusters(
+            con=con,
+            q_cl_tbl='"cl_b"',
+            uid_cmp_sql='CAST(c."id" AS VARCHAR)',
+            elig_sizes={"c3": 3, "c4": 4},
+            edges_sql=None,
+            hb_limit=3,
+            hb_edge_limit=5,
+            max_vertices=10,
+            max_edges=10,
+            seed=42,
+        )
+        assert (ev_none["c3"]["is_oversized_hairball"], ev_none["c3"]["is_ktruss_hairball"]) == (False, False)
+        assert (ev_none["c4"]["is_oversized_hairball"], ev_none["c4"]["is_ktruss_hairball"]) == (True, True)
+
+        e_sql = topo._resolve_topology_edges_sql(
+            con=con, existing_edges_table="sp_b", source_canon_map=None, is_ms=False, threshold_weight=0.0
+        )
+        assert e_sql is not None
+        ev_cap = topo._evaluate_eligible_clusters(
+            con=con,
+            q_cl_tbl='"cl_b"',
+            uid_cmp_sql='CAST(c."id" AS VARCHAR)',
+            elig_sizes={"c2": 2, "c3": 3, "c4": 4},
+            edges_sql=e_sql,
+            hb_limit=3,
+            hb_edge_limit=2,
+            max_vertices=10,
+            max_edges=2,
+            seed=42,
+        )
+        assert ev_cap["c2"]["is_oversized_hairball"] is False
+        assert (ev_cap["c3"]["is_oversized_hairball"], ev_cap["c3"]["maxst_bottleneck_confidence"]) == (True, 0.0)
+        assert (ev_cap["c4"]["n_edges"], ev_cap["c4"]["is_oversized_hairball"], ev_cap["c4"]["is_ktruss_hairball"]) == (
+            0,
+            True,
+            True,
+        )
+        # c3 with ec=3 <= max_edges=3 and hb_edge_limit=2 -> normal path flags is_oversized via ec > hb_edge_limit!
+        ev_hbe = topo._evaluate_eligible_clusters(
+            con=con,
+            q_cl_tbl='"cl_b"',
+            uid_cmp_sql='CAST(c."id" AS VARCHAR)',
+            elig_sizes={"c3": 3},
+            edges_sql=e_sql,
+            hb_limit=3,
+            hb_edge_limit=2,
+            max_vertices=10,
+            max_edges=3,
+            seed=42,
+        )
+        assert ev_hbe["c3"]["is_oversized_hairball"] is True
+        assert ev_hbe["c3"]["maxst_bottleneck_confidence"] > 0.5
+        ev_hbe_ok = topo._evaluate_eligible_clusters(
+            con=con,
+            q_cl_tbl='"cl_b"',
+            uid_cmp_sql='CAST(c."id" AS VARCHAR)',
+            elig_sizes={"c3": 3},
+            edges_sql=e_sql,
+            hb_limit=3,
+            hb_edge_limit=3,
+            max_vertices=10,
+            max_edges=3,
+            seed=42,
+        )
+        assert ev_hbe_ok["c3"]["is_oversized_hairball"] is False
+
+        # Spy hb_edge_limit computation in compute_incremental_cluster_topology for cutoff=100 vs 600
+        seen_hb: list[tuple[int, int]] = []
+        orig_eval = topo._evaluate_eligible_clusters
+
+        def _spy_eval(*args: Any, **kwargs: Any) -> dict[str, dict[str, Any]]:
+            seen_hb.append((int(kwargs["hb_limit"]), int(kwargs["hb_edge_limit"])))
+            return orig_eval(*args, **kwargs)
+
+        monkeypatch.setattr(topo, "_evaluate_eligible_clusters", _spy_eval)
+        topo.compute_incremental_cluster_topology(
+            con=con,
+            clusters_table="cl_b",
+            touched_cluster_ids=["c2"],
+            existing_edges_table="sp_b",
+            hairball_node_cutoff=100,
+        )
+        topo.compute_incremental_cluster_topology(
+            con=con,
+            clusters_table="cl_b",
+            touched_cluster_ids=["c2"],
+            existing_edges_table="sp_b",
+            hairball_node_cutoff=600,
+        )
+        assert seen_hb == [(100, 5_000), (600, 6_000)]
+    finally:
+        con.close()
+
+
 def test_cid_mapping_hungarian_reserved_and_strict_length(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify _apply_hungarian_pass skips None/claimed CIDs and enforces strict zip length."""
     from fused_engine.cluster.incremental_subgraph import cid_mapping

@@ -181,14 +181,12 @@ def _merge_incremental_cluster_metrics(
         if (item := _format_suspicious_topology_item(entry, hb_limit=hb_limit, hb_edge_limit=hb_edge_limit)) is not None
     ]
     merged_susp = sorted([*kept_susp, *new_susp], key=_suspicious_sort_key)[:100]
-    removed_ktruss = sum(1 for s in removed_susp if bool(s.get("is_ktruss_hairball")))
+    removed_ktruss = sum(bool(s.get("is_ktruss_hairball")) for s in removed_susp)
     touched_ktruss, touched_min = _summarize_topology_entries(topo_by_cid)
     untouched_ktruss = max(0, int(prev_cm.get("ktruss_hairball_count") or 0) - removed_ktruss)
-    new_ktruss = max(
-        untouched_ktruss + touched_ktruss, sum(1 for s in merged_susp if bool(s.get("is_ktruss_hairball")))
-    )
+    new_ktruss = max(untouched_ktruss + touched_ktruss, sum(bool(s.get("is_ktruss_hairball")) for s in merged_susp))
     total_multi = int(sz["multi_record_clusters"]) if sz is not None else int(prev_cm.get("multi_record_clusters") or 0)
-    touched_multi = sum(1 for it in topo_by_cid.values() if int(it.get("size") or 0) >= 2)
+    touched_multi = sum(int(it.get("size", 0)) >= 2 for it in topo_by_cid.values())
     min_conf = _merge_min_maxst_confidence(
         prev_cm, kept_susp, removed_susp, touched_min, total_multi=total_multi, touched_multi=touched_multi
     )
