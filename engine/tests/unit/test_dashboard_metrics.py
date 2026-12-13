@@ -91,11 +91,11 @@ def test_survey_ci_peizer_pratt_hypergeom_and_bounds_exhaustive(monkeypatch: pyt
     ]:
         assert sci._beta_peizer_pratt(x, a, b) == pytest.approx(exp, rel=1e-12, abs=1e-15)
 
-    # Boundary ab == 1e5 and min(a, b) > 50 vs <= 50 in _betainc
-    assert sci._betainc(0.0005, 50.0, 99_950.0) == pytest.approx(0.5187942311719446, rel=1e-12)
+    # Boundary ab == 1e5 and min(a, b) > 50 vs <= 50 in _betainc (50-digit mpmath references for CF branches)
+    assert sci._betainc(0.0005, 50.0, 99_950.0) == pytest.approx(0.5187942312623661, rel=1e-12)
     assert sci._betainc(0.0005, 51.0, 99_949.0) == pytest.approx(0.46245499942720614, rel=1e-12)
-    assert sci._betainc(0.0005, 50.0, 99_949.0) == pytest.approx(0.5187660613660237, rel=1e-12)
-    assert sci._betainc(0.0005, 51.0, 99_948.0) == pytest.approx(0.4624269688249769, rel=1e-12)
+    assert sci._betainc(0.0005, 50.0, 99_949.0) == pytest.approx(0.5187660614342499, rel=1e-12)
+    assert sci._betainc(0.0005, 51.0, 99_948.0) == pytest.approx(0.46242696888013285, rel=1e-12)
 
     # _hypergeom_log_p0 exact (d<=n_h, d>n_h, boundary 2000), c < 20 sentinel, and Stirling regime
     assert sci._hypergeom_log_p0(100, 0, 10) == 0.0
@@ -897,6 +897,17 @@ def test_betainc_large_neff_census_df_and_nh1_guards() -> None:
     assert vals[0] < vals[1] < vals[2]
     assert vals[1] == pytest.approx(0.5, abs=1e-9)
     assert ds_mod._beta_ppf(0.975, 5e11, 5e11) > 0.5
+
+    # Asymmetric extreme b=1e12 / a=1e12 / b>=1e31: O(1)-scaled even-contracted CF + log_gamma_ratio
+    assert ds_mod._betainc(9.123202193706406e-12, 7.498942093324558, 1e12) == pytest.approx(
+        0.750187908839039, abs=1e-12
+    )
+    xq_asym = ds_mod._beta_ppf(0.75, 7.498942093324558, 1e12)
+    assert abs(ds_mod._betainc(xq_asym, 7.498942093324558, 1e12) - 0.75) < 1e-11
+    assert ds_mod._betainc(1.0 - 9.1232e-12, 1e12, 7.5) == pytest.approx(0.249938671185728, abs=1e-12)
+    assert ds_mod._betainc(1.2e-30, 10.0, 1e31) == pytest.approx(0.757607838329488, abs=1e-12)
+    assert ds_mod._betainc(5.1e-34, 50.0, 1e35) == pytest.approx(0.574394859516860, abs=1e-12)
+    assert ds_mod._betainc(1.2e-304, 10.0, 1e305) == pytest.approx(0.757607838329488, abs=1e-12)
 
     p_est = 0.5 - 0.5e-11
     var_val = (p_est * (1.0 - p_est)) / 1e11

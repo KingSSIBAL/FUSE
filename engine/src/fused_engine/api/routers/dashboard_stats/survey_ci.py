@@ -202,25 +202,28 @@ def _cf_clamp(val: float) -> float:
     return 1e-30 if abs(val) < 1e-30 else val
 
 
-def _betacf(x: float, a: float, b: float) -> tuple[float, bool]:
-    """Lentz continued fraction for regularized incomplete beta I_x(a, b) with convergence flag."""
-    qab, qap, qam = a + b, a + 1.0, a - 1.0
-    c, d = 1.0, 1.0 / _cf_clamp(1.0 - (qab * x / qap))
-    h = d
-    for m in range(1, 200):
-        m2 = 2 * m
-        aa = (m * (b - m) * x) / ((qam + m2) * (a + m2))
-        d = 1.0 / _cf_clamp(1.0 + aa * d)
-        c = _cf_clamp(1.0 + aa / c)
-        h *= d * c
-        aa = -((a + m) * (qab + m) * x) / ((a + m2) * (qap + m2))
-        d = 1.0 / _cf_clamp(1.0 + aa * d)
-        c = _cf_clamp(1.0 + aa / c)
-        delta = d * c
-        h *= delta
-        if abs(delta - 1.0) < 3e-12:
-            return h, True
-    return h, False
+def _betacf(x: float, a: float, b: float, one_minus_x: float, lam: float) -> tuple[float, bool]:
+    """Cancellation-free even-contracted Lentz CF returning cf / (a + 1) so intermediates stay O(1)."""
+    ap0 = a + 1.0
+    f = _cf_clamp(1.0 + lam)
+    c, d, ab = f, 0.0, a + b
+    for k in range(1, 200):
+        k2 = 2 * k
+        ap1 = a + (k2 - 1)
+        d_odd = -((a + (k - 1)) / (a + (k2 - 2))) * (((ab + (k - 1)) / ap1) * x)
+        d_even = k * (ap0 / ap1) * (ap0 / (a + k2)) * ((b - k) * x)
+        ak = -d_odd * d_even
+        ap3 = a + (k2 + 1)
+        bk = ((a - 1.0) / ap1) * ((ap0 / ap3) * (1.0 + lam)) + k2 * (ap0 / ap1) * (
+            ((a + k) / ap3) * (1.0 + one_minus_x)
+        )
+        d = 1.0 / _cf_clamp(bk + ak * d)
+        c = _cf_clamp(bk + ak / c)
+        delta = c * d
+        f *= delta
+        if abs(delta - 1.0) < 3e-13:
+            return 1.0 / f, True
+    return 1.0 / f, False
 
 
 def _pp_g(y: float) -> float:
@@ -256,9 +259,27 @@ def _beta_peizer_pratt(x: float, a: float, b: float) -> float:
     return min(1.0, max(0.0, 0.5 * math.erfc(-z / math.sqrt(2.0))))
 
 
+def _log_gamma_ratio(lo: float, hi: float) -> float:
+    """Compute log(Gamma(lo + hi) / Gamma(hi)) without lgamma subtraction cancellation for hi >= 1e4."""
+    u = lo / hi
+    return (
+        hi * _log1p_neg_plus_x(-u)
+        + (lo - 0.5) * math.log1p(u)
+        + lo * math.log(hi)
+        + _stirling_rem(lo + hi)
+        - _stirling_rem(hi)
+    )
+
+
 def _beta_front_factor(x: float, a: float, b: float) -> float | None:
     try:
-        log_bt = math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b) + a * math.log(x) + b * math.log1p(-x)
+        hi, lo = (b, a) if b >= a else (a, b)
+        log_beta_inv = (
+            (_log_gamma_ratio(lo, hi) - math.lgamma(lo))
+            if hi >= 1e4
+            else (math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b))
+        )
+        log_bt = log_beta_inv + a * math.log(x) + b * math.log1p(-x)
     except OverflowError:
         return None
     return math.exp(min(700.0, log_bt)) if log_bt > -745.0 else 0.0
@@ -270,10 +291,13 @@ def _beta_step(x: float, a: float, b: float) -> float:
 
 def _betainc_tail(x: float, a: float, b: float, bt: float) -> float:
     use_lower = x < 1.0 / (1.0 + (b + 1.0) / (a + 1.0))
-    cf, converged = _betacf(x, a, b) if use_lower else _betacf(1.0 - x, b, a)
+    omx = 1.0 - x
+    cf, converged = _betacf(x, a, b, omx, a * omx - b * x) if use_lower else _betacf(omx, b, a, x, b * x - a * omx)
     if not converged or not math.isfinite(cf):
         return _beta_peizer_pratt(x, a, b) if min(a, b) > 1.0 else _beta_step(x, a, b)
-    val = (bt * cf / a) if use_lower else (1.0 - (bt * cf / b))
+    p = a if use_lower else b
+    term = bt * (1.0 + 1.0 / p) * cf if p >= 1.0 else (bt / p) * ((p + 1.0) * cf)
+    val = term if use_lower else (1.0 - term)
     if not math.isfinite(val):
         return _beta_step(x, a, b)
     return min(1.0, max(0.0, val))
@@ -349,7 +373,7 @@ def _log1p_neg_plus_x(x: float) -> float:
     return math.log1p(-x) + x
 
 
-def _stirling_rem(m: int) -> float:
+def _stirling_rem(m: float) -> float:
     inv = 1.0 / m
     return inv * (1.0 / 12.0 - (inv * inv) / 360.0)
 

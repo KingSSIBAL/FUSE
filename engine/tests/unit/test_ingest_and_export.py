@@ -1630,6 +1630,40 @@ def test_sniff_csv_charset_boundaries_and_build_source_view_sql_guards(
         assert con.execute('SELECT __row, "ID" FROM "src_upper_col" ORDER BY __row').fetchall() == [(1, 10), (2, 20)]
 
 
+def test_sniff_csv_charset_rejects_mac_turkish_and_preserves_non_latin(tmp_path: Path) -> None:
+    """Verify cp1252 high-byte CSVs do not false-positive as mac_turkish while real non-Latin CSVs still sniff accurately."""
+    euro_mac_turkish = tmp_path / "euro_mac_turkish.csv"
+    euro_mac_turkish.write_bytes(
+        "id,col_name\n1,\u20ac_C\n2,\u20ac_0B\n3,\u20ac_AA\xda\n4,\u20ac_AAAAAAAAAAAAAAAAAAAA\n5,\u20ac_0\n".encode(
+            "cp1252"
+        )
+    )
+    assert sniff_csv_charset(euro_mac_turkish) == "cp1252"
+
+    for fname, enc, text in (
+        (
+            "uk_cp1251.csv",
+            "cp1251",
+            "id,name,city\n1,Олександр Шевченко,Київ\n2,Наталія Коваленко,Львів\n"
+            "3,Володимир Бондаренко,Одеса\n4,Ірина Ткаченко,Харків\n",
+        ),
+        (
+            "ru_orgs_cp1251.csv",
+            "cp1251",
+            "id,org,city\n1,ФГУП НИИ,Москва\n2,\u041e\u0410\u041e РЖД,СПб\n3,ПАО СБЕРБАНК,Казань\n4,ГБОУ СОШ №123,Омск\n",
+        ),
+        (
+            "he_cp1255.csv",
+            "cp1255",
+            'id,org,city\n1,חברת בע"מ,תל אביב\n2,משרד רה"מ,ירושלים\n3,בנק הפועלים בע"מ,חיפה\n4,צה"ל אגף,באר שבע\n',
+        ),
+        ("ar_cp1256.csv", "cp1256", "id,org,city\n1,ش.م.م النصر,القاهرة\n2,ش.م.ع الخليج,الرياض\n3,ذ.م.م السلام,دبي\n"),
+    ):
+        p = tmp_path / fname
+        p.write_bytes(text.encode(enc))
+        assert sniff_csv_charset(p) == enc
+
+
 def test_reingest_preserves_none_truth_col_mappings_and_restores_backup(tmp_path: Path) -> None:
     """Verify IngestPipeline re-ingest preserves '__none__' truth_col & active column mappings, restores backup_pq before commit, and keeps data after commit."""
     v1_csv = tmp_path / "re_v1.csv"
