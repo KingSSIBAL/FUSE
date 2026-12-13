@@ -32,14 +32,10 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
@@ -76,7 +72,7 @@ jobs:
           HYPOTHESIS_PROFILE: "nightly"
         run: |
           set -euo pipefail
-          uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=loadscope tests/unit tests/integration tests/contract -m "not cold_start and not lowmem" -q --tb=short
+          uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=worksteal tests/unit tests/integration tests/contract -m "not cold_start and not lowmem" -q --tb=short
           uv run --frozen --directory engine pytest tests/unit tests/integration -m "cold_start or lowmem" -q --tb=short
 
   mutate-py:
@@ -117,14 +113,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
@@ -147,9 +139,9 @@ jobs:
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fuse-mutation
-          key: fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py') }}-${{ github.sha }}
+          key: fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py', 'tools/cr_cov_select.py', 'tools/run_mutation_fork.py') }}-${{ github.sha }}
           restore-keys: |
-            fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py') }}-
+            fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py', 'tools/cr_cov_select.py', 'tools/run_mutation_fork.py') }}-
             fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Run Python mutation testing (cosmic-ray)
@@ -192,6 +184,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: ${{ inputs.diff_ref == '' && 1 || 0 }}
           persist-credentials: false
 
       - name: Set up pnpm
@@ -216,21 +209,111 @@ jobs:
             stryker-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Run frontend mutation testing (Stryker)
+        shell: bash
         env:
           MUTATE_TARGET: ${{ matrix.target }}
-        run: pnpm --dir apps/desktop exec stryker run --mutate "${MUTATE_TARGET},!src/**/*.test.ts,!src/**/*.test.tsx"
+          DIFF_REF: ${{ inputs.diff_ref }}
+        run: |
+          set -euo pipefail
+          mutate_arg="${MUTATE_TARGET},!src/**/*.test.ts,!src/**/*.test.tsx"
+          if [ -n "${DIFF_REF}" ]; then
+            mutate_arg="$(python3 -c '
+          import os, pathlib, re, subprocess
+          diff_ref = os.environ["DIFF_REF"].strip()
+          if not re.fullmatch(r"[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?", diff_ref):
+              raise SystemExit(f"Invalid diff_ref: {diff_ref}")
+          changed_out = subprocess.check_output(["git", "diff", "--name-only", diff_ref, "--", "apps/desktop/src"], text=True)
+          changed = {line.strip().removeprefix("apps/desktop/") for line in changed_out.splitlines() if line.strip()}
+          desktop = pathlib.Path("apps/desktop")
+          hits = sorted({
+              p.relative_to(desktop).as_posix()
+              for pat in os.environ["MUTATE_TARGET"].split(",")
+              for p in desktop.glob(pat.strip())
+              if pat.strip() and p.is_file() and not p.name.endswith((".test.ts", ".test.tsx"))
+              and p.relative_to(desktop).as_posix() in changed
+          })
+          print(",".join(hits))
+          ')"
+            if [ -z "${mutate_arg}" ]; then
+              echo "No files in ${MUTATE_TARGET} changed vs ${DIFF_REF}; skipping Stryker."
+              exit 0
+            fi
+            mutate_arg="${mutate_arg},!src/**/*.test.ts,!src/**/*.test.tsx"
+          fi
+          pnpm --dir apps/desktop exec stryker run --mutate "${mutate_arg}"
+
+  mutate-rust-core:
+    name: Rust Core Mutation (${{ matrix.shard }}, Linux x64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CARGO_INCREMENTAL: "1"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      RUSTFLAGS: "-C link-arg=-fuse-ld=lld"
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["0/4", "1/4", "2/4", "3/4"]
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install lld linker
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lld
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: "rust-linux-core-v1"
+          workspaces: ". -> target"
+
+      - name: Install Cargo mutation tools
+        uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          tool: just, cargo-mutants, cargo-nextest
+          checksum: true
+          fallback: none
+
+      - name: Run Rust core mutation testing (cargo-mutants)
+        env:
+          SHARD: ${{ matrix.shard }}
+          DIFF_REF: ${{ inputs.diff_ref }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          $diffRef = $env:DIFF_REF
+          if ([string]::IsNullOrWhiteSpace($diffRef) -and $env:EVENT_NAME -eq "schedule" -and (Get-Date).ToUniversalTime().Day -gt 7) {
+            $lastTag = (& git describe --tags --abbrev=0 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($lastTag) -and ((& git rev-parse "$lastTag^{commit}" 2>$null) -ne (& git rev-parse HEAD 2>$null))) {
+              $diffRef = "$lastTag..HEAD"
+            } elseif ((& git rev-parse --verify "HEAD~20" 2>$null) -and $LASTEXITCODE -eq 0) {
+              $diffRef = "HEAD~20..HEAD"
+            }
+          }
+          just mutate-rust-core "$diffRef" 1 "--in-place --shard $env:SHARD"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   mutate-rust:
-    name: Rust Mutation (${{ matrix.shard }}, Windows x64)
+    name: Rust Mutation (Windows x64)
     runs-on: windows-latest
     timeout-minutes: 60
     env:
       CARGO_INCREMENTAL: "1"
       CARGO_PROFILE_DEV_DEBUG: "0"
-    strategy:
-      fail-fast: false
-      matrix:
-        shard: ["0/6", "1/6", "2/6", "3/6", "4/6", "5/6"]
     permissions:
       contents: read
     defaults:
@@ -248,14 +331,10 @@ jobs:
         with:
           targets: x86_64-pc-windows-msvc
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.12"
-
-      - name: Set up uv
+      - name: Set up uv and Python 3.12
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
+          python-version: "3.12"
           enable-cache: true
           cache-dependency-glob: "engine/uv.lock"
 
@@ -275,9 +354,8 @@ jobs:
           checksum: true
           fallback: none
 
-      - name: Run Rust shell mutation testing (cargo-mutants)
+      - name: Run Rust Windows shell mutation testing (cargo-mutants)
         env:
-          SHARD: ${{ matrix.shard }}
           DIFF_REF: ${{ inputs.diff_ref }}
           EVENT_NAME: ${{ github.event_name }}
         run: |
@@ -290,13 +368,14 @@ jobs:
               $diffRef = "HEAD~20..HEAD"
             }
           }
-          just mutate-rust "$diffRef" 1 "--in-place --shard $env:SHARD"
+          just mutate-rust-win "$diffRef" 1 "--in-place"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   notify-failure:
     name: Open Issue on Assurance Failure
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [nightly-hypothesis, mutate-py, mutate-ui, mutate-rust]
+    needs: [nightly-hypothesis, mutate-py, mutate-ui, mutate-rust-core, mutate-rust]
     if: ${{ failure() }}
     permissions:
       issues: write
