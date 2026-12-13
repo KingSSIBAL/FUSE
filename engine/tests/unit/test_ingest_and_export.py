@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -1299,12 +1300,23 @@ def test_transcode_utf16be_max_bytes_and_register_view_limit_zero(tmp_path: Path
     ext_dir = tmp_path / "ext_bundle"
     ext_dir.mkdir()
     bundled_ext = ext_dir / "fake_ext.duckdb_extension"
-    bundled_ext.write_bytes(b"not-a-valid-extension")
+    bundled_bytes = b"not-a-valid-extension"
+    bundled_ext.write_bytes(bundled_bytes)
+    from fused_engine.storage import duckdb_runtime as duckdb_rt
+
+    fake_pin = {
+        (duckdb.__version__, duckdb_rt.duckdb_platform_dir(), "fake_ext.duckdb_extension"): hashlib.sha256(
+            bundled_bytes
+        ).hexdigest()
+    }
     mock_con = MagicMock()
     mock_con.execute.side_effect = [duckdb.IOException("not installed"), None]
 
     _transcode_utf16be_to_utf8(src_u16, dst_u8, max_bytes=40)
-    with patch("fused_engine.ingest._find_bundled_extension_dir", return_value=ext_dir):
+    with (
+        patch("fused_engine.ingest._find_bundled_extension_dir", return_value=ext_dir),
+        patch.dict(duckdb_rt.BUNDLED_EXTENSION_SHA256, fake_pin),
+    ):
         ensure_excel_extension(mock_con, "fake_ext")
 
     assert dst_u8.read_text(encoding="utf-8") == "id,name\n1,Alice\n"
@@ -1319,6 +1331,7 @@ def test_transcode_utf16be_max_bytes_and_register_view_limit_zero(tmp_path: Path
             ensure_excel_extension(real_con, "fake_ext")
         with (
             patch("fused_engine.ingest._find_bundled_extension_dir", return_value=ext_dir),
+            patch.dict(duckdb_rt.BUNDLED_EXTENSION_SHA256, fake_pin),
             pytest.raises(CorruptedFileError, match="extension load failed"),
         ):
             ensure_excel_extension(real_con, "fake_ext")

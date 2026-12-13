@@ -341,6 +341,51 @@ def test_find_bundled_extension_dir_env_fallback_and_appdir_isolation(
     assert store_mod._find_bundled_extension_dir() is None
 
 
+def test_ensure_excel_extension_verifies_sha256_before_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ensure_excel_extension rejects tampered or unpinned extensions before LOAD and skips LOAD when already loaded."""
+    import fused_engine.ingest as ingest_mod
+    from fused_engine.ingest import ensure_excel_extension
+
+    loads, accept_con = _make_accepting_con()
+    tampered_dir = tmp_path / "tampered_excel_ext"
+    tampered_dir.mkdir()
+    (tampered_dir / "excel.duckdb_extension").write_bytes(b"tampered_excel_bytes")
+    (tampered_dir / "unpinned_ext.duckdb_extension").write_bytes(b"unpinned_bytes")
+
+    monkeypatch.setattr(ingest_mod, "_find_bundled_extension_dir", lambda: tampered_dir)
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+
+    with pytest.raises(FuseProblemError) as mismatch_exc:
+        ensure_excel_extension(accept_con, "excel")
+    assert mismatch_exc.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
+    assert not any("LOAD " in q for q in loads)
+
+    loads.clear()
+    with pytest.raises(FuseProblemError) as unpinned_exc:
+        ensure_excel_extension(accept_con, "unpinned_ext")
+    assert unpinned_exc.value.code == "DUCKDB_EXTENSION_UNPINNED"
+    assert not any("LOAD " in q for q in loads)
+
+    # Already-loaded excel extension short-circuits without touching disk or issuing LOAD.
+    loaded_queries: list[str] = []
+
+    class _AlreadyLoadedCon:
+        def execute(self, sql: str, _params: Any = None) -> Any:
+            loaded_queries.append(sql)
+
+            class _Cur:
+                def fetchone(self) -> tuple[bool]:
+                    return (True,)
+
+            return _Cur()
+
+    ensure_excel_extension(_AlreadyLoadedCon(), "excel")  # type: ignore[arg-type]
+    assert len(loaded_queries) == 1
+    assert "duckdb_extensions()" in loaded_queries[0]
+    assert not any("LOAD " in q for q in loaded_queries)
+
+
 def test_reopen_yaml_sync_and_prelock_mkdir(tmp_path: Path) -> None:
     """Verify SQLite meta.draft_config_json is never clobbered by project.yaml, legacy project.yaml migrates once when empty, and initialize_layout locks before mkdir."""
     proj_dir = tmp_path / "yaml_sync_proj"
