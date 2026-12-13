@@ -16,6 +16,11 @@ from fused_engine.cluster.incremental_common import (
     _should_mount_active_clusters,
     _table_exists,
 )
+from fused_engine.cluster.incremental_subgraph import (
+    _resolve_hairball_cutoff,
+    _summarize_topology_entries,
+    compute_incremental_cluster_topology,
+)
 from fused_engine.storage.models import (
     BridgeResolution,
     ClusterTombstone,
@@ -36,9 +41,12 @@ from .staging import (
     rollback_incremental_staging,
 )
 from .telemetry import (
+    _collect_overlay_touched_cids,
     _compute_drift_telemetry,
     _compute_overlay_tombstones,
     _count_relation_rows,
+    _load_prev_cluster_metrics,
+    _merge_incremental_cluster_metrics,
     _persist_tombstones_and_drift_atomic,
 )
 
@@ -64,6 +72,8 @@ class _PersistBackupState:
     drift_model_version: str | None = None
     prev_drift_telemetry: dict[str, Any] | None = None
     drift_telemetry_persisted: bool = False
+    prev_cluster_metrics: dict[str, Any] | None = None
+    cluster_metrics_persisted: bool = False
     created_drift_ref_table: str | None = None
 
     @property
@@ -98,6 +108,7 @@ def _persist_incremental_cluster_assignments(
     is_ms: bool = False,
     source_canon_map: Mapping[str, str] | None = None,
     backup: _PersistBackupState | None = None,
+    touched_cids_out: set[str] | None = None,
 ) -> list[tuple[str, str | None, str]]:
     update_active = _should_mount_active_clusters(store, clusters_table, model_version)
     tombstones: list[tuple[str, str | None, str]] = []
@@ -110,6 +121,8 @@ def _persist_incremental_cluster_assignments(
             source_canon_map=source_canon_map,
             update_active=update_active,
         )
+        if touched_cids_out is not None:
+            touched_cids_out.update(_collect_overlay_touched_cids(con, is_ms=is_ms, source_canon_map=source_canon_map))
         tombstones = _compute_overlay_tombstones(con, is_ms=is_ms, source_canon_map=source_canon_map)
         target_pq = _resolve_target_clusters_parquet(store, clusters_table, model_version)
         if backup is not None and not getattr(store, "in_memory", True):
@@ -162,23 +175,34 @@ def _restore_parquet_backups(backup: _PersistBackupState) -> bool:
 
 
 def _restore_drift_telemetry_in_session(sess: Any, backup: _PersistBackupState) -> None:
-    if not backup.drift_telemetry_persisted or not backup.drift_model_version:
+    if (
+        not backup.drift_telemetry_persisted and not backup.cluster_metrics_persisted
+    ) or not backup.drift_model_version:
         return
     mv = resolve_model_version(sess, backup.drift_model_version)
     if mv is None:
         return
     mj = dict(mv.metrics_json or {})
-    if backup.prev_drift_telemetry is not None:
-        mj["drift_telemetry"] = backup.prev_drift_telemetry
-    else:
-        mj.pop("drift_telemetry", None)
+    if backup.drift_telemetry_persisted:
+        if backup.prev_drift_telemetry is not None:
+            mj["drift_telemetry"] = backup.prev_drift_telemetry
+        else:
+            mj.pop("drift_telemetry", None)
+    if backup.cluster_metrics_persisted:
+        if backup.prev_cluster_metrics is not None:
+            mj["cluster_metrics"] = backup.prev_cluster_metrics
+        else:
+            mj.pop("cluster_metrics", None)
     mv.metrics_json = mj
     sess.add(mv)
 
 
 def _rollback_sqlite_bridges(store: ProjectStore, backup: _PersistBackupState) -> None:
     if (
-        not backup.created_bridge_ids and not backup.created_tombstone_ids and not backup.drift_telemetry_persisted
+        not backup.created_bridge_ids
+        and not backup.created_tombstone_ids
+        and not backup.drift_telemetry_persisted
+        and not backup.cluster_metrics_persisted
     ) or not hasattr(store, "uow"):
         return
     with contextlib.suppress(Exception), store.uow() as sess:
@@ -237,9 +261,46 @@ def _needs_persist_rollback(backup: _PersistBackupState) -> bool:
         or backup.created_bridge_ids
         or backup.created_tombstone_ids
         or backup.drift_telemetry_persisted
+        or backup.cluster_metrics_persisted
         or backup.created_drift_ref_table
         or backup.inmem_cl_snap
     )
+
+
+def _compute_persist_topology_update(
+    con: duckdb.DuckDBPyConnection,
+    store: ProjectStore,
+    clusters_table: str,
+    touched_cids: set[str],
+    *,
+    existing_edges_table: str,
+    model_version: str,
+    cfg: Mapping[str, Any] | None,
+    source_canon_map: Mapping[str, str],
+    is_ms: bool,
+    threshold_weight: float,
+    seed: int,
+) -> tuple[dict[str, dict[str, Any]], dict[str, Any] | None, dict[str, Any] | None]:
+    if not touched_cids:
+        return {}, None, None
+    prev_cm, mv_hb = _load_prev_cluster_metrics(store, model_version)
+    hb_limit = _resolve_hairball_cutoff(cfg, None, mv_hb)
+    topo_by_cid = compute_incremental_cluster_topology(
+        con,
+        clusters_table,
+        touched_cids,
+        existing_edges_table=existing_edges_table,
+        is_ms=is_ms,
+        source_canon_map=source_canon_map,
+        threshold_weight=threshold_weight,
+        hairball_node_cutoff=hb_limit,
+        seed=seed,
+        cfg=cfg,
+    )
+    updated_cm = _merge_incremental_cluster_metrics(
+        con, clusters_table, prev_cm or {}, topo_by_cid, touched_cids, hb_limit=hb_limit
+    )
+    return topo_by_cid, updated_cm, prev_cm
 
 
 def _record_persist_tombstones_and_telemetry(
@@ -252,11 +313,22 @@ def _record_persist_tombstones_and_telemetry(
     job_id: str | None,
     model_version: str,
     telemetry_out: dict[str, Any] | None,
+    cluster_topology: Mapping[str, Mapping[str, Any]] | None = None,
+    cluster_metrics: dict[str, Any] | None = None,
+    prev_cluster_metrics: dict[str, Any] | None = None,
 ) -> None:
     backup.drift_model_version = model_version
     backup.prev_drift_telemetry = prev_drift_telemetry
-    backup.created_tombstone_ids, backup.drift_telemetry_persisted = _persist_tombstones_and_drift_atomic(
-        store, tombstones, drift_telemetry, batch_id=job_id or f"inc_{backup.tok}", model_version=model_version
+    backup.prev_cluster_metrics = prev_cluster_metrics
+    backup.created_tombstone_ids, backup.drift_telemetry_persisted, backup.cluster_metrics_persisted = (
+        _persist_tombstones_and_drift_atomic(
+            store,
+            tombstones,
+            drift_telemetry,
+            batch_id=job_id or f"inc_{backup.tok}",
+            model_version=model_version,
+            cluster_metrics=cluster_metrics,
+        )
     )
     if telemetry_out is not None:
         telemetry_out["tombstones"] = [
@@ -264,6 +336,11 @@ def _record_persist_tombstones_and_telemetry(
         ]
         if drift_telemetry is not None:
             telemetry_out["drift_telemetry"] = drift_telemetry
+        topo_map = dict(cluster_topology or {})
+        ktruss_cnt, min_conf = _summarize_topology_entries(topo_map)
+        telemetry_out["cluster_topology"] = topo_map
+        telemetry_out["ktruss_hairball_count"] = ktruss_cnt
+        telemetry_out["min_maxst_confidence"] = min_conf
 
 
 def _count_two_source_sizes(con: duckdb.DuckDBPyConnection, table_name: str) -> tuple[int, int] | None:
@@ -330,6 +407,7 @@ def persist_incremental_results(
             _snapshot_inmem_clusters_before_persist(con, store, clusters_table, model_version, backup)
         try:
             tombstones: list[tuple[str, str | None, str]] = []
+            touched_cids: set[str] = set()
             if should_persist_cl:
                 tombstones = _persist_incremental_cluster_assignments(
                     con,
@@ -340,6 +418,7 @@ def persist_incremental_results(
                     is_ms=is_ms,
                     source_canon_map=source_canon_map,
                     backup=backup,
+                    touched_cids_out=touched_cids,
                 )
             n_curr_records = (
                 _count_relation_rows(con, clusters_table) if _table_exists(con, clusters_table) else n_base_records
@@ -350,6 +429,19 @@ def persist_incremental_results(
                 else base_pair_sz
             )
             eff_seed = su.resolve_project_seed(cfg, seed)
+            topo_by_cid, updated_cm, prev_cm = _compute_persist_topology_update(
+                con,
+                store,
+                clusters_table,
+                touched_cids,
+                existing_edges_table=existing_edges_table,
+                model_version=model_version,
+                cfg=cfg,
+                source_canon_map=source_canon_map,
+                is_ms=is_ms,
+                threshold_weight=threshold_weight,
+                seed=eff_seed,
+            )
             eff_nb, eff_nbo = (base_pair_sz[0], base_pair_sz[1]) if base_pair_sz else (n_base_records, None)
             eff_nc, eff_nco = (curr_pair_sz[0], curr_pair_sz[1]) if curr_pair_sz else (n_curr_records, None)
             drift_telemetry, prev_drift = (
@@ -396,6 +488,9 @@ def persist_incremental_results(
                 job_id=job_id,
                 model_version=model_version,
                 telemetry_out=telemetry_out,
+                cluster_topology=topo_by_cid,
+                cluster_metrics=updated_cm,
+                prev_cluster_metrics=prev_cm,
             )
             if on_commit is not None:
                 on_commit()

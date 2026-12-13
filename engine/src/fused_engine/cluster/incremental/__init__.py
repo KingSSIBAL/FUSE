@@ -84,6 +84,9 @@ from fused_engine.cluster.incremental_subgraph import _recluster_induced_subgrap
 from fused_engine.cluster.incremental_subgraph import (
     _resolve_incremental_clustering_method as _resolve_incremental_clustering_method,
 )
+from fused_engine.cluster.incremental_subgraph import (
+    compute_incremental_cluster_topology as compute_incremental_cluster_topology,
+)
 from fused_engine.sqlutil import sigmoid
 
 from .coordinator import _fetch_prior_clusters_for_uids as _fetch_prior_clusters_for_uids
@@ -119,6 +122,7 @@ _sigmoid = sigmoid
 __all__ = [
     "DriftMonitorStep",
     "SequentialEC2STMonitor",
+    "compute_incremental_cluster_topology",
     "compute_prior_shift_bits",
     "match_cluster_ids_hungarian",
     "match_incremental_subgraph",
