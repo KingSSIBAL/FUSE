@@ -19,12 +19,15 @@ from fused_engine.api.routers.predict import (
     get_predict_status,
     predict_preflight,
     preview_scored_pairs,
+    score_pair_preview,
     submit_clustering,
     submit_predict,
 )
+from fused_engine.api.routers.predict.pair_scoring import compute_preview_calibrated_probs, score_single_pair_preview
 from fused_engine.errors import FuseProblemError
-from fused_engine.schemas import ClusterRequest, PredictRequest, PreflightRequest
-from fused_engine.storage.models import Job, JobCheckpoint, ModelVersion
+from fused_engine.review import apply_beta_calibration
+from fused_engine.schemas import ClusterRequest, PredictRequest, PreflightRequest, ScorePairRequest
+from fused_engine.storage.models import Job, JobCheckpoint, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore, find_pool_parquets, find_scored_parquets
 
 if TYPE_CHECKING:
@@ -1537,3 +1540,300 @@ def test_f083_predict_status_and_pairs_ignore_older_blocking_hash_artifacts(tmp_
         assert (st_new.pool_ready, st_new.full_ready, st_new.scored_pairs_count) == (False, False, 0)
         res_new = preview_scored_pairs(limit=10, offset=0, model_version="v0001", store=st)
         assert (res_new.total, res_new.rows) == (0, [])
+
+
+def test_submit_clustering_ltt_threshold_preset_overrides_auto_threshold(temp_project_store: ProjectStore) -> None:
+    """Verify submit_clustering resolves certified LTT presets and disables auto_threshold."""
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "ltt": {"certified": True, "enabled": True, "tau_hi": 0.8, "tau_lo": 0.2}}
+    )
+    req = ClusterRequest(threshold=0.5, auto_threshold=True, threshold_preset="ltt_auto_accept")
+    with patch("fused_engine.api.routers.predict.job_manager.submit_job", return_value="job_ltt") as mock_job:
+        res = submit_clustering(req, store=temp_project_store)
+    assert res.job_id == "job_ltt"
+    params = mock_job.call_args.kwargs["params"]
+    assert params["threshold_match_weight"] == pytest.approx(2.0)
+    assert params["threshold"] is None
+    assert params["auto_threshold"] is False
+
+
+@pytest.mark.asyncio
+async def test_preview_scored_pairs_beta_calibration_and_finite_opt_fallbacks(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify preview_scored_pairs default use_beta_calibration=False, live model calibration, and _finite_opt fallbacks."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE, calibrated_probability DOUBLE)"
+    )
+    con.execute("INSERT INTO scored_pairs VALUES (1, 2, 3.0, 0.88, 0.55), (3, 4, 1.0, 0.65, 0.44)")
+    p_v1, p_v2 = (1.4, 0.7, 0.25), (0.8, 1.3, -0.2)
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add_all(
+            [
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    applied=False,
+                    metrics_json={"beta_calibration": {"a": p_v1[0], "b": p_v1[1], "c": p_v1[2]}},
+                ),
+                ModelVersion(
+                    version="v0002",
+                    kind="em",
+                    applied=True,
+                    metrics_json={"beta_calibration": {"a": p_v2[0], "b": p_v2[1], "c": p_v2[2]}},
+                ),
+                ModelVersion(version="v0003", kind="em", applied=False, metrics_json={}),
+            ]
+        )
+        sess.commit()
+
+    # Default use_beta_calibration=False returns None even when active model has beta_calibration
+    res_default = preview_scored_pairs(store=temp_project_store)
+    assert [r.calibrated_probability for r in res_default.rows] == [None, None]
+    r_http_def = await client.get("/api/v1/predict/pairs")
+    assert r_http_def.status_code == 200
+    assert [r["calibrated_probability"] for r in r_http_def.json()["rows"]] == [None, None]
+
+    # Active model calibration via HTTP query param
+    r_http_cal = await client.get("/api/v1/predict/pairs?use_beta_calibration=true")
+    assert r_http_cal.status_code == 200
+    exp_v2 = list(apply_beta_calibration([0.88, 0.65], *p_v2))
+    assert [r["calibrated_probability"] for r in r_http_cal.json()["rows"]] == pytest.approx(exp_v2)
+
+    # Explicit non-active model_version selects v0001 params; v0003 without params returns [None, None]
+    res_v1 = preview_scored_pairs(model_version="v0001", use_beta_calibration=True, store=temp_project_store)
+    assert [r.calibrated_probability for r in res_v1.rows] == pytest.approx(
+        list(apply_beta_calibration([0.88, 0.65], *p_v1))
+    )
+    res_v3 = preview_scored_pairs(model_version="v0003", use_beta_calibration=True, store=temp_project_store)
+    assert [r.calibrated_probability for r in res_v3.rows] == [None, None]
+
+    # Empty rows short-circuits without touching SQLite
+    with patch.object(temp_project_store, "get_sqlite_session", side_effect=AssertionError("must not query")):
+        assert compute_preview_calibrated_probs(temp_project_store, "v0002", [], use_beta_calibration=True) == []
+
+    # Missing model falls back to row calibrated_probability sanitized via _finite_opt
+    mixed_rows = [
+        {"match_probability": 0.5, "calibrated_probability": v}
+        for v in (0.75, 1, True, False, "0.5", None, float("nan"), float("inf"), float("-inf"))
+    ]
+    cal_fb = compute_preview_calibrated_probs(temp_project_store, "v9999", mixed_rows, use_beta_calibration=True)
+    assert cal_fb == [0.75, 1.0, None, None, None, None, None, None, None]
+
+
+def _seed_pair_scoring_project(store: ProjectStore) -> None:
+    con = store.get_duckdb_connection()
+    con.execute("CREATE TABLE norm_alpha (unique_id VARCHAR, surname VARCHAR)")
+    con.execute("INSERT INTO norm_alpha VALUES ('1', 'Smith'), ('2', 'Jones')")
+    con.execute("CREATE TABLE norm_beta (unique_id VARCHAR, surname VARCHAR)")
+    con.execute("INSERT INTO norm_beta VALUES ('1', 'Smith'), ('2', 'Brown')")
+    cmp = {
+        "output_column_name": "surname",
+        "comparison_levels": [
+            {"sql_condition": '"surname_l" IS NULL OR "surname_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"surname_l" = "surname_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    settings = {
+        "__fuse_splink_version": "5.0.0",
+        "link_type": "link_and_dedupe",
+        "probability_two_random_records_match": 0.5,
+        "blocking_rules_to_generate_predictions": ["l.surname = r.surname"],
+        "comparisons": [cmp],
+    }
+    store.write_config(
+        {
+            **store.read_config(),
+            "link_mode": "link_and_dedupe",
+            "sources": [{"name": "alpha"}, {"name": "beta"}],
+            "blocking": ["l.surname = r.surname"],
+            "comparisons": [cmp],
+        }
+    )
+    with store.get_sqlite_session() as sess:
+        sess.add_all(
+            [
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    applied=False,
+                    settings_json=settings,
+                    metrics_json={"beta_calibration": {"a": 1.2, "b": 0.9, "c": 0.1}},
+                ),
+                ModelVersion(version="v0002", kind="em", applied=True, settings_json=settings, metrics_json={}),
+                ModelVersion(version="v0003", kind="em", applied=False, settings_json={}),
+            ]
+        )
+        sess.commit()
+
+
+def test_score_single_pair_preview_guards_and_record_lookup(temp_project_store: ProjectStore) -> None:
+    """Verify holdout lock, missing/empty model, missing tables, and left/right/source lookup 404 guards."""
+    req = ScorePairRequest(uid_l="1", src_l="alpha", uid_r="1", src_r="beta")
+
+    # 1. Missing model -> 409 NO_TRAINED_MODEL
+    with pytest.raises(FuseProblemError) as exc_no_mv:
+        score_single_pair_preview(req, temp_project_store)
+    assert (exc_no_mv.value.status_code, exc_no_mv.value.code) == (409, "NO_TRAINED_MODEL")
+
+    # 2. Empty settings_json -> 409 NO_TRAINED_MODEL; active blind-locked holdout round -> 409 HOLDOUT_BLIND_LOCKED
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v_empty", kind="em", applied=True, settings_json={}))
+        sess.commit()
+    with pytest.raises(FuseProblemError) as exc_empty_s:
+        score_single_pair_preview(req, temp_project_store)
+    assert (exc_empty_s.value.status_code, exc_empty_s.value.code) == (409, "NO_TRAINED_MODEL")
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(LabelSet(id="ls_ho", name="holdout", kind="holdout"))
+        sess.add(
+            ReviewRound(
+                id="rr_ho",
+                label_set_id="ls_ho",
+                model_in_version="v_empty",
+                status="in_progress",
+                record_ids_json=["1", "2"],
+            )
+        )
+        sess.commit()
+    with pytest.raises(FuseProblemError) as exc_ho:
+        score_single_pair_preview(req, temp_project_store)
+    assert (exc_ho.value.status_code, exc_ho.value.code) == (409, "HOLDOUT_BLIND_LOCKED")
+
+    with temp_project_store.get_sqlite_session() as sess:
+        rr = sess.get(ReviewRound, "rr_ho")
+        mv = sess.get(ModelVersion, "v_empty")
+        assert rr is not None
+        assert mv is not None
+        rr.status = "aborted"
+        mv.settings_json = {"link_type": "dedupe_only"}
+        sess.add_all([rr, mv])
+        sess.commit()
+
+    # 3. Valid settings but no tables -> 409 NO_INPUT_TABLES
+    with pytest.raises(FuseProblemError) as exc_no_tbl:
+        score_single_pair_preview(req, temp_project_store)
+    assert (exc_no_tbl.value.status_code, exc_no_tbl.value.code) == (409, "NO_INPUT_TABLES")
+
+    # 4. Left/right/both/source missing -> 404 RECORD_NOT_FOUND with exact side detail
+    _seed_pair_scoring_project(temp_project_store)
+    for bad_req, must_have, must_not in (
+        (ScorePairRequest(uid_l="999", src_l="alpha", uid_r="1", src_r="beta"), ("left record",), ("right record",)),
+        (ScorePairRequest(uid_l="1", src_l="alpha", uid_r="999", src_r="beta"), ("right record",), ("left record",)),
+        (ScorePairRequest(uid_l="998", src_l="alpha", uid_r="999", src_r="beta"), ("left record", "right record"), ()),
+        (
+            ScorePairRequest(uid_l="1", src_l="unknown_src", uid_r="1", src_r="beta"),
+            ("left record",),
+            ("right record",),
+        ),
+    ):
+        with pytest.raises(FuseProblemError) as exc_nf:
+            score_single_pair_preview(bad_req, temp_project_store)
+        assert (exc_nf.value.status_code, exc_nf.value.code) == (404, "RECORD_NOT_FOUND")
+        for tok in must_have:
+            assert tok in exc_nf.value.detail
+        for tok in must_not:
+            assert tok not in exc_nf.value.detail
+
+
+@pytest.mark.asyncio
+async def test_score_pair_preview_scoring_calibration_sources_and_fallbacks(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify POST /predict/score-pair, source canonicalization, settings sanitization, calibration, and fallback math."""
+    import tempfile
+
+    _seed_pair_scoring_project(temp_project_store)
+
+    # HTTP route with canonicalized mixed-case/prefixed sources and explicit calibrated model v0001
+    r_cal = await client.post(
+        "/api/v1/predict/score-pair",
+        json={
+            "uid_l": "1",
+            "src_l": "  ALPHA  ",
+            "uid_r": "1",
+            "src_r": "norm_beta",
+            "model_version": "v0001",
+            "use_beta_calibration": True,
+        },
+    )
+    assert r_cal.status_code == 200
+    body = r_cal.json()
+    assert (body["join_key_l"], body["join_key_r"], body["source_dataset_l"], body["source_dataset_r"]) == (
+        "1",
+        "1",
+        "  ALPHA  ",
+        "norm_beta",
+    )
+    assert body["match_weight"] > 0.0
+    assert body["match_probability"] == pytest.approx(0.9)
+    assert body["calibrated_probability"] == pytest.approx(apply_beta_calibration([0.9], 1.2, 0.9, 0.1)[0])
+
+    # Default model v0002 (no beta_calibration) + default/whitespace source fallback + non-matching surnames (alpha:2='Jones' vs beta:2='Brown')
+    res_def = score_pair_preview(
+        ScorePairRequest(uid_l="2", src_l="DEFAULT", uid_r="2", src_r="beta", use_beta_calibration=True),
+        store=temp_project_store,
+    )
+    assert res_def.match_weight < 0.0
+    assert res_def.calibrated_probability is None
+
+    # use_beta_calibration=False on v0001 suppresses calibration; verify __fuse_* stripped & on-disk temp_dir passed
+    seen_calls: list[tuple[dict[str, Any], Path, list[tuple[dict[str, Any], dict[str, Any]]]]] = []
+
+    def _spy_score(
+        _con: Any, sdict: dict[str, Any], tdir: Path, pairs: list[tuple[dict[str, Any], dict[str, Any]]], **_kw: Any
+    ) -> list[dict[str, Any]]:
+        seen_calls.append((sdict, tdir, pairs))
+        return [{"match_weight": 2.0}]
+
+    with patch("fused_engine.api.routers.predict.pair_scoring.score_pairs_wide", side_effect=_spy_score):
+        res_nocal = score_single_pair_preview(
+            ScorePairRequest(uid_l="1", src_l=" ", uid_r="2", src_r="beta", model_version="v0001"), temp_project_store
+        )
+    assert res_nocal.match_weight == pytest.approx(2.0)
+    assert res_nocal.match_probability == pytest.approx(0.8)
+    assert res_nocal.calibrated_probability is None
+    assert "__fuse_splink_version" not in seen_calls[0][0]
+    assert seen_calls[0][1] == temp_project_store.project_dir / "temp"
+    assert seen_calls[0][2][0][1]["surname"] == "Brown"
+
+    # Error path (422 PAIR_SCORING_FAILED) and empty/non-finite scored_list fallbacks
+    with (
+        patch("fused_engine.api.routers.predict.pair_scoring.score_pairs_wide", side_effect=RuntimeError("boom")),
+        pytest.raises(FuseProblemError) as exc_fail,
+    ):
+        score_single_pair_preview(
+            ScorePairRequest(uid_l="1", src_l="alpha", uid_r="1", src_r="beta"), temp_project_store
+        )
+    assert (exc_fail.value.status_code, exc_fail.value.code) == (422, "PAIR_SCORING_FAILED")
+
+    for fake_out, exp_mw, exp_mp in (
+        ([], 0.0, 0.5),
+        ([{"match_weight": -2.0, "match_probability": float("nan")}], -2.0, 0.2),
+        ([{"match_weight": True, "match_probability": "bad"}], 0.0, 0.5),
+    ):
+        with patch("fused_engine.api.routers.predict.pair_scoring.score_pairs_wide", return_value=fake_out):
+            out = score_single_pair_preview(
+                ScorePairRequest(uid_l="1", src_l="alpha", uid_r="1", src_r="beta"), temp_project_store
+            )
+            assert out.match_weight == pytest.approx(exp_mw)
+            assert out.match_probability == pytest.approx(exp_mp)
+
+    # In-memory ProjectStore routes temp_dir to tempfile.gettempdir()
+    with ProjectStore(":memory:", in_memory=True) as mem_store:
+        mem_store.initialize_layout("MemPairScore")
+        _seed_pair_scoring_project(mem_store)
+        mem_tdirs: list[Path] = []
+
+        def _spy_mem_score(_con: Any, _sd: Any, tdir: Path, _p: Any, **_kw: Any) -> list[dict[str, Any]]:
+            mem_tdirs.append(tdir)
+            return [{"match_weight": 0.0, "match_probability": 0.5}]
+
+        with patch("fused_engine.api.routers.predict.pair_scoring.score_pairs_wide", side_effect=_spy_mem_score):
+            mem_res = score_single_pair_preview(
+                ScorePairRequest(uid_l="1", src_l="alpha", uid_r="1", src_r="beta"), mem_store
+            )
+        assert mem_tdirs == [Path(tempfile.gettempdir())]
+        assert (mem_res.match_weight, mem_res.match_probability) == (0.0, 0.5)

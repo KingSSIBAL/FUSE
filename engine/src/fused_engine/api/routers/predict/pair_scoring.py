@@ -16,7 +16,12 @@ from fused_engine.predict.calibration import extract_beta_calibration_params
 from fused_engine.review import apply_beta_calibration
 from fused_engine.schemas import ScoredPairPreviewItem, ScorePairRequest
 from fused_engine.splink_layer.slt_scoring import score_pairs_wide
-from fused_engine.sqlutil import canonical_source_name, reconcile_link_type, resolve_input_tables
+from fused_engine.sqlutil import (
+    canonical_source_name,
+    match_weight_to_probability,
+    reconcile_link_type,
+    resolve_input_tables,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -61,14 +66,13 @@ def _lookup_pair_record(
     by_key: Mapping[tuple[str, str], dict[str, Any]], by_uid: Mapping[str, dict[str, Any]], uid: str, src: str
 ) -> dict[str, Any] | None:
     src_low = src.strip().lower()
+    if src_low in ("", "default"):
+        return by_uid.get(uid)
     src_can = canonical_source_name(src_low)
     for (k_src, k_uid), rec in by_key.items():
-        if k_uid != uid:
-            continue
-        k_low = k_src.strip().lower()
-        if src_low in ("", "default") or k_low == src_low or canonical_source_name(k_low) == src_can:
+        if k_uid == uid and canonical_source_name(k_src, lower=True) == src_can:
             return rec
-    return by_uid.get(uid) if src_low in ("", "default") else None
+    return None
 
 
 def _load_pair_records(
@@ -140,12 +144,14 @@ def score_single_pair_preview(req: ScorePairRequest, store: ProjectStore) -> Sco
                 f"Failed to score pair: {exc}",
                 "Verify model settings and comparison columns match the ingested tables.",
             ) from exc
-    row = scored_list[0] if scored_list else {}
+    row = next(iter(scored_list), {})
     mw = _finite_opt(row.get("match_weight")) or 0.0
     mp = _finite_opt(row.get("match_probability"))
     if mp is None:
-        mp = 1.0 / (1.0 + math.pow(2.0, -max(-1000.0, min(1000.0, mw))))
-    cal_p = apply_beta_calibration([mp], *beta_params)[0] if beta_params is not None else None
+        mp = match_weight_to_probability(mw)
+    cal_p: float | None = None
+    if beta_params is not None:
+        (cal_p,) = apply_beta_calibration([mp], *beta_params)
     return ScoredPairPreviewItem(
         join_key_l=req.uid_l,
         join_key_r=req.uid_r,
