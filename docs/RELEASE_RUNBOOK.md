@@ -90,7 +90,7 @@ uv run --frozen --directory engine python ../tools/bump_version.py $Version --da
 4. Verify changelog extraction, contract/version parity, and the offline academic site:
 
 ```powershell
-# Extract release notes from CHANGELOG.md (strict X.Y.Z releases)
+# Extract release notes from CHANGELOG.md (strict X.Y.Z or X.Y.Z-rcN releases)
 uv run --frozen --directory engine python ../tools/release_notes.py extract-changelog `
   --version $Version --changelog ../CHANGELOG.md --output ../dist/release_notes.md
 
@@ -332,7 +332,7 @@ git push origin release/1.0
 
 ### Back-Merge & Tagging Note
 
-`.github/workflows/release.yml` enforces `git merge-base --is-ancestor HEAD origin/main` on all `refs/tags/v*` builds. Before pushing the `v1.0.x` tag (or immediately if `release/1.0` has not diverged from `main`), back-merge `release/1.0` into `main` so the release commit is an ancestor of `origin/main` (or update the ancestry check in `release.yml` to accept `origin/release/1.0` once `main` moves to `1.1.0`):
+`.github/workflows/release.yml` verifies that tagged commits are reachable from `origin/main` or `origin/release/<major>.<minor>` (e.g., `origin/release/1.0` for `v1.0.x` hotfixes). After pushing the hotfix branch, back-merge `release/1.0` into `main` so `main` keeps `CHANGELOG.md` and hotfix commits in sync:
 
 ```powershell
 # Back-merge release/1.0 -> main so main keeps CHANGELOG.md and hotfix commits

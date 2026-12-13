@@ -426,6 +426,35 @@ def test_release_notes_write_checksums_format_sorting_and_empty_error(
     assert checksums_raw.decode("utf-8") == "".join(expected_lines)
 
 
+def test_release_notes_accepts_rc_versions_and_rejects_invalid_semver(
+    tmp_path: Path, capsys: CaptureFixture[str]
+) -> None:
+    """release_notes.py supports strict X.Y.Z-rcN for changelogs and checksums while rejecting invalid prereleases."""
+    rn = _load_tool("fuse_test_release_notes_rc", "release_notes.py")
+    cl = tmp_path / "CHANGELOG.md"
+    cl.write_text("# Changelog\n\n## [1.0.0-rc1] - 2027-02-01\n\n- RC1 candidate.\n", encoding="utf-8")
+    out_file = tmp_path / "release_notes.md"
+
+    assert (
+        rn.main(["extract-changelog", "--version", "1.0.0-rc1", "--changelog", str(cl), "--output", str(out_file)]) == 0
+    )
+    assert out_file.read_text(encoding="utf-8").startswith("## [1.0.0-rc1] - 2027-02-01\n\n- RC1 candidate.\n")
+
+    dist = tmp_path / "dist"
+    dist.mkdir()
+    zip_name = "FUSE-1.0.0-rc1-win-x64.zip"
+    (dist / zip_name).write_bytes(b"rc1-zip")
+    assert rn.main(["write-checksums", "--dist-dir", str(dist), "--version", "1.0.0-rc1"]) == 0
+    expected_digest = hashlib.sha256(b"rc1-zip").hexdigest()
+    assert (dist / "CHECKSUMS.txt").read_text(encoding="utf-8") == f"{expected_digest}  {zip_name}\n"
+
+    for bad_ver in ("1.0.0-rc0", "1.0.0-rc01", "1.0.0-beta", "01.0.0", "v1.0.0", "1.0"):
+        assert (
+            rn.main(["extract-changelog", "--version", bad_ver, "--changelog", str(cl), "--output", str(out_file)]) == 1
+        )
+        assert "Invalid semver" in capsys.readouterr().err
+
+
 def test_sign_artifacts_ps1_ast_parse_dry_run_and_require_signature_guard(tmp_path: Path) -> None:
     """sign_artifacts.ps1 parses cleanly in PowerShell AST, dry-runs without creds, and fails on unsigned -RequireSignature."""
     script = _REPO_ROOT / "tools/sign_artifacts.ps1"
@@ -584,6 +613,15 @@ def test_wave3_build_portable_versioned_wiring_and_ast() -> None:
         "write-checksums",
     ):
         assert token in build_ps1
+
+    ver_match = re.search(r"\$Version\s+-notmatch\s+'([^']+)'", build_ps1)
+    assert ver_match is not None
+    ver_re = re.compile(ver_match.group(1))
+    assert ver_re.fullmatch("1.0.0") is not None
+    assert ver_re.fullmatch("1.0.0-rc1") is not None
+    assert ver_re.fullmatch("1.0.0-rc0") is None
+    assert ver_re.fullmatch("1.0.0-beta") is None
+    assert ver_re.fullmatch("01.0.0") is None
 
     for script_rel in ("tools/build_portable.ps1", "tools/portable_helpers.ps1"):
         script = _REPO_ROOT / script_rel

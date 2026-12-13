@@ -25,7 +25,7 @@ $ProjectRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 $PackageJsonPath = Join-Path $ProjectRoot "package.json"
 if (-not (Test-Path -LiteralPath $PackageJsonPath -PathType Leaf)) { throw "Missing package.json: $PackageJsonPath" }
 $Version = [string](Get-Content -LiteralPath $PackageJsonPath -Raw | ConvertFrom-Json).version
-if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Invalid semver in package.json: '$Version'" }
+if ($Version -notmatch '^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc[1-9]\d*)?$') { throw "Invalid semver in package.json: '$Version'" }
 
 $PinsPath = Join-Path $PSScriptRoot "pins.toml"
 foreach ($dir in @("engine", "apps\desktop", "resources", "tools")) {

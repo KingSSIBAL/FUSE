@@ -180,6 +180,31 @@ def test_release_yml_fails_closed_on_v1_ga_tags_and_stays_hardened() -> None:
     assert 'if ($isGaReleaseTag -or ($hasSigningCreds -and $env:RELEASE_REF.StartsWith("refs/tags/v")))' in raw
     assert "-RequireSignature" in raw
 
+    ga_re = re.compile(r"^refs/tags/v[1-9]\d*\.")
+    assert ga_re.search("refs/tags/v1.0.0-rc1") is not None
+    assert ga_re.search("refs/tags/v1.0.0") is not None
+    assert ga_re.search("refs/tags/v0.9.0") is None
+
+
+def test_release_yml_supports_rc_semver_prerelease_and_release_branch_ancestry() -> None:
+    """release.yml accepts strict X.Y.Z-rcN, sets --prerelease on -rc tags, and accepts origin/release/<major>.<minor> ancestry."""
+    raw = (_REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8")
+
+    ver_match = re.search(r"\$pkgVersion\s+-notmatch\s+'([^']+)'", raw)
+    assert ver_match is not None
+    ver_re = re.compile(ver_match.group(1))
+    for valid in ("0.9.0", "1.0.0", "1.0.0-rc1", "1.0.0-rc12"):
+        assert ver_re.fullmatch(valid) is not None, f"Expected valid version: {valid}"
+    for invalid in ("1.0.0-rc0", "1.0.0-rc01", "1.0.0-beta", "01.0.0", "v1.0.0", "1.0"):
+        assert ver_re.fullmatch(invalid) is None, f"Expected invalid version: {invalid}"
+
+    assert '$releaseBranch = "origin/release/$($coreParts[0]).$($coreParts[1])"' in raw
+    assert '$allowedRefs = @("origin/main", $releaseBranch)' in raw
+    assert 'git show-ref --verify --quiet "refs/remotes/$ref"' in raw
+    assert 'git merge-base --is-ancestor HEAD "refs/remotes/$ref"' in raw
+    assert 'if [[ "${RELEASE_TAG}" =~ -rc[1-9][0-9]*$ ]]; then' in raw
+    assert "release_args+=(--prerelease)" in raw
+
 
 def test_deny_toml_advisories_and_security_md_10x_policy() -> None:
     """deny.toml enforces workspace unmaintained + all unsound advisories; SECURITY.md keeps 0.8.x parity and adds 1.0.x sections."""
