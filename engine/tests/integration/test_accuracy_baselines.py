@@ -58,6 +58,7 @@ from fused_engine.sqlutil import resolve_input_tables, sql_str
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 from fused_engine.training import rollback_model_version, run_retrain_round_job, run_training_job
+from tests.conftest import capped_examples
 
 DATASETS_DIR = Path(__file__).resolve().parents[3] / "resources" / "datasets"
 
@@ -703,7 +704,7 @@ class TestHorvitzThompsonHoldoutEvaluation:
         assert "predictions_from_sample_of_pairwise_labels_sql" in checked
         assert "enqueue_df_concat_with_tf" in checked
 
-    @hyp_settings(max_examples=40, deadline=None)
+    @hyp_settings(max_examples=capped_examples(40), deadline=None)
     @given(
         pairs=st.lists(_HT_PAIR_STRATEGY, min_size=4, max_size=40),
         scale=st.floats(min_value=1.5, max_value=25.0, allow_nan=False, allow_infinity=False),

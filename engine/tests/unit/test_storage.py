@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+from tests.conftest import capped_examples
+
 if TYPE_CHECKING:
     from collections.abc import Generator
 
@@ -46,7 +48,7 @@ from fused_engine.app import FuseProblemError, _mount_all_routers, create_app
 from fused_engine.governor import LOW_MEMORY_THRESHOLD_BYTES, MIN_DUCKDB_MEMORY_BYTES, MemoryGovernor, MemoryInfo
 from fused_engine.storage.store import ProjectLockError, ProjectStore, StalenessGraph
 
-_PROP_SETTINGS = settings(max_examples=50, deadline=None)
+_PROP_SETTINGS = settings(max_examples=capped_examples(50), deadline=None)
 
 
 @given(

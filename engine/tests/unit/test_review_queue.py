@@ -29,6 +29,7 @@ from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.predict import compute_pool_flip_rate, create_splink_linker, score_pool_pairs
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -884,7 +885,7 @@ async def test_cte_queue_pair_dedup_largest_remainder_global_uncertain_spillover
     w_rnd=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
     w_sus=st.floats(min_value=0.0, max_value=10.0, allow_nan=False, allow_infinity=False),
 )
-@settings(max_examples=80, deadline=None)
+@settings(max_examples=capped_examples(80), deadline=None)
 def test_property_apportion_batch_quotas_hamilton_invariants(
     batch_size: int, w_unc: float, w_rnd: float, w_sus: float
 ) -> None:
@@ -913,7 +914,7 @@ def test_property_apportion_batch_quotas_hamilton_invariants(
     seed=st.integers(min_value=1, max_value=5000),
     susp_count=st.integers(min_value=0, max_value=5),
 )
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=capped_examples(25), deadline=None)
 def test_property_review_batch_cte_dedup_determinism_and_no_self_pairs(
     pairs: list[tuple[int, int, float]], batch_size: int, seed: int, susp_count: int
 ) -> None:

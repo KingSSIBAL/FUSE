@@ -6,6 +6,8 @@ from contextlib import suppress
 from typing import TYPE_CHECKING, Any, get_args
 from uuid import uuid4
 
+from tests.conftest import capped_examples
+
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -49,7 +51,7 @@ _ = (_profile, _schemas)
 
 pytestmark = pytest.mark.unit
 
-_PROP_SETTINGS = settings(max_examples=50, deadline=None)
+_PROP_SETTINGS = settings(max_examples=capped_examples(50), deadline=None)
 
 
 def _iter_concrete_fuse_models() -> tuple[type[FuseBaseModel], ...]:

@@ -19,6 +19,7 @@ from hypothesis import strategies as st
 from sqlglot import exp
 
 from fused_engine.splink_layer import _compat, evaluation, predict, training, type_align
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -1167,7 +1168,7 @@ def test_pairwise_truth_metrics_single_dedupe_ignores_provenance_source_dataset(
     c1=st.integers(min_value=0, max_value=20),
     c2=st.integers(min_value=1, max_value=20),
 )
-@hyp_settings(max_examples=25, deadline=None)
+@hyp_settings(max_examples=capped_examples(25), deadline=None)
 def test_dirichlet_shrinkage_simplex_normalization_property(
     p0: float, p1: float, p2: float, c0: int, c1: int, c2: int
 ) -> None:
@@ -1326,7 +1327,7 @@ def _simplex_case_strategy(draw: st.DrawFn) -> tuple[list[float], float, float, 
     return weights, total_mass, eps, alt_feasible
 
 
-@hyp_settings(max_examples=80, deadline=None)
+@hyp_settings(max_examples=capped_examples(80), deadline=None)
 @given(case=_simplex_case_strategy())
 def test_project_bounded_simplex_hypothesis_invariants_and_kl_minimality(
     case: tuple[list[float], float, float, list[float]],
@@ -1772,7 +1773,7 @@ def _pr_auc_row_strategy(draw: st.DrawFn) -> dict[str, Any]:
     return row
 
 
-@hyp_settings(max_examples=40, deadline=None)
+@hyp_settings(max_examples=capped_examples(40), deadline=None)
 @given(rows=st.lists(_pr_auc_row_strategy(), min_size=0, max_size=12))
 def test_compute_pr_auc_finite_bounded_and_permutation_invariant_property(rows: list[dict[str, Any]]) -> None:
     """Verify W3-S2-06 / W3-S3-06: compute_pr_auc is always finite in [0, 1] and invariant to row reversal."""
@@ -2186,7 +2187,7 @@ def _make_shrink_comp(k: int, fixed_idx: int | None, fixed_val: float) -> dict[s
     return {"output_column_name": "c_hyp", "comparison_levels": lvs}
 
 
-@hyp_settings(max_examples=50, deadline=None)
+@hyp_settings(max_examples=capped_examples(50), deadline=None)
 @given(
     k=st.integers(min_value=2, max_value=5),
     raw_priors=st.lists(
@@ -2265,7 +2266,7 @@ def test_shrink_comparison_m_dict_hypothesis_invariants(
             )
 
 
-@hyp_settings(max_examples=50, deadline=None)
+@hyp_settings(max_examples=capped_examples(50), deadline=None)
 @given(
     vals=st.lists(
         st.floats(min_value=0.0, max_value=1.5, allow_nan=False, allow_infinity=False), min_size=2, max_size=5
@@ -2491,7 +2492,7 @@ def test_pr43_07_39_42_57_simplex_projection_u_validation_and_median_reconcile(
     assert sum(a_ms) == pytest.approx(1.0, abs=1e-12)
 
 
-@hyp_settings(max_examples=40, deadline=None)
+@hyp_settings(max_examples=capped_examples(40), deadline=None)
 @given(
     ms=st.lists(
         st.floats(min_value=1e-4, max_value=0.95, allow_nan=False, allow_infinity=False), min_size=2, max_size=5

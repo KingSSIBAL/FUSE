@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from tests.conftest import capped_examples
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -338,7 +340,7 @@ def _mb_records_strategy(
 
 
 @given(spec=_mb_records_strategy())
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_property_metablocking_subset_canonical_order_and_spillable_ast(
     spec: tuple[list[tuple[str, int, str | None, str | None]], int, int, MetaBlockingLinkType],
 ) -> None:

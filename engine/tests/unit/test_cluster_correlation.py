@@ -20,6 +20,7 @@ from fused_engine.schemas import ClusterRequest
 from fused_engine.sqlutil import resolve_input_tables, sql_str
 from fused_engine.storage.store import ProjectStore
 from fused_engine.training import run_training_job
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -974,7 +975,7 @@ def _random_graph(draw: st.DrawFn) -> tuple[list[str], list[tuple[str, str, floa
 
 
 @given(graph=_random_graph(), tau=st.floats(min_value=-3.0, max_value=3.0, allow_nan=False, allow_infinity=False))
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=capped_examples(25), deadline=None)
 def test_exact_node_partition_and_determinism(
     graph: tuple[list[str], list[tuple[str, str, float]]], tau: float
 ) -> None:
@@ -998,7 +999,7 @@ def test_exact_node_partition_and_determinism(
     clique_size=st.integers(min_value=3, max_value=7),
     weight=st.floats(min_value=4.0, max_value=12.0, allow_nan=False, allow_infinity=False),
 )
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=capped_examples(20), deadline=None)
 def test_positive_clique_stays_intact(clique_size: int, weight: float) -> None:
     nodes = [f"c{i}" for i in range(clique_size)] + ["singleton_x"]
     edges = [(nodes[i], nodes[j], weight) for i in range(clique_size) for j in range(i + 1, clique_size)]
@@ -1019,7 +1020,7 @@ def test_positive_clique_stays_intact(clique_size: int, weight: float) -> None:
     k2=st.integers(min_value=3, max_value=6),
     bridge_w=st.floats(min_value=-2.0, max_value=0.4, allow_nan=False, allow_infinity=False),
 )
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=capped_examples(20), deadline=None)
 def test_bridge_cut_splits_two_cliques_joined_by_weak_bridge(k1: int, k2: int, bridge_w: float) -> None:
     left = [f"a{i}" for i in range(k1)]
     right = [f"b{i}" for i in range(k2)]
@@ -1047,7 +1048,7 @@ def test_bridge_cut_splits_two_cliques_joined_by_weak_bridge(k1: int, k2: int, b
 
 
 @given(graph=_random_graph(), data=st.data())
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=capped_examples(25), deadline=None)
 def test_cannot_link_pairs_always_separated(
     graph: tuple[list[str], list[tuple[str, str, float]]], data: st.DataObject
 ) -> None:
@@ -1074,7 +1075,7 @@ def test_cannot_link_pairs_always_separated(
 
 
 @given(graph=_random_graph(), data=st.data())
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=capped_examples(25), deadline=None)
 def test_must_link_cohesion_without_cl_conflict(
     graph: tuple[list[str], list[tuple[str, str, float]]], data: st.DataObject
 ) -> None:
@@ -1265,7 +1266,7 @@ def test_m02_streaming_window_batching_fallback_counts_and_bool_guards(
 
 
 @given(graph=_random_graph())
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_property_correlation_fallback_count_and_singleton_completeness(
     graph: tuple[list[str], list[tuple[str, str, float]]],
 ) -> None:
@@ -1302,7 +1303,7 @@ def _graph_with_ml_cl(
 
 
 @given(data=_graph_with_ml_cl(), max_nodes=st.sampled_from([2, 100]))
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_prop_joint_consistent_ml_cl_invariants_under_leiden_and_cc_fallback(
     data: tuple[list[str], list[tuple[str, str, float]], list[tuple[str, str]], list[tuple[str, str]]], max_nodes: int
 ) -> None:

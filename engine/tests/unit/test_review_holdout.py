@@ -45,6 +45,7 @@ from fused_engine.review import (
 from fused_engine.splink_layer.training import compute_horvitz_thompson_truth_space_from_scored
 from fused_engine.storage.models import Job, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -181,7 +182,7 @@ def test_holdout_bands_partition_and_round_robin_invariants() -> None:
     )
 
     @given(pairs=pair_st, k=st.integers(min_value=1, max_value=12), seed=st.integers(min_value=1, max_value=10000))
-    @settings(max_examples=25, deadline=None)
+    @settings(max_examples=capped_examples(25), deadline=None)
     def _check(pairs: list[tuple[int, int, float]], k: int, seed: int) -> None:
         con = duckdb.connect(":memory:")
         try:
@@ -1607,7 +1608,7 @@ def test_compute_ht_manski_f1_bounds_exact_arithmetic_and_invariants() -> None:
         u0=st.integers(0, 5),
         n_pop=st.integers(20, 200),
     )
-    @settings(max_examples=40, deadline=None)
+    @settings(max_examples=capped_examples(40), deadline=None)
     def _prop(tp0: int, fp0: int, fn0: int, u1: int, u0: int, n_pop: int) -> None:
         if u1 + u0 == 0:
             return
@@ -1882,7 +1883,7 @@ def test_f110_holdout_sampling_rejects_floored_scored_parquets_when_cutpoint_low
     thr=st.floats(min_value=0.1, max_value=0.9, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=0, max_value=10_000),
 )
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_oasis_parity_order_by_and_population_mismatch_hypothesis(probs: list[float], thr: float, seed: int) -> None:
     """Wave 2 Hypothesis: in-memory, chunked, and DuckDB OASIS estimators agree identically and order_by makes row_idx deterministic."""
     rng = random.Random(seed)

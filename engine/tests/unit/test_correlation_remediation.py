@@ -18,6 +18,7 @@ from fused_engine.cluster.correlation import (
 )
 from fused_engine.cluster.correlation import constraints as corr_constraints
 from fused_engine.cluster.correlation import topology as corr_topology
+from tests.conftest import capped_examples
 
 
 def _cmap(con: duckdb.DuckDBPyConnection, tbl: str) -> dict[str, str]:
@@ -188,7 +189,7 @@ def test_pr43_49_50_71_leiden_nonfinite_neg_tau_case_cl_and_resolution_zero() ->
         con.close()
 
 
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 @given(
     weights=st.lists(
         st.floats(min_value=-8.0, max_value=8.0, allow_nan=False, allow_infinity=False), min_size=10, max_size=10

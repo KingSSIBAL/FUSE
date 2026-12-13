@@ -18,6 +18,7 @@ from fused_engine.cluster.incremental import (
     match_cluster_ids_hungarian,
     update_online_em_m_gated,
 )
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1052,7 +1053,7 @@ def _partition_pair_strategy(draw: st.DrawFn) -> tuple[dict[str, set[str]], list
 
 
 @given(data=_partition_pair_strategy())
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_property_hungarian_bijection_and_permutation_invariance(
     data: tuple[dict[str, set[str]], list[set[str]], list[int]],
 ) -> None:
@@ -1093,7 +1094,7 @@ def test_property_hungarian_bijection_and_permutation_invariance(
     obs_rate=st.floats(0.0, 1.0, allow_nan=False, allow_infinity=False),
     step=st.integers(min_value=0, max_value=50),
 )
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_property_ec2st_and_online_em_invariants(
     ref_vals: list[tuple[float, float]],
     batch_vals: list[tuple[float, float]],
@@ -1732,7 +1733,7 @@ def test_pr43_11_aligned_truncation_support_null_h0() -> None:
 
 
 @given(scale_exp=st.integers(min_value=120, max_value=250), sign=st.sampled_from((-1.0, 1.0)))
-@settings(max_examples=20, deadline=None)
+@settings(max_examples=capped_examples(20), deadline=None)
 def test_pr43_23_extreme_zero_std_features_stay_finite(scale_exp: int, sign: float) -> None:
     """PR43-23: Extreme 1e160+ features with std==0 reference never raise ValueError: z must be finite."""
     huge = sign * (10.0**scale_exp)

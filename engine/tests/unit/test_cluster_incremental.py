@@ -24,6 +24,7 @@ from fused_engine.schemas import BridgeResolveRequest, IncrementalMatchRequest
 from fused_engine.splink_layer import cluster as splink_cluster
 from fused_engine.storage.models import Label, LabelSet
 from fused_engine.storage.store import ProjectStore, write_parquet_atomic
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
@@ -1811,7 +1812,7 @@ def test_execute_incremental_job_rollback_physical_table_on_error(
             chk_t.close()
 
 
-@hyp_settings(max_examples=50, deadline=None)
+@hyp_settings(max_examples=capped_examples(50), deadline=None)
 @given(
     n_nodes=st.integers(min_value=1, max_value=14),
     comp_assign=st.lists(st.integers(min_value=0, max_value=7), min_size=1, max_size=14),
@@ -1938,7 +1939,7 @@ def _apply_oracle_batch(
     return next_id
 
 
-@hyp_settings(max_examples=25, deadline=None)
+@hyp_settings(max_examples=capped_examples(25), deadline=None)
 @given(
     n_init=st.integers(min_value=3, max_value=7),
     init_edges_idx=st.lists(st.tuples(st.integers(0, 6), st.integers(0, 6)), max_size=8),
@@ -2040,7 +2041,7 @@ def _naive_single_source_sbl(nodes: list[str], raw_edges: list[tuple[str, str, f
     return set(matched) | {frozenset({n}) for n in nodes if n not in used}
 
 
-@hyp_settings(max_examples=30, deadline=None)
+@hyp_settings(max_examples=capped_examples(30), deadline=None)
 @given(
     n_nodes=st.integers(min_value=2, max_value=8),
     raw_edges=st.lists(st.tuples(st.integers(0, 7), st.integers(0, 7), st.integers(1, 20)), max_size=14),
@@ -2095,7 +2096,7 @@ def _assert_sbl_multisource_invariants(
         assert not any(u in singletons and v in singletons for u, v in cross_edges)
 
 
-@hyp_settings(max_examples=30, deadline=None)
+@hyp_settings(max_examples=capped_examples(30), deadline=None)
 @given(
     n_sources=st.integers(min_value=2, max_value=3),
     per_src=st.integers(min_value=2, max_value=4),
@@ -3164,7 +3165,7 @@ def test_prop_cid_mapping_zero_churn_on_root_node_split_out() -> None:
     from hypothesis import strategies as st
 
     @given(n_total=st.integers(min_value=3, max_value=50))
-    @settings(max_examples=30, deadline=None)
+    @settings(max_examples=capped_examples(30), deadline=None)
     def _check(n_total: int) -> None:
         members = [f"r{i:03d}" for i in range(n_total)]
         root = members[0]
@@ -3204,7 +3205,7 @@ def test_prop_incremental_correlation_clustering_differential_oracle_and_cfg_for
         return base_edges, inc_links, res
 
     @given(case=_inc_corr_case())
-    @settings(max_examples=20, deadline=None)
+    @settings(max_examples=capped_examples(20), deadline=None)
     def _check(case: tuple[list[tuple[str, str, float]], list[tuple[str, float]], float]) -> None:
         base_edges, inc_links, resolution = case
         with ProjectStore(":memory:") as st_obj:

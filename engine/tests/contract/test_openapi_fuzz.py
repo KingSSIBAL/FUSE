@@ -20,6 +20,7 @@ from fused_engine.cache import invalidate_cache_sync
 from fused_engine.jobs.manager import job_manager
 from fused_engine.schemas import ProblemDetails
 from fused_engine.storage.store import ProjectStore
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from collections.abc import Generator
@@ -228,8 +229,12 @@ def _verify_contract_response(case: schemathesis.Case[Any], response: Any, call_
     case.validate_response(response, headers=eff_headers, transport_kwargs=transport_kw)
 
 
+_HYP_PROFILE = os.environ.get("HYPOTHESIS_PROFILE", "").strip().lower()
+_FUZZ_EXAMPLES = capped_examples(25 if _HYP_PROFILE == "nightly" else 10)
+
+
 @schema.parametrize()
-@hypothesis.settings(max_examples=10, deadline=None)
+@hypothesis.settings(max_examples=_FUZZ_EXAMPLES, deadline=None)
 def test_openapi_contract_fuzz(case: schemathesis.Case[Any]) -> None:
     # Arrange
     sandbox = _require_sandbox()
@@ -293,7 +298,8 @@ APIWorkflow.get_call_kwargs = _workflow_get_call_kwargs
 APIWorkflow.validate_response = _workflow_validate_response
 APIWorkflow.teardown = _workflow_teardown
 
-_WORKFLOW_EXAMPLES = 50 if os.environ.get("CI", "").strip().lower() == "true" else 25
+_WORKFLOW_CAP = 100 if _HYP_PROFILE == "nightly" else (50 if os.environ.get("CI", "").strip().lower() == "true" else 25)
+_WORKFLOW_EXAMPLES = capped_examples(_WORKFLOW_CAP)
 TestAPIWorkflow: Any = APIWorkflow.TestCase
 TestAPIWorkflow.settings = hypothesis.settings(max_examples=_WORKFLOW_EXAMPLES, stateful_step_count=6, deadline=None)
 

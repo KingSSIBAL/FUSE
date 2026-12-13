@@ -23,6 +23,7 @@ from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.predict import score_pool_pairs
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -3619,7 +3620,7 @@ def test_retrain_threshold_shrinkage_hypothesis_invariants() -> None:
 
     import fused_engine.training.retrain_thresholds as rt_mod
 
-    @hyp_settings(max_examples=50, deadline=None)
+    @hyp_settings(max_examples=capped_examples(50), deadline=None)
     @given(
         scores_pos=st.lists(
             st.floats(min_value=-4.0, max_value=10.0, allow_nan=False, allow_infinity=False), min_size=3, max_size=12

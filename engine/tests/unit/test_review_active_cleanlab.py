@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 
+from tests.conftest import capped_examples
+
 if TYPE_CHECKING:
     from collections.abc import Callable
 from hypothesis import given, settings
@@ -771,7 +773,7 @@ def test_certify_ltt_max_weight_validation_and_direct_lower_tail() -> None:
     c=st.floats(-3.0, 3.0, allow_nan=False, allow_infinity=False),
     n_clean=st.integers(min_value=60, max_value=110),
 )
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_property_oasis_beta_calibration_and_ltt_invariants(
     probs: list[float], floor: float, a: float, b: float, c: float, n_clean: int
 ) -> None:
@@ -798,7 +800,7 @@ def test_property_oasis_beta_calibration_and_ltt_invariants(
     seed=st.integers(min_value=0, max_value=5000),
     collinear=st.booleans(),
 )
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_cleanlab_scale_collinear_and_seed_hypothesis(scale_exp: float, l2: float, seed: int, collinear: bool) -> None:
     """Wave 2 Hypothesis: Cleanlab produces finite self_conf in [0, 1] across 1e-100..1e160, collinear columns, l2=0, and seeds."""
     scale = 10.0**scale_exp
@@ -820,7 +822,7 @@ def test_cleanlab_scale_collinear_and_seed_hypothesis(scale_exp: float, l2: floa
     max_eta=st.floats(min_value=0.0, max_value=0.4, allow_nan=False, allow_infinity=False),
     seed=st.integers(min_value=0, max_value=5000),
 )
-@settings(max_examples=30, deadline=None)
+@settings(max_examples=capped_examples(30), deadline=None)
 def test_beta_calibration_and_ltt_permutation_hypothesis(raw_probs: list[float], max_eta: float, seed: int) -> None:
     """Wave 2 Hypothesis: Beta calibration beats identity NLL and stays monotone; LTT is permutation-invariant and refuses dominated max_weight."""
     import fused_engine.review.calibration as cal_mod

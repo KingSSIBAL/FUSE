@@ -20,6 +20,7 @@ from fused_engine.normalize.dba import STRIP_DBA_ALIASES, STRIP_DBA_STEP, compil
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.splink_layer.settings import compile_settings_dict
 from fused_engine.sqlutil import register_sql_macros
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
@@ -185,7 +186,7 @@ def test_prop_strip_dba_idempotence_and_prefix_preservation() -> None:
             marker=st.sampled_from(["DBA", "D.B.A.", "d/b/a", "T/A", "Trading As", "Doing Business As"]),
             suffix=st.text(alphabet="ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 ", min_size=1, max_size=12),
         )
-        @settings(max_examples=40, deadline=None)
+        @settings(max_examples=capped_examples(40), deadline=None)
         def _check(prefix_words: list[str], sep: str, marker: str, suffix: str) -> None:
             prefix = " ".join(prefix_words)
             full = f"{prefix}{sep}{marker} {suffix}"

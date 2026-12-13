@@ -294,20 +294,27 @@ def _write_orval_override_config(desktop_dir: Path, repo_openapi: Path, tmp: Pat
     return cfg_path
 
 
-def check_contracts_and_sbom() -> None:
-    check_version_parity(REPO_ROOT)
-    repo_openapi = REPO_ROOT / "openapi.json"
-    desktop_dir = REPO_ROOT / "apps/desktop"
-    gen_dir = desktop_dir / "src/api/generated"
-    pnpm = shutil.which("pnpm.cmd" if sys.platform == "win32" else "pnpm") or "pnpm"
+def check_openapi_freshness(repo_root: Path = REPO_ROOT) -> None:
+    """Verify cross-repo version parity and openapi.json freshness without Node/Cargo."""
+    check_version_parity(repo_root)
+    repo_openapi = repo_root / "openapi.json"
     with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td)
-        tmp_openapi = tmp / "openapi.json"
+        tmp_openapi = Path(td) / "openapi.json"
         subprocess.run(  # noqa: S603
             [sys.executable, "-m", "fused_engine.api.export_openapi", "--output", str(tmp_openapi)], check=True
         )
         if _norm_text(tmp_openapi) != _norm_text(repo_openapi):
             raise RuntimeError("Contract drift: openapi.json out of sync with FastAPI models.")
+
+
+def check_orval_drift(repo_root: Path = REPO_ROOT) -> None:
+    """Verify apps/desktop/src/api/generated matches openapi.json using stdlib-only Python + pnpm."""
+    repo_openapi = repo_root / "openapi.json"
+    desktop_dir = repo_root / "apps/desktop"
+    gen_dir = desktop_dir / "src/api/generated"
+    pnpm = shutil.which("pnpm.cmd" if sys.platform == "win32" else "pnpm") or "pnpm"
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
         shutil.copy2(desktop_dir / "src/api/client.ts", tmp / "client.ts")
         tmp_gen = tmp / "generated"
         cfg_path = _write_orval_override_config(desktop_dir, repo_openapi, tmp, tmp_gen)
@@ -315,11 +322,21 @@ def check_contracts_and_sbom() -> None:
         after_norm = _norm_tree(tmp_gen)
         if not after_norm or Path("endpoints.msw.ts") not in after_norm or after_norm != _norm_tree(gen_dir):
             raise RuntimeError("Contract drift: apps/desktop/src/api/generated out of sync with openapi.json.")
+
+
+def check_sbom_smoke(repo_root: Path = REPO_ROOT) -> None:
+    """Verify CycloneDX SBOM generation succeeds and serializes cleanly to JSON."""
     if str(_TOOLS) not in sys.path:
         sys.path.insert(0, str(_TOOLS))
     from generate_sbom import build_sbom
 
-    json.dumps(build_sbom(REPO_ROOT))
+    json.dumps(build_sbom(repo_root))
+
+
+def check_contracts_and_sbom(repo_root: Path = REPO_ROOT) -> None:
+    check_openapi_freshness(repo_root)
+    check_orval_drift(repo_root)
+    check_sbom_smoke(repo_root)
 
 
 def _main(argv: list[str]) -> None:
@@ -331,6 +348,12 @@ def _main(argv: list[str]) -> None:
             f"Runtime dependency footprint OK: {total / (1024 * 1024):.2f} MiB "
             f"(ceiling {RUNTIME_FOOTPRINT_CEILING_BYTES / (1024 * 1024):.0f} MiB)"
         )
+    elif "--openapi-only" in argv:
+        check_openapi_freshness()
+    elif "--orval-only" in argv:
+        check_orval_drift()
+    elif "--sbom-only" in argv:
+        check_sbom_smoke()
     else:
         check_contracts_and_sbom()
 
