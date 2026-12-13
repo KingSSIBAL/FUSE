@@ -246,6 +246,7 @@ jobs:
         with:
           name: py-cov-shard-${{ matrix.shard }}
           path: engine/.coverage
+          include-hidden-files: true
           retention-days: 1
           if-no-files-found: error
 
@@ -284,12 +285,12 @@ jobs:
         run: |
           set -euo pipefail
           shopt -s nullglob
-          shards=(coverage-shards/py-cov-shard-*/.coverage)
+          shards=("$PWD"/coverage-shards/py-cov-shard-*/.coverage)
           if [ "${#shards[@]}" -ne 4 ]; then
             echo "Expected 4 Python coverage shards, found ${#shards[@]}" >&2
             exit 1
           fi
-          uv run --frozen --directory engine coverage combine --keep ../coverage-shards/py-cov-shard-*/.coverage
+          uv run --frozen --directory engine coverage combine --keep "${shards[@]}"
           uv run --frozen --directory engine coverage report --fail-under=90
 
   verify-py-accuracy:
@@ -510,7 +511,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          ver="$(node -e 'const fs=require("fs"); const m=fs.readFileSync("pnpm-lock.yaml","utf8").match(/@playwright\/test@([0-9.]+)/); console.log(m?m[1]:"unknown")')"
+          ver="$(node -e 'const fs=require("fs"); const m=fs.readFileSync("pnpm-lock.yaml","utf8").match(/@playwright\/test@([0-9][0-9A-Za-z._-]*)/); if (!m) { console.error("Unable to resolve @playwright/test version from pnpm-lock.yaml"); process.exit(1); } console.log(m[1]);')"
           echo "version=${ver}" >> "$GITHUB_OUTPUT"
 
       - name: Cache Playwright Chromium browser

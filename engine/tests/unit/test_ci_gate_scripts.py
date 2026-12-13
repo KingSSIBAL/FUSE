@@ -1077,11 +1077,14 @@ def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Pa
     assert "tools/shard_py_tests.py" in py_tests_runs
     assert '-m "cold_start"' in py_tests_runs
     assert "--dist=worksteal" in py_tests_runs
+    upload_cov_step = next(s for s in py_tests_job["steps"] if "Upload Python coverage" in str(s.get("name", "")))
+    assert upload_cov_step["with"]["include-hidden-files"] is True
 
     py_cov_job = ci_wf["jobs"]["verify-py-cov"]
     assert py_cov_job["needs"] == ["verify-py-tests"]
     py_cov_runs = "\n".join(str(s.get("run", "")) for s in py_cov_job["steps"])
-    assert "coverage combine" in py_cov_runs
+    assert 'shards=("$PWD"/coverage-shards/py-cov-shard-*/.coverage)' in py_cov_runs
+    assert 'coverage combine --keep "${shards[@]}"' in py_cov_runs
     assert "coverage report --fail-under=90" in py_cov_runs
 
     assert set(ci_wf["jobs"]["verify"]["needs"]) == {
@@ -1274,7 +1277,8 @@ def test_ci_playwright_cache_key_and_setup_uv_consolidation() -> None:
     ci_wf = yaml.safe_load(ci_raw)
     e2e_steps = ci_wf["jobs"]["verify-e2e"]["steps"]
     pw_ver_step = next(s for s in e2e_steps if s.get("id") == "pw-ver")
-    assert "@playwright\\/test@" in str(pw_ver_step["run"])
+    assert "@playwright\\/test@([0-9][0-9A-Za-z._-]*)" in str(pw_ver_step["run"])
+    assert "process.exit(1)" in str(pw_ver_step["run"])
     pw_cache_step = next(s for s in e2e_steps if s.get("id") == "playwright-cache")
     assert pw_cache_step["with"]["key"] == "playwright-${{ runner.os }}-${{ steps.pw-ver.outputs.version }}"
 
