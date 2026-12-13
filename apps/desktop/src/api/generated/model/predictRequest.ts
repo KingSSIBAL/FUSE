@@ -16,4 +16,5 @@ export interface PredictRequest {
   pool_size?: number | null;
   chunk_size?: number | null;
   num_chunks?: number | null;
+  use_beta_calibration?: boolean;
 }

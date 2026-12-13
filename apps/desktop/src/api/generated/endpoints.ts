@@ -121,6 +121,7 @@ import type {
   PreflightRequest,
   PreflightResponse,
   PreviewScoredPairsApiV1PredictPairsGetParams,
+  PreviewScoredPairsApiV1PredictPairsPreviewGetParams,
   PreviewSourceApiV1SourcesSourceNamePreviewGetParams,
   ProfileResponse,
   ProfileTriggerRequest,
@@ -134,12 +135,14 @@ import type {
   ProjectStatusDetailResponse,
   QueryExecuteRequest,
   QueryExecuteResponse,
+  RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostParams,
   ReviewCursorUpdateRequest,
   ReviewLabelSubmitRequest,
   ReviewRoundCreateRequest,
   ReviewRoundDetailResponse,
   ReviewTicketResponse,
   ScorePairRequest,
+  ScoredPairPreviewItem,
   SemanticTypesUpdateRequest,
   SemanticTypesUpdateResponse,
   ShutdownEngineApiV1SystemShutdownPost200,
@@ -7471,6 +7474,133 @@ export function useGetPredictStatusApiV1PredictStatusGet<TData = Awaited<ReturnT
 
 
 
+export type previewScoredPairsApiV1PredictPairsPreviewGetResponse200 = {
+  data: PairsPreviewResponse
+  status: 200
+}
+
+export type previewScoredPairsApiV1PredictPairsPreviewGetResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type previewScoredPairsApiV1PredictPairsPreviewGetResponseSuccess = (previewScoredPairsApiV1PredictPairsPreviewGetResponse200) & {
+  headers: Headers;
+};
+export type previewScoredPairsApiV1PredictPairsPreviewGetResponseError = (previewScoredPairsApiV1PredictPairsPreviewGetResponse422) & {
+  headers: Headers;
+};
+
+export type previewScoredPairsApiV1PredictPairsPreviewGetResponse = (previewScoredPairsApiV1PredictPairsPreviewGetResponseSuccess | previewScoredPairsApiV1PredictPairsPreviewGetResponseError)
+
+export const getPreviewScoredPairsApiV1PredictPairsPreviewGetUrl = (params?: PreviewScoredPairsApiV1PredictPairsPreviewGetParams,) => {
+  const normalizedParams = new URLSearchParams();
+
+  Object.entries(params || {}).forEach(([key, value]) => {
+
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
+
+  const stringifiedParams = normalizedParams.toString();
+
+  return stringifiedParams.length > 0 ? `/api/v1/predict/pairs-preview?${stringifiedParams}` : `/api/v1/predict/pairs-preview`
+}
+
+/**
+ * @summary Preview Scored Pairs
+ */
+export const previewScoredPairsApiV1PredictPairsPreviewGet = async (params?: PreviewScoredPairsApiV1PredictPairsPreviewGetParams, options?: Parameters<typeof orvalFetch>[1]): Promise<previewScoredPairsApiV1PredictPairsPreviewGetResponse> => {
+
+  return orvalFetch<previewScoredPairsApiV1PredictPairsPreviewGetResponse>(getPreviewScoredPairsApiV1PredictPairsPreviewGetUrl(params),
+  {
+    ...options,
+    method: 'GET'
+
+
+  }
+);}
+
+
+
+
+
+export const getPreviewScoredPairsApiV1PredictPairsPreviewGetQueryKey = (params?: PreviewScoredPairsApiV1PredictPairsPreviewGetParams,) => {
+    return [
+    `/api/v1/predict/pairs-preview`, ...(params ? [params] : [])
+    ] as const;
+    }
+
+
+export const getPreviewScoredPairsApiV1PredictPairsPreviewGetQueryOptions = <TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError = HTTPValidationError>(params?: PreviewScoredPairsApiV1PredictPairsPreviewGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+) => {
+
+const {query: queryOptions, request: requestOptions} = options ?? {};
+
+  const queryKey =  queryOptions?.queryKey ?? getPreviewScoredPairsApiV1PredictPairsPreviewGetQueryKey(params);
+
+
+
+    const queryFn: QueryFunction<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>> = ({ signal }) => previewScoredPairsApiV1PredictPairsPreviewGet(params, { signal, ...requestOptions });
+
+
+
+
+
+   return  { queryKey, queryFn, ...queryOptions} as UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError, TData> & { queryKey: DataTag<QueryKey, TData, TError> }
+}
+
+export type PreviewScoredPairsApiV1PredictPairsPreviewGetQueryResult = NonNullable<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>>
+export type PreviewScoredPairsApiV1PredictPairsPreviewGetQueryError = HTTPValidationError
+
+
+export function usePreviewScoredPairsApiV1PredictPairsPreviewGet<TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError = HTTPValidationError>(
+ params: undefined |  PreviewScoredPairsApiV1PredictPairsPreviewGetParams, options: { query:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError, TData>> & Pick<
+        DefinedInitialDataOptions<
+          Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>,
+          TError,
+          Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  DefinedUseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function usePreviewScoredPairsApiV1PredictPairsPreviewGet<TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError = HTTPValidationError>(
+ params?: PreviewScoredPairsApiV1PredictPairsPreviewGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError, TData>> & Pick<
+        UndefinedInitialDataOptions<
+          Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>,
+          TError,
+          Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>
+        > , 'initialData'
+      >, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+export function usePreviewScoredPairsApiV1PredictPairsPreviewGet<TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError = HTTPValidationError>(
+ params?: PreviewScoredPairsApiV1PredictPairsPreviewGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+  ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> }
+/**
+ * @summary Preview Scored Pairs
+ */
+
+export function usePreviewScoredPairsApiV1PredictPairsPreviewGet<TData = Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError = HTTPValidationError>(
+ params?: PreviewScoredPairsApiV1PredictPairsPreviewGetParams, options?: { query?:Partial<UseQueryOptions<Awaited<ReturnType<typeof previewScoredPairsApiV1PredictPairsPreviewGet>>, TError, TData>>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient
+ ):  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> } {
+
+  const queryOptions = getPreviewScoredPairsApiV1PredictPairsPreviewGetQueryOptions(params,options)
+
+  const query = useQuery(queryOptions, queryClient) as  UseQueryResult<TData, TError> & { queryKey: DataTag<QueryKey, TData, TError> };
+
+  return withQueryKey(query, queryOptions.queryKey);
+}
+
+
+
+
+
+
+
 export type previewScoredPairsApiV1PredictPairsGetResponse200 = {
   data: PairsPreviewResponse
   status: 200
@@ -7597,6 +7727,113 @@ export function usePreviewScoredPairsApiV1PredictPairsGet<TData = Awaited<Return
 
 
 
+
+export type scorePairPreviewApiV1PredictScorePairPostResponse200 = {
+  data: ScoredPairPreviewItem
+  status: 200
+}
+
+export type scorePairPreviewApiV1PredictScorePairPostResponse422 = {
+  data: HTTPValidationError
+  status: 422
+}
+
+export type scorePairPreviewApiV1PredictScorePairPostResponseSuccess = (scorePairPreviewApiV1PredictScorePairPostResponse200) & {
+  headers: Headers;
+};
+export type scorePairPreviewApiV1PredictScorePairPostResponseError = (scorePairPreviewApiV1PredictScorePairPostResponse422) & {
+  headers: Headers;
+};
+
+export type scorePairPreviewApiV1PredictScorePairPostResponse = (scorePairPreviewApiV1PredictScorePairPostResponseSuccess | scorePairPreviewApiV1PredictScorePairPostResponseError)
+
+export const getScorePairPreviewApiV1PredictScorePairPostUrl = () => {
+
+
+
+
+  return `/api/v1/predict/score-pair`
+}
+
+/**
+ * @summary Score Pair Preview
+ */
+export const scorePairPreviewApiV1PredictScorePairPost = async (scorePairRequest: ScorePairRequest, options?: Parameters<typeof orvalFetch>[1]): Promise<scorePairPreviewApiV1PredictScorePairPostResponse> => {
+
+    const getHeaders = (h?: NonNullable<RequestInit['headers']>): Record<string, string | readonly string[]> => {
+    if (!h) return {};
+    if (h instanceof Headers) return Object.fromEntries(h.entries());
+    if (Symbol.iterator in h) {
+      return Object.fromEntries(
+        Array.from(h as Iterable<Iterable<string>>, (entry) => Array.from(entry) as [string, string]),
+      );
+    }
+    const headers: Record<string, string | readonly string[]> = {};
+    for (const [name, value] of Object.entries<string | readonly string[] | undefined>(h)) {
+      if (value !== undefined) headers[name] = value;
+    }
+    return headers;
+  };
+return orvalFetch<scorePairPreviewApiV1PredictScorePairPostResponse>(getScorePairPreviewApiV1PredictScorePairPostUrl(),
+  {
+    ...options,
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', ...getHeaders(options?.headers) },
+    body: JSON.stringify(scorePairRequest)
+  }
+);}
+
+
+
+
+
+export const getScorePairPreviewApiV1PredictScorePairPostMutationKey = () => ['scorePairPreviewApiV1PredictScorePairPost'] as const;
+
+export const getScorePairPreviewApiV1PredictScorePairPostMutationOptions = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof scorePairPreviewApiV1PredictScorePairPost>>, TError,ScorePairPreviewApiV1PredictScorePairPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+): UseMutationOptions<Awaited<ReturnType<typeof scorePairPreviewApiV1PredictScorePairPost>>, TError,ScorePairPreviewApiV1PredictScorePairPostMutationVariables, TContext> => {
+
+const mutationKey = getScorePairPreviewApiV1PredictScorePairPostMutationKey();
+const {mutation: mutationOptions, request: requestOptions} = options ?
+      options.mutation && 'mutationKey' in options.mutation && options.mutation.mutationKey ?
+      options
+      : {...options, mutation: {...options.mutation, mutationKey}}
+      : {mutation: { mutationKey, }, request: undefined};
+
+
+
+
+      const mutationFn: MutationFunction<Awaited<ReturnType<typeof scorePairPreviewApiV1PredictScorePairPost>>, ScorePairPreviewApiV1PredictScorePairPostMutationVariables> = (props) => {
+          const {data} = props ?? {};
+
+          return  scorePairPreviewApiV1PredictScorePairPost(data,requestOptions)
+        }
+
+
+
+
+
+
+  return  { mutationFn, ...mutationOptions }}
+
+    export type ScorePairPreviewApiV1PredictScorePairPostMutationResult = NonNullable<Awaited<ReturnType<typeof scorePairPreviewApiV1PredictScorePairPost>>>
+    export type ScorePairPreviewApiV1PredictScorePairPostMutationBody = ScorePairRequest
+    export type ScorePairPreviewApiV1PredictScorePairPostMutationError = HTTPValidationError
+    export type ScorePairPreviewApiV1PredictScorePairPostMutationVariables = {data: ScorePairRequest}
+
+    /**
+ * @summary Score Pair Preview
+ */
+export const useScorePairPreviewApiV1PredictScorePairPost = <TError = HTTPValidationError,
+    TContext = unknown>(options?: { mutation?:UseMutationOptions<Awaited<ReturnType<typeof scorePairPreviewApiV1PredictScorePairPost>>, TError,ScorePairPreviewApiV1PredictScorePairPostMutationVariables, TContext>, request?: SecondParameter<typeof orvalFetch>}
+ , queryClient?: QueryClient): UseMutationResult<
+        Awaited<ReturnType<typeof scorePairPreviewApiV1PredictScorePairPost>>,
+        TError,
+        ScorePairPreviewApiV1PredictScorePairPostMutationVariables,
+        TContext
+      > => {
+      return useMutation(getScorePairPreviewApiV1PredictScorePairPostMutationOptions(options), queryClient);
+    }
 
 export type listLabelSetsApiV1ReviewLabelSetsGetResponse200 = {
   data: LabelSetSummary[]
@@ -8186,20 +8423,29 @@ export type retrainRoundApiV1ReviewRoundsRoundIdRetrainPostResponseError = (retr
 
 export type retrainRoundApiV1ReviewRoundsRoundIdRetrainPostResponse = (retrainRoundApiV1ReviewRoundsRoundIdRetrainPostResponseSuccess | retrainRoundApiV1ReviewRoundsRoundIdRetrainPostResponseError)
 
-export const getRetrainRoundApiV1ReviewRoundsRoundIdRetrainPostUrl = (roundId: string,) => {
+export const getRetrainRoundApiV1ReviewRoundsRoundIdRetrainPostUrl = (roundId: string,
+    params?: RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostParams,) => {
+  const normalizedParams = new URLSearchParams();
 
+  Object.entries(params || {}).forEach(([key, value]) => {
 
+    if (value !== undefined) {
+      normalizedParams.append(key, value === null ? 'null' : String(value))
+    }
+  });
 
+  const stringifiedParams = normalizedParams.toString();
 
-  return `/api/v1/review/rounds/${roundId}/retrain`
+  return stringifiedParams.length > 0 ? `/api/v1/review/rounds/${roundId}/retrain?${stringifiedParams}` : `/api/v1/review/rounds/${roundId}/retrain`
 }
 
 /**
  * @summary Retrain Round
  */
-export const retrainRoundApiV1ReviewRoundsRoundIdRetrainPost = async (roundId: string, options?: Parameters<typeof orvalFetch>[1]): Promise<retrainRoundApiV1ReviewRoundsRoundIdRetrainPostResponse> => {
+export const retrainRoundApiV1ReviewRoundsRoundIdRetrainPost = async (roundId: string,
+    params?: RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostParams, options?: Parameters<typeof orvalFetch>[1]): Promise<retrainRoundApiV1ReviewRoundsRoundIdRetrainPostResponse> => {
 
-  return orvalFetch<retrainRoundApiV1ReviewRoundsRoundIdRetrainPostResponse>(getRetrainRoundApiV1ReviewRoundsRoundIdRetrainPostUrl(roundId),
+  return orvalFetch<retrainRoundApiV1ReviewRoundsRoundIdRetrainPostResponse>(getRetrainRoundApiV1ReviewRoundsRoundIdRetrainPostUrl(roundId,params),
   {
     ...options,
     method: 'POST'
@@ -8229,9 +8475,9 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
 
 
       const mutationFn: MutationFunction<Awaited<ReturnType<typeof retrainRoundApiV1ReviewRoundsRoundIdRetrainPost>>, RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostMutationVariables> = (props) => {
-          const {roundId} = props ?? {};
+          const {roundId,params} = props ?? {};
 
-          return  retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(roundId,requestOptions)
+          return  retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(roundId,params,requestOptions)
         }
 
 
@@ -8244,7 +8490,7 @@ const {mutation: mutationOptions, request: requestOptions} = options ?
     export type RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostMutationResult = NonNullable<Awaited<ReturnType<typeof retrainRoundApiV1ReviewRoundsRoundIdRetrainPost>>>
 
     export type RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostMutationError = HTTPValidationError
-    export type RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostMutationVariables = {roundId: string}
+    export type RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostMutationVariables = {roundId: string;params?: RetrainRoundApiV1ReviewRoundsRoundIdRetrainPostParams}
 
     /**
  * @summary Retrain Round

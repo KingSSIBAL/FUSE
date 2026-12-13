@@ -4309,6 +4309,118 @@
         }
       }
     },
+    "/api/v1/predict/pairs-preview": {
+      "get": {
+        "tags": [
+          "Predict"
+        ],
+        "summary": "Preview Scored Pairs",
+        "operationId": "preview_scored_pairs_api_v1_predict_pairs_preview_get",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "model_version",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Model version filter",
+              "title": "Model Version"
+            },
+            "description": "Model version filter"
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 1000,
+              "minimum": 1,
+              "description": "Max rows to return",
+              "default": 50,
+              "title": "Limit"
+            },
+            "description": "Max rows to return"
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "maximum": 2147483647,
+              "minimum": 0,
+              "description": "Row offset",
+              "default": 0,
+              "title": "Offset"
+            },
+            "description": "Row offset"
+          },
+          {
+            "name": "use_beta_calibration",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Apply persisted Beta calibration probabilities when available",
+              "default": false,
+              "title": "Use Beta Calibration"
+            },
+            "description": "Apply persisted Beta calibration probabilities when available"
+          },
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PairsPreviewResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/predict/pairs": {
       "get": {
         "tags": [
@@ -4369,6 +4481,18 @@
             "description": "Row offset"
           },
           {
+            "name": "use_beta_calibration",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "description": "Apply persisted Beta calibration probabilities when available",
+              "default": false,
+              "title": "Use Beta Calibration"
+            },
+            "description": "Apply persisted Beta calibration probabilities when available"
+          },
+          {
             "name": "authorization",
             "in": "header",
             "required": false,
@@ -4392,6 +4516,70 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/PairsPreviewResponse"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Validation Error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/predict/score-pair": {
+      "post": {
+        "tags": [
+          "Predict"
+        ],
+        "summary": "Score Pair Preview",
+        "operationId": "score_pair_preview_api_v1_predict_score_pair_post",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "authorization",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScorePairRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Successful Response",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScoredPairPreviewItem"
                 }
               }
             }
@@ -4758,6 +4946,16 @@
             "schema": {
               "type": "string",
               "title": "Round Id"
+            }
+          },
+          {
+            "name": "exclude_suspected_mislabels",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "boolean",
+              "default": false,
+              "title": "Exclude Suspected Mislabels"
             }
           },
           {
@@ -8211,6 +8409,22 @@
               }
             ],
             "title": "Threshold Match Weight"
+          },
+          "threshold_preset": {
+            "anyOf": [
+              {
+                "type": "string",
+                "enum": [
+                  "default",
+                  "ltt_auto_accept",
+                  "ltt_auto_reject"
+                ]
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Threshold Preset"
           },
           "auto_threshold": {
             "anyOf": [
@@ -12176,6 +12390,11 @@
               }
             ],
             "title": "Num Chunks"
+          },
+          "use_beta_calibration": {
+            "type": "boolean",
+            "title": "Use Beta Calibration",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -13385,6 +13604,20 @@
             "minimum": 0.0,
             "title": "Mix Suspicious",
             "default": 0.1
+          },
+          "sampling_strategy": {
+            "type": "string",
+            "enum": [
+              "cte",
+              "oasis"
+            ],
+            "title": "Sampling Strategy",
+            "default": "cte"
+          },
+          "ltt_clerical_only": {
+            "type": "boolean",
+            "title": "Ltt Clerical Only",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -13746,6 +13979,11 @@
               }
             ],
             "title": "Model Version"
+          },
+          "use_beta_calibration": {
+            "type": "boolean",
+            "title": "Use Beta Calibration",
+            "default": false
           }
         },
         "additionalProperties": false,
@@ -13809,6 +14047,17 @@
               }
             ],
             "title": "Source Dataset R"
+          },
+          "calibrated_probability": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Calibrated Probability"
           }
         },
         "additionalProperties": false,
@@ -15293,6 +15542,11 @@
               }
             ],
             "title": "Deterministic Matching Rules"
+          },
+          "exclude_suspected_mislabels": {
+            "type": "boolean",
+            "title": "Exclude Suspected Mislabels",
+            "default": false
           }
         },
         "additionalProperties": false,

@@ -232,6 +232,7 @@ export function useReviewDiagnosticsLoader(p: {
       setFallbackPairProb(null);
       return;
     }
+    setFallbackPairProb(null);
     let cancelled = false;
     const guard = seqRef.current;
     const reqProj = currentProjectId;

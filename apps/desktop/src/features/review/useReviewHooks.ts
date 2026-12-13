@@ -5,7 +5,7 @@ import {
   issueToolTicketApiV1ReviewToolTicketGet,
   retrainRoundApiV1ReviewRoundsRoundIdRetrainPost
 } from '@/api/generated/endpoints';
-import type { IssueToolTicketApiV1ReviewToolTicketGetQueueSource, JobSubmitResponse } from '@/api/generated/model';
+import type { IssueToolTicketApiV1ReviewToolTicketGetQueueSource } from '@/api/generated/model';
 import { useEngine } from '@/context/EngineContext';
 import { syncActiveModelMetadata } from '@/hooks/useJobEventSync';
 import { useProjectGuard } from '@/hooks/useProjectGuard';
@@ -177,14 +177,13 @@ export function useRetrainRound(onComplete?: () => void) {
       try {
         let job_id: string;
         try {
-          ({ job_id } = excludeSuspected
-            ? unwrap(
-                await activeClient.requestRaw<JobSubmitResponse>(
-                  `/api/v1/review/rounds/${encodeURIComponent(roundId)}/retrain`,
-                  { method: 'POST', params: { exclude_suspected_mislabels: true } },
-                ),
-              )
-            : unwrap(await retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(roundId, { client: activeClient })));
+          ({ job_id } = unwrap(
+            await retrainRoundApiV1ReviewRoundsRoundIdRetrainPost(
+              roundId,
+              excludeSuspected ? { exclude_suspected_mislabels: true } : undefined,
+              { client: activeClient },
+            ),
+          ));
         }
         catch (err: unknown) { if (isStaleOrCancelled()) return; throw err; }
         if (isStaleOrCancelled()) return;

@@ -21,4 +21,6 @@ export type PreviewScoredPairsApiV1PredictPairsGetParams = {
    * @maximum 2147483647
    */
   offset?: number;
+  /** Apply persisted Beta calibration probabilities when available */
+  use_beta_calibration?: boolean;
 };
