@@ -264,10 +264,9 @@ def test_build_installers_skip_build_stages_verifies_and_cleans_up(tmp_path: Pat
     assert not installer_stage.exists(), "installer-stage must be cleaned up in finally block"
 
     script_text = _BUILD_INSTALLERS_PS1.read_text(encoding="utf-8")
-    assert (
-        "tauri bundle --config src-tauri/tauri.installer.conf.json --bundles nsis,msi --no-binary-patching"
-        in script_text
-    )
+    assert "tauri bundle @tauriBundleArgs" in script_text
+    assert '"--config", "src-tauri/tauri.installer.conf.json"' in script_text
+    assert '"--bundles", "nsis,msi", "--no-binary-patching"' in script_text
     assert 'Join-Path $workspaceReleaseDir "FUSE.exe"' in script_text
 
 
