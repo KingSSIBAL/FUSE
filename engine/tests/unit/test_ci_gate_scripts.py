@@ -1081,20 +1081,25 @@ def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Pa
     assert upload_cov_step["with"]["include-hidden-files"] is True
 
     py_cov_job = ci_wf["jobs"]["verify-py-cov"]
-    assert py_cov_job["needs"] == ["verify-py-tests"]
+    assert py_cov_job["needs"] == ["changes", "verify-py-tests"]
     py_cov_runs = "\n".join(str(s.get("run", "")) for s in py_cov_job["steps"])
     assert 'shards=("$PWD"/coverage-shards/py-cov-shard-*/.coverage)' in py_cov_runs
     assert 'coverage combine --keep "${shards[@]}"' in py_cov_runs
     assert "coverage report --fail-under=90" in py_cov_runs
 
     assert set(ci_wf["jobs"]["verify"]["needs"]) == {
+        "changes",
         "workflow-security",
         "verify-py-lint",
         "verify-py-contract",
+        "verify-py-tests",
         "verify-py-cov",
         "verify-py-accuracy",
+        "verify-py-lowmem",
         "verify-ui",
         "verify-rust",
+        "verify-e2e",
+        "audit",
     }
     rust_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-rust"]["steps"])
     assert "check_drift.py --runtime-footprint" in rust_runs
@@ -1332,6 +1337,7 @@ def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
     (tmp_path / "tools").mkdir(parents=True)
     (tmp_path / "tools/cr_filter_annotations.py").write_text("# f\n", encoding="utf-8")
     (tmp_path / "tools/cr_cov_select.py").write_text("# c\n", encoding="utf-8")
+    (tmp_path / "tools/cr_schemata.py").write_text("# s\n", encoding="utf-8")
 
     (eng / "tests/conftest.py").write_text("# shared fixtures\n", encoding="utf-8")
     k1 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
@@ -1347,6 +1353,9 @@ def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
     mod_file.write_text("X = 2\n", encoding="utf-8")
     k3 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
     assert k3 != k_conf
+    (tmp_path / "tools/cr_schemata.py").write_text("# s2\n", encoding="utf-8")
+    k4 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    assert k4 != k3
 
 
 def test_justfile_mutate_rust_omits_jobs_flag_with_in_place() -> None:
@@ -1403,6 +1412,7 @@ def test_nightly_assurance_wave_bc_mutation_wiring() -> None:
     mut_py_cache = next(s for s in wf["jobs"]["mutate-py"]["steps"] if "Cache per-module" in str(s.get("name", "")))
     assert "tools/cr_cov_select.py" in mut_py_cache["with"]["key"]
     assert "tools/run_mutation_fork.py" in mut_py_cache["with"]["key"]
+    assert "tools/cr_schemata.py" in mut_py_cache["with"]["key"]
 
     mut_ui = wf["jobs"]["mutate-ui"]
     co_step = mut_ui["steps"][0]
@@ -1460,8 +1470,13 @@ def test_shard_py_tests_covers_all_files_deterministically_without_overlap(tmp_p
     assert sharder.main(["--root", str(syn_eng), "--shard", "1", "--total", "4"]) == 0
     with pytest.raises(ValueError, match="total_shards"):
         sharder.partition_shards(syn_eng, syn_files, 0)
-    with pytest.raises(SystemExit):
-        sharder.main(["--root", str(syn_eng), "--shard", "5", "--total", "4"])
+    for bad_argv in (
+        ["--root", str(syn_eng), "--shard", "0", "--total", "4"],
+        ["--root", str(syn_eng), "--shard", "5", "--total", "4"],
+        ["--root", str(syn_eng), "--shard", "1", "--total", "0"],
+    ):
+        with pytest.raises(SystemExit):
+            sharder.main(bad_argv)
 
 
 def test_ci_verify_py_shards_defer_coverage_floor_to_combine() -> None:
@@ -1477,3 +1492,229 @@ def test_ci_verify_py_shards_defer_coverage_floor_to_combine() -> None:
     assert all("--cov-fail-under=0" in line for line in pytest_lines)
     cov_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py-cov"]["steps"])
     assert "coverage report --fail-under=90" in cov_runs
+
+
+def test_ci_accuracy_lowmem_split_and_path_filter_matrix() -> None:
+    """Verify accuracy/lowmem parallel split, dorny/paths-filter config, non-PR fallbacks, and SHA pinning."""
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    jobs = ci_wf["jobs"]
+
+    acc_job = jobs["verify-py-accuracy"]
+    low_job = jobs["verify-py-lowmem"]
+    assert acc_job["needs"] == ["changes"]
+    assert low_job["needs"] == ["changes"]
+    assert acc_job["permissions"] == {"contents": "read"}
+    assert low_job["permissions"] == {"contents": "read"}
+    assert acc_job["env"]["FUSE_DUCKDB_EXTENSIONS_DIR"] == low_job["env"]["FUSE_DUCKDB_EXTENSIONS_DIR"]
+    acc_runs = "\n".join(str(s.get("run", "")) for s in acc_job["steps"])
+    low_runs = "\n".join(str(s.get("run", "")) for s in low_job["steps"])
+    assert 'pytest -n auto --maxprocesses=4 tests/integration -m "accuracy"' in acc_runs
+    assert 'pytest tests/integration -m "lowmem"' in low_runs
+    assert "-n auto" not in low_runs
+
+    changes_job = jobs["changes"]
+    assert "if" not in changes_job
+    assert changes_job["permissions"] == {"contents": "read", "pull-requests": "read"}
+    filter_step = changes_job["steps"][0]
+    assert filter_step["if"] == "github.event_name == 'pull_request'"
+    assert filter_step["uses"] == "dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d"
+    filters = yaml.safe_load(str(filter_step["with"]["filters"]))
+    for expected_py in (
+        "engine/**",
+        "tools/**",
+        "packaging/**",
+        "Justfile",
+        "openapi.json",
+        "site/**",
+        "resources/**",
+        "scripts/**",
+        "package.json",
+        "pyproject.toml",
+        "CITATION.cff",
+        "SECURITY.md",
+        "CHANGELOG.md",
+        "THIRD_PARTY_NOTICES.txt",
+        "docs/licenses.md",
+        "docs/perf/math_formal_cert.json",
+        "apps/desktop/src-tauri/deny.toml",
+        "apps/desktop/src-tauri/capabilities/default.json",
+        "apps/desktop/src-tauri/tauri.conf.json",
+        "apps/desktop/src-tauri/tauri.installer.conf.json",
+        "apps/desktop/src-tauri/windows-app-manifest.xml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "apps/desktop/src-tauri/Cargo.toml",
+        "crates/*/Cargo.toml",
+        ".github/workflows/**",
+    ):
+        assert expected_py in filters["py"]
+    assert "apps/desktop/package.json" in filters["version_files"]
+    assert "apps/desktop/src-tauri/Cargo.toml" in filters["version_files"]
+    assert {"apps/desktop/src/**", "apps/desktop/public/**", "pnpm-workspace.yaml", "package.json"} <= set(
+        filters["ui"]
+    )
+    assert {
+        "apps/desktop/src-tauri/**",
+        "rust-toolchain.toml",
+        "engine/uv.lock",
+        "engine/pyproject.toml",
+        "apps/desktop/src/bindings.ts",
+        "scripts/swarm_worktree.ps1",
+        "tools/check_drift.py",
+    } <= set(filters["rust"])
+
+    assert "needs" not in jobs["workflow-security"]
+    assert "if" not in jobs["workflow-security"]
+    gated_jobs = (
+        "verify-py-lint",
+        "verify-py-contract",
+        "verify-py-tests",
+        "verify-py-cov",
+        "verify-py-accuracy",
+        "verify-py-lowmem",
+        "verify-ui",
+        "verify-rust",
+        "verify-e2e",
+        "audit",
+    )
+    for jname in gated_jobs:
+        assert "github.event_name != 'pull_request'" in str(jobs[jname]["if"])
+
+    sha_pin_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
+    for jname, job in jobs.items():
+        for step in job.get("steps", []):
+            if (uses := step.get("uses")) is not None:
+                assert sha_pin_re.fullmatch(str(uses)), f"ci.yml:{jname} unpinned: {uses}"
+            if (run_body := step.get("run")) is not None:
+                assert "${{" not in str(run_body), f"ci.yml:{jname} interpolation in run"
+
+
+def _expand_glob_braces(pattern: str) -> list[str]:
+    match = re.search(r"\{([^{}]+)\}", pattern)
+    if match is None:
+        return [pattern]
+    prefix, suffix = pattern[: match.start()], pattern[match.end() :]
+    return [p for alt in match.group(1).split(",") for p in _expand_glob_braces(f"{prefix}{alt}{suffix}")]
+
+
+def _glob_matches_posix(pattern: str, rel_path: str) -> bool:
+    for expanded in _expand_glob_braces(pattern):
+        regex = re.escape(expanded).replace(r"\*\*/", "(?:.+/)?").replace(r"\*\*", ".*").replace(r"\*", "[^/]*")
+        if re.fullmatch(regex.replace(r"\?", "[^/]"), rel_path):
+            return True
+    return False
+
+
+def test_ci_path_filters_guard_contracts_and_skip_prose_docs() -> None:
+    """Verify newly guarded contract/footprint paths trigger CI gates while pure prose docs skip all gates."""
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    filter_step = ci_wf["jobs"]["changes"]["steps"][0]
+    filters: dict[str, list[str]] = yaml.safe_load(str(filter_step["with"]["filters"]))
+
+    guarded_py = (
+        "docs/perf/math_formal_cert.json",
+        "apps/desktop/src-tauri/deny.toml",
+        "apps/desktop/src-tauri/capabilities/default.json",
+        "apps/desktop/src-tauri/tauri.conf.json",
+        "apps/desktop/src-tauri/tauri.installer.conf.json",
+        "apps/desktop/src-tauri/windows-app-manifest.xml",
+        "Cargo.toml",
+        "Cargo.lock",
+        "apps/desktop/src-tauri/Cargo.toml",
+        "crates/fuse-shell-core/Cargo.toml",
+    )
+    for rel in guarded_py:
+        assert any(_glob_matches_posix(pat, rel) for pat in filters["py"]), f"{rel} not matched by py filter"
+
+    guarded_rust = (
+        "engine/uv.lock",
+        "engine/pyproject.toml",
+        "apps/desktop/src/bindings.ts",
+        "scripts/swarm_worktree.ps1",
+        "tools/check_drift.py",
+    )
+    for rel in guarded_rust:
+        assert any(_glob_matches_posix(pat, rel) for pat in filters["rust"]), f"{rel} not matched by rust filter"
+
+    for doc_path in ("docs/PRD.md", "docs/TDD.md", "README.md"):
+        matched = [
+            (group, pat) for group, pats in filters.items() for pat in pats if _glob_matches_posix(pat, doc_path)
+        ]
+        assert matched == [], f"Prose doc {doc_path} unexpectedly matched CI filters: {matched}"
+
+
+def test_ci_verify_aggregator_script_semantics() -> None:
+    """Verify ci.yml verify aggregator allows PR skips only when safe and fails closed on failures/cancels/push skips."""
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    verify_job = ci_wf["jobs"]["verify"]
+    assert verify_job["name"] == "Verify (Windows x64)"
+    assert verify_job["if"] == "always()"
+    step = verify_job["steps"][0]
+    assert step["env"]["NEEDS_JSON"] == "${{ toJSON(needs) }}"
+    assert step["env"]["EVENT_NAME"] == "${{ github.event_name }}"
+
+    match = re.search(r"python3 - <<'PY'\n(.*?)\nPY", str(step["run"]), flags=re.DOTALL)
+    assert match is not None
+    script = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in match.group(1).splitlines())
+
+    all_needs = {name: {"result": "success"} for name in verify_job["needs"]}
+    docs_pr = {
+        name: {"result": "success" if name in {"changes", "workflow-security"} else "skipped"} for name in all_needs
+    }
+    failed_tests_pr = {**all_needs, "verify-py-tests": {"result": "failure"}, "verify-py-cov": {"result": "skipped"}}
+    tests_ok_cov_skipped_pr = {
+        **all_needs,
+        "verify-py-tests": {"result": "success"},
+        "verify-py-cov": {"result": "skipped"},
+    }
+    cancelled_pr = {**all_needs, "verify-ui": {"result": "cancelled"}}
+    push_skip = {**all_needs, "verify-ui": {"result": "skipped"}}
+    changes_skipped_pr = {**docs_pr, "changes": {"result": "skipped"}}
+    changes_failed_pr = {**docs_pr, "changes": {"result": "failure"}}
+
+    cases = (
+        ("pull_request", docs_pr, 0),
+        ("pull_request", failed_tests_pr, 1),
+        ("pull_request", tests_ok_cov_skipped_pr, 1),
+        ("pull_request", cancelled_pr, 1),
+        ("push", push_skip, 1),
+        ("push", all_needs, 0),
+        ("pull_request", changes_skipped_pr, 1),
+        ("pull_request", changes_failed_pr, 1),
+    )
+    for event_name, payload, expected_rc in cases:
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            env={"EVENT_NAME": event_name, "NEEDS_JSON": json.dumps(payload)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == expected_rc, f"{event_name}: rc={proc.returncode} stderr={proc.stderr}"
+
+
+def test_shard_py_tests_measured_durations_and_overhead_balance(tmp_path: Path) -> None:
+    """Verify duration-weighted LPT balances real shards, isolates SBOM from Shard 1 cold_start, and falls back to size."""
+    sharder = _load_tool("fuse_test_shard_py_tests_weighted", "shard_py_tests.py")
+    eng_root = _REPO_ROOT / "engine"
+    files = sharder.collect_test_files(eng_root)
+    missing_weights = [p.as_posix() for p in files if p.as_posix() not in sharder._MEASURED_WEIGHT_MS]
+    assert missing_weights == [], f"Unlisted test files falling back to byte size: {missing_weights}"
+    assert sharder.file_weight_ms(eng_root, Path("tests/unit/test_mutation_fork.py")) >= 25_000
+    assert sharder.file_weight_ms(eng_root, Path("tests/unit/test_cr_schemata.py")) > 0
+    buckets = sharder.partition_shards(eng_root, files, 4)
+
+    sbom_rel = "tests/unit/test_generate_sbom.py"
+    assert sbom_rel not in buckets[0]
+    assert sharder.file_weight_ms(eng_root, Path(sbom_rel)) > 14_000
+
+    loads = [sum(sharder.file_weight_ms(eng_root, Path(p)) for p in b) for b in buckets]
+    assert max(loads) / min(loads) <= 1.15
+    loads[0] += 45_000  # Shard 1 cold_start overhead
+    assert max(loads) / min(loads) < 1.05
+
+    syn_eng = tmp_path / "engine"
+    (syn_eng / "tests/unit").mkdir(parents=True)
+    unlisted = syn_eng / "tests/unit/test_unlisted_new.py"
+    unlisted.write_bytes(b"a" * 4321)
+    assert sharder.file_weight_ms(syn_eng, Path("tests/unit/test_unlisted_new.py")) == 4321

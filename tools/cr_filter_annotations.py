@@ -27,6 +27,31 @@ _SAFE_GIT_REF_RE = re.compile(
 _SHARD_RE = re.compile(r"^([0-9]+)/([0-9]+)$")
 _RUNTIME_BASES = frozenset({"BaseModel", "FuseBaseModel", "DeclarativeBase", "Base"})
 _FASTAPI_DI_NAMES = frozenset({"Depends", "Header", "Query", "Body", "Security", "Cookie", "Form", "File"})
+_LOGGER_METHODS = frozenset({"debug", "info", "warning", "error", "exception"})
+_LOGGER_NAMES = frozenset({"logger", "_logger", "log", "_log"})
+_SIDE_EFFECT_EXPR_TYPES = (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr, ast.Lambda)
+_CONTROL_FLOW_EXPR_TYPES = (
+    ast.IfExp,
+    ast.BoolOp,
+    ast.Compare,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+_REPR_SKIP_NODES = (
+    ast.FormattedValue,
+    ast.Compare,
+    ast.Call,
+    ast.Subscript,
+    ast.Dict,
+    ast.Lambda,
+    ast.pattern,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+)
+_TEST_GUARDED_NODES = (ast.If, ast.IfExp, ast.While, ast.Assert)
 
 
 def _is_type_checking(test: ast.expr) -> bool:
@@ -115,6 +140,80 @@ def _record_func_unevaluated(fn: ast.FunctionDef | ast.AsyncFunctionDef, out: li
             out.append(arg.annotation)
 
 
+def _is_logger_receiver(recv: ast.expr) -> bool:
+    if isinstance(recv, ast.Name):
+        return recv.id in _LOGGER_NAMES
+    if isinstance(recv, ast.Attribute):
+        return recv.attr in _LOGGER_NAMES
+    if isinstance(recv, ast.Call):
+        return _expr_tail_name(recv.func) == "getLogger"
+    return False
+
+
+def _is_logger_call(node: ast.Call) -> bool:
+    return (
+        isinstance(node.func, ast.Attribute)
+        and node.func.attr in _LOGGER_METHODS
+        and _is_logger_receiver(node.func.value)
+    )
+
+
+def _has_side_effect_expr(node: ast.AST) -> bool:
+    return any(isinstance(sub, _SIDE_EFFECT_EXPR_TYPES) for sub in ast.walk(node))
+
+
+def _collect_safe_logger_arg(node: ast.AST, out: list[ast.AST]) -> None:
+    if isinstance(node, _SIDE_EFFECT_EXPR_TYPES):
+        return
+    if _has_side_effect_expr(node):
+        # Preserve guards/iterators around side-effecting calls so execution count/order cannot mutate.
+        if isinstance(node, _CONTROL_FLOW_EXPR_TYPES):
+            return
+        for child in ast.iter_child_nodes(node):
+            _collect_safe_logger_arg(child, out)
+        return
+    out.append(node)
+
+
+def _repr_children(node: ast.AST) -> Iterable[ast.AST]:
+    skip_child: ast.AST | None = None
+    if isinstance(node, _TEST_GUARDED_NODES):
+        skip_child = node.test
+    elif isinstance(node, ast.match_case):
+        skip_child = node.guard
+    return (child for child in ast.iter_child_nodes(node) if child is not skip_child)
+
+
+def _collect_repr_string_literals(node: ast.AST, out: list[ast.AST]) -> None:
+    if isinstance(node, _REPR_SKIP_NODES):
+        return
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        out.append(node)
+        return
+    for child in _repr_children(node):
+        _collect_repr_string_literals(child, out)
+
+
+def _handle_function_node(
+    node: ast.FunctionDef | ast.AsyncFunctionDef, *, has_pep563: bool, runtime_bases: set[str], out: list[ast.AST]
+) -> None:
+    if has_pep563:
+        _record_func_unevaluated(node, out)
+    if isinstance(node, ast.FunctionDef) and node.name == "__repr__":
+        for stmt in node.body:
+            _collect_repr_string_literals(stmt, out)
+    _walk_nodes(node.body, has_pep563=has_pep563, in_runtime_class=False, runtime_bases=runtime_bases, out=out)
+
+
+def _record_leaf_unevaluated(node: ast.AST, *, has_pep563: bool, in_runtime_class: bool, out: list[ast.AST]) -> None:
+    if isinstance(node, ast.AnnAssign) and has_pep563 and not in_runtime_class:
+        out.append(node.annotation)
+        return
+    if isinstance(node, ast.Call) and _is_logger_call(node):
+        for arg in node.args:
+            _collect_safe_logger_arg(arg, out)
+
+
 def _walk_nodes(
     nodes: Iterable[ast.AST], *, has_pep563: bool, in_runtime_class: bool, runtime_bases: set[str], out: list[ast.AST]
 ) -> None:
@@ -143,12 +242,9 @@ def _walk_unevaluated(
         )
         return
     if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-        if has_pep563:
-            _record_func_unevaluated(node, out)
-        _walk_nodes(node.body, has_pep563=has_pep563, in_runtime_class=False, runtime_bases=runtime_bases, out=out)
+        _handle_function_node(node, has_pep563=has_pep563, runtime_bases=runtime_bases, out=out)
         return
-    if isinstance(node, ast.AnnAssign) and has_pep563 and not in_runtime_class:
-        out.append(node.annotation)
+    _record_leaf_unevaluated(node, has_pep563=has_pep563, in_runtime_class=in_runtime_class, out=out)
     _walk_nodes(
         ast.iter_child_nodes(node),
         has_pep563=has_pep563,
@@ -175,9 +271,13 @@ def collect_unevaluated_spans(source_path: Path) -> list[Span]:
         isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
         for n in tree.body
     )
-    return [
-        sp for node in _unevaluated_nodes(tree, has_pep563=has_pep563) if (sp := _node_span(lines, node)) is not None
-    ]
+    return list(
+        dict.fromkeys(
+            sp
+            for node in _unevaluated_nodes(tree, has_pep563=has_pep563)
+            if (sp := _node_span(lines, node)) is not None
+        )
+    )
 
 
 def _parse_diff_target(line: str) -> str | None:

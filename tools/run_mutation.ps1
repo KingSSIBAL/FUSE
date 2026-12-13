@@ -272,6 +272,8 @@ $covCacheDirs = [System.Collections.Generic.List[string]]::new()
 $workersStarted = $false
 $useForkExecutor = (-not $script:IsWin) -and ($env:FUSE_MUTATION_EXECUTOR -ne "http")
 $cacheDir = if (-not [string]::IsNullOrWhiteSpace($env:FUSE_MUTATION_CACHE_DIR)) { $env:FUSE_MUTATION_CACHE_DIR } else { "" }
+$killHistoryDir = if (-not [string]::IsNullOrWhiteSpace($cacheDir)) { $cacheDir } else { Join-Path ([System.Environment]::GetFolderPath("UserProfile")) ".cache/fuse-mutation" }
+$killHistoryPath = Join-Path $killHistoryDir "kill-history.json"
 
 Push-Location $repoRoot
 try {
@@ -436,6 +438,7 @@ try {
                     "--timeout", "$timeoutSec",
                     "--executor", $executorArg,
                     "--workers", "$wCount",
+                    "--kill-history", $killHistoryPath,
                     "--fallback-tests"
                 ) + $testTokens
                 if (-not $useForkExecutor) {
