@@ -203,6 +203,7 @@ if ($VerifyOnly) {
 Assert-InstallerCompliance -Directory $ResolvedStageDir -CheckRuntime
 
 $InstallerStage = Join-Path $TauriDir "installer-stage"
+$WixOverlayPath = $null
 try {
     if (Test-Path -LiteralPath $InstallerStage) {
         Remove-Item -LiteralPath $InstallerStage -Recurse -Force
@@ -229,10 +230,19 @@ try {
             Copy-Item -LiteralPath $stagedExe -Destination (Join-Path $localReleaseDir "FUSE.exe") -Force
         }
 
+        $tauriBundleArgs = @("--config", "src-tauri/tauri.installer.conf.json")
+        if ($Version -match '^(\d+\.\d+\.\d+)-rc([1-9]\d*)$') {
+            $wixVersion = "$($Matches[1]).$($Matches[2])"
+            $WixOverlayPath = Join-Path $TauriDir ".tauri.wix-rc-overlay.tmp.json"
+            $overlayJson = "{`"bundle`":{`"windows`":{`"wix`":{`"version`":`"$wixVersion`"}}}}"
+            [System.IO.File]::WriteAllText($WixOverlayPath, $overlayJson, (New-Object System.Text.UTF8Encoding($false)))
+            $tauriBundleArgs += @("--config", "src-tauri/.tauri.wix-rc-overlay.tmp.json")
+        }
+        $tauriBundleArgs += @("--bundles", "nsis,msi", "--no-binary-patching")
         $pnpmCmd = Get-Command "pnpm.cmd" -ErrorAction SilentlyContinue
         $pnpmExe = if ($pnpmCmd) { $pnpmCmd.Source } else { "pnpm" }
         Invoke-NativeAllowStderr {
-            & $pnpmExe --dir (Join-Path $ProjectRoot "apps\desktop") exec tauri bundle --config src-tauri/tauri.installer.conf.json --bundles nsis,msi --no-binary-patching
+            & $pnpmExe --dir (Join-Path $ProjectRoot "apps\desktop") exec tauri bundle @tauriBundleArgs
         }
         if ($LASTEXITCODE -ne 0) {
             throw "tauri bundle (nsis,msi) failed with exit code $LASTEXITCODE"
@@ -270,6 +280,9 @@ try {
         Write-Host "Staging compliance passed (-SkipBuild set; skipped tauri installer build)."
     }
 } finally {
+    if ($WixOverlayPath -and (Test-Path -LiteralPath $WixOverlayPath)) {
+        Remove-Item -LiteralPath $WixOverlayPath -Force -ErrorAction SilentlyContinue
+    }
     if (Test-Path -LiteralPath $InstallerStage) {
         Remove-Item -LiteralPath $InstallerStage -Recurse -Force -ErrorAction SilentlyContinue
     }

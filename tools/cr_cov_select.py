@@ -79,6 +79,7 @@ def compute_module_cache_key(
         _hash_path_tree(h, engine_root / test_rel, repo_root)
     for extra in (
         engine_root / "uv.lock",
+        engine_root / "tests/conftest.py",
         repo_root / "tools/cr_filter_annotations.py",
         repo_root / "tools/cr_cov_select.py",
     ):

@@ -157,10 +157,18 @@ def _write_synthetic_site(root: Path) -> None:
     )
 
 
+def _live_repo_version() -> tuple[str, str, str]:
+    semver = str(json.loads((_REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"])
+    pep440 = semver.replace("-rc", "rc")
+    major_minor = ".".join(semver.split("-", 1)[0].split(".")[:2])
+    return semver, pep440, major_minor
+
+
 def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
-    """Verify check_version_parity succeeds on the live v0.8.0 repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
+    """Verify check_version_parity succeeds on the live repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
     drift = _load_tool("fuse_test_check_drift", "check_drift.py")
-    assert drift.check_version_parity(_REPO_ROOT) == "0.8.0"
+    live_semver, _, _ = _live_repo_version()
+    assert drift.check_version_parity(_REPO_ROOT) == live_semver
 
     _write_synthetic_version_tree(tmp_path, version="0.5.1", rel_date="2026-12-06")
     assert drift.check_version_parity(tmp_path) == "0.5.1"
@@ -783,7 +791,7 @@ def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> Non
         "OFL-1.1",
         "Corresponding Source",
         "https://github.com/KingSSIBAL/FUSE",
-        "v0.8.0",
+        f"v{_live_repo_version()[0]}",
         "sbom.cdx.json",
     ):
         assert required_token in notices
@@ -808,12 +816,13 @@ def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> Non
 
 
 def test_w3_s5_08_sbom_cargo_toml_fallback_and_050_version_defaults(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and 0.8.0 defaults hold."""
-    assert __version__ == "0.8.0"
-    assert HealthResponse().version == "0.8.0"
+    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and canonical version defaults hold."""
+    live_semver, live_pep440, live_mm = _live_repo_version()
+    assert __version__ == live_pep440
+    assert HealthResponse().version == live_pep440
     col_default = Meta.__table__.c.fused_version.default
     assert col_default is not None
-    assert col_default.arg == "0.8.0"
+    assert col_default.arg == live_pep440
 
     sbom_src = (_REPO_ROOT / "tools/generate_sbom.py").read_text(encoding="utf-8")
     assert '"0.3.0"' not in sbom_src
@@ -830,17 +839,17 @@ def test_w3_s5_08_sbom_cargo_toml_fallback_and_050_version_defaults(tmp_path: Pa
 
     cargo_lock = tomllib.loads((_REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     fuse_lock_vers = [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"]
-    assert fuse_lock_vers == ["0.8.0"]
+    assert fuse_lock_vers == [live_semver]
 
     uv_lock = tomllib.loads((_REPO_ROOT / "engine/uv.lock").read_text(encoding="utf-8"))
     eng_lock_vers = [p["version"] for p in uv_lock["package"] if p.get("name") == "fused-engine"]
-    assert eng_lock_vers == ["0.8.0"]
+    assert eng_lock_vers == [live_pep440]
 
     changelog = (_REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [0.8.0] - 2026-12-13" in changelog
+    assert f"## [{live_semver}] - " in changelog
     security = (_REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    assert "`0.8.x`" in security
-    assert "`< 0.8.0`" in security
+    assert f"`{live_mm}.x`" in security
+    assert f"`< {live_mm}.0`" in security
 
 
 def test_check_drift_bundle_only_runs_without_third_party_packages(tmp_path: Path) -> None:
@@ -1213,6 +1222,7 @@ def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
     (tmp_path / "tools/cr_filter_annotations.py").write_text("# f\n", encoding="utf-8")
     (tmp_path / "tools/cr_cov_select.py").write_text("# c\n", encoding="utf-8")
 
+    (eng / "tests/conftest.py").write_text("# shared fixtures\n", encoding="utf-8")
     k1 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
     k2 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
     k_shard = sel.compute_module_cache_key(
@@ -1220,6 +1230,17 @@ def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
     )
     assert k1 == k2
     assert k1 != k_shard
+    (eng / "tests/conftest.py").write_text("# shared fixtures updated\n", encoding="utf-8")
+    k_conf = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    assert k_conf != k1
     mod_file.write_text("X = 2\n", encoding="utf-8")
     k3 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
-    assert k3 != k1
+    assert k3 != k_conf
+
+
+def test_justfile_mutate_rust_omits_jobs_flag_with_in_place() -> None:
+    """Verify Justfile mutate-rust splits $rawExtra before adding -j and omits -j when --in-place is passed."""
+    just_src = (_REPO_ROOT / "Justfile").read_text(encoding="utf-8")
+    assert 'if ($extraTokens -notcontains "--in-place") { $argsList += @("-j", "$wJobs") }' in just_src
+    assert "if ($extraTokens.Count -gt 0) { $argsList += $extraTokens }" in just_src
+    assert '"apps/desktop/src-tauri/Cargo.toml", "-j", "$wJobs"' not in just_src

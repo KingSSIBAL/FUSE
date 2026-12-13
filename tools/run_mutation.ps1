@@ -42,12 +42,12 @@ $domainTestMap = @{
     "cluster/correlation"     = "tests/unit/test_cluster_correlation.py tests/unit/test_correlation_remediation.py tests/unit/test_cluster_ktruss_confidence.py"
     "cluster/correlation/constraints" = "tests/unit/test_cluster_correlation.py tests/unit/test_correlation_remediation.py"
     "cluster/correlation/topology" = "tests/unit/test_cluster_ktruss_confidence.py tests/unit/test_correlation_remediation.py"
-    "cluster/incremental"     = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py tests/unit/test_incremental_drift_online_em.py"
+    "cluster/incremental"     = "tests/unit/test_cluster_incremental.py tests/unit/test_cluster_active_nodes.py tests/unit/test_incremental_drift_online_em.py tests/integration/test_wave3_incremental_topology.py"
     "cluster/incremental_drift" = "tests/unit/test_incremental_drift_online_em.py"
     "cluster/incremental_persist/telemetry" = "tests/unit/test_incremental_drift_online_em.py tests/unit/test_cluster_incremental.py"
     "cluster/metrics"         = "tests/unit/test_cluster_metrics.py tests/unit/test_cluster_runner_metrics_remediation.py tests/unit/test_cluster_truth_resolution.py tests/unit/test_cluster_active_nodes.py tests/unit/test_cluster_hairball_types.py tests/unit/test_cluster_runner.py tests/unit/test_dashboard_metrics.py"
     "cluster/persist"         = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_incremental.py tests/unit/api/test_outputs.py"
-    "cluster/runner"          = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_runner_metrics_remediation.py tests/unit/test_cluster_correlation.py tests/unit/test_cluster_sbl.py"
+    "cluster/runner"          = "tests/unit/test_cluster_runner.py tests/unit/test_cluster_runner_metrics_remediation.py tests/unit/test_cluster_correlation.py tests/unit/test_cluster_sbl.py tests/integration/test_wave3_stack_c_wiring.py"
     "review"                  = "tests/unit/test_review_queue.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_holdout_oasis_sampling.py tests/unit/test_review_slt.py tests/unit/test_review_active_cleanlab.py tests/unit/test_calibration_ltt.py"
     "review/calibration"      = "tests/unit/test_review_active_cleanlab.py tests/unit/test_calibration_ltt.py"
     "review/oasis"            = "tests/unit/test_review_active_cleanlab.py tests/unit/test_holdout_oasis_sampling.py tests/unit/test_metablocking_oasis_api.py"
@@ -61,8 +61,8 @@ $domainTestMap = @{
     "splink_layer/slt_scoring"= "tests/unit/test_splink_slt.py tests/unit/test_review_slt.py"
     "splink_layer/tf"         = "tests/unit/test_splink_predict_tf.py"
     "splink_layer/_compat"    = "tests/unit/test_splink_and_hygiene.py tests/unit/test_splink_settings.py tests/unit/test_splink_slt.py tests/unit/test_splink_training.py tests/unit/test_cluster_metrics.py"
-    "training"                = "tests/unit/test_training.py tests/unit/test_training_retrain.py"
-    "predict"                 = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py"
+    "training"                = "tests/unit/test_training.py tests/unit/test_training_retrain.py tests/integration/test_wave3_stack_c_wiring.py"
+    "predict"                 = "tests/unit/test_predict_blocking.py tests/unit/test_predict_scoring.py tests/unit/test_predict_runner.py tests/integration/test_wave3_stack_c_wiring.py"
     "export"                  = "tests/unit/test_ingest_and_export.py tests/unit/test_export_fd_survivorship_mi.py tests/unit/test_export_mi_fd_remediation.py tests/unit/test_export_security.py"
     "export/imputation"       = "tests/unit/test_export_fd_survivorship_mi.py tests/unit/test_export_mi_fd_remediation.py"
     "export/survivorship_rules" = "tests/unit/test_export_fd_survivorship_mi.py tests/unit/test_export_mi_fd_remediation.py"
@@ -93,8 +93,9 @@ $domainTestMap = @{
     "api/routers/dashboard_stats/survey_ci" = "tests/unit/test_dashboard_metrics.py tests/unit/test_survey_ci.py tests/unit/test_review_holdout.py"
     "api/routers/libraries"   = "tests/unit/api/test_normalize_and_libraries.py"
     "api/routers/normalize"   = "tests/unit/api/test_normalize_and_libraries.py"
-    "api/routers/outputs"     = "tests/unit/api/test_outputs.py tests/unit/test_export_security.py"
-    "api/routers/review"      = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_review_slt.py tests/unit/test_calibration_ltt.py"
+    "api/routers/outputs"     = "tests/unit/api/test_outputs.py tests/unit/test_export_security.py tests/unit/test_outputs_clusters_topology_guard.py"
+    "api/routers/predict"     = "tests/unit/api/test_predict.py tests/integration/test_wave3_stack_c_wiring.py"
+    "api/routers/review"      = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py tests/unit/test_review_holdout.py tests/unit/test_holdout_oasis_sampling.py tests/unit/test_review_slt.py tests/unit/test_calibration_ltt.py tests/integration/test_wave3_oasis_live.py"
     "api/routers/system"      = "tests/unit/api/test_system.py tests/unit/test_observability.py"
     "schemas"                 = "tests/unit/test_guards_and_schemas.py"
 }
@@ -126,7 +127,7 @@ function Resolve-DynamicModuleMap([string]$RepoRoot) {
         } elseif ($m -eq "splink_layer/evaluation" -or $m -like "splink_layer/evaluation/*") {
             $candidate = "tests/unit/test_evaluation_truth_ht.py tests/unit/test_review_holdout.py tests/unit/test_dashboard_metrics.py tests/unit/test_splink_training.py"
         } elseif ($m -in @("splink_layer/em", "splink_layer/training", "splink_layer/type_align") -or $m -like "splink_layer/em/*") {
-            $candidate = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py tests/unit/test_property_invariants.py"
+            $candidate = "tests/unit/test_splink_training.py tests/unit/test_training.py tests/unit/test_training_retrain.py tests/unit/test_property_invariants.py tests/unit/test_bayes_factor_monotonicity.py"
         } elseif ($m -like "api/routers/*") {
             $leaf = $m.Substring("api/routers/".Length)
             $rootPrefix = $leaf.Split('/')[0].Split('_')[0]

@@ -321,7 +321,6 @@ def _inspect_scored_preview_source(
 
 
 @router.get("/predict/pairs", response_model=PairsPreviewResponse, response_class=CustomORJSONResponse)
-@router.get("/predict/pairs-preview", response_model=PairsPreviewResponse, response_class=CustomORJSONResponse)
 def preview_scored_pairs(
     model_version: Annotated[str | None, Query(description="Model version filter")] = None,
     limit: Annotated[int, Query(ge=1, le=1000, description="Max rows to return")] = 50,

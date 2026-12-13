@@ -285,8 +285,6 @@ export const getSubmitClusteringApiV1PredictClusterPostResponseMock = (overrideR
 
 export const getGetPredictStatusApiV1PredictStatusGetResponseMock = (overrideResponse: Partial<Extract<PredictStatusResponse, object>> = {}): PredictStatusResponse => ({model_version: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), clusters_model_version: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), scored_pairs_count: faker.number.int({min: 0}), clusters_count: faker.number.int({min: 0}), pool_ready: faker.datatype.boolean(), full_ready: faker.datatype.boolean(), ...overrideResponse})
 
-export const getPreviewScoredPairsApiV1PredictPairsPreviewGetResponseMock = (overrideResponse: Partial<Extract<PairsPreviewResponse, object>> = {}): PairsPreviewResponse => ({model_version: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), ...(faker.datatype.boolean() ? {rows: Array.from({ length: faker.number.int({min: 1, max: 10}) }, (_, i) => i + 1).map(() => ({join_key_l: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),faker.number.int(),]), join_key_r: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),faker.number.int(),]), match_weight: faker.number.float({fractionDigits: 2}), match_probability: faker.number.float({fractionDigits: 2}), source_dataset_l: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), source_dataset_r: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), calibrated_probability: faker.helpers.arrayElement([faker.number.float({fractionDigits: 2}),null,])}))} : {}), total: faker.number.int(), offset: faker.number.int(), limit: faker.number.int(), ...overrideResponse})
-
 export const getPreviewScoredPairsApiV1PredictPairsGetResponseMock = (overrideResponse: Partial<Extract<PairsPreviewResponse, object>> = {}): PairsPreviewResponse => ({model_version: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), ...(faker.datatype.boolean() ? {rows: Array.from({ length: faker.number.int({min: 1, max: 10}) }, (_, i) => i + 1).map(() => ({join_key_l: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),faker.number.int(),]), join_key_r: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),faker.number.int(),]), match_weight: faker.number.float({fractionDigits: 2}), match_probability: faker.number.float({fractionDigits: 2}), source_dataset_l: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), source_dataset_r: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), calibrated_probability: faker.helpers.arrayElement([faker.number.float({fractionDigits: 2}),null,])}))} : {}), total: faker.number.int(), offset: faker.number.int(), limit: faker.number.int(), ...overrideResponse})
 
 export const getScorePairPreviewApiV1PredictScorePairPostResponseMock = (overrideResponse: Partial<Extract<ScoredPairPreviewItem, object>> = {}): ScoredPairPreviewItem => ({join_key_l: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),faker.number.int(),]), join_key_r: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),faker.number.int(),]), match_weight: faker.number.float({fractionDigits: 2}), match_probability: faker.number.float({fractionDigits: 2}), source_dataset_l: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), source_dataset_r: faker.helpers.arrayElement([faker.string.alpha({length: {min: 10, max: 20}}),null,]), calibrated_probability: faker.helpers.arrayElement([faker.number.float({fractionDigits: 2}),null,]), ...overrideResponse})
@@ -1154,18 +1152,6 @@ export const getGetPredictStatusApiV1PredictStatusGetMockHandler = (overrideResp
   }, options)
 }
 
-export const getPreviewScoredPairsApiV1PredictPairsPreviewGetMockHandler = (overrideResponse?: PairsPreviewResponse | ((info: Parameters<HttpResponseResolver>[0]) => Promise<PairsPreviewResponse> | PairsPreviewResponse), options?: RequestHandlerOptions) => {
-  return http.get('*/api/v1/predict/pairs-preview', async (info: Parameters<HttpResponseResolver>[0]) => {
-
-
-    return HttpResponse.json(overrideResponse !== undefined
-    ? (typeof overrideResponse === "function" ? await overrideResponse(info) : overrideResponse)
-    : getPreviewScoredPairsApiV1PredictPairsPreviewGetResponseMock(),
-      { status: 200
-      })
-  }, options)
-}
-
 export const getPreviewScoredPairsApiV1PredictPairsGetMockHandler = (overrideResponse?: PairsPreviewResponse | ((info: Parameters<HttpResponseResolver>[0]) => Promise<PairsPreviewResponse> | PairsPreviewResponse), options?: RequestHandlerOptions) => {
   return http.get('*/api/v1/predict/pairs', async (info: Parameters<HttpResponseResolver>[0]) => {
 
@@ -1676,7 +1662,6 @@ export const getFUSEEngineAPIMock = () => [
   getSubmitPredictApiV1PredictPostMockHandler(),
   getSubmitClusteringApiV1PredictClusterPostMockHandler(),
   getGetPredictStatusApiV1PredictStatusGetMockHandler(),
-  getPreviewScoredPairsApiV1PredictPairsPreviewGetMockHandler(),
   getPreviewScoredPairsApiV1PredictPairsGetMockHandler(),
   getScorePairPreviewApiV1PredictScorePairPostMockHandler(),
   getListLabelSetsApiV1ReviewLabelSetsGetMockHandler(),

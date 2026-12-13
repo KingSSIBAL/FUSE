@@ -10,11 +10,7 @@ import {
   submitLabelApiV1ReviewLabelsPost,
   updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut,
 } from '@/api/generated/endpoints';
-import type {
-  ReviewCursorUpdateRequestStatus,
-  ReviewLabelSubmitRequestQueueSource,
-  ReviewRoundDetailResponse,
-} from '@/api/generated/model';
+import type { ReviewCursorUpdateRequestStatus, ReviewLabelSubmitRequestQueueSource } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import type { EngineStatus } from '@/context/EngineContext';
 import type { SltDecisionPayload } from '@/features/review/SltIframeBridge';
@@ -129,19 +125,16 @@ export function useReviewMutations(p: {
           if (isStale()) return;
           setId = created.id;
         }
-        const useOptInPayload = effStrategy !== 'cte' || effLttOnly;
-        const createdRound = useOptInPayload
-          ? unwrap(
-              await client.requestRaw<ReviewRoundDetailResponse>('/api/v1/review/rounds', {
-                method: 'POST',
-                body: JSON.stringify({
-                  label_set_id: setId,
-                  ...(effStrategy === 'oasis' ? { sampling_strategy: 'oasis' } : {}),
-                  ...(effLttOnly ? { ltt_clerical_only: true } : {}),
-                }),
-              }),
-            )
-          : unwrap(await createReviewRoundApiV1ReviewRoundsPost({ label_set_id: setId }, { client }));
+        const createdRound = unwrap(
+          await createReviewRoundApiV1ReviewRoundsPost(
+            {
+              label_set_id: setId,
+              ...(effStrategy === 'oasis' ? { sampling_strategy: 'oasis' } : {}),
+              ...(effLttOnly ? { ltt_clerical_only: true } : {}),
+            },
+            { client },
+          ),
+        );
         if (isStale()) return;
         preferredRoundIdRef.current = createdRound?.id ?? null;
         preferHoldoutRef.current = false;

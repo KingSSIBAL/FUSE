@@ -87,19 +87,7 @@ export default defineConfig({
           poolOptions: { threads: { minThreads: 1, maxThreads: process.env['CI'] ? 4 : 6 } },
           testTimeout: 10000,
         }),
-    include: isStrykerSandbox
-      ? [
-          'src/api/client.test.ts',
-          'src/api/sse.test.ts',
-          'src/hooks/useJobEventSync*.test.ts',
-          'src/state/*.test.ts',
-          'src/features/review/SltIframeBridge.test.tsx',
-          'src/features/review/SltIframeBridge.guards.test.tsx',
-          'src/features/review/labelValidator.test.ts',
-          'src/hooks/useGlobalHotkeys.test.ts',
-          'src/lib/columnUtils.test.ts',
-        ]
-      : ['src/**/*.{test,spec}.{ts,tsx}'],
+    include: ['src/**/*.{test,spec}.{ts,tsx}'],
     setupFiles: ['./src/test/setup.ts'],
     clearMocks: true,
     restoreMocks: true,

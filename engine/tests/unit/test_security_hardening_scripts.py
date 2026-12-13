@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -113,6 +114,21 @@ def test_build_installers_ps1_hardens_msiexec_invocation() -> None:
     assert '`"$MsiPath`"' not in src
 
 
+def test_build_installers_ps1_adds_wix_rc_version_overlay_and_cleans_up() -> None:
+    """build_installers.ps1 maps X.Y.Z-rcN to a numeric 4-part WiX version overlay and removes the temp overlay in finally."""
+    src = (_REPO_ROOT / "tools/build_installers.ps1").read_text(encoding="utf-8")
+    m = re.search(r"\$Version\s+-match\s+'([^']+)'", src)
+    assert m is not None
+    rc_re = re.compile(m.group(1))
+    hit = rc_re.fullmatch("1.0.0-rc1")
+    assert hit is not None
+    assert f"{hit.group(1)}.{hit.group(2)}" == "1.0.0.1"
+    assert rc_re.fullmatch("1.0.0") is None
+    assert rc_re.fullmatch("1.0.0-rc0") is None
+    assert 'bundle`":{`"windows`":{`"wix`":{`"version`":`"$wixVersion`"' in src
+    assert "Remove-Item -LiteralPath $WixOverlayPath -Force -ErrorAction SilentlyContinue" in src
+
+
 def test_smoke_zero_egress_ps1_coverage_and_dry_run() -> None:
     """smoke_zero_egress.ps1 scopes FUSE/python/WebView2, covers all 12 offline stages, cleans up in finally, and dry-runs."""
     script = _REPO_ROOT / "tools/smoke_zero_egress.ps1"
@@ -215,10 +231,12 @@ def test_deny_toml_advisories_and_security_md_10x_policy() -> None:
     assert advisories["unmaintained"] == "workspace"
     assert advisories["unsound"] == "all"
 
+    live_ver = str(json.loads((_REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"])
+    live_mm = ".".join(live_ver.split("-", 1)[0].split(".")[:2])
     sec = (_REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    assert "| `0.8.x` | :white_check_mark:" in sec
-    assert "| `< 0.8.0` | :x:" in sec
-    assert "affected version (`0.8.x`)" in sec
+    assert f"| `{live_mm}.x` | :white_check_mark:" in sec
+    assert f"| `< {live_mm}.0` | :x:" in sec
+    assert f"affected version (`{live_mm}.x`)" in sec
     for section_token in (
         "1.0.x",
         "release/1.0",

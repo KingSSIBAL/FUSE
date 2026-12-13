@@ -179,7 +179,6 @@ export * from './predictStatusResponse.ts';
 export * from './preflightRequest.ts';
 export * from './preflightResponse.ts';
 export * from './previewScoredPairsApiV1PredictPairsGetParams.ts';
-export * from './previewScoredPairsApiV1PredictPairsPreviewGetParams.ts';
 export * from './previewSourceApiV1SourcesSourceNamePreviewGetParams.ts';
 export * from './profileColumnStats.ts';
 export * from './profileResponse.ts';

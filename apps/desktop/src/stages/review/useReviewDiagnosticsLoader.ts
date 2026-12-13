@@ -5,10 +5,10 @@ import {
   getProjectConfigApiV1ProjectsConfigGet,
   listModelsApiV1TrainingModelsGet,
   previewScoredPairsApiV1PredictPairsGet,
+  scorePairPreviewApiV1PredictScorePairPost,
 } from '@/api/generated/endpoints';
 import type {
   ModelVersionSummary,
-  PairsPreviewResponse,
   ProjectConfigDetailResponse,
   ScoredPairPreviewItem,
 } from '@/api/generated/model';
@@ -148,23 +148,16 @@ export function useReviewDiagnosticsLoader(p: {
       guard !== seqRef.current ||
       useUIStore.getState().currentProjectId !== reqProj;
     const fetchFn = async (): Promise<ScoredPairPreviewItem[]> => {
-      const res = applyBetaInPreview
-        ? unwrap(
-            await client.requestRaw<PairsPreviewResponse>('/api/v1/predict/pairs', {
-              method: 'GET',
-              params: {
-                limit: 200,
-                ...(activeModelVer ? { model_version: activeModelVer } : {}),
-                use_beta_calibration: true,
-              },
-            }),
-          )
-        : unwrap(
-            await previewScoredPairsApiV1PredictPairsGet(
-              { limit: 200, ...(activeModelVer ? { model_version: activeModelVer } : {}) },
-              { client },
-            ),
-          );
+      const res = unwrap(
+        await previewScoredPairsApiV1PredictPairsGet(
+          {
+            limit: 200,
+            ...(activeModelVer ? { model_version: activeModelVer } : {}),
+            ...(applyBetaInPreview ? { use_beta_calibration: true } : {}),
+          },
+          { client },
+        ),
+      );
       return Array.isArray(res?.rows) ? res.rows : [];
     };
     void Promise.resolve(
@@ -243,17 +236,17 @@ export function useReviewDiagnosticsLoader(p: {
       useUIStore.getState().currentProjectId !== reqProj;
     const scoreFn = async (): Promise<number | null> => {
       const res = unwrap(
-        await client.requestRaw<Record<string, unknown>>('/api/v1/predict/score-pair', {
-          method: 'POST',
-          body: JSON.stringify({
+        await scorePairPreviewApiV1PredictScorePairPost(
+          {
             uid_l: activePair.uid_l,
             src_l: activePair.src_l || 'default',
             uid_r: activePair.uid_r,
             src_r: activePair.src_r || 'default',
             ...(activeModelVer ? { model_version: activeModelVer } : {}),
             use_beta_calibration: applyBetaInPreview,
-          }),
-        }),
+          },
+          { client },
+        ),
       );
       return parseScorePairProbability(res, applyBetaInPreview);
     };

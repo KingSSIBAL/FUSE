@@ -265,9 +265,7 @@ async def test_beta_calibration_wired_in_predict_preview_and_score_pair(
     assert "calibrated_probability" in schema_names
 
     r_cal = await ac.get(
-        "/api/v1/predict/pairs-preview",
-        headers=_AUTH_HEADERS,
-        params={"model_version": ver, "use_beta_calibration": "true"},
+        "/api/v1/predict/pairs", headers=_AUTH_HEADERS, params={"model_version": ver, "use_beta_calibration": "true"}
     )
     assert r_cal.status_code == 200
     rows_cal = r_cal.json()["rows"]

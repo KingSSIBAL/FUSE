@@ -11,7 +11,7 @@ All PowerShell commands below run from the repository root using Windows PowerSh
 Run the full verification suite on a clean tree before bumping versions or cutting a tag:
 
 ```powershell
-# Full Python + Drift + UI + Rust gate (coverage >=90% Py, >=95%/80% UI, >=85% Rust; bundle <=300 KB)
+# Full Python + Drift + UI + Rust gate (coverage >=90% Py, >=95%/90% UI, >=90% Rust; bundle <=300 KB)
 uv run --frozen --directory engine just --justfile ../Justfile check
 # Equivalent standalone wrapper:
 # powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File scripts/ci_local.ps1
@@ -128,7 +128,7 @@ Configure one of the following credential sets in GitHub Repository Secrets befo
 
 - For every tag matching `^refs/tags/v[1-9]\d*\.`, `.github/workflows/release.yml` **fails closed** if signing credentials are absent — unsigned `[DRY-RUN]` fallback is refused.
 - `build_portable.ps1` runs with `-BuildInstallers -SignArtifacts -RunReadOnlySmoke -RunE2ETauri -RequireSignature`, followed by an independent `tools/sign_artifacts.ps1 -VerifyOnly` check on `dist/FUSE/FUSE.exe`, `FUSE-<ver>-win-x64-setup.exe`, and `FUSE-<ver>-win-x64.msi`.
-- `release.yml` also enforces tag-to-`package.json` parity (`v<version>`) and `git merge-base --is-ancestor HEAD origin/main`.
+- `release.yml` also enforces tag-to-`package.json` parity (`v<version>`) and branch ancestry against `origin/main` or `origin/release/<major>.<minor>`.
 
 ### Cutting Release Tags
 
@@ -336,6 +336,7 @@ git push origin release/1.0
 
 ```powershell
 # Back-merge release/1.0 -> main so main keeps CHANGELOG.md and hotfix commits
+# (if main has moved to 1.1.0+, resolve version-file conflicts by retaining main's newer versions)
 git checkout main
 git pull --ff-only origin main
 git merge --no-ff release/1.0 -m "chore: back-merge release/1.0 (v$HotfixVer) into main"

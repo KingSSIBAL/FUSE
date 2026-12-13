@@ -143,7 +143,9 @@ mutate-rust $diff="" $jobs="4" $extra="":
         $env:PROPTEST_CASES = "32"; \
         $env:FUSE_ALLOW_STUB_DIST = "1"; \
         if (-not $hadPy -and (Test-Path -LiteralPath "engine/.venv/Scripts/python.exe" -PathType Leaf)) { $env:FUSED_PYTHON_PATH = (Resolve-Path "engine/.venv/Scripts/python.exe").Path }; \
-        $argsList = @("mutants", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml", "-j", "$wJobs"); \
+        $extraTokens = if (-not [string]::IsNullOrWhiteSpace($rawExtra)) { @($rawExtra.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) } else { @() }; \
+        $argsList = @("mutants", "--manifest-path", "apps/desktop/src-tauri/Cargo.toml"); \
+        if ($extraTokens -notcontains "--in-place") { $argsList += @("-j", "$wJobs") }; \
         if (-not [string]::IsNullOrWhiteSpace($rawDiff)) { \
             if (-not $rawDiff.Contains('..') -and (Test-Path -LiteralPath $rawDiff -PathType Leaf)) { $argsList += @("--in-diff", (Resolve-Path -LiteralPath $rawDiff).Path) } else { \
                 if ($rawDiff -cnotmatch '^[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*(?:\.\.\.?[A-Za-z0-9_](?:[A-Za-z0-9_/~^@:-]|\.(?!\.))*)?$') { Write-Error "Invalid diff ref or path: $rawDiff"; exit 1 }; \
@@ -153,7 +155,7 @@ mutate-rust $diff="" $jobs="4" $extra="":
                 $argsList += @("--in-diff", $tmpDiff) \
             } \
         }; \
-        if (-not [string]::IsNullOrWhiteSpace($rawExtra)) { $argsList += @($rawExtra.Split(' ', [System.StringSplitOptions]::RemoveEmptyEntries)) }; \
+        if ($extraTokens.Count -gt 0) { $argsList += $extraTokens }; \
         & cargo @argsList; $rc = $LASTEXITCODE; \
         if ($rc -eq 0) { exit 0 }; \
         if (($rc -in @(2, 3)) -and (Test-Path -LiteralPath "mutants.out/outcomes.json" -PathType Leaf)) { \

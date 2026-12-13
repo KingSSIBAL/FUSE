@@ -231,8 +231,7 @@ export function findPairProbabilityFromPreview(
       sameEndpoint(row.join_key_r, row.source_dataset_r, pair.uid_l, pair.src_l);
     if (!fwd && !rev) continue;
     if (preferCalibrated) {
-      const calEntry: unknown = (row as { calibrated_probability?: unknown }).calibrated_probability;
-      const calProb = finiteNum(calEntry);
+      const calProb = finiteNum(row.calibrated_probability);
       if (calProb !== null) return calProb;
     }
     const rawProb = finiteNum(row.match_probability);
