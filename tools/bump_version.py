@@ -22,7 +22,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$")
+_VER_TOK = r"\d+\.\d+\.\d+(?:-rc[1-9]\d*)?"
+SEMVER_RE = re.compile(r"^(?P<core>(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-rc(?P<rc>[1-9]\d*))?$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 TRACKED_VERSION_FILES: tuple[str, ...] = (
@@ -60,8 +61,16 @@ class PlannedUpdate:
 
 def validate_semver(version: str) -> str:
     if not SEMVER_RE.fullmatch(version):
-        raise ValueError(f"Invalid semver {version!r}: expected strict X.Y.Z (e.g. 0.7.0)")
+        raise ValueError(f"Invalid semver {version!r}: expected strict X.Y.Z or X.Y.Z-rcN (e.g. 1.0.0, 1.0.0-rc1)")
     return version
+
+
+def _core_version(version: str) -> str:
+    return version.split("-", 1)[0]
+
+
+def _pep440_version(version: str) -> str:
+    return version.replace("-rc", "rc")
 
 
 def validate_release_date(raw_date: str | None) -> str:
@@ -82,7 +91,7 @@ def _sub_required(text: str, pattern: str, replacement: str, label: str, *, coun
 
 def _bump_json_version(text: str, version: str, label: str) -> str:
     updated = _sub_required(
-        text, r'^(\s*"version"\s*:\s*")\d+\.\d+\.\d+(")', rf"\g<1>{version}\g<2>", label, count=1, flags=re.MULTILINE
+        text, rf'^(\s*"version"\s*:\s*"){_VER_TOK}(")', rf"\g<1>{version}\g<2>", label, count=1, flags=re.MULTILINE
     )
     if json.loads(updated).get("version") != version:
         raise RuntimeError(f"Post-bump JSON version verification failed for {label}")
@@ -109,7 +118,7 @@ def _bump_lock_package_version(text: str, pkg_name: str, version: str, label: st
 
 
 def _bump_manifest_xml(text: str, version: str, label: str) -> str:
-    expected = f"{version}.0"
+    expected = f"{_core_version(version)}.0"
     updated = _sub_required(
         text,
         r'(<assemblyIdentity\b[^>]*?\bversion=")\d+\.\d+\.\d+\.\d+("[^>]*?\bname="com\.fuse\.desktop")',
@@ -146,7 +155,7 @@ def _bump_citation_cff(text: str, version: str, release_date: str, label: str) -
 
 
 def _bump_security_md(text: str, version: str, label: str) -> str:
-    mm = ".".join(version.split(".")[:2])
+    mm = ".".join(_core_version(version).split(".")[:2])
     updated = _sub_required(
         text, r"(\|\s*`)\d+\.\d+(\.x`\s*\|\s*:white_check_mark:)", rf"\g<1>{mm}\g<2>", label, count=1
     )
@@ -155,38 +164,38 @@ def _bump_security_md(text: str, version: str, label: str) -> str:
 
 
 def _bump_third_party_notices(text: str, version: str, label: str) -> str:
-    updated = _sub_required(text, r"(—\s*Version\s+)\d+\.\d+\.\d+", rf"\g<1>{version}", label, count=1)
-    updated = _sub_required(updated, r"(FUSE\s+v)\d+\.\d+\.\d+", rf"\g<1>{version}", label)
-    updated = _sub_required(updated, r"(releases/tag/v)\d+\.\d+\.\d+", rf"\g<1>{version}", label)
-    return _sub_required(updated, r"(tag\s+`v)\d+\.\d+\.\d+(`)", rf"\g<1>{version}\g<2>", label)
+    updated = _sub_required(text, rf"(—\s*Version\s+){_VER_TOK}", rf"\g<1>{version}", label, count=1)
+    updated = _sub_required(updated, rf"(FUSE\s+v){_VER_TOK}", rf"\g<1>{version}", label)
+    updated = _sub_required(updated, rf"(releases/tag/v){_VER_TOK}", rf"\g<1>{version}", label)
+    return _sub_required(updated, rf"(tag\s+`v){_VER_TOK}(`)", rf"\g<1>{version}\g<2>", label)
 
 
 def _bump_bug_report_yml(text: str, version: str, label: str) -> str:
     updated = _sub_required(
-        text, r"(description:\s*e\.g\.,\s*v)\d+\.\d+\.\d+(\s+portable)", rf"\g<1>{version}\g<2>", label, count=1
+        text, rf"(description:\s*e\.g\.,\s*v){_VER_TOK}(\s+portable)", rf"\g<1>{version}\g<2>", label, count=1
     )
     return _sub_required(
-        updated, r'(placeholder:\s*"v)\d+\.\d+\.\d+(\s+\(portable)', rf"\g<1>{version}\g<2>", label, count=1
+        updated, rf'(placeholder:\s*"v){_VER_TOK}(\s+\(portable)', rf"\g<1>{version}\g<2>", label, count=1
     )
 
 
 def _bump_site_html(text: str, version: str, release_date: str, label: str) -> str:
     year = release_date[:4]
-    updated = _sub_required(text, r'(class="version-pill">v)\d+\.\d+\.\d+(<)', rf"\g<1>{version}\g<2>", label)
+    updated = _sub_required(text, rf'(class="version-pill">v){_VER_TOK}(<)', rf"\g<1>{version}\g<2>", label)
     rules: tuple[tuple[str, str, int], ...] = (
-        (r"(FUSE\s+(?:<code>|\(<code>)?v)\d+\.\d+\.\d+", rf"\g<1>{version}", 0),
-        (r"(Version\s+<code>)\d+\.\d+\.\d+(</code>)", rf"\g<1>{version}\g<2>", 0),
-        (r"(Release\s+<code>v)\d+\.\d+\.\d+(</code>\s*\()\d{4}(\))", rf"\g<1>{version}\g<2>{year}\g<3>", 0),
-        (r"(<code>v)\d+\.\d+\.\d+(</code>\s*·\s*<code>)\d{4}(</code>)", rf"\g<1>{version}\g<2>{year}\g<3>", 0),
+        (rf"(FUSE\s+(?:<code>|\(<code>)?v){_VER_TOK}", rf"\g<1>{version}", 0),
+        (rf"(Version\s+<code>){_VER_TOK}(</code>)", rf"\g<1>{version}\g<2>", 0),
+        (rf"(Release\s+<code>v){_VER_TOK}(</code>\s*\()\d{{4}}(\))", rf"\g<1>{version}\g<2>{year}\g<3>", 0),
+        (rf"(<code>v){_VER_TOK}(</code>\s*·\s*<code>)\d{{4}}(</code>)", rf"\g<1>{version}\g<2>{year}\g<3>", 0),
         (
-            r"(<td><strong>FUSE Workbench &amp; Engine</strong></td><td><code>)\d+\.\d+\.\d+(</code></td>)",
+            rf"(<td><strong>FUSE Workbench &amp; Engine</strong></td><td><code>){_VER_TOK}(</code></td>)",
             rf"\g<1>{version}\g<2>",
             0,
         ),
-        (r"(Empirical\s+v)\d+\.\d+\.\d+(\s+scale)", rf"\g<1>{version}\g<2>", 0),
-        (r"(baselines\s+\(<code>v)\d+\.\d+\.\d+(</code>\))", rf"\g<1>{version}\g<2>", 0),
-        (r"(\bversion\s*=\s*\{)\d+\.\d+\.\d+(\})", rf"\g<1>{version}\g<2>", 0),
-        (r'^(version:\s*")\d+\.\d+\.\d+(")', rf"\g<1>{version}\g<2>", re.MULTILINE),
+        (rf"(Empirical\s+v){_VER_TOK}(\s+scale)", rf"\g<1>{version}\g<2>", 0),
+        (rf"(baselines\s+\(<code>v){_VER_TOK}(</code>\))", rf"\g<1>{version}\g<2>", 0),
+        (rf"(\bversion\s*=\s*\{{){_VER_TOK}(\}})", rf"\g<1>{version}\g<2>", 0),
+        (rf'^(version:\s*"){_VER_TOK}(")', rf"\g<1>{version}\g<2>", re.MULTILINE),
         (r"(Published\s+)\d{4}-\d{2}-\d{2}", rf"\g<1>{release_date}", 0),
         (r'^(date-released:\s*")\d{4}-\d{2}-\d{2}(")', rf"\g<1>{release_date}\g<2>", re.MULTILINE),
         (r"(\byear\s*=\s*\{)\d{4}(\})", rf"\g<1>{year}\g<2>", 0),
@@ -200,32 +209,32 @@ def _bump_site_html(text: str, version: str, release_date: str, label: str) -> s
 
 def _bump_citation_studio_js(text: str, version: str, release_date: str, label: str) -> str:
     year = release_date[:4]
-    updated = _sub_required(text, r"(\bversion\s*=\s*\{)\d+\.\d+\.\d+(\})", rf"\g<1>{version}\g<2>", label)
+    updated = _sub_required(text, rf"(\bversion\s*=\s*\{{){_VER_TOK}(\}})", rf"\g<1>{version}\g<2>", label)
     updated = _sub_required(updated, r"(\byear\s*=\s*\{)\d{4}(\})", rf"\g<1>{year}\g<2>", label)
     updated = _sub_required(updated, r"(\bagub)\d{4}(fuse\b)", rf"\g<1>{year}\g<2>", label)
     updated = _sub_required(
         updated,
-        r"(Agub,\s*R\.\s*C\.\s*\()\d{4}(\)\.\s*FUSE:[^`]*?\(Version\s+)\d+\.\d+\.\d+(\))",
+        rf"(Agub,\s*R\.\s*C\.\s*\()\d{{4}}(\)\.\s*FUSE:[^`]*?\(Version\s+){_VER_TOK}(\))",
         rf"\g<1>{year}\g<2>{version}\g<3>",
         label,
     )
     updated = _sub_required(
-        updated, r'(FUSE:[^`]*?,"\s*Version\s+)\d+\.\d+\.\d+(,\s*)\d{4}(\.)', rf"\g<1>{version}\g<2>{year}\g<3>", label
+        updated, rf'(FUSE:[^`]*?,"\s*Version\s+){_VER_TOK}(,\s*)\d{{4}}(\.)', rf"\g<1>{version}\g<2>{year}\g<3>", label
     )
     updated = _sub_required(
         updated,
-        r"(Reijel\s+C\.\s+Agub\.\s+)\d{4}(\.\s*FUSE:[^`]*?\(v)\d+\.\d+\.\d+(\))",
+        rf"(Reijel\s+C\.\s+Agub\.\s+)\d{{4}}(\.\s*FUSE:[^`]*?\(v){_VER_TOK}(\))",
         rf"\g<1>{year}\g<2>{version}\g<3>",
         label,
     )
     updated = _sub_required(
         updated,
-        r"(FUSE:[^`]*?\.\s*Version\s+)\d+\.\d+\.\d+(,\s*GitHub,\s*)\d{4}(,)",
+        rf"(FUSE:[^`]*?\.\s*Version\s+){_VER_TOK}(,\s*GitHub,\s*)\d{{4}}(,)",
         rf"\g<1>{version}\g<2>{year}\g<3>",
         label,
     )
     updated = _sub_required(
-        updated, r'^(version:\s*")\d+\.\d+\.\d+(")', rf"\g<1>{version}\g<2>", label, flags=re.MULTILINE
+        updated, rf'^(version:\s*"){_VER_TOK}(")', rf"\g<1>{version}\g<2>", label, flags=re.MULTILINE
     )
     return _sub_required(
         updated, r'^(date-released:\s*")\d{4}-\d{2}-\d{2}(")', rf"\g<1>{release_date}\g<2>", label, flags=re.MULTILINE
@@ -233,6 +242,7 @@ def _bump_citation_studio_js(text: str, version: str, release_date: str, label: 
 
 
 def _updaters(version: str, release_date: str) -> dict[str, Callable[[str, str], str]]:
+    pep440 = _pep440_version(version)
     return {
         "package.json": lambda t, lbl: _bump_json_version(t, version, lbl),
         "apps/desktop/package.json": lambda t, lbl: _bump_json_version(t, version, lbl),
@@ -240,9 +250,9 @@ def _updaters(version: str, release_date: str) -> dict[str, Callable[[str, str],
         "Cargo.lock": lambda t, lbl: _bump_lock_package_version(t, "fuse-desktop", version, lbl),
         "apps/desktop/src-tauri/tauri.conf.json": lambda t, lbl: _bump_json_version(t, version, lbl),
         "apps/desktop/src-tauri/windows-app-manifest.xml": lambda t, lbl: _bump_manifest_xml(t, version, lbl),
-        "engine/pyproject.toml": lambda t, lbl: _bump_toml_section_version(t, "project", version, lbl),
-        "engine/uv.lock": lambda t, lbl: _bump_lock_package_version(t, "fused-engine", version, lbl),
-        "engine/src/fused_engine/__init__.py": lambda t, lbl: _bump_init_py(t, version, lbl),
+        "engine/pyproject.toml": lambda t, lbl: _bump_toml_section_version(t, "project", pep440, lbl),
+        "engine/uv.lock": lambda t, lbl: _bump_lock_package_version(t, "fused-engine", pep440, lbl),
+        "engine/src/fused_engine/__init__.py": lambda t, lbl: _bump_init_py(t, pep440, lbl),
         "CITATION.cff": lambda t, lbl: _bump_citation_cff(t, version, release_date, lbl),
         "SECURITY.md": lambda t, lbl: _bump_security_md(t, version, lbl),
         "THIRD_PARTY_NOTICES.txt": lambda t, lbl: _bump_third_party_notices(t, version, lbl),
@@ -378,7 +388,7 @@ def bump_version(
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Atomically bump FUSE version across all tracked files.")
-    parser.add_argument("version", help="Target strict X.Y.Z semver (e.g. 0.7.0)")
+    parser.add_argument("version", help="Target strict X.Y.Z or X.Y.Z-rcN semver (e.g. 1.0.0, 1.0.0-rc1)")
     parser.add_argument(
         "--date", dest="release_date", default=None, help="Release date YYYY-MM-DD (default: UTC today)"
     )

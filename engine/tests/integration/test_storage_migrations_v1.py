@@ -11,19 +11,34 @@ import threading
 from pathlib import Path
 from typing import Any
 
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm.attributes import flag_modified
 
 import fused_engine.storage.database as sdb
+from fused_engine.cluster.runner import run_cluster_job
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
+from fused_engine.predict import extract_beta_calibration_params, run_predict_job
 from fused_engine.predict.pool import read_pool_link_type
 from fused_engine.schemas import ProjectConfigV1, upcast_project_config
 from fused_engine.storage.manifest import CURRENT_FORMAT_VERSION, MANIFEST_FILENAME, POOL_META_KEY
-from fused_engine.storage.models import BridgeResolution, ClusterTombstone, JobCheckpoint, Meta, ModelVersion
+from fused_engine.storage.models import (
+    BridgeResolution,
+    ClusterTombstone,
+    JobCheckpoint,
+    Label,
+    LabelSet,
+    Meta,
+    ModelVersion,
+    ReviewRound,
+)
 from fused_engine.storage.store import ProjectStore
+from fused_engine.training import run_training_job
+from tests.integration.conftest import default_people_comparisons, run_job_sync
 
 FIXTURES_ROOT = Path(__file__).resolve().parent.parent / "fixtures"
 V03_ROOT = FIXTURES_ROOT / "fuse_v0_3"
@@ -440,3 +455,283 @@ def test_corrupt_legacy_pool_parquet_and_sidecar_do_not_brick_project_open(
     warn_msgs = [r.getMessage() for r in caplog.records]
     assert any("review_pool_v1.link_type" in m for m in warn_msgs)
     assert any("review_pool_v2.link_type" in m for m in warn_msgs)
+
+
+def _assert_sqlite_integrity_ok(db_path: Path) -> None:
+    con = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
+    try:
+        assert con.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    finally:
+        con.close()
+
+
+def _write_people_parquet_pair(proj: Path) -> None:
+    surnames = ("Smith", "Jones", "Taylor", "Brown", "Clark", "Lewis")
+    uids: list[int] = []
+    firsts: list[str] = []
+    lasts: list[str] = []
+    dobs: list[str] = []
+    cities: list[str] = []
+    for idx, surname in enumerate(surnames, start=1):
+        for offset in (0, 1):
+            uids.append(idx * 2 - 1 + offset)
+            firsts.append(f"Alex{idx}")
+            lasts.append(surname)
+            dobs.append(f"198{idx}-05-1{idx}")
+            cities.append(f"City{idx}")
+    tbl = pa.table({"unique_id": uids, "first_name": firsts, "surname": lasts, "dob": dobs, "city": cities})
+    for rel in ("sources/people.parquet", "cache/norm_people.parquet"):
+        out = proj / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        pq.write_table(tbl, out, compression="zstd")
+
+
+def _seed_review_and_version_metadata(
+    store: ProjectStore, mv_ver: str, *, app_version: str, include_v08_metadata: bool
+) -> None:
+    with store.get_sqlite_session() as sess:
+        ls = LabelSet(id=f"ls_{app_version}", name=f"Review {app_version}", kind="clerical")
+        sess.add(ls)
+        sess.flush()
+        rr = ReviewRound(
+            id=f"rr_{app_version}",
+            label_set_id=ls.id,
+            status="done",
+            current_index=2,
+            model_in_version=mv_ver,
+            model_out_version=mv_ver,
+            record_ids_json=["1", "3"],
+            pool_pair_flips=1,
+            pool_flip_rate=0.05,
+        )
+        sess.add(rr)
+        sess.flush()
+        sess.add_all(
+            [
+                Label(
+                    id=f"lbl_m_{app_version}",
+                    label_set_id=ls.id,
+                    uid_l="1",
+                    src_l="people",
+                    uid_r="2",
+                    src_r="people",
+                    clerical_match_score=1.0,
+                    reviewer="analyst",
+                    model_version=mv_ver,
+                    queue_source="uncertainty",
+                    round_id=rr.id,
+                ),
+                Label(
+                    id=f"lbl_nm_{app_version}",
+                    label_set_id=ls.id,
+                    uid_l="1",
+                    src_l="people",
+                    uid_r="3",
+                    src_r="people",
+                    clerical_match_score=0.0,
+                    reviewer="analyst",
+                    model_version=mv_ver,
+                    queue_source="random",
+                    round_id=rr.id,
+                ),
+            ]
+        )
+        meta = sess.get(Meta, 1)
+        assert meta is not None
+        meta.fused_version = app_version
+        mv = sess.get(ModelVersion, mv_ver)
+        assert mv is not None
+        extra_metrics: dict[str, Any] = {"schema_version": "1.0.0", "f1": 0.94}
+        if include_v08_metadata:
+            extra_metrics["beta_calibration"] = {"a": 1.25, "b": 0.95, "c": 0.15, "method": "beta"}
+            extra_metrics["cluster_metrics"] = {
+                "num_clusters": 6,
+                "max_cluster_size": 2,
+                "hairball_count": 0,
+                "mean_confidence": 0.96,
+            }
+        mv.metrics_json = {**dict(mv.metrics_json or {}), **extra_metrics}
+        flag_modified(mv, "metrics_json")
+        sess.commit()
+
+
+def _build_release_workspace_fixture(proj: Path, *, app_version: str, include_v08_metadata: bool) -> str:
+    _write_people_parquet_pair(proj)
+    with ProjectStore.open_project(proj, project_name=f"Fixture {app_version}") as store:
+        cfg: dict[str, Any] = {
+            **store.read_config(),
+            "sources": [{"name": "people", "path": "sources/people.parquet", "parquet_path": "sources/people.parquet"}],
+            "link_mode": "dedupe_only",
+            "blocking": [
+                {
+                    "id": "br_surname",
+                    "rule_sql": "l.surname = r.surname",
+                    "description": "Exact surname",
+                    "enabled": True,
+                }
+            ],
+            "comparisons": default_people_comparisons(("first_name", "surname", "dob", "city")),
+            "seed": 42,
+        }
+        if include_v08_metadata:
+            cfg["ltt"] = {"enabled": True, "lower_threshold": 0.15, "upper_threshold": 0.85, "alpha": 0.05}
+        store.write_config(cfg)
+        train_job = run_job_sync(store, "train", {"seed": 42}, run_training_job, job_id=f"j_tr_{app_version}")
+        assert train_job.error is None
+        with store.get_sqlite_session() as sess:
+            mv_row = sess.query(ModelVersion).order_by(ModelVersion.created_at.desc()).first()
+            assert mv_row is not None
+            mv_ver = mv_row.version
+        pred_job = run_job_sync(
+            store,
+            "score_full",
+            {"model_version": mv_ver, "mode": "full", "num_chunks": 1, "score_floor": -10.0},
+            run_predict_job,
+            job_id=f"j_pr_{app_version}",
+        )
+        assert pred_job.error is None
+        cl_job = run_job_sync(
+            store,
+            "cluster",
+            {"model_version": mv_ver, "threshold_match_weight": 0.0},
+            run_cluster_job,
+            job_id=f"j_cl_{app_version}",
+        )
+        assert cl_job.error is None
+        _seed_review_and_version_metadata(
+            store, mv_ver, app_version=app_version, include_v08_metadata=include_v08_metadata
+        )
+    (proj / MANIFEST_FILENAME).write_text(
+        json.dumps({"format_version": "1.0.0", "app_version": app_version, "schema_version": "1.3.0"}, indent=2) + "\n",
+        encoding="utf-8",
+    )
+    return mv_ver
+
+
+def _verify_post_upgrade_lifecycle(proj: Path, store: ProjectStore, mv_ver: str, *, expect_beta_cal: bool) -> None:
+    _assert_manifest_v1(proj)
+    _assert_zero_link_type_sidecars(proj)
+    _assert_sqlite_integrity_ok(proj / "project.sqlite")
+
+    con = store.get_duckdb_connection()
+    assert con.execute("SELECT COUNT(*) FROM src_people").fetchone() == (12,)
+    assert con.execute("SELECT COUNT(*) FROM norm_people").fetchone() == (12,)
+    assert con.execute("SELECT COUNT(*) FROM clusters").fetchone() == (12,)
+    pre_scored = con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone()
+    assert pre_scored is not None
+    assert pre_scored[0] >= 6
+
+    post_pred = run_job_sync(
+        store,
+        "score_full",
+        {
+            "model_version": mv_ver,
+            "mode": "full",
+            "num_chunks": 1,
+            "score_floor": -10.0,
+            "use_beta_calibration": expect_beta_cal,
+        },
+        run_predict_job,
+        job_id=f"j_post_pred_{mv_ver}",
+    )
+    assert post_pred.error is None
+    cl_params: dict[str, Any] = {"model_version": mv_ver, "threshold_match_weight": 0.0}
+    if expect_beta_cal:
+        cl_params["threshold_preset"] = "ltt_auto_accept"
+    post_cl = run_job_sync(store, "cluster", cl_params, run_cluster_job, job_id=f"j_post_cl_{mv_ver}")
+    assert post_cl.error is None
+
+    store.hydrate_views()
+    con_after = store.get_duckdb_connection()
+    assert con_after.execute("SELECT COUNT(*) FROM clusters").fetchone() == (12,)
+    if expect_beta_cal:
+        cal_cnt = con_after.execute(
+            "SELECT COUNT(*) FROM scored_pairs WHERE calibrated_probability IS NOT NULL"
+        ).fetchone()
+        assert cal_cnt is not None
+        assert cal_cnt[0] >= 6
+
+    bak_path = store.backup_sqlite()
+    assert bak_path is not None
+    assert bak_path.is_file()
+    _assert_sqlite_integrity_ok(bak_path)
+
+
+@pytest.mark.integration
+def test_v03_and_v04_post_upgrade_integrity_query_and_backup(tmp_path: Path) -> None:
+    """Verify v0.3.0 and v0.4.0 golden fixtures pass PRAGMA integrity_check, post-upgrade queries, and SQLite backup."""
+    for src_dir, name in ((V03_ROOT / "single_dedupe", "v03_post"), (V04_ROOT / "single_dedupe", "v04_post")):
+        proj = _copy_fixture(src_dir, tmp_path / name)
+        with ProjectStore.open_project(proj) as store:
+            _assert_manifest_v1(proj)
+            _assert_sqlite_integrity_ok(proj / "project.sqlite")
+            con = store.get_duckdb_connection()
+            assert con.execute("SELECT COUNT(*) FROM src_people").fetchone() == (4,)
+            assert con.execute("SELECT COUNT(*) FROM clusters").fetchone() == (4,)
+            bak = store.backup_sqlite()
+            assert bak is not None
+            assert bak.is_file()
+            _assert_sqlite_integrity_ok(bak)
+
+
+@pytest.mark.integration
+def test_v06_workspace_upgrade_preserves_state_and_runs_post_upgrade_pipeline(tmp_path: Path) -> None:
+    """Verify a v0.6.0 (frozen 1.0.0 format) workspace opens cleanly, preserves state, and runs predict/cluster/backup."""
+    proj = tmp_path / "v06_workspace.fuse"
+    mv_ver = _build_release_workspace_fixture(proj, app_version="0.6.0", include_v08_metadata=False)
+
+    with ProjectStore.open_project(proj) as store:
+        cfg = ProjectConfigV1.model_validate(store.read_config())
+        assert cfg.schema_version == "1.0.0"
+        assert cfg.link_mode == "dedupe_only"
+        assert cfg.sources[0].path == "sources/people.parquet"
+        assert set(store.get_stage_state()) == ALL_STAGE_NAMES
+
+        with store.get_sqlite_session() as sess:
+            mv = sess.get(ModelVersion, mv_ver)
+            assert mv is not None
+            assert mv.settings_json["link_type"] == "dedupe_only"
+            assert mv.metrics_json["schema_version"] == "1.0.0"
+            assert mv.metrics_json["f1"] == pytest.approx(0.94)
+            rr = sess.get(ReviewRound, "rr_0.6.0")
+            assert rr is not None
+            assert rr.status == "done"
+            assert rr.pool_pair_flips == 1
+            lc = sess.execute(text("SELECT COUNT(*) FROM labels_current")).fetchone()
+            assert lc == (2,)
+
+        _verify_post_upgrade_lifecycle(proj, store, mv_ver, expect_beta_cal=False)
+
+
+@pytest.mark.integration
+def test_v08_workspace_upgrade_preserves_beta_cal_ltt_cluster_metrics_and_runs_pipeline(tmp_path: Path) -> None:
+    """Verify a v0.8.0 workspace preserves beta_calibration, LTT config, and cluster_metrics across reopen + pipeline."""
+    proj = tmp_path / "v08_workspace.fuse"
+    mv_ver = _build_release_workspace_fixture(proj, app_version="0.8.0", include_v08_metadata=True)
+
+    with ProjectStore.open_project(proj) as store:
+        cfg = ProjectConfigV1.model_validate(store.read_config())
+        assert cfg.schema_version == "1.0.0"
+        assert cfg.ltt is not None
+        assert cfg.ltt.enabled is True
+        assert cfg.ltt.lower_threshold == pytest.approx(0.15)
+        assert cfg.ltt.upper_threshold == pytest.approx(0.85)
+        assert cfg.ltt.alpha == pytest.approx(0.05)
+
+        with store.get_sqlite_session() as sess:
+            mv = sess.get(ModelVersion, mv_ver)
+            assert mv is not None
+            assert extract_beta_calibration_params(mv) == pytest.approx((1.25, 0.95, 0.15))
+            cm = mv.metrics_json.get("cluster_metrics")
+            assert isinstance(cm, dict)
+            assert cm["num_clusters"] == 6
+            assert cm["hairball_count"] == 0
+            assert cm["mean_confidence"] == pytest.approx(0.96)
+            rr = sess.get(ReviewRound, "rr_0.8.0")
+            assert rr is not None
+            assert rr.status == "done"
+            assert rr.pool_flip_rate == pytest.approx(0.05)
+            lc = sess.execute(text("SELECT COUNT(*) FROM labels_current")).fetchone()
+            assert lc == (2,)
+
+        _verify_post_upgrade_lifecycle(proj, store, mv_ver, expect_beta_cal=True)

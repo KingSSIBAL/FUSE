@@ -66,6 +66,8 @@ def _load_ps1_modmap() -> dict[str, list[str]]:
 
 
 def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: str = "2026-12-03") -> None:
+    core = version.split("-", 1)[0]
+    pep440 = version.replace("-rc", "rc")
     (root / "apps/desktop/src-tauri/src").mkdir(parents=True, exist_ok=True)
     (root / "engine/src/fused_engine").mkdir(parents=True, exist_ok=True)
     (root / "site/assets").mkdir(parents=True, exist_ok=True)
@@ -76,16 +78,16 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     )
     (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps({"version": version}), encoding="utf-8")
     (root / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(
-        f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{version}.0" name="FUSE"/></assembly>',
+        f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{core}.0" name="FUSE"/></assembly>',
         encoding="utf-8",
     )
     (root / "apps/desktop/src-tauri/src/supervisor.rs").write_text(
         f'fn default_version() -> String {{ "{version}".to_string() }}\n', encoding="utf-8"
     )
     (root / "engine/pyproject.toml").write_text(
-        f'[project]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8"
+        f'[project]\nname = "fused-engine"\nversion = "{pep440}"\n', encoding="utf-8"
     )
-    (root / "engine/src/fused_engine/__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    (root / "engine/src/fused_engine/__init__.py").write_text(f'__version__ = "{pep440}"\n', encoding="utf-8")
     (root / "CITATION.cff").write_text(
         f'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "{version}"\ndate-released: "{rel_date}"\nlicense: "GPL-3.0-or-later"\n',
         encoding="utf-8",
@@ -98,7 +100,7 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     (root / "site/assets/citation-studio.js").write_text(
         f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8"
     )
-    major_minor = ".".join(version.split(".")[:2])
+    major_minor = ".".join(core.split(".")[:2])
     (root / "site/index.html").write_text(
         f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8"
     )
@@ -109,7 +111,7 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
         f'version = 4\n\n[[package]]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8"
     )
     (root / "engine/uv.lock").write_text(
-        f'version = 1\n\n[[package]]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8"
+        f'version = 1\n\n[[package]]\nname = "fused-engine"\nversion = "{pep440}"\n', encoding="utf-8"
     )
     (root / "SECURITY.md").write_text(
         f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8"
@@ -170,6 +172,41 @@ def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
         'fn default_version() -> String {\n    env!("CARGO_PKG_VERSION").to_string()\n}\n', encoding="utf-8"
     )
     assert drift.check_version_parity(tmp_path) == "1.2.3"
+
+    _write_synthetic_version_tree(tmp_path, version="1.0.0-rc1", rel_date="2027-02-01")
+    assert drift.check_version_parity(tmp_path) == "1.0.0-rc1"
+
+
+def test_check_drift_rc_prerelease_strict_pep440_and_manifest_guards(tmp_path: Path) -> None:
+    """Verify check_version_parity enforces PEP-440 on Python files, core.0 on Win32 manifest, and rejects non-rc prereleases."""
+    drift = _load_tool("fuse_test_check_drift_rc_guards", "check_drift.py")
+
+    for bad_ver in ("1.0.0-beta", "1.0.0-rc0"):
+        _write_synthetic_version_tree(tmp_path, version=bad_ver)
+        with pytest.raises(RuntimeError, match=r"not X\.Y\.Z semver"):
+            drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path, version="1.0.0-rc1")
+    (tmp_path / "engine/pyproject.toml").write_text(
+        '[project]\nname = "fused-engine"\nversion = "1.0.0-rc1"\n', encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match=r"Version parity drift.*pyproject\.toml"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path, version="1.0.0-rc1")
+    (tmp_path / "engine/uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "fused-engine"\nversion = "1.0.0-rc1"\n', encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*uv\.lock"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path, version="1.0.0-rc1")
+    (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><assemblyIdentity version="1.0.0.1" name="FUSE"/></assembly>',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="windows-app-manifest"):
+        drift.check_version_parity(tmp_path)
 
 
 def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:

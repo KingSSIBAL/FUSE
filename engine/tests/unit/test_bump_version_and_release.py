@@ -195,9 +195,60 @@ def test_bump_version_resolves_explicit_powershell_path(tmp_path: Path, monkeypa
         bumper.run_client_generation(tmp_path)
 
 
-@pytest.mark.parametrize("bad_version", ["0.7", "v0.7.0", "01.2.3", "0.7.0-rc1", "0.7.0.0", "abc"])
+def test_bump_version_rc_prerelease_mapping_roundtrip_and_check_drift(tmp_path: Path) -> None:
+    """Bumping 0.8.0 -> 1.0.0-rc1 maps PEP-440/Win32/SemVer cleanly, passes check_drift, and promotes to 1.0.0."""
+    bumper = _load_tool("fuse_test_bump_version_rc", "bump_version.py")
+    drift = _load_tool("fuse_test_check_drift_rc", "check_drift.py")
+    _copy_real_version_tree(tmp_path, bumper.TRACKED_VERSION_FILES)
+
+    rc = bumper.main(["1.0.0-rc1", "--date", "2027-02-01", "--skip-client-gen", "--repo-root", str(tmp_path)])
+    assert rc == 0
+    cl_path = tmp_path / "CHANGELOG.md"
+    cl_path.write_text("# Changelog\n\n## [1.0.0-rc1] - 2027-02-01\n\n- Release candidate.\n", encoding="utf-8")
+    assert drift.check_version_parity(tmp_path) == "1.0.0-rc1"
+
+    assert '"version": "1.0.0-rc1"' in (tmp_path / "package.json").read_text(encoding="utf-8")
+    assert '"version": "1.0.0-rc1"' in (tmp_path / "apps/desktop/package.json").read_text(encoding="utf-8")
+    assert '"version": "1.0.0-rc1"' in (tmp_path / "apps/desktop/src-tauri/tauri.conf.json").read_text(encoding="utf-8")
+    cargo_toml = tomllib.loads((tmp_path / "apps/desktop/src-tauri/Cargo.toml").read_text(encoding="utf-8"))
+    assert cargo_toml["package"]["version"] == "1.0.0-rc1"
+    cargo_lock = tomllib.loads((tmp_path / "Cargo.lock").read_text(encoding="utf-8"))
+    assert [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"] == ["1.0.0-rc1"]
+
+    pyproject = tomllib.loads((tmp_path / "engine/pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["project"]["version"] == "1.0.0rc1"
+    uv_lock = tomllib.loads((tmp_path / "engine/uv.lock").read_text(encoding="utf-8"))
+    assert [p["version"] for p in uv_lock["package"] if p.get("name") == "fused-engine"] == ["1.0.0rc1"]
+    assert '__version__ = "1.0.0rc1"' in (tmp_path / "engine/src/fused_engine/__init__.py").read_text(encoding="utf-8")
+
+    manifest = (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").read_text(encoding="utf-8")
+    assert 'version="1.0.0.0"' in manifest
+    assert "1.0.0-rc1" not in manifest
+
+    sec = (tmp_path / "SECURITY.md").read_text(encoding="utf-8")
+    assert "`1.0.x`" in sec
+    assert "`< 1.0.0`" in sec
+    assert 'version: "1.0.0-rc1"' in (tmp_path / "CITATION.cff").read_text(encoding="utf-8")
+    assert "Version 1.0.0-rc1" in (tmp_path / "THIRD_PARTY_NOTICES.txt").read_text(encoding="utf-8")
+    assert "v1.0.0-rc1" in (tmp_path / ".github/ISSUE_TEMPLATE/bug_report.yml").read_text(encoding="utf-8")
+    assert 'class="version-pill">v1.0.0-rc1<' in (tmp_path / "site/index.html").read_text(encoding="utf-8")
+    assert "version = {1.0.0-rc1}" in (tmp_path / "site/assets/citation-studio.js").read_text(encoding="utf-8")
+
+    # Promote 1.0.0-rc1 -> 1.0.0 GA cleanly without leaving stale -rc1 tokens behind.
+    assert bumper.main(["1.0.0", "--date", "2027-02-15", "--skip-client-gen", "--repo-root", str(tmp_path)]) == 0
+    cl_path.write_text("# Changelog\n\n## [1.0.0] - 2027-02-15\n\n- GA release.\n", encoding="utf-8")
+    assert drift.check_version_parity(tmp_path) == "1.0.0"
+    for rel in bumper.TRACKED_VERSION_FILES:
+        text = (tmp_path / rel).read_text(encoding="utf-8")
+        assert "1.0.0-rc1" not in text, f"Stale 1.0.0-rc1 token left in {rel}"
+        assert "1.0.0rc1" not in text, f"Stale 1.0.0rc1 token left in {rel}"
+
+
+@pytest.mark.parametrize(
+    "bad_version", ["0.3", "0.7", "v1.0.0", "01.2.3", "1.0.0-beta", "1.0.0-rc0", "1.0.0-rc01", "0.7.0.0", "abc"]
+)
 def test_bump_version_rejects_invalid_semver(tmp_path: Path, bad_version: str, capsys: CaptureFixture[str]) -> None:
-    """Strict X.Y.Z semver validation rejects malformed version strings before touching disk."""
+    """Strict X.Y.Z / X.Y.Z-rcN semver validation rejects malformed version strings before touching disk."""
     bumper = _load_tool("fuse_test_bump_bad_semver", "bump_version.py")
     _copy_real_version_tree(tmp_path, bumper.TRACKED_VERSION_FILES)
     before = _snapshot_bytes(tmp_path, bumper.TRACKED_VERSION_FILES)
