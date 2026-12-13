@@ -30,7 +30,28 @@ _FASTAPI_DI_NAMES = frozenset({"Depends", "Header", "Query", "Body", "Security",
 _LOGGER_METHODS = frozenset({"debug", "info", "warning", "error", "exception"})
 _LOGGER_NAMES = frozenset({"logger", "_logger", "log", "_log"})
 _SIDE_EFFECT_EXPR_TYPES = (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr, ast.Lambda)
-_CONTROL_FLOW_EXPR_TYPES = (ast.IfExp, ast.BoolOp, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+_CONTROL_FLOW_EXPR_TYPES = (
+    ast.IfExp,
+    ast.BoolOp,
+    ast.Compare,
+    ast.ListComp,
+    ast.SetComp,
+    ast.DictComp,
+    ast.GeneratorExp,
+)
+_REPR_SKIP_NODES = (
+    ast.FormattedValue,
+    ast.Compare,
+    ast.Call,
+    ast.Subscript,
+    ast.Dict,
+    ast.Lambda,
+    ast.pattern,
+    ast.FunctionDef,
+    ast.AsyncFunctionDef,
+    ast.ClassDef,
+)
+_TEST_GUARDED_NODES = (ast.If, ast.IfExp, ast.While, ast.Assert)
 
 
 def _is_type_checking(test: ast.expr) -> bool:
@@ -154,13 +175,22 @@ def _collect_safe_logger_arg(node: ast.AST, out: list[ast.AST]) -> None:
     out.append(node)
 
 
+def _repr_children(node: ast.AST) -> Iterable[ast.AST]:
+    skip_child: ast.AST | None = None
+    if isinstance(node, _TEST_GUARDED_NODES):
+        skip_child = node.test
+    elif isinstance(node, ast.match_case):
+        skip_child = node.guard
+    return (child for child in ast.iter_child_nodes(node) if child is not skip_child)
+
+
 def _collect_repr_string_literals(node: ast.AST, out: list[ast.AST]) -> None:
-    if isinstance(node, (ast.FormattedValue, ast.Compare, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+    if isinstance(node, _REPR_SKIP_NODES):
         return
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
         out.append(node)
         return
-    for child in ast.iter_child_nodes(node):
+    for child in _repr_children(node):
         _collect_repr_string_literals(child, out)
 
 

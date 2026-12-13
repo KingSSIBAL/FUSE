@@ -411,14 +411,97 @@ def test_cr_filter_prunes_logger_args_and_preserves_keywords_calls_and_non_logge
     # Line 12: f-string call `compute(a > 0)` (cols 35..49) kept; non-call interpolation `b + 1` (cols 58..63) pruned
     assert any(row == 12 and 35 <= sc <= 49 for row, sc, *_ in kept)
     assert not any(row == 12 and sc >= 58 for row, sc, *_ in kept)
-    # Line 13: `compute(b + 2)` (cols 52..66) & `exc_info=True` (cols >= 68) kept; line 14: walrus kept; line 15: guarded call kept
+    # Line 13: `compute(b + 2)` (cols 52..66) & `exc_info=True` (cols >= 68) kept; line 14: walrus kept; line 15: `a > 0` guard (cols >= 50) kept
     assert any(row == 13 and 52 <= sc <= 66 for row, sc, *_ in kept)
     assert any(row == 13 and sc >= 68 for row, sc, *_ in kept)
     assert any(row == 14 for row, *_ in kept)
-    assert any(row == 15 for row, *_ in kept)
+    assert any(row == 15 and sc >= 50 for row, sc, *_ in kept)
     # Lines 16-17: non-logger receivers (`client.info`, `client.error`) never pruned
     assert any(row == 16 for row, *_ in kept)
     assert any(row == 17 for row, *_ in kept)
+
+
+def test_cr_filter_preserves_short_circuit_comprehension_yield_and_utf8_logger(tmp_path: Path) -> None:
+    """Verify chained Compare, BoolOp, comprehension filter around Call, and yield stay while UTF-8 logger args prune."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    src = (
+        "import logging\n"
+        "from collections.abc import Iterator\n"
+        "logger = logging.getLogger(__name__)\n"
+        "def compute(v: int) -> int:\n"
+        "    return v * 2\n"
+        "def gen(a: int, b: int, xs: list[int]) -> Iterator[int]:\n"
+        "    logger.info('chain %s', (a + 1) < 10 < compute(b))\n"
+        "    logger.info('bool %s', (a > 0) and compute(b))\n"
+        "    logger.info('comp %s', [compute(i) for i in xs if i > 0])\n"
+        "    logger.info('utf8 é=%s', a + 1)\n"
+        "    logger.info('yield %s', (yield a + 1))\n"
+    )
+    mod = tmp_path / "log_sc_mod.py"
+    mod.write_text(src, encoding="utf-8")
+    db = _init_cr_db(tmp_path, mod)
+
+    # Act
+    removed = cr_filter.filter_session_db(db)
+    kept = _remaining_rows(db)
+
+    # Assert: line 10 UTF-8 pure arg pruned; lines 7-9 short-circuit/comprehension guards and line 11 yield preserved
+    assert removed > 0
+    assert all(row != 10 for row, *_ in kept)
+    assert any(row == 7 and sc < 45 for row, sc, *_ in kept)
+    assert any(row == 8 and sc < 40 for row, sc, *_ in kept)
+    assert any(row == 9 and sc >= 55 for row, sc, *_ in kept)
+    assert any(row == 11 for row, *_ in kept)
+
+
+def test_cr_filter_repr_preserves_behavioral_strings_in_calls_subscripts_match(tmp_path: Path) -> None:
+    """Verify __repr__ keeps string literals inside Call, Subscript, Dict, If.test, and match patterns."""
+    # Arrange
+    cr_filter = _load_filter_module()
+    src = (
+        "class Sample:\n"
+        "    def __init__(self, mode: str, data: dict[str, int]) -> None:\n"
+        "        self.mode = mode\n"
+        "        self.data = data\n"
+        "    def lookup(self, k: str) -> int:\n"
+        "        return self.data.get(k, 0)\n"
+        "    def __repr__(self) -> str:\n"
+        "        a = self.lookup('active')\n"
+        "        b = self.data['key']\n"
+        "        d = {'k': 1}\n"
+        "        if hasattr(self, 'secret'):\n"
+        "            return f'Sample({a},{b},{d})'\n"
+        "        match self.mode:\n"
+        "            case 'raw':\n"
+        "                return 'Sample(raw)'\n"
+        "        return 'Sample(other)'\n"
+    )
+    mod = tmp_path / "repr_behav.py"
+    mod.write_text(src, encoding="utf-8")
+    db = tmp_path / "repr_behav.sqlite"
+    _seed_synthetic_db(
+        db,
+        [
+            ("call_str", str(mod), 8, 24, 8, 32),
+            ("subscript_str", str(mod), 9, 22, 9, 27),
+            ("dict_str", str(mod), 10, 13, 10, 16),
+            ("if_test_str", str(mod), 11, 25, 11, 33),
+            ("match_case_str", str(mod), 14, 17, 14, 22),
+            ("repr_fstr", str(mod), 12, 21, 12, 28),
+            ("repr_match_ret", str(mod), 15, 23, 15, 36),
+            ("repr_fallback_ret", str(mod), 16, 15, 16, 30),
+        ],
+    )
+
+    # Act
+    span_lines = {sp[0][0] for sp in cr_filter.collect_unevaluated_spans(mod)}
+    removed = cr_filter.filter_session_db(db)
+
+    # Assert
+    assert span_lines == {12, 15, 16}
+    assert removed == 3
+    assert _remaining_job_ids(db) == {"call_str", "subscript_str", "dict_str", "if_test_str", "match_case_str"}
 
 
 def test_cr_filter_prunes_repr_string_literals_and_works_with_or_without_pep563(tmp_path: Path) -> None:
