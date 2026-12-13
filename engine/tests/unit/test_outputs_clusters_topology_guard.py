@@ -102,3 +102,55 @@ def test_list_clusters_fetches_only_bounded_clusters_and_skips_oversized_and_zer
         edge_fetches = [(q, p) for q, p in recorded if "WITH page_members AS" in q and "GROUP BY m1.cid" not in q]
         assert len(edge_fetches) == 1
         assert edge_fetches[0][1][0] == ["c_small"]
+
+
+def test_list_clusters_edge_bound_exact_boundary_and_single_edge(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exact MAX_KTRUSS_EDGES boundary (== fetched, +1 oversized), 1-edge fetch, and NULL match_probability fallback."""
+    with ProjectStore.open_project(":memory:", project_name="TopoBoundExact", hydrate=False) as store:
+        _seed_clusters_and_pairs(store)
+        con = store.get_duckdb_connection()
+        con.executemany(
+            "INSERT INTO clusters VALUES (?, ?)",
+            [
+                *[("c_over", f"o{i}") for i in range(4)],
+                *[("c_exact", f"e{i}") for i in range(3)],
+                ("c_one", "n0"),
+                ("c_one", "n1"),
+                ("c_zero", "z0"),
+                ("c_zero", "z1"),
+            ],
+        )
+        # c_over: 4 edges (> 3), c_exact: 3 edges (== 3), c_one: 1 edge (NULL match_probability -> weight 0.0 -> 0.5), c_zero: 0 edges
+        con.executemany(
+            "INSERT INTO scored_pairs VALUES (?, ?, ?, ?)",
+            [
+                ("o0", "o1", 4.0, 0.9),
+                ("o1", "o2", 4.0, 0.9),
+                ("o2", "o3", 4.0, 0.9),
+                ("o0", "o3", 4.0, 0.9),
+                ("e0", "e1", 3.0, 0.8),
+                ("e1", "e2", 3.0, 0.8),
+                ("e0", "e2", 3.0, 0.8),
+                ("n0", "n1", 0.0, None),
+            ],
+        )
+
+        recorded: list[tuple[str, Any]] = []
+        orig_cursor = store.get_duckdb_cursor
+        monkeypatch.setattr(store, "get_duckdb_cursor", lambda: _RecordingCursor(orig_cursor(), recorded))
+        monkeypatch.setattr(queries_mod, "MAX_KTRUSS_EDGES", 3)
+
+        by_id = {c.cluster_id: c for c in list_clusters(limit=50, store=store)}
+        assert set(by_id) == {"c_over", "c_exact", "c_one", "c_zero"}
+        assert by_id["c_over"].is_ktruss_hairball is True
+        assert by_id["c_over"].maxst_bottleneck_confidence == pytest.approx(0.0)
+        assert by_id["c_exact"].is_ktruss_hairball is False
+        assert by_id["c_exact"].maxst_bottleneck_confidence == pytest.approx(0.8)
+        assert by_id["c_one"].is_ktruss_hairball is False
+        assert by_id["c_one"].maxst_bottleneck_confidence == pytest.approx(0.5)
+        assert by_id["c_zero"].is_ktruss_hairball is False
+        assert by_id["c_zero"].maxst_bottleneck_confidence == pytest.approx(0.0)
+
+        edge_fetches = [(q, p) for q, p in recorded if "WITH page_members AS" in q and "GROUP BY m1.cid" not in q]
+        assert len(edge_fetches) == 1
+        assert edge_fetches[0][1][0] == ["c_exact", "c_one"]

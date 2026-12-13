@@ -121,7 +121,7 @@ def _count_page_cluster_edges(
 ) -> dict[str, int]:
     params: list[Any] = [cids, threshold] if mw_col else [cids]
     q = f"{cte}SELECT m1.cid, COUNT(*)::BIGINT {from_where} GROUP BY m1.cid"
-    return {str(cid_r): int(cnt or 0) for cid_r, cnt in con.execute(q, params).fetchall()}
+    return {str(cid_r): int(cnt) for cid_r, cnt in con.execute(q, params).fetchall()}
 
 
 def _partition_bounded_page_cids(
@@ -130,10 +130,11 @@ def _partition_bounded_page_cids(
     oversized: set[str] = set()
     fetchable: list[str] = []
     for cid in elig_sizes:
-        cnt = edge_counts.get(cid, 0)
+        if (cnt := edge_counts.get(cid)) is None:
+            continue
         if cnt > MAX_KTRUSS_EDGES:
             oversized.add(cid)
-        elif cnt > 0:
+        else:
             fetchable.append(cid)
     return oversized, fetchable
 
@@ -155,7 +156,7 @@ def _fetch_bounded_page_edges(
     q = f"{cte}SELECT m1.cid, CAST({sp_l} AS VARCHAR), CAST({sp_r} AS VARCHAR), {mp_sql}::DOUBLE {from_where}"
     params: list[Any] = [fetch_cids, threshold] if mw_col else [fetch_cids]
     for cid_r, ul, ur, mp in con.execute(q, params).fetchall():
-        edges_by_cid[str(cid_r)].append((str(ul), str(ur), float(mp) if mp is not None else 0.0))
+        edges_by_cid[str(cid_r)].append((str(ul), str(ur), float(mp)))
     return edges_by_cid
 
 
