@@ -107,6 +107,7 @@ class TrainModelRequest(FuseBaseModel):
     materialize_tf_tables: bool = True
     tf_adjustment_columns: list[str] | None = None
     deterministic_matching_rules: list[str] | None = None
+    exclude_suspected_mislabels: bool = False
 
 
 class ModelVersionSummary(FuseBaseModel):
@@ -147,12 +148,14 @@ class PredictRequest(FuseBaseModel):
     pool_size: int | None = Field(default=None, ge=1)
     chunk_size: int | None = None
     num_chunks: int | None = None
+    use_beta_calibration: bool = False
 
 
 class ClusterRequest(FuseBaseModel):
     model_version: str | None = None
     threshold: float | None = None
     threshold_match_weight: float | None = None
+    threshold_preset: Literal["default", "ltt_auto_accept", "ltt_auto_reject"] | None = None
     auto_threshold: bool | None = None
     method: Literal["connected_components", "single_best_links", "correlation_clustering"] | None = None
     ties_method: Literal["lowest_id", "drop", "highest_weight", "random"] = "lowest_id"
@@ -175,6 +178,7 @@ class ScoredPairPreviewItem(FuseBaseModel):
     match_probability: float
     source_dataset_l: str | None = None
     source_dataset_r: str | None = None
+    calibrated_probability: float | None = None
 
 
 class PairsPreviewResponse(FuseBaseModel):
@@ -191,6 +195,7 @@ class ScorePairRequest(FuseBaseModel):
     uid_r: str = Field(..., min_length=1)
     src_r: str = Field(default="default", min_length=1)
     model_version: str | None = None
+    use_beta_calibration: bool = False
 
 
 class BlockingRuleAnalysisResult(FuseBaseModel):

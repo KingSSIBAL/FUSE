@@ -7,6 +7,7 @@ import math
 import sys
 import time
 import uuid
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from fused_engine import sqlutil as su
@@ -20,7 +21,10 @@ from fused_engine.cluster.metrics import (
     summarize_cluster_sizes,
 )
 from fused_engine.cluster.persist import persist_clusters
+from fused_engine.errors import FuseProblemError
 from fused_engine.splink_layer import cluster as sc
+from fused_engine.storage.database import retriable_uow
+from fused_engine.storage.models import resolve_model_version
 
 from .autotune import _auto_tune_cluster_threshold
 from .discovery import (
@@ -37,7 +41,7 @@ from .discovery import (
 from .mlcl import _apply_human_mlcl_constraints, _repair_cc_cannot_links, _resolve_human_mlcl_pairs
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Sequence
     from pathlib import Path
 
     import duckdb
@@ -48,6 +52,73 @@ if TYPE_CHECKING:
 def _runner_attr(name: str, default: Any) -> Any:
     pkg = sys.modules.get("fused_engine.cluster.runner")
     return getattr(pkg, name, default) if pkg is not None else default
+
+
+def _is_ltt_certified(ltt: Mapping[str, Any]) -> bool:
+    if "certified" in ltt and "enabled" in ltt:
+        return bool(ltt["certified"]) and bool(ltt["enabled"])
+    if "certified" in ltt:
+        return bool(ltt["certified"])
+    return bool(ltt.get("enabled", False))
+
+
+def _ltt_target_probability(ltt: Mapping[str, Any], preset: str) -> float | None:
+    raw = (
+        (ltt.get("tau_hi") if "tau_hi" in ltt else ltt.get("upper_threshold"))
+        if preset == "ltt_auto_accept"
+        else (ltt.get("tau_lo") if "tau_lo" in ltt else ltt.get("lower_threshold"))
+    )
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return None
+    fval = float(raw)
+    return fval if math.isfinite(fval) and 0.0 <= fval <= 1.0 else None
+
+
+def resolve_ltt_threshold_preset(cfg: Mapping[str, Any] | None, preset: str | None) -> float | None:
+    """Resolve an LTT clustering threshold preset into a match weight, or raise 409 LTT_NOT_CERTIFIED."""
+    if preset is None or preset == "default":
+        return None
+    if preset not in ("ltt_auto_accept", "ltt_auto_reject"):
+        raise FuseProblemError(
+            400,
+            f"Unsupported threshold_preset '{preset}'.",
+            title="Invalid Threshold Preset",
+            code="INVALID_THRESHOLD_PRESET",
+            remediation="Use 'default', 'ltt_auto_accept', or 'ltt_auto_reject'.",
+        )
+    ltt = (cfg or {}).get("ltt")
+    prob = _ltt_target_probability(ltt, preset) if isinstance(ltt, Mapping) and _is_ltt_certified(ltt) else None
+    if prob is None:
+        raise FuseProblemError(
+            409,
+            f"Cannot apply threshold_preset '{preset}': certified LTT thresholds are missing or invalid.",
+            title="LTT Thresholds Not Certified",
+            code="LTT_NOT_CERTIFIED",
+            remediation="Certify LTT 3-zone thresholds via POST /api/v1/review/ltt-thresholds before clustering with an LTT preset.",
+            context={"threshold_preset": preset},
+        )
+    p_clamped = min(1.0 - 1e-6, max(1e-6, prob))
+    return math.log2(p_clamped / (1.0 - p_clamped))
+
+
+def _record_cluster_threshold_preset(store: Any, model_version: str, preset: str) -> None:
+    if not hasattr(store, "uow"):
+        return
+
+    @retriable_uow()
+    def _save() -> None:
+        with store.uow() as session:
+            if (mv := resolve_model_version(session, model_version)) is None:
+                return
+            cur_metrics = dict(mv.metrics_json or {})
+            cm = dict(cur_metrics.get("cluster_metrics") or {})
+            cm["threshold_preset"] = preset
+            cur_metrics["cluster_metrics"] = cm
+            cur_metrics["threshold_preset"] = preset
+            mv.metrics_json = cur_metrics
+            session.add(mv)
+
+    _save()
 
 
 def _execute_correlation_clustering(
@@ -380,6 +451,11 @@ def run_cluster_job(ctx: JobContext) -> None:
     work_tbl = f"_fused_job_clusters_{uuid.uuid4().hex[:8]}"
     try:
         cfg = ctx.store.read_config() if hasattr(ctx.store, "read_config") else {}
+        raw_preset = params.get("threshold_preset")
+        threshold_preset = str(raw_preset) if raw_preset is not None else None
+        preset_mw = resolve_ltt_threshold_preset(cfg, threshold_preset)
+        if preset_mw is not None:
+            threshold = preset_mw
         req_mv = params.get("model_version")
         model_version = str(req_mv) if req_mv else (_resolve_store_model_version(ctx.store, cfg) or "v0001")
         scored_input, model_version = _discover_job_scored_input(ctx, cfg, params, model_version)
@@ -394,9 +470,13 @@ def run_cluster_job(ctx: JobContext) -> None:
             else ("single_best_links" if is_link_only else "connected_components")
         )
         should_auto = (
-            bool(af)
-            if (af := params.get("auto_threshold")) is not None
-            else params.get("threshold") is None and params.get("threshold_match_weight") is None
+            False
+            if preset_mw is not None
+            else (
+                bool(af)
+                if (af := params.get("auto_threshold")) is not None
+                else params.get("threshold") is None and params.get("threshold_match_weight") is None
+            )
         )
         threshold, summary = (
             _auto_tune_cluster_threshold(
@@ -418,6 +498,7 @@ def run_cluster_job(ctx: JobContext) -> None:
                 ctx=ctx,
                 cfg=cfg,
             )
+        summary.threshold_preset = threshold_preset
         ctx.record_checkpoint(
             "cluster", "0", "clusters", summary.total_clusters, int((time.perf_counter() - t0) * 1000)
         )
@@ -455,6 +536,8 @@ def run_cluster_job(ctx: JobContext) -> None:
             hairball_node_cutoff=hb_cutoff,
             method=summary.method,
         )
+        if threshold_preset is not None:
+            _record_cluster_threshold_preset(ctx.store, model_version, threshold_preset)
         ctx.record_checkpoint(
             "persist", "0", f"clusters_{model_version}", summary.total_clusters, int((time.perf_counter() - t2) * 1000)
         )

@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from fused_engine.predict.calibration import (
+    annotate_parquet_with_beta_calibration as annotate_parquet_with_beta_calibration,
+)
+from fused_engine.predict.calibration import extract_beta_calibration_params as extract_beta_calibration_params
 from fused_engine.predict.chunked import _block_grid as _block_grid
 from fused_engine.predict.chunked import _cached_block_files as _cached_block_files
 from fused_engine.predict.chunked import _is_score_chunk_cached as _is_score_chunk_cached
@@ -64,6 +68,7 @@ __all__ = [
     "PARTITION_ARROW_BATCH_SIZE",
     "InsufficientDiskError",
     "PredictResourceEstimate",
+    "annotate_parquet_with_beta_calibration",
     "apply_metablocking_to_blocked_files",
     "block_pairs_chunked",
     "build_metablocking_filter_sql",
@@ -71,6 +76,7 @@ __all__ = [
     "compute_pool_flip_rate",
     "compute_table_fingerprint",
     "estimate_predict_resources",
+    "extract_beta_calibration_params",
     "generate_review_pool",
     "get_blocking_cache_dir",
     "get_scored_cache_dir",
