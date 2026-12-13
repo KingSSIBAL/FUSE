@@ -1289,6 +1289,74 @@ def test_reset_engine_state_recycles_on_leaked_locks_or_broken_reset(monkeypatch
     assert calls == ["deps:None", "bus.reset", "bus.proj:None:True", "mgr.reset"]
 
 
+class _FakeJobManagerStub:
+    """Minimal JobManager stub with a real background thread for testing _reset_job_manager_mod."""
+
+    def __init__(self, *, honor_shutdown: bool) -> None:
+        self._honor_shutdown = honor_shutdown
+        self._stop = threading.Event()
+        self._job_stores: dict[str, object] = {}
+        self._pending_ids: set[str] = set()
+        self._active_ctx: object | None = None
+        self.events: list[str] = []
+        self._worker_thread: threading.Thread | None = threading.Thread(
+            target=lambda: self._stop.wait(timeout=5.0), daemon=True
+        )
+        self._worker_thread.start()
+
+    def shutdown(self, *, permanent: bool = False) -> None:
+        self.events.append(f"shutdown:{permanent}")
+        if not self._honor_shutdown:
+            return
+        self._stop.set()
+        if self._worker_thread is not None:
+            self._worker_thread.join(timeout=2.0)
+            self._worker_thread = None
+        self._job_stores.clear()
+        self._pending_ids.clear()
+        self._active_ctx = None
+
+    def reset(self) -> None:
+        self.events.append("reset")
+
+    def cleanup(self) -> None:
+        self._stop.set()
+        if self._worker_thread is not None:
+            self._worker_thread.join(timeout=2.0)
+
+
+def test_reset_job_manager_shuts_down_alive_worker_and_recycles_on_hung_worker(monkeypatch: MonkeyPatch) -> None:
+    """Verify _reset_job_manager_mod shuts down alive/active job_manager before reset and recycles only on hung worker."""
+    import types
+
+    fork_mod = _load_tool("fuse_test_fork_jm_reset", "run_mutation_fork.py")
+    clean_mgr = _FakeJobManagerStub(honor_shutdown=True)
+    hung_mgr = _FakeJobManagerStub(honor_shutdown=False)
+    fake_mod = types.ModuleType("fused_engine.jobs.manager")
+    try:
+        # (a) Alive worker with working shutdown(permanent=False) cleans up and returns recycle=False
+        fake_mod.job_manager = clean_mgr  # type: ignore[attr-defined]
+        monkeypatch.setitem(sys.modules, "fused_engine.jobs.manager", fake_mod)
+        assert fork_mod._reset_engine_state_between_mutants("nonexistent_mod") is False
+        assert clean_mgr._worker_thread is None
+        assert clean_mgr.events == ["shutdown:False", "reset"]
+
+        # Non-empty tracked state with stopped worker also triggers shutdown(permanent=False)
+        clean_mgr.events.clear()
+        clean_mgr._job_stores["j1"] = object()
+        assert fork_mod._reset_engine_state_between_mutants("nonexistent_mod") is False
+        assert clean_mgr._job_stores == {}
+        assert clean_mgr.events == ["shutdown:False", "reset"]
+
+        # (b) Hung worker that remains alive after shutdown(permanent=False) returns recycle=True
+        fake_mod.job_manager = hung_mgr  # type: ignore[attr-defined]
+        assert fork_mod._reset_engine_state_between_mutants("nonexistent_mod") is True
+        assert hung_mgr.events == ["shutdown:False", "reset"]
+    finally:
+        clean_mgr.cleanup()
+        hung_mgr.cleanup()
+
+
 def test_stale_kill_history_phantom_junit_and_pytest_error_codes_fail_closed(tmp_path: Path) -> None:
     """Verify deleted/phantom killers fail closed and pytest exit codes 3/4/5 map to ABNORMAL/INCOMPETENT."""
     sel = _load_tool("fuse_test_cov_fail_closed", "cr_cov_select.py")
