@@ -78,6 +78,33 @@ def create_label_set(req: LabelSetCreateRequest, store: ProjectStore = Depends(g
     return _create()
 
 
+def _select_active_oasis_indices(responses: list[ReviewRoundDetailResponse]) -> list[int]:
+    by_ls: dict[str, list[int]] = {}
+    for idx, resp in enumerate(responses):
+        if not resp.is_holdout:
+            by_ls.setdefault(resp.label_set_id, []).append(idx)
+    return [
+        next(
+            (i for i in idxs if responses[i].status == "in_progress"),
+            next((i for i in idxs if responses[i].status != "aborted"), idxs[0]),
+        )
+        for idxs in by_ls.values()
+    ]
+
+
+def _attach_latest_oasis_metrics(
+    store: ProjectStore, responses: list[ReviewRoundDetailResponse], mv_thresholds: dict[str, float]
+) -> list[ReviewRoundDetailResponse]:
+    for idx in _select_active_oasis_indices(responses):
+        resp = responses[idx]
+        metrics = _compute_round_oasis_metrics(
+            store, resp.model_in_version, mv_thresholds.get(resp.model_in_version, 0.0), resp.label_set_id
+        )
+        if metrics is not None:
+            responses[idx] = resp.model_copy(update={"oasis_metrics": metrics})
+    return responses
+
+
 @router.get("/review/rounds", response_model=list[ReviewRoundDetailResponse], dependencies=[Depends(verify_token)])
 def list_review_rounds(
     label_set_id: str | None = None, store: ProjectStore = Depends(get_current_store)
@@ -87,10 +114,16 @@ def list_review_rounds(
         rows = list(session.execute(q.order_by(ReviewRound.started_at.desc())).scalars())
         counts = round_labeled_counts(session, [r.id for r in rows], store=store)
         ls_kinds = {str(s.id): str(s.kind) for s in session.scalars(select(LabelSet))}
-        return [
+        mv_vers = list({str(r.model_in_version) for r in rows if r.model_in_version})
+        mv_thresholds = {
+            str(m.version): float(m.threshold_weight)
+            for m in session.scalars(select(ModelVersion).where(ModelVersion.version.in_(mv_vers)))
+        }
+        responses = [
             round_to_response(r, labeled_count=counts.get(r.id, 0), label_set_kind=ls_kinds.get(r.label_set_id))
             for r in rows
         ]
+    return _attach_latest_oasis_metrics(store, responses, mv_thresholds)
 
 
 def _model_order_key(mv: ModelVersion) -> tuple[datetime, int, int, str]:
@@ -209,7 +242,7 @@ def create_review_round(
             detail="No candidate pairs available in review pool for active learning round",
         )
 
-    oasis_metrics = _compute_round_oasis_metrics(store, model_ver, threshold_w)
+    oasis_metrics = _compute_round_oasis_metrics(store, model_ver, threshold_w, req.label_set_id)
 
     @retriable_uow()
     def _save_round() -> ReviewRoundDetailResponse:
@@ -283,7 +316,9 @@ def update_round_cursor(
     status_code=status.HTTP_202_ACCEPTED,
     dependencies=[Depends(verify_token)],
 )
-def retrain_round(round_id: str, store: ProjectStore = Depends(get_current_store)) -> JobSubmitResponse:
+def retrain_round(
+    round_id: str, exclude_suspected_mislabels: bool = False, store: ProjectStore = Depends(get_current_store)
+) -> JobSubmitResponse:
     @retriable_uow()
     def _load_label_set_id() -> str:
         with store.get_sqlite_session() as session:
@@ -307,7 +342,12 @@ def retrain_round(round_id: str, store: ProjectStore = Depends(get_current_store
     job_id = jm.submit_job(
         store=store,
         kind="retrain_round",
-        params={"round_id": round_id, "label_set_id": label_set_id, "kind": "retrain_round"},
+        params={
+            "round_id": round_id,
+            "label_set_id": label_set_id,
+            "kind": "retrain_round",
+            "exclude_suspected_mislabels": exclude_suspected_mislabels,
+        },
         runner=run_retrain_round_job,
     )
     return JobSubmitResponse(job_id=job_id, message="Round retrain job queued")

@@ -1,12 +1,7 @@
 //! Integration tests for active-job fetching, cancellation/drain polling,
 //! concurrency/pagination, and close-guard endpoint re-read semantics.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{MockHttpResponse, MockHttpServer, TestResult};
+use crate::common::{MockHttpResponse, MockHttpServer, TestResult};
 use fuse_desktop_lib::supervisor::{
     cancel_and_drain_jobs, fetch_active_jobs, try_fetch_active_jobs, ActiveJobSummary,
 };

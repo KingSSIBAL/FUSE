@@ -24,6 +24,7 @@ import {
   resumeKey,
   type ActiveRoundData,
 } from './reviewSessionHelpers';
+import { useReviewDiagnosticsLoader } from './useReviewDiagnosticsLoader';
 import { useReviewMutations } from './useReviewMutations';
 import { useReviewRoundsEffect } from './useReviewRoundsQuery';
 
@@ -103,6 +104,10 @@ export function useReviewSession(p: {
   const [isAutoLabeling, setIsAutoLabeling] = useState(false);
   const [isApplying, setIsApplying] = useState(false);
   const [truthCol, setTruthCol] = useState<string | null | undefined>(undefined);
+  const [samplingStrategy, setSamplingStrategy] = useState<'cte' | 'oasis'>('cte');
+  const [lttClericalOnly, setLttClericalOnly] = useState(false);
+  const [excludeSuspectedOnRetrain, setExcludeSuspectedOnRetrain] = useState(false);
+  const [applyBetaInPreview, setApplyBetaInPreview] = useState(false);
 
   const { currentProjectId, mountedRef, seqRef } = useProjectGuard(() => {
     const curProj = useUIStore.getState().currentProjectId;
@@ -130,6 +135,10 @@ export function useReviewSession(p: {
     setRoundsList([]);
     setRoundsError(null);
     setTruthCol(undefined);
+    setSamplingStrategy('cte');
+    setLttClericalOnly(false);
+    setExcludeSuspectedOnRetrain(false);
+    setApplyBetaInPreview(false);
   });
 
   useEffect(
@@ -215,6 +224,28 @@ export function useReviewSession(p: {
     activeRoundData?.model_in_version ??
     (projMeta?.activeModelVersion ? `v${String(projMeta.activeModelVersion).replace(/^v/i, '')}` : undefined);
 
+  const {
+    certifiedLtt,
+    betaCalibration,
+    bayesMonotonicity,
+    cleanlabExcludedCount,
+    activePairProbability,
+  } = useReviewDiagnosticsLoader({
+    client,
+    qc,
+    currentProjectId,
+    refreshKey,
+    activeModelVer,
+    modelOutVersion: activeRoundData?.model_out_version,
+    scoresVisible,
+    isBlindLocked,
+    totalPairs,
+    activePair,
+    applyBetaInPreview,
+    mountedRef,
+    seqRef,
+  });
+
   useEffect(() => {
     if (isBlindLocked && !hideScores) useReviewStore.setState({ hideScores: true });
   }, [isBlindLocked, hideScores]);
@@ -278,6 +309,8 @@ export function useReviewSession(p: {
     hideScores,
     totalPairs,
     activePairKey,
+    samplingStrategy,
+    lttClericalOnly,
     onPostDecision,
     setRoundsError,
     setIsStartingRound,
@@ -368,6 +401,19 @@ export function useReviewSession(p: {
     convergedFlipRate,
     isAutoLabeling,
     isApplying,
+    samplingStrategy,
+    setSamplingStrategy,
+    lttClericalOnly,
+    setLttClericalOnly,
+    excludeSuspectedOnRetrain,
+    setExcludeSuspectedOnRetrain,
+    applyBetaInPreview,
+    setApplyBetaInPreview,
+    certifiedLtt,
+    betaCalibration,
+    bayesMonotonicity,
+    cleanlabExcludedCount,
+    activePairProbability,
     ...mutations,
   };
 }

@@ -6,6 +6,8 @@ import json
 import math
 from typing import TYPE_CHECKING, Any
 
+from tests.conftest import capped_examples
+
 if TYPE_CHECKING:
     from collections.abc import Mapping
 
@@ -440,7 +442,7 @@ _CELL_STRAT: st.SearchStrategy[Any] = st.one_of(
     fd_tuples=st.one_of(st.none(), st.lists(st.tuples(_CELL_STRAT, _CELL_STRAT), min_size=1, max_size=5)),
     perm_seed=st.integers(0, 1000),
 )
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_prop_resolve_golden_record_permutation_invariance_and_fd_validity(
     records: list[dict[str, Any]], fd_tuples: list[tuple[Any, Any]] | None, perm_seed: int
 ) -> None:
@@ -473,7 +475,7 @@ def test_prop_resolve_golden_record_permutation_invariance_and_fd_validity(
         max_size=10,
     )
 )
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_prop_pool_rubin_rules_variance_bounds_and_strict_json(pairs: list[tuple[float, float]]) -> None:
     """Property (W3-S3-06): Rubin's Rules satisfies T >= U_bar >= 0, df >= M - 1 when finite, df is None when B == 0 or overflow, and strict JSON safety."""
     estimates = [p[0] for p in pairs]
@@ -1133,7 +1135,7 @@ def test_survivorship_default_strategy_preserves_fd_repaired_columns_unless_over
     ),
     df_com=st.floats(min_value=1.0, max_value=1e5, allow_nan=False, allow_infinity=False),
 )
-@settings(max_examples=50, deadline=None)
+@settings(max_examples=capped_examples(50), deadline=None)
 def test_prop_pool_rubin_barnard_df_and_ci_invariants(pairs: list[tuple[float, float]], df_com: float) -> None:
     """Property: Barnard-Rubin df_br satisfies 0 < df_br <= min(df_old, df_com), finite at b_var==0, valid CI/fmi/r_m/JSON."""
     estimates = [p[0] for p in pairs]
@@ -1226,7 +1228,7 @@ def test_pool_rubin_bool_guards_and_posterior_mi_preserves_seed_zero(temp_projec
     ),
     seed=st.integers(min_value=0, max_value=1000),
 )
-@settings(max_examples=25, deadline=None)
+@settings(max_examples=capped_examples(25), deadline=None)
 def test_prop_mi_bidirectional_duplicate_edges_canonical_equivalence(
     raw_edges: list[tuple[str, str, float]], seed: int
 ) -> None:

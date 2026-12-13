@@ -16,4 +16,5 @@ export interface ScorePairRequest {
   /** @minLength 1 */
   src_r?: string;
   model_version?: string | null;
+  use_beta_calibration?: boolean;
 }

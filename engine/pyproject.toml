@@ -115,7 +115,10 @@ extend-immutable-calls = [
 
 [tool.mypy]
 python_version = "3.12"
+platform = "win32"
 strict = true
+explicit_package_bases = true
+mypy_path = "src"
 enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool", "possibly-undefined"]
 warn_return_any = true
 warn_unused_configs = true
@@ -128,7 +131,7 @@ warn_unused_ignores = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["duckdb", "duckdb.*", "pyarrow", "pyarrow.*", "doublemetaphone", "portalocker", "portalocker.*", "phonenumbers", "phonenumbers.*"]
+module = ["cosmic_ray.*", "duckdb", "duckdb.*", "pyarrow", "pyarrow.*", "doublemetaphone", "portalocker", "portalocker.*", "phonenumbers", "phonenumbers.*"]
 ignore_missing_imports = true
 disallow_untyped_calls = false
 implicit_reexport = true
@@ -163,7 +166,7 @@ minversion = "8.0"
 testpaths = ["tests"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
-pythonpath = ["src"]
+pythonpath = ["src", "."]
 addopts = "-p pytest_asyncio --import-mode=importlib --tb=short -q"
 markers = [
     "lowmem: Low-memory stress test marker",

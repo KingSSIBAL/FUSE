@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import io
 import json
 import os
@@ -1299,12 +1300,23 @@ def test_transcode_utf16be_max_bytes_and_register_view_limit_zero(tmp_path: Path
     ext_dir = tmp_path / "ext_bundle"
     ext_dir.mkdir()
     bundled_ext = ext_dir / "fake_ext.duckdb_extension"
-    bundled_ext.write_bytes(b"not-a-valid-extension")
+    bundled_bytes = b"not-a-valid-extension"
+    bundled_ext.write_bytes(bundled_bytes)
+    from fused_engine.storage import duckdb_runtime as duckdb_rt
+
+    fake_pin = {
+        (duckdb.__version__, duckdb_rt.duckdb_platform_dir(), "fake_ext.duckdb_extension"): hashlib.sha256(
+            bundled_bytes
+        ).hexdigest()
+    }
     mock_con = MagicMock()
     mock_con.execute.side_effect = [duckdb.IOException("not installed"), None]
 
     _transcode_utf16be_to_utf8(src_u16, dst_u8, max_bytes=40)
-    with patch("fused_engine.ingest._find_bundled_extension_dir", return_value=ext_dir):
+    with (
+        patch("fused_engine.ingest._find_bundled_extension_dir", return_value=ext_dir),
+        patch.dict(duckdb_rt.BUNDLED_EXTENSION_SHA256, fake_pin),
+    ):
         ensure_excel_extension(mock_con, "fake_ext")
 
     assert dst_u8.read_text(encoding="utf-8") == "id,name\n1,Alice\n"
@@ -1319,6 +1331,7 @@ def test_transcode_utf16be_max_bytes_and_register_view_limit_zero(tmp_path: Path
             ensure_excel_extension(real_con, "fake_ext")
         with (
             patch("fused_engine.ingest._find_bundled_extension_dir", return_value=ext_dir),
+            patch.dict(duckdb_rt.BUNDLED_EXTENSION_SHA256, fake_pin),
             pytest.raises(CorruptedFileError, match="extension load failed"),
         ):
             ensure_excel_extension(real_con, "fake_ext")
@@ -1617,6 +1630,40 @@ def test_sniff_csv_charset_boundaries_and_build_source_view_sql_guards(
         assert con.execute('SELECT __row, "ID" FROM "src_upper_col" ORDER BY __row').fetchall() == [(1, 10), (2, 20)]
 
 
+def test_sniff_csv_charset_rejects_mac_turkish_and_preserves_non_latin(tmp_path: Path) -> None:
+    """Verify cp1252 high-byte CSVs do not false-positive as mac_turkish while real non-Latin CSVs still sniff accurately."""
+    euro_mac_turkish = tmp_path / "euro_mac_turkish.csv"
+    euro_mac_turkish.write_bytes(
+        "id,col_name\n1,\u20ac_C\n2,\u20ac_0B\n3,\u20ac_AA\xda\n4,\u20ac_AAAAAAAAAAAAAAAAAAAA\n5,\u20ac_0\n".encode(
+            "cp1252"
+        )
+    )
+    assert sniff_csv_charset(euro_mac_turkish) == "cp1252"
+
+    for fname, enc, text in (
+        (
+            "uk_cp1251.csv",
+            "cp1251",
+            "id,name,city\n1,Олександр Шевченко,Київ\n2,Наталія Коваленко,Львів\n"
+            "3,Володимир Бондаренко,Одеса\n4,Ірина Ткаченко,Харків\n",
+        ),
+        (
+            "ru_orgs_cp1251.csv",
+            "cp1251",
+            "id,org,city\n1,ФГУП НИИ,Москва\n2,\u041e\u0410\u041e РЖД,СПб\n3,ПАО СБЕРБАНК,Казань\n4,ГБОУ СОШ №123,Омск\n",
+        ),
+        (
+            "he_cp1255.csv",
+            "cp1255",
+            'id,org,city\n1,חברת בע"מ,תל אביב\n2,משרד רה"מ,ירושלים\n3,בנק הפועלים בע"מ,חיפה\n4,צה"ל אגף,באר שבע\n',
+        ),
+        ("ar_cp1256.csv", "cp1256", "id,org,city\n1,ش.م.م النصر,القاهرة\n2,ش.م.ع الخليج,الرياض\n3,ذ.م.م السلام,دبي\n"),
+    ):
+        p = tmp_path / fname
+        p.write_bytes(text.encode(enc))
+        assert sniff_csv_charset(p) == enc
+
+
 def test_reingest_preserves_none_truth_col_mappings_and_restores_backup(tmp_path: Path) -> None:
     """Verify IngestPipeline re-ingest preserves '__none__' truth_col & active column mappings, restores backup_pq before commit, and keeps data after commit."""
     v1_csv = tmp_path / "re_v1.csv"
@@ -1897,3 +1944,43 @@ def test_f090_f091_reingest_clears_norm_counts_hydrated_views_and_uses_update_co
             assert "norm_people" not in counts
             assert counts["people"] == 5
             assert counts["src_people"] == 5
+
+
+def test_ensure_excel_extension_already_loaded_bool_strict_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify ensure_excel_extension short-circuits only on exact True, rejects int truthies (1, 2), and checks SHA-256."""
+    import fused_engine.ingest as ingest_mod
+    import fused_engine.storage.duckdb_runtime as duckdb_rt
+
+    def _make_probe_con(fetched: Any) -> tuple[list[str], Any]:
+        seen: list[str] = []
+
+        class _ProbeCon:
+            def execute(self, sql: str, _params: Any = None) -> Any:
+                seen.append(sql)
+                return SimpleNamespace(fetchone=lambda: fetched)
+
+        return seen, _ProbeCon()
+
+    seen_true, con_true = _make_probe_con((True,))
+    monkeypatch.setattr(ingest_mod, "_find_bundled_extension_dir", lambda: None)
+    ensure_excel_extension(con_true, "excel")
+    assert len(seen_true) == 1
+    assert not any("LOAD " in q for q in seen_true)
+
+    for non_true_row in (None, (), (False,), (1,), (2,)):
+        _, probe_con = _make_probe_con(non_true_row)
+        with pytest.raises(CorruptedFileError, match="not found"):
+            ensure_excel_extension(probe_con, "excel")
+
+    tampered = tmp_path / "ext_tampered"
+    tampered.mkdir()
+    (tampered / "excel.duckdb_extension").write_bytes(b"corrupt")
+    monkeypatch.setattr(ingest_mod, "_find_bundled_extension_dir", lambda: tampered)
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    _, con_false = _make_probe_con((False,))
+    with pytest.raises(FuseProblemError) as exc_info:
+        ensure_excel_extension(con_false, "excel")
+    assert exc_info.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"

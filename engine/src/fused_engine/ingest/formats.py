@@ -14,6 +14,7 @@ import duckdb
 
 from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
+from fused_engine.storage import duckdb_runtime as _duckdb_rt
 from fused_engine.storage.store import _find_bundled_extension_dir
 
 if TYPE_CHECKING:
@@ -194,17 +195,32 @@ def get_xlsx_sheets(path: Path) -> list[str]:
         raise CorruptedFileError(f"Failed to inspect XLSX '{path.name}': {e}") from e
 
 
-def ensure_excel_extension(con: duckdb.DuckDBPyConnection, ext: str = "excel") -> None:
-    find_ext_dir = _pkg_attr("_find_bundled_extension_dir", _find_bundled_extension_dir)
+def _extension_already_loaded(con: duckdb.DuckDBPyConnection, ext: str) -> bool:
     try:
-        con.execute(f"LOAD {ext};")
+        row = con.execute("SELECT loaded FROM duckdb_extensions() WHERE extension_name = ?", [ext]).fetchone()
     except Exception:
-        if not (d := find_ext_dir()) or not (ef := d / f"{ext}.duckdb_extension").is_file():
-            raise CorruptedFileError(f"Bundled {ext}.duckdb_extension not found") from None
-        try:
-            con.execute(f"LOAD {_pq_sql(ef)};")
-        except Exception as e:
-            raise CorruptedFileError(f"DuckDB {ext} extension load failed: {e}") from e
+        return False
+    return bool(row and row[0] is True)
+
+
+def ensure_excel_extension(con: duckdb.DuckDBPyConnection, ext: str = "excel") -> None:
+    if _extension_already_loaded(con, ext):
+        return
+    find_ext_dir = _pkg_attr("_find_bundled_extension_dir", _find_bundled_extension_dir)
+    if not (d := find_ext_dir()) or not (ef := d / f"{ext}.duckdb_extension").is_file():
+        raise CorruptedFileError(f"Bundled {ext}.duckdb_extension not found") from None
+    ver, plat_dir = duckdb.__version__, _duckdb_rt.duckdb_platform_dir()
+    _duckdb_rt.verify_bundled_extension_sha256(
+        ef,
+        ver=ver,
+        plat_dir=plat_dir,
+        app_dir=_duckdb_rt._fused_appdir(),
+        from_env=_duckdb_rt.is_env_extension_dir(d, ver, plat_dir),
+    )
+    try:
+        con.execute(f"LOAD {_pq_sql(ef)};")
+    except Exception as e:
+        raise CorruptedFileError(f"DuckDB {ext} extension load failed: {e}") from e
 
 
 def build_read_sql(

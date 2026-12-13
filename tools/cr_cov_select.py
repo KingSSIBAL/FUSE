@@ -1,0 +1,430 @@
+"""Coverage-guided per-line test selection and content-hash caching for Cosmic Ray (PR 3.1a)."""
+
+from __future__ import annotations
+
+import argparse
+import ast
+import asyncio
+import hashlib
+import shlex
+import sqlite3
+import sys
+import xml.etree.ElementTree as ET
+from contextlib import closing
+from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
+    from cosmic_ray.work_item import WorkItem
+
+_MAX_NODE_CMD_CHARS = 4000
+_PHASE_SUFFIXES = frozenset({"setup", "run", "teardown"})
+_SIMPLE_MULTILINE_NODES = (
+    ast.Assign,
+    ast.AnnAssign,
+    ast.AugAssign,
+    ast.Return,
+    ast.Expr,
+    ast.Raise,
+    ast.Assert,
+    ast.Delete,
+)
+_UNCOVERED_MSG = "uncovered line (pre-pass --cov-context=test)"
+
+
+def _canon_engine_rel(raw_path: str, engine_root: Path) -> str:
+    p = Path(raw_path)
+    if p.is_absolute():
+        try:
+            return p.resolve().relative_to(engine_root.resolve()).as_posix()
+        except ValueError:
+            pass
+    norm = PurePosixPath(raw_path.replace("\\", "/")).as_posix().lstrip("./")
+    if norm.startswith("engine/"):
+        return norm[len("engine/") :]
+    idx = norm.find("src/fused_engine/")
+    return norm[idx:] if idx >= 0 else norm
+
+
+def _strip_context_phase(ctx: str) -> str:
+    base, sep, phase = ctx.rpartition("|")
+    return base if sep and phase in _PHASE_SUFFIXES else ctx
+
+
+def _hash_path_tree(hasher: Any, path: Path, base: Path) -> None:
+    if path.is_file():
+        rel = (
+            path.resolve().relative_to(base.resolve()).as_posix()
+            if path.resolve().is_relative_to(base.resolve())
+            else path.name
+        )
+        hasher.update(rel.encode("utf-8") + b"\x00")
+        hasher.update(path.read_bytes() + b"\x00")
+        return
+    if path.is_dir():
+        for child in sorted(path.rglob("*.py")):
+            _hash_path_tree(hasher, child, base)
+
+
+def compute_module_cache_key(
+    repo_root: Path, mod_path: str, test_paths: Sequence[str], *, diff_file: Path | None = None, shard: str = ""
+) -> str:
+    """Compute a deterministic SHA-256 cache key for a module's source, tests, lockfile, and mutation helpers."""
+    h = hashlib.sha256()
+    engine_root = repo_root / "engine"
+    _hash_path_tree(h, engine_root / mod_path, repo_root)
+    for test_rel in sorted(set(test_paths)):
+        _hash_path_tree(h, engine_root / test_rel, repo_root)
+    for extra in (
+        engine_root / "uv.lock",
+        engine_root / "tests/conftest.py",
+        repo_root / "tools/cr_filter_annotations.py",
+        repo_root / "tools/cr_cov_select.py",
+    ):
+        if extra.is_file():
+            _hash_path_tree(h, extra, repo_root)
+    h.update(f"shard={shard}\x00".encode())
+    if diff_file is not None and diff_file.is_file():
+        h.update(b"diff=\x00" + diff_file.read_bytes() + b"\x00")
+    return h.hexdigest()
+
+
+def load_coverage_contexts(cov_path: Path, engine_root: Path) -> dict[str, dict[int, set[str]]]:
+    """Read per-line test contexts from a coverage.py SQLite data file."""
+    import coverage
+
+    cov_data = coverage.CoverageData(basename=str(cov_path))
+    cov_data.read()
+    out: dict[str, dict[int, set[str]]] = {}
+    for fname in cov_data.measured_files():
+        rel = _canon_engine_rel(fname, engine_root)
+        line_map = out.setdefault(rel, {})
+        for lineno, contexts in cov_data.contexts_by_lineno(fname).items():
+            line_map.setdefault(int(lineno), set()).update(contexts)
+    return out
+
+
+def load_junit_durations(junit_path: Path | None) -> dict[str, float]:
+    """Parse per-test wall-clock durations from a pytest JUnit XML report."""
+    if junit_path is None or not junit_path.is_file():
+        return {}
+    tree = ET.parse(junit_path)  # noqa: S314
+    durations: dict[str, float] = {}
+    for tc in tree.iter("testcase"):
+        name = tc.attrib.get("name", "")
+        classname = tc.attrib.get("classname", "")
+        if not name:
+            continue
+        try:
+            elapsed = float(tc.attrib.get("time", "0.0"))
+        except ValueError:
+            elapsed = 0.0
+        durations[f"{classname}::{name}"] = elapsed
+        durations.setdefault(name, elapsed)
+    return durations
+
+
+def _duration_for_node(node_id: str, durations: Mapping[str, float]) -> float:
+    file_part, sep, rest = node_id.partition("::")
+    if not sep:
+        return 0.0
+    mod_cls = file_part.removesuffix(".py").replace("/", ".")
+    parts = rest.split("::")
+    test_name = parts[-1]
+    full_cls = f"{mod_cls}.{'.'.join(parts[:-1])}" if len(parts) > 1 else mod_cls
+    if (d := durations.get(f"{full_cls}::{test_name}")) is not None:
+        return d
+    return durations.get(test_name, 0.0)
+
+
+def _record_span(spans: dict[int, tuple[int, int]], start: int, end: int) -> None:
+    if end <= start:
+        return
+    for ln in range(start, end + 1):
+        prev = spans.get(ln)
+        if prev is None or (end - start) < (prev[1] - prev[0]):
+            spans[ln] = (start, end)
+
+
+def _target_span(node: ast.AST) -> tuple[int, int] | None:
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node.body:
+        ln, first_body = getattr(node, "lineno", None), getattr(node.body[0], "lineno", None)
+        return (ln, first_body - 1) if ln is not None and first_body is not None and first_body - 1 > ln else None
+    target: ast.AST | None = None
+    if isinstance(node, _SIMPLE_MULTILINE_NODES):
+        target = node
+    elif isinstance(node, (ast.If, ast.While)):
+        target = node.test
+    elif isinstance(node, (ast.For, ast.AsyncFor)):
+        target = node.iter
+    if target is None:
+        return None
+    ln, eln = getattr(target, "lineno", None), getattr(target, "end_lineno", None)
+    return (ln, eln) if ln is not None and eln is not None and eln > ln else None
+
+
+def build_simple_stmt_spans(source_path: Path) -> dict[int, tuple[int, int]]:
+    """Map lines inside multi-line simple statements or branch headers to their enclosing span."""
+    if not source_path.is_file():
+        return {}
+    raw = source_path.read_bytes().removeprefix(b"\xef\xbb\xbf")
+    tree = ast.parse(raw, filename=str(source_path))
+    spans: dict[int, tuple[int, int]] = {}
+    for node in ast.walk(tree):
+        if (span := _target_span(node)) is not None:
+            _record_span(spans, span[0], span[1])
+    return spans
+
+
+def _collect_range_contexts(line_map: Mapping[int, set[str]], start: int, end: int) -> set[str]:
+    found: set[str] = set()
+    for ln in range(start, max(start, end) + 1):
+        if (ctxs := line_map.get(ln)) is not None:
+            found.update(ctxs)
+    return found
+
+
+def _contexts_for_spec(
+    rel_path: str,
+    start_row: int,
+    end_row: int,
+    cov_map: Mapping[str, Mapping[int, set[str]]],
+    *,
+    engine_root: Path,
+    stmt_cache: dict[str, dict[int, tuple[int, int]]],
+) -> set[str]:
+    if not (line_map := cov_map.get(rel_path)):
+        return set()
+    if found := _collect_range_contexts(line_map, start_row, end_row):
+        return found
+    if rel_path not in stmt_cache:
+        stmt_cache[rel_path] = build_simple_stmt_spans(engine_root / rel_path)
+    if (span := stmt_cache[rel_path].get(start_row)) is not None:
+        return _collect_range_contexts(line_map, span[0], span[1])
+    return set()
+
+
+def select_tests_for_work_item(
+    specs: Sequence[tuple[str, int, int]],
+    cov_map: Mapping[str, Mapping[int, set[str]]],
+    durations: Mapping[str, float],
+    *,
+    engine_root: Path,
+    stmt_cache: dict[str, dict[int, tuple[int, int]]],
+) -> list[str] | None:
+    """Return [] if uncovered, None if import-time fallback needed, or fastest-first node IDs."""
+    contexts: set[str] = set()
+    for mod_path, start_row, end_row in specs:
+        rel = _canon_engine_rel(mod_path, engine_root)
+        contexts.update(
+            _contexts_for_spec(rel, start_row, end_row, cov_map, engine_root=engine_root, stmt_cache=stmt_cache)
+        )
+    if not contexts:
+        return []
+    if "" in contexts:
+        return None
+    return sorted(
+        {_strip_context_phase(c) for c in contexts if c}, key=lambda nid: (_duration_for_node(nid, durations), nid)
+    )
+
+
+def mark_uncovered_survived(
+    db_path: Path,
+    cov_map: Mapping[str, Mapping[int, set[str]]],
+    *,
+    engine_root: Path,
+    durations: Mapping[str, float] | None = None,
+) -> tuple[int, dict[str, list[str] | None]]:
+    """Record uncovered pending mutants as SURVIVED in Cosmic Ray DB; return (uncovered_count, plan)."""
+    dur_map = durations or {}
+    stmt_cache: dict[str, dict[int, tuple[int, int]]] = {}
+    with closing(sqlite3.connect(db_path)) as con:
+        rows = con.execute(
+            "SELECT m.job_id, m.module_path, m.start_pos_row, m.end_pos_row "
+            "FROM mutation_specs m "
+            "JOIN work_items w ON w.job_id = m.job_id "
+            "LEFT JOIN work_results r ON r.job_id = w.job_id "
+            "WHERE r.job_id IS NULL"
+        ).fetchall()
+        by_job: dict[str, list[tuple[str, int, int]]] = {}
+        for jid, mp, sr, er in rows:
+            by_job.setdefault(str(jid), []).append((str(mp), int(sr), int(er)))
+        uncovered_rows: list[tuple[str, str, str, str, str]] = []
+        plan: dict[str, list[str] | None] = {}
+        for jid, specs in by_job.items():
+            selected = select_tests_for_work_item(
+                specs, cov_map, dur_map, engine_root=engine_root, stmt_cache=stmt_cache
+            )
+            if selected == []:
+                uncovered_rows.append((jid, "NORMAL", _UNCOVERED_MSG, "SURVIVED", ""))
+            else:
+                plan[jid] = selected
+        if uncovered_rows:
+            con.executemany(
+                "INSERT OR REPLACE INTO work_results (job_id, worker_outcome, output, test_outcome, diff) "
+                "VALUES (?, ?, ?, ?, ?)",
+                uncovered_rows,
+            )
+            con.commit()
+    return len(uncovered_rows), plan
+
+
+def _format_target(node_or_file: str, engine_root: Path, *, use_abs: bool) -> str:
+    if not use_abs:
+        return node_or_file
+    file_part, sep, rest = node_or_file.partition("::")
+    abs_file = (engine_root / file_part).resolve().as_posix()
+    return f"{abs_file}::{rest}" if sep else abs_file
+
+
+def _resolve_targets(
+    selected: list[str] | None, fallback_tests: Sequence[str], engine_root: Path, *, use_abs: bool
+) -> tuple[list[str], bool]:
+    if not selected:
+        return ([_format_target(t, engine_root, use_abs=use_abs) for t in fallback_tests], False)
+    formatted = [_format_target(n, engine_root, use_abs=use_abs) for n in selected]
+    if sum(len(x) + 3 for x in formatted) <= _MAX_NODE_CMD_CHARS:
+        return (formatted, True)
+    unique_files = list(dict.fromkeys(n.partition("::")[0] for n in selected))
+    return ([_format_target(f, engine_root, use_abs=use_abs) for f in unique_files], True)
+
+
+def build_pytest_command(python_exe: str, targets: Sequence[str], *, http_worker_mode: bool) -> str:
+    """Build a POSIX-shlex-quoted pytest command for Cosmic Ray execution."""
+    parts = [python_exe.replace("\\", "/"), "-m", "pytest"]
+    if http_worker_mode:
+        parts.extend(["-c", "pyproject.toml", "--rootdir=."])
+    parts.extend(["-o", "addopts=", "--import-mode=importlib", "-p", "no:cov", "-p", "no:cacheprovider"])
+    parts.extend(["-x", "-q", "--tb=no"])
+    parts.extend(targets)
+    return " ".join(shlex.quote(p) for p in parts)
+
+
+async def _dispatch_http(
+    pending: Sequence[WorkItem],
+    commands: Mapping[str, str],
+    worker_urls: Sequence[str],
+    timeout: float,
+    on_complete: Any,
+) -> None:
+    from cosmic_ray.distribution.http import send_request
+    from cosmic_ray.work_item import WorkerOutcome, WorkResult
+
+    urls = list(worker_urls)
+    fetchers: dict[asyncio.Task[Any], tuple[str, str]] = {}
+
+    async def _finish(task: asyncio.Task[Any]) -> None:
+        url, job_id = fetchers.pop(task)
+        try:
+            res = await task
+        except Exception as exc:
+            res = WorkResult(worker_outcome=WorkerOutcome.ABNORMAL, output=str(exc))
+        finally:
+            urls.append(url)
+        on_complete(job_id, res)
+
+    for item in pending:
+        while not urls:
+            done, _ = await asyncio.wait(fetchers.keys(), return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                await _finish(t)
+        url = urls.pop()
+        task = asyncio.create_task(send_request(url, item, commands[item.job_id], timeout))
+        fetchers[task] = (url, item.job_id)
+
+    if fetchers:
+        done, _ = await asyncio.wait(fetchers.keys(), return_when=asyncio.ALL_COMPLETED)
+        for t in done:
+            await _finish(t)
+
+
+def execute_plan(
+    db_path: Path,
+    plan: Mapping[str, list[str] | None],
+    *,
+    python_exe: str,
+    fallback_tests: Sequence[str],
+    engine_root: Path,
+    timeout: float,
+    worker_urls: Sequence[str],
+) -> tuple[int, int]:
+    """Execute covered pending Cosmic Ray work items with per-mutant targeted test commands."""
+    from cosmic_ray.mutating import mutate_and_test
+    from cosmic_ray.work_db import WorkDB, use_db
+
+    http_mode = bool(worker_urls)
+    targeted_cnt = 0
+    fallback_cnt = 0
+    with use_db(db_path, WorkDB.Mode.open) as work_db:
+        pending = list(work_db.pending_work_items)
+        if not pending:
+            return (0, 0)
+        commands: dict[str, str] = {}
+        for item in pending:
+            targets, is_targeted = _resolve_targets(
+                plan.get(item.job_id), fallback_tests, engine_root, use_abs=http_mode
+            )
+            if is_targeted:
+                targeted_cnt += 1
+            else:
+                fallback_cnt += 1
+            commands[item.job_id] = build_pytest_command(python_exe, targets, http_worker_mode=http_mode)
+        if http_mode:
+            asyncio.run(_dispatch_http(pending, commands, worker_urls, timeout, work_db.set_result))
+        else:
+            for item in pending:
+                res = mutate_and_test(item.mutations, commands[item.job_id], timeout)
+                work_db.set_result(item.job_id, res)
+    return (targeted_cnt, fallback_cnt)
+
+
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Coverage-guided Cosmic Ray test selector and cache hasher.")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_hash = sub.add_parser("hash", help="Print SHA-256 content cache key for a module")
+    p_hash.add_argument("--repo-root", type=Path, required=True)
+    p_hash.add_argument("--module", required=True)
+    p_hash.add_argument("--tests", nargs="+", required=True)
+    p_hash.add_argument("--diff-file", type=Path, default=None)
+    p_hash.add_argument("--shard", default="")
+
+    p_exec = sub.add_parser("execute", help="Mark uncovered mutants SURVIVED and execute covered mutants")
+    p_exec.add_argument("--db", type=Path, required=True)
+    p_exec.add_argument("--coverage", type=Path, required=True)
+    p_exec.add_argument("--junit", type=Path, default=None)
+    p_exec.add_argument("--repo-root", type=Path, required=True)
+    p_exec.add_argument("--python-exe", required=True)
+    p_exec.add_argument("--fallback-tests", nargs="+", required=True)
+    p_exec.add_argument("--timeout", type=float, required=True)
+    p_exec.add_argument("--worker-url", action="append", default=[])
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = _build_parser().parse_args(sys.argv[1:] if argv is None else argv)
+    repo_root = args.repo_root.resolve()
+    if args.cmd == "hash":
+        print(compute_module_cache_key(repo_root, args.module, args.tests, diff_file=args.diff_file, shard=args.shard))
+        return 0
+    engine_root = repo_root / "engine"
+    cov_map = load_coverage_contexts(args.coverage, engine_root)
+    durations = load_junit_durations(args.junit)
+    uncovered, plan = mark_uncovered_survived(args.db, cov_map, engine_root=engine_root, durations=durations)
+    targeted, fallback = execute_plan(
+        args.db,
+        plan,
+        python_exe=args.python_exe,
+        fallback_tests=args.fallback_tests,
+        engine_root=engine_root,
+        timeout=args.timeout,
+        worker_urls=args.worker_url,
+    )
+    print(f"Coverage-guided mutation: {uncovered} uncovered->SURVIVED, {targeted} targeted, {fallback} full-fallback")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

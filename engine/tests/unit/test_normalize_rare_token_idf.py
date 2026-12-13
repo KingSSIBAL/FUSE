@@ -26,6 +26,7 @@ from fused_engine.normalize.rare_tokens import (
 from fused_engine.normalize.runner import materialize_table_macros, preview_macro_transformations
 from fused_engine.schemas import MacroDefinition, MacroStep
 from fused_engine.splink_layer.settings import create_custom_blocking_rule
+from tests.conftest import capped_examples
 
 
 def _rt_macro(
@@ -602,7 +603,7 @@ def test_prop_rare_token_idf_corpus_df_ordering_and_permutation_invariants() -> 
             top_k=st.sampled_from([1, 2]),
             perm_seed=st.integers(0, 1000),
         )
-        @settings(max_examples=25, deadline=None)
+        @settings(max_examples=capped_examples(25), deadline=None)
         def _check(pairs: list[list[str]], top_k: int, perm_seed: int) -> None:
             # Each pair i has a unique discriminative token u{i} appearing once in src_a and once in src_b (df_corpus=2)
             rows_a: list[tuple[int, str | None]] = [

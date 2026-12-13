@@ -23,6 +23,7 @@ from fused_engine.splink_layer import cluster as splink_cluster
 from fused_engine.splink_layer.training import compute_splink_pairwise_truth_space
 from fused_engine.storage.models import Job, ModelVersion
 from fused_engine.storage.store import ProjectStore
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -1446,7 +1447,7 @@ def _run_bcubed_lists(
     return runner.compute_bcubed_metrics(con, "_b3_p", "_b3_t", "cluster")
 
 
-@hyp_settings(max_examples=50, deadline=None)
+@hyp_settings(max_examples=capped_examples(50), deadline=None)
 @given(
     pairs=st.lists(
         st.tuples(
@@ -1474,7 +1475,7 @@ def test_hypothesis_bcubed_matches_naive_o_n2_reference(pairs: list[tuple[str | 
         con.close()
 
 
-@hyp_settings(max_examples=30, deadline=None)
+@hyp_settings(max_examples=capped_examples(30), deadline=None)
 @given(k_big=st.integers(min_value=4, max_value=8), k_other=st.integers(min_value=2, max_value=5))
 def test_hypothesis_bcubed_amigo_2009_axioms(k_big: int, k_other: int) -> None:
     """Phase 2 Oracle: compute_bcubed_metrics satisfies Amigo et al. (2009) Homogeneity, Completeness, Rag Bag, and Size-vs-Quantity axioms."""

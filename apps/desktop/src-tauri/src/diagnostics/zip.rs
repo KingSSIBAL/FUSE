@@ -414,8 +414,19 @@ mod tests {
         Ok(out)
     }
 
+    fn zip_proptest_config() -> proptest::prelude::ProptestConfig {
+        let cases = std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(128);
+        proptest::prelude::ProptestConfig {
+            cases,
+            ..proptest::prelude::ProptestConfig::default()
+        }
+    }
+
     proptest::proptest! {
-        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(128))]
+        #![proptest_config(zip_proptest_config())]
 
         #[test]
         fn prop_dos_datetime_from_epoch_produces_valid_bitfields(epoch_secs in proptest::prelude::any::<u64>()) {

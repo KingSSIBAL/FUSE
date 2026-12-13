@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import importlib.metadata
 import json
 import re
@@ -18,7 +19,21 @@ _TOOLS = Path(__file__).resolve().parent
 REPO_ROOT = _TOOLS.parent
 BUNDLE_CEILING_BYTES = 300 * 1024
 EAGER_JS_CEILING_BYTES = 900 * 1024
-RUNTIME_FOOTPRINT_CEILING_BYTES = 200 * 1024 * 1024
+RUNTIME_FOOTPRINT_WINDOWS_CEILING_BYTES = 200 * 1024 * 1024
+# Linux manylinux wheels (pyarrow/duckdb/igraph) ship unstripped .so libs (~265 MiB vs ~157 MiB on win_amd64);
+# the strict <= 200 MiB Windows x64 runtime footprint is enforced on Windows (verify-rust + local).
+RUNTIME_FOOTPRINT_CEILING_BYTES = (
+    RUNTIME_FOOTPRINT_WINDOWS_CEILING_BYTES if sys.platform == "win32" else 300 * 1024 * 1024
+)
+_SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc[1-9]\d*)?$")
+
+
+def _core_version(version: str) -> str:
+    return version.split("-", 1)[0]
+
+
+def _pep440_version(version: str) -> str:
+    return version.replace("-rc", "rc")
 
 
 class _EagerJsParser(HTMLParser):
@@ -154,7 +169,7 @@ def _check_engine_context_version(repo_root: Path, desktop_pkg_ver: str) -> str:
     if not ctx_path.is_file():
         return desktop_pkg_ver
     txt = ctx_path.read_text(encoding="utf-8")
-    hardcoded = re.findall(r"""['"](\d+\.\d+\.\d+(?:-dev)?)['"]""", txt)
+    hardcoded = re.findall(r"""['"](\d+\.\d+\.\d+(?:-rc[1-9]\d*)?(?:-dev)?)['"]""", txt)
     if hardcoded:
         mismatched = [v for v in hardcoded if v not in {desktop_pkg_ver, f"{desktop_pkg_ver}-dev"}]
         return mismatched[0] if mismatched else desktop_pkg_ver
@@ -209,7 +224,9 @@ def _extract_lock_package_version(lock_path: Path, pkg_name: str, repo_root: Pat
 
 
 def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
-    major_minor = ".".join(canon.split(".")[:2])
+    core = _core_version(canon)
+    pep440 = _pep440_version(canon)
+    major_minor = ".".join(core.split(".")[:2])
     expected_series = f"{major_minor}.x"
     drift: dict[str, str] = {}
     for rel, pattern, expected in (
@@ -220,15 +237,19 @@ def _check_docs_version_parity(repo_root: Path, canon: str) -> None:
         ("site/cite.html", r'class="version-pill">v([^<]+)<', canon),
         ("SECURITY.md", r"\|\s*`(\d+\.\d+\.x)`\s*\|\s*:white_check_mark:", expected_series),
         ("SECURITY.md (< cutoff)", r"\|\s*`<\s*(\d+\.\d+\.\d+)`\s*\|\s*:x:", f"{major_minor}.0"),
-        ("THIRD_PARTY_NOTICES.txt", r"Version\s+(\d+\.\d+\.\d+)", canon),
+        ("THIRD_PARTY_NOTICES.txt", r"Version\s+(\S+)", canon),
+        ("CHANGELOG.md", r"^##\s+\[([^\]]+)\]", canon),
     ):
         rel_path = "SECURITY.md" if rel.startswith("SECURITY.md") else rel
         found = _extract_regex_version(repo_root / rel_path, pattern, repo_root)
         if found != expected:
             drift[rel] = found
-    for lock_rel, pkg_name in (("Cargo.lock", "fuse-desktop"), ("engine/uv.lock", "fused-engine")):
+    for lock_rel, pkg_name, expected_ver in (
+        ("Cargo.lock", "fuse-desktop", canon),
+        ("engine/uv.lock", "fused-engine", pep440),
+    ):
         found = _extract_lock_package_version(repo_root / lock_rel, pkg_name, repo_root)
-        if found != canon:
+        if found != expected_ver:
             drift[f"{lock_rel} ({pkg_name})"] = found
     if drift:
         raise RuntimeError(f"Docs/site version parity drift against {canon!r}: {drift}")
@@ -262,12 +283,20 @@ def check_version_parity(repo_root: Path = REPO_ROOT) -> str:
         "CITATION.cff": cff_ver,
     }
     canon = versions["package.json"]
-    if not re.fullmatch(r"\d+\.\d+\.\d+", canon):
-        raise RuntimeError(f"Canonical version {canon!r} is not X.Y.Z semver")
+    if not _SEMVER_RE.fullmatch(canon):
+        raise RuntimeError(f"Canonical version {canon!r} is not X.Y.Z semver (or X.Y.Z-rcN prerelease)")
+    core = _core_version(canon)
+    pep440 = _pep440_version(canon)
+    expected_map: dict[str, str] = {
+        **dict.fromkeys(versions, canon),
+        "engine/pyproject.toml": pep440,
+        "engine/src/fused_engine/__init__.py": pep440,
+    }
     manifest_ver = _extract_manifest_version(repo_root / "apps/desktop/src-tauri/windows-app-manifest.xml")
-    if manifest_ver != f"{canon}.0":
+    if manifest_ver != f"{core}.0":
         versions["apps/desktop/src-tauri/windows-app-manifest.xml"] = manifest_ver
-    mismatches = {k: v for k, v in versions.items() if v != canon}
+        expected_map["apps/desktop/src-tauri/windows-app-manifest.xml"] = f"{core}.0"
+    mismatches = {k: v for k, v in versions.items() if v != expected_map[k]}
     if mismatches:
         raise RuntimeError(f"Version parity drift against canonical {canon!r}: {mismatches}")
     _check_site_citation_parity(repo_root, canon, cff_date)
@@ -294,20 +323,90 @@ def _write_orval_override_config(desktop_dir: Path, repo_openapi: Path, tmp: Pat
     return cfg_path
 
 
-def check_contracts_and_sbom() -> None:
-    check_version_parity(REPO_ROOT)
-    repo_openapi = REPO_ROOT / "openapi.json"
-    desktop_dir = REPO_ROOT / "apps/desktop"
-    gen_dir = desktop_dir / "src/api/generated"
-    pnpm = shutil.which("pnpm.cmd" if sys.platform == "win32" else "pnpm") or "pnpm"
+def _extract_pinned_duckdb_ext_sha256(pins_path: Path) -> dict[tuple[str, str, str], str]:
+    pins = tomllib.loads(pins_path.read_text(encoding="utf-8"))
+    section = pins.get("duckdb_extensions")
+    if not isinstance(section, dict):
+        raise RuntimeError(f"Missing [duckdb_extensions] section in {pins_path}")
+    out: dict[tuple[str, str, str], str] = {}
+    for key, val in section.items():
+        if key in ("version", "platform"):
+            continue
+        m = re.fullmatch(r"resources/duckdb_extensions/v([^/]+)/([^/]+)/([^/]+\.duckdb_extension)", str(key))
+        if m is None:
+            raise RuntimeError(f"Unexpected [duckdb_extensions] pin key in {pins_path}: {key!r}")
+        digest = str(val).lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", digest):
+            raise RuntimeError(f"Invalid SHA-256 digest for {key!r} in {pins_path}: {val!r}")
+        out[(m.group(1), m.group(2), m.group(3))] = digest
+    if not out:
+        raise RuntimeError(f"No extension digests found under [duckdb_extensions] in {pins_path}")
+    return out
+
+
+def _find_top_level_assign_value(tree: ast.Module, target_name: str) -> ast.expr | None:
+    for node in tree.body:
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.target.id == target_name:
+            return node.value
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == target_name for t in node.targets):
+            return node.value
+    return None
+
+
+def _extract_embedded_duckdb_ext_sha256(runtime_path: Path) -> dict[tuple[str, str, str], str]:
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"), filename=str(runtime_path))
+    val_node = _find_top_level_assign_value(tree, "BUNDLED_EXTENSION_SHA256")
+    if val_node is None:
+        raise RuntimeError(f"Could not locate BUNDLED_EXTENSION_SHA256 in {runtime_path}")
+    raw = ast.literal_eval(val_node)
+    if not isinstance(raw, dict):
+        raise RuntimeError(f"BUNDLED_EXTENSION_SHA256 in {runtime_path} must be a dict literal")
+    out: dict[tuple[str, str, str], str] = {}
+    for k, v in raw.items():
+        if not (isinstance(k, tuple) and len(k) == 3 and all(isinstance(part, str) for part in k)):
+            raise RuntimeError(f"Invalid BUNDLED_EXTENSION_SHA256 key in {runtime_path}: {k!r}")
+        out[(k[0], k[1], k[2])] = str(v).lower()
+    return out
+
+
+def check_duckdb_extension_pin_parity(repo_root: Path = REPO_ROOT) -> dict[tuple[str, str, str], str]:
+    """Verify embedded BUNDLED_EXTENSION_SHA256 in duckdb_runtime.py matches tools/pins.toml."""
+    pinned = _extract_pinned_duckdb_ext_sha256(repo_root / "tools/pins.toml")
+    embedded = _extract_embedded_duckdb_ext_sha256(repo_root / "engine/src/fused_engine/storage/duckdb_runtime.py")
+    missing = sorted(set(pinned) - set(embedded))
+    extra = sorted(set(embedded) - set(pinned))
+    mismatched = sorted(k for k in (set(pinned) & set(embedded)) if pinned[k] != embedded[k])
+    if missing or extra or mismatched:
+        raise RuntimeError(
+            "DuckDB extension SHA-256 drift between tools/pins.toml and "
+            f"engine/src/fused_engine/storage/duckdb_runtime.py: "
+            f"missing={missing}, extra={extra}, mismatched={mismatched}"
+        )
+    return pinned
+
+
+def check_openapi_freshness(repo_root: Path = REPO_ROOT) -> None:
+    """Verify cross-repo version parity, DuckDB extension pin parity, and openapi.json freshness without Node/Cargo."""
+    check_version_parity(repo_root)
+    check_duckdb_extension_pin_parity(repo_root)
+    repo_openapi = repo_root / "openapi.json"
     with tempfile.TemporaryDirectory() as td:
-        tmp = Path(td)
-        tmp_openapi = tmp / "openapi.json"
+        tmp_openapi = Path(td) / "openapi.json"
         subprocess.run(  # noqa: S603
             [sys.executable, "-m", "fused_engine.api.export_openapi", "--output", str(tmp_openapi)], check=True
         )
         if _norm_text(tmp_openapi) != _norm_text(repo_openapi):
             raise RuntimeError("Contract drift: openapi.json out of sync with FastAPI models.")
+
+
+def check_orval_drift(repo_root: Path = REPO_ROOT) -> None:
+    """Verify apps/desktop/src/api/generated matches openapi.json using stdlib-only Python + pnpm."""
+    repo_openapi = repo_root / "openapi.json"
+    desktop_dir = repo_root / "apps/desktop"
+    gen_dir = desktop_dir / "src/api/generated"
+    pnpm = shutil.which("pnpm.cmd" if sys.platform == "win32" else "pnpm") or "pnpm"
+    with tempfile.TemporaryDirectory() as td:
+        tmp = Path(td)
         shutil.copy2(desktop_dir / "src/api/client.ts", tmp / "client.ts")
         tmp_gen = tmp / "generated"
         cfg_path = _write_orval_override_config(desktop_dir, repo_openapi, tmp, tmp_gen)
@@ -315,11 +414,21 @@ def check_contracts_and_sbom() -> None:
         after_norm = _norm_tree(tmp_gen)
         if not after_norm or Path("endpoints.msw.ts") not in after_norm or after_norm != _norm_tree(gen_dir):
             raise RuntimeError("Contract drift: apps/desktop/src/api/generated out of sync with openapi.json.")
+
+
+def check_sbom_smoke(repo_root: Path = REPO_ROOT) -> None:
+    """Verify CycloneDX SBOM generation succeeds and serializes cleanly to JSON."""
     if str(_TOOLS) not in sys.path:
         sys.path.insert(0, str(_TOOLS))
     from generate_sbom import build_sbom
 
-    json.dumps(build_sbom(REPO_ROOT))
+    json.dumps(build_sbom(repo_root))
+
+
+def check_contracts_and_sbom(repo_root: Path = REPO_ROOT) -> None:
+    check_openapi_freshness(repo_root)
+    check_orval_drift(repo_root)
+    check_sbom_smoke(repo_root)
 
 
 def _main(argv: list[str]) -> None:
@@ -331,6 +440,12 @@ def _main(argv: list[str]) -> None:
             f"Runtime dependency footprint OK: {total / (1024 * 1024):.2f} MiB "
             f"(ceiling {RUNTIME_FOOTPRINT_CEILING_BYTES / (1024 * 1024):.0f} MiB)"
         )
+    elif "--openapi-only" in argv:
+        check_openapi_freshness()
+    elif "--orval-only" in argv:
+        check_orval_drift()
+    elif "--sbom-only" in argv:
+        check_sbom_smoke()
     else:
         check_contracts_and_sbom()
 

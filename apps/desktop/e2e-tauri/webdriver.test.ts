@@ -266,19 +266,21 @@ describe('Scenario assertions & runner config', () => {
   });
 
   it('resolves runner config and rejects missing required env variables', () => {
+    const stageRoot = path.resolve(os.tmpdir(), 'fuse-stage-test');
+    const exePath = path.join(stageRoot, 'FUSE.exe');
     const cfg = resolveRunnerConfig({
       TAURI_DRIVER_URL: 'http://127.0.0.1:4455',
-      FUSE_E2E_EXE_PATH: 'D:\\FUSE\\FUSE.exe',
-      FUSED_DATA_DIR: 'C:\\Temp\\data',
-      FUSE_LOG_DIR: 'C:\\Temp\\logs',
-      WEBVIEW2_USER_DATA_FOLDER: 'C:\\Temp\\wv2',
+      FUSE_E2E_EXE_PATH: exePath,
+      FUSED_DATA_DIR: path.join(os.tmpdir(), 'fuse-data'),
+      FUSE_LOG_DIR: path.join(os.tmpdir(), 'fuse-logs'),
+      WEBVIEW2_USER_DATA_FOLDER: path.join(os.tmpdir(), 'fuse-wv2'),
     });
     expect(cfg.driverUrl).toBe('http://127.0.0.1:4455');
-    expect(cfg.stageDir).toBe(path.resolve('D:\\FUSE'));
-    expect(cfg.resourcesDir).toBe(path.join(path.resolve('D:\\FUSE'), 'resources'));
+    expect(cfg.stageDir).toBe(stageRoot);
+    expect(cfg.resourcesDir).toBe(path.join(stageRoot, 'resources'));
 
     expect(() => resolveRunnerConfig({})).toThrow(/FUSE_E2E_EXE_PATH/);
-    expect(() => resolveRunnerConfig({ FUSE_E2E_EXE_PATH: 'D:\\FUSE\\FUSE.exe' })).toThrow(/FUSED_DATA_DIR/);
+    expect(() => resolveRunnerConfig({ FUSE_E2E_EXE_PATH: exePath })).toThrow(/FUSED_DATA_DIR/);
   });
 });
 

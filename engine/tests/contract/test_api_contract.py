@@ -649,7 +649,9 @@ def test_cyclonedx_v16_sbom_schema_keys_and_strict_validation() -> None:
     assert isinstance(metadata["timestamp"], str)
     assert metadata["component"]["name"] == "FUSE"
     assert metadata["component"]["type"] == "application"
-    assert metadata["component"]["version"] == __version__
+    expected_app_ver = json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["version"]
+    assert metadata["component"]["version"] == expected_app_ver
+    assert metadata["component"]["version"].replace("-rc", "rc") == __version__
     components = sbom["components"]
     assert len(components) >= 40
     purls = [str(comp.get("purl", "")) for comp in components]

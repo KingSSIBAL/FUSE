@@ -20,6 +20,7 @@ from fused_engine.api.routers.dashboard import (
     resolve_cached_cluster_metrics,
     snapshot_model_for_cluster_cache,
 )
+from fused_engine.api.routers.predict.pair_scoring import compute_preview_calibrated_probs, score_single_pair_preview
 from fused_engine.api.routers.predict.preflight import _ACTIVE_PREFLIGHT_CURSORS as _ACTIVE_PREFLIGHT_CURSORS
 from fused_engine.api.routers.predict.preflight import _PREFLIGHT_EXACT_EDGE_LIMIT as _PREFLIGHT_EXACT_EDGE_LIMIT
 from fused_engine.api.routers.predict.preflight import (
@@ -30,7 +31,7 @@ from fused_engine.api.routers.predict.preflight import (
     _swap_preflight_cursor,
 )
 from fused_engine.api.routers.predict.preflight import _estimate_scored_threshold as _estimate_scored_threshold
-from fused_engine.cluster.runner import run_cluster_job
+from fused_engine.cluster.runner import resolve_ltt_threshold_preset, run_cluster_job
 from fused_engine.jobs.manager import job_manager
 from fused_engine.predict import estimate_predict_resources as estimate_predict_resources
 from fused_engine.predict import run_predict_job
@@ -43,6 +44,7 @@ from fused_engine.schemas import (
     PreflightRequest,
     PreflightResponse,
     ScoredPairPreviewItem,
+    ScorePairRequest,
 )
 from fused_engine.sqlutil import (
     describe_cols,
@@ -154,10 +156,13 @@ def submit_clustering(req: ClusterRequest, store: ProjectStore = Depends(get_cur
             f"Invalid hairball_node_cutoff '{req.hairball_node_cutoff}': must be >= 1.",
             "Provide a hairball cutoff >= 1.",
         )
+    params = _normalize_threshold_params(req)
+    if (preset_mw := resolve_ltt_threshold_preset(store.read_config(), req.threshold_preset)) is not None:
+        params["threshold_match_weight"] = preset_mw
+        params["threshold"] = None
+        params["auto_threshold"] = False
     return JobSubmitResponse(
-        job_id=job_manager.submit_job(
-            store=store, kind="cluster", params=_normalize_threshold_params(req), runner=run_cluster_job
-        ),
+        job_id=job_manager.submit_job(store=store, kind="cluster", params=params, runner=run_cluster_job),
         message="Clustering and graph metrics queued",
     )
 
@@ -320,6 +325,9 @@ def preview_scored_pairs(
     model_version: Annotated[str | None, Query(description="Model version filter")] = None,
     limit: Annotated[int, Query(ge=1, le=1000, description="Max rows to return")] = 50,
     offset: Annotated[int, Query(ge=0, le=2_147_483_647, description="Row offset")] = 0,
+    use_beta_calibration: Annotated[
+        bool, Query(description="Apply persisted Beta calibration probabilities when available")
+    ] = False,
     store: ProjectStore = Depends(get_current_store),
 ) -> PairsPreviewResponse:
     if offset > 10_000:
@@ -371,19 +379,27 @@ def preview_scored_pairs(
             sr_expr = (
                 f"CAST({escape_identifier('source_dataset_r')} AS VARCHAR)" if "source_dataset_r" in cols else "NULL"
             )
+            cal_expr = (
+                f"CAST({escape_identifier('calibrated_probability')} AS DOUBLE)"
+                if "calibrated_probability" in cols
+                else "NULL::DOUBLE"
+            )
             source_from, params = (
                 (q_tbl, [int(limit), int(offset)])
                 if from_table
                 else ("read_parquet(?, union_by_name=true)", [paths, int(limit), int(offset)])
             )
             rel = con.execute(
-                f"SELECT {id_l} AS join_key_l, {id_r} AS join_key_r, COALESCE(CAST({w_expr} AS DOUBLE), 0.0) AS match_weight, COALESCE(CAST({p_expr} AS DOUBLE), 0.5) AS match_probability, {sl_expr} AS source_dataset_l, {sr_expr} AS source_dataset_r FROM {source_from} ORDER BY match_weight DESC, join_key_l ASC, join_key_r ASC, source_dataset_l ASC NULLS FIRST, source_dataset_r ASC NULLS FIRST LIMIT ? OFFSET ?",  # noqa: S608
+                f"SELECT {id_l} AS join_key_l, {id_r} AS join_key_r, COALESCE(CAST({w_expr} AS DOUBLE), 0.0) AS match_weight, COALESCE(CAST({p_expr} AS DOUBLE), 0.5) AS match_probability, {sl_expr} AS source_dataset_l, {sr_expr} AS source_dataset_r, {cal_expr} AS calibrated_probability FROM {source_from} ORDER BY match_weight DESC, join_key_l ASC, join_key_r ASC, source_dataset_l ASC NULLS FIRST, source_dataset_r ASC NULLS FIRST LIMIT ? OFFSET ?",  # noqa: S608
                 params,
             )
             arrow_rows = (
                 rel.to_arrow_table().to_pylist()
                 if hasattr(rel, "to_arrow_table")
                 else rel.fetch_arrow_table().to_pylist()
+            )
+            cal_probs = compute_preview_calibrated_probs(
+                store, effective_ver, arrow_rows, use_beta_calibration=use_beta_calibration
             )
             rows = [
                 ScoredPairPreviewItem(
@@ -393,8 +409,9 @@ def preview_scored_pairs(
                     match_probability=float(r["match_probability"]),
                     source_dataset_l=r.get("source_dataset_l"),
                     source_dataset_r=r.get("source_dataset_r"),
+                    calibrated_probability=cal_p,
                 )
-                for r in arrow_rows
+                for r, cal_p in zip(arrow_rows, cal_probs, strict=True)
             ]
             return PairsPreviewResponse(model_version=effective_ver, rows=rows, total=total, offset=offset, limit=limit)
         except Exception as e:
@@ -404,3 +421,10 @@ def preview_scored_pairs(
                 f"Failed to query scored pairs: {e}",
                 "Ensure scored pairs parquet files or table are valid and not corrupted.",
             ) from e
+
+
+@router.post("/predict/score-pair", response_model=ScoredPairPreviewItem, response_class=CustomORJSONResponse)
+def score_pair_preview(
+    req: ScorePairRequest, store: ProjectStore = Depends(get_current_store)
+) -> ScoredPairPreviewItem:
+    return score_single_pair_preview(req, store)

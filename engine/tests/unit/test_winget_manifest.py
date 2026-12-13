@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import os
 import re
+import shutil
 import subprocess
 import sys
 import uuid
@@ -196,6 +198,15 @@ def test_tauri_installer_overlay_merges_cleanly_with_base_config() -> None:
     assert str(parsed_uuid) == windows["wix"]["upgradeCode"]
 
 
+def _pwsh_cmd(*extra_args: str) -> list[str]:
+    exe = shutil.which("pwsh") or "powershell.exe"
+    cmd = [exe, "-NoLogo", "-NoProfile"]
+    if sys.platform == "win32":
+        cmd.extend(["-ExecutionPolicy", "Bypass"])
+    cmd.extend(extra_args)
+    return cmd
+
+
 @pytest.mark.parametrize("script_path", [_BUILD_INSTALLERS_PS1, _SMOKE_RO_PS1])
 def test_powershell_scripts_pass_ast_syntax_check(script_path: Path) -> None:
     assert script_path.is_file(), f"Missing PowerShell script: {script_path}"
@@ -208,8 +219,8 @@ def test_powershell_scripts_pass_ast_syntax_check(script_path: Path) -> None:
         "}"
     )
     proc = subprocess.run(
-        ["powershell.exe", "-NoLogo", "-NoProfile", "-NonInteractive", "-Command", ps_check],
-        env={"SYSTEMROOT": "C:\\Windows", "TARGET_PS1": str(script_path)},
+        _pwsh_cmd("-NonInteractive", "-Command", ps_check),
+        env={**os.environ, "TARGET_PS1": str(script_path)},
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -231,12 +242,7 @@ def test_build_installers_skip_build_stages_verifies_and_cleans_up(tmp_path: Pat
     (stage / "docs" / "licenses.md").write_text("# Licenses", encoding="utf-8")
 
     proc = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
+        _pwsh_cmd(
             "-File",
             str(_BUILD_INSTALLERS_PS1),
             "-StageDir",
@@ -246,7 +252,7 @@ def test_build_installers_skip_build_stages_verifies_and_cleans_up(tmp_path: Pat
             "-Version",
             "0.7.0",
             "-SkipBuild",
-        ],
+        ),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -258,10 +264,9 @@ def test_build_installers_skip_build_stages_verifies_and_cleans_up(tmp_path: Pat
     assert not installer_stage.exists(), "installer-stage must be cleaned up in finally block"
 
     script_text = _BUILD_INSTALLERS_PS1.read_text(encoding="utf-8")
-    assert (
-        "tauri bundle --config src-tauri/tauri.installer.conf.json --bundles nsis,msi --no-binary-patching"
-        in script_text
-    )
+    assert "tauri bundle @tauriBundleArgs" in script_text
+    assert '"--config", "src-tauri/tauri.installer.conf.json"' in script_text
+    assert '"--bundles", "nsis,msi", "--no-binary-patching"' in script_text
     assert 'Join-Path $workspaceReleaseDir "FUSE.exe"' in script_text
 
 

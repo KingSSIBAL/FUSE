@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import hmac
 import logging
 import os
 import platform
@@ -55,6 +56,16 @@ from fused_engine.storage.view_hydration import (
 
 logger = logging.getLogger(__name__)
 _RESUMABLE_JOB_STATUSES = ("running", "queued", "pending", "interrupted", "failed", "cancelled")
+
+# Canonical SHA-256 digests synced with tools/pins.toml [duckdb_extensions] (enforced by tools/check_drift.py).
+BUNDLED_EXTENSION_SHA256: dict[tuple[str, str, str], str] = {
+    ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): (
+        "7d844372e47ac611176440f618f20bc4013c09638f6b43d47c0f7aebe512219b"
+    ),
+    ("1.5.6", "windows_amd64", "excel.duckdb_extension"): (
+        "c22ea1d85cf50654772e3b0b41ed2d534df0f05d4072ae3c678dc26fbd954682"
+    ),
+}
 
 
 def hash16(payload: str | bytes) -> str:
@@ -139,12 +150,42 @@ def _sweep_spill_dir(directory: Path, preserve: set[Path] | None = None) -> bool
     return True
 
 
+_ORPHAN_GLOBS = ("*.tmp", "*.part", "*.tmp_*")
+
+
 def _unlink_invalid_parquets(paths: Any) -> None:
     with suppress(OSError):
         for p in paths:
             if p.is_file() and not is_valid_parquet(p):
                 with suppress(OSError):
                     p.unlink(missing_ok=True)
+
+
+def _should_unlink_orphan(path: Path, preserve: set[Path]) -> bool:
+    if path.name.startswith("project.sqlite") or path.name == ".fuse.lock":
+        return False
+    if preserve and path.resolve() in preserve:
+        return False
+    return path.is_file()
+
+
+def _unlink_orphan_files(directory: Path, *, recursive: bool, preserve: set[Path]) -> None:
+    if not directory.is_dir():
+        return
+    finder = directory.rglob if recursive else directory.glob
+    for pattern in _ORPHAN_GLOBS:
+        with suppress(OSError):
+            for p in finder(pattern):
+                if _should_unlink_orphan(p, preserve):
+                    with suppress(OSError):
+                        p.unlink()
+
+
+def _orphan_artifact_dirs(store: Any) -> tuple[Path, ...]:
+    dirs = [store.sources_dir, store.cache_dir, store.pairs_dir, store.exports_dir, store.project_dir / "review"]
+    if (models_dir := getattr(store, "models_dir", None)) is not None:
+        dirs.append(models_dir)
+    return tuple(dirs)
 
 
 def clean_orphan_spills(store: Any) -> None:
@@ -157,19 +198,19 @@ def clean_orphan_spills(store: Any) -> None:
         if fb.resolve() != store.temp_dir.resolve():
             _sweep_spill_dir(fb, preserve=preserve)
         _unlink_invalid_parquets(store.project_dir.glob("*.parquet"))
-        for d in (store.sources_dir, store.cache_dir, store.pairs_dir, store.exports_dir, store.project_dir / "review"):
+        _unlink_orphan_files(store.project_dir, recursive=False, preserve=preserve)
+        for d in _orphan_artifact_dirs(store):
             if d.is_dir():
                 _unlink_invalid_parquets(d.rglob("*.parquet"))
+                _unlink_orphan_files(d, recursive=True, preserve=preserve)
         store._spills_cleaned = store._spills_cleaned or cleaned
 
 
-def _find_bundled_extension_dir() -> Path | None:
-    ver_dir = f"v{duckdb.__version__}"
-    plat_dir = duckdb_platform_dir()
-    app_dir = _fused_appdir()
-    if app_dir is not None:
-        p = app_dir / "resources" / "duckdb_extensions" / ver_dir / plat_dir
-        return p if p.is_dir() and any(p.glob("*.duckdb_extension")) else None
+def _has_duckdb_ext(p: Path) -> bool:
+    return p.is_dir() and any(p.glob("*.duckdb_extension"))
+
+
+def _non_env_extension_candidates(ver_dir: str, plat_dir: str) -> list[Path]:
     cands: list[Path] = []
     try:
         r = resolve_resources_dir()
@@ -179,16 +220,77 @@ def _find_bundled_extension_dir() -> Path | None:
     h4 = Path(__file__).resolve().parents[4] / "resources"
     cands.extend((h4 / "duckdb_extensions" / ver_dir / plat_dir, h4 / "duckdb_extensions", h4 / "extensions"))
     cands.append(Path(__file__).resolve().parent.parent / "resources" / "extensions")
-    return next((c for c in cands if c.is_dir() and any(c.glob("*.duckdb_extension"))), None)
+    return cands
+
+
+def _env_extension_candidates(ver_dir: str, plat_dir: str) -> tuple[Path, ...]:
+    if ext_env := os.environ.get("FUSE_DUCKDB_EXTENSIONS_DIR", "").strip():
+        ep = Path(ext_env).expanduser()
+        return (ep / ver_dir / plat_dir, ep)
+    return ()
+
+
+def is_env_extension_dir(ext_dir: Path, ver: str, plat_dir: str) -> bool:
+    if _fused_appdir() is not None:
+        return False
+    resolved = ext_dir.resolve()
+    return any(c.resolve() == resolved for c in _env_extension_candidates(f"v{ver}", plat_dir))
+
+
+def _resolve_bundled_extension_dir() -> tuple[Path | None, bool]:
+    ver_dir = f"v{duckdb.__version__}"
+    plat_dir = duckdb_platform_dir()
+    app_dir = _fused_appdir()
+    if app_dir is not None:
+        p = app_dir / "resources" / "duckdb_extensions" / ver_dir / plat_dir
+        return (p, False) if _has_duckdb_ext(p) else (None, False)
+    if found := next((c for c in _non_env_extension_candidates(ver_dir, plat_dir) if _has_duckdb_ext(c)), None):
+        return found, False
+    if env_found := next((c for c in _env_extension_candidates(ver_dir, plat_dir) if _has_duckdb_ext(c)), None):
+        return env_found, True
+    return None, False
+
+
+def _find_bundled_extension_dir() -> Path | None:
+    return _resolve_bundled_extension_dir()[0]
 
 
 def _ext_err(code: str, detail: str, rem: str) -> FuseProblemError:
     return FuseProblemError(status_code=500, detail=detail, code=code, remediation=rem)
 
 
+def _sha256_file(path: Path) -> str:
+    with path.open("rb") as fh:
+        return hashlib.file_digest(fh, "sha256").hexdigest().lower()
+
+
+def verify_bundled_extension_sha256(ef: Path, *, ver: str, plat_dir: str, app_dir: Path | None, from_env: bool) -> None:
+    reinstall = f"Reinstall FUSE with DuckDB v{ver} offline extensions intact."
+    expected = BUNDLED_EXTENSION_SHA256.get((ver, plat_dir, ef.name))
+    if expected is None:
+        if app_dir is not None or not from_env or plat_dir.startswith("windows_"):
+            msg = (
+                f"Bundled DuckDB extension '{ef.name}' at '{ef}' has no pinned SHA-256 digest "
+                f"for DuckDB v{ver}/{plat_dir}."
+            )
+            raise _ext_err("DUCKDB_EXTENSION_UNPINNED", msg, reinstall)
+        return
+    try:
+        actual = _sha256_file(ef)
+    except OSError as exc:
+        msg = f"Failed to hash bundled DuckDB extension '{ef.name}' at '{ef}': {exc}"
+        raise _ext_err("DUCKDB_EXTENSION_CHECKSUM_MISMATCH", msg, reinstall) from exc
+    if not hmac.compare_digest(actual, expected.lower()):
+        msg = (
+            f"SHA-256 mismatch for bundled DuckDB extension '{ef.name}' at '{ef}': "
+            f"expected {expected.lower()}, got {actual}."
+        )
+        raise _ext_err("DUCKDB_EXTENSION_CHECKSUM_MISMATCH", msg, reinstall)
+
+
 def load_bundled_extensions(con: duckdb.DuckDBPyConnection) -> None:
     app_dir = _fused_appdir()
-    ext_dir = _find_bundled_extension_dir()
+    ext_dir, from_env = _resolve_bundled_extension_dir()
     ver = duckdb.__version__
     plat_dir = duckdb_platform_dir()
     reinstall = f"Reinstall FUSE with DuckDB v{ver} offline extensions intact."
@@ -199,6 +301,7 @@ def load_bundled_extensions(con: duckdb.DuckDBPyConnection) -> None:
         return
     for name in ("splink_udfs", "excel"):
         if (ef := ext_dir / f"{name}.duckdb_extension").is_file():
+            verify_bundled_extension_sha256(ef, ver=ver, plat_dir=plat_dir, app_dir=app_dir, from_env=from_env)
             try:
                 con.execute(f"LOAD {sql_str(ef)};")
             except Exception as exc:

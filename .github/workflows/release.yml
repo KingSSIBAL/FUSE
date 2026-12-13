@@ -101,14 +101,14 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Verify release metadata, tag parity, and main ancestry
+      - name: Verify release metadata, tag parity, and branch ancestry
         id: meta
         env:
           RELEASE_REF: ${{ github.ref }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
           $pkgVersion = [string](Get-Content -Path "package.json" -Raw | ConvertFrom-Json).version
-          if ($pkgVersion -notmatch '^\d+\.\d+\.\d+$') {
+          if ($pkgVersion -notmatch '^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc[1-9]\d*)?$') {
             throw "Invalid package.json version: '$pkgVersion'"
           }
           "version=$pkgVersion" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
@@ -117,13 +117,27 @@ jobs:
             if ($env:RELEASE_TAG -ne $expectedTag) {
               throw "Release tag '$env:RELEASE_TAG' does not match package.json version '$pkgVersion' (expected '$expectedTag')."
             }
-            git rev-parse --verify origin/main | Out-Null
-            if ($LASTEXITCODE -ne 0) {
-              throw "Unable to verify origin/main ref for release ancestry check."
+            $coreParts = ($pkgVersion -split '-', 2)[0] -split '\.'
+            $releaseBranch = "origin/release/$($coreParts[0]).$($coreParts[1])"
+            $allowedRefs = @("origin/main", $releaseBranch)
+            $isAncestor = $false
+            $verifiedAnyRef = $false
+            foreach ($ref in $allowedRefs) {
+              git show-ref --verify --quiet "refs/remotes/$ref"
+              if ($LASTEXITCODE -eq 0) {
+                $verifiedAnyRef = $true
+                git merge-base --is-ancestor HEAD "refs/remotes/$ref"
+                if ($LASTEXITCODE -eq 0) {
+                  $isAncestor = $true
+                  break
+                }
+              }
             }
-            git merge-base --is-ancestor HEAD origin/main
-            if ($LASTEXITCODE -ne 0) {
-              throw "Tagged commit HEAD is not an ancestor of origin/main."
+            if (-not $verifiedAnyRef) {
+              throw "Unable to verify origin/main or $releaseBranch ref for release ancestry check."
+            }
+            if (-not $isAncestor) {
+              throw "Tagged commit HEAD is not an ancestor of origin/main or $releaseBranch."
             }
           }
 
@@ -210,13 +224,17 @@ jobs:
             (-not [string]::IsNullOrWhiteSpace($env:FUSE_SIGNING_PFX_PATH)) -or
             (-not [string]::IsNullOrWhiteSpace($env:FUSE_SIGNING_CERT_THUMBPRINT))
           )
+          $isGaReleaseTag = $env:RELEASE_REF -match '^refs/tags/v[1-9]\d*\.'
+          if ($isGaReleaseTag -and -not $hasSigningCreds) {
+            throw "Authenticode signing credentials are required for GA release tag '$env:RELEASE_REF'; refusing unsigned [DRY-RUN] fallback."
+          }
           $buildArgs = @(
             "-BuildInstallers",
             "-SignArtifacts",
             "-RunReadOnlySmoke",
             "-RunE2ETauri"
           )
-          if ($hasSigningCreds -and $env:RELEASE_REF.StartsWith("refs/tags/v")) {
+          if ($isGaReleaseTag -or ($hasSigningCreds -and $env:RELEASE_REF.StartsWith("refs/tags/v"))) {
             $buildArgs += "-RequireSignature"
           }
           pwsh -NoLogo -NoProfile -File tools/build_portable.ps1 @buildArgs
@@ -295,7 +313,11 @@ jobs:
             (-not [string]::IsNullOrWhiteSpace($env:FUSE_SIGNING_PFX_PATH)) -or
             (-not [string]::IsNullOrWhiteSpace($env:FUSE_SIGNING_CERT_THUMBPRINT))
           )
-          if ($hasSigningCreds -and $env:RELEASE_REF.StartsWith("refs/tags/v")) {
+          $isGaReleaseTag = $env:RELEASE_REF -match '^refs/tags/v[1-9]\d*\.'
+          if ($isGaReleaseTag -and -not $hasSigningCreds) {
+            throw "Authenticode signing credentials are required for GA release tag '$env:RELEASE_REF'; refusing unsigned release verification."
+          }
+          if ($isGaReleaseTag -or ($hasSigningCreds -and $env:RELEASE_REF.StartsWith("refs/tags/v"))) {
             $global:LASTEXITCODE = 0
             & ./tools/sign_artifacts.ps1 -Paths @("dist/FUSE/FUSE.exe", $exePath, $msiPath) -VerifyOnly
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -409,8 +431,13 @@ jobs:
             echo "No release assets found in release-assets/" >&2
             exit 1
           fi
-          gh release create "${RELEASE_TAG}" "${assets[@]}" \
-            --repo "${GH_REPO}" \
-            --title "FUSE ${RELEASE_TAG}" \
-            --notes-file release-assets/release_notes.md \
+          release_args=(
+            --repo "${GH_REPO}"
+            --title "FUSE ${RELEASE_TAG}"
+            --notes-file release-assets/release_notes.md
             --verify-tag
+          )
+          if [[ "${RELEASE_TAG}" =~ -rc[1-9][0-9]*$ ]]; then
+            release_args+=(--prerelease)
+          fi
+          gh release create "${RELEASE_TAG}" "${assets[@]}" "${release_args[@]}"

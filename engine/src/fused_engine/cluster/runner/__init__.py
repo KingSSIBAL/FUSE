@@ -42,6 +42,7 @@ from .discovery import _replace_view_atomic as _replace_view_atomic
 from .discovery import _resolve_edges_cache_key as _resolve_edges_cache_key
 from .discovery import _resolve_store_model_version as _resolve_store_model_version
 from .execute import cluster_predictions as cluster_predictions
+from .execute import resolve_ltt_threshold_preset as resolve_ltt_threshold_preset
 from .execute import run_cluster_job as run_cluster_job
 from .mlcl import _apply_human_mlcl_constraints as _apply_human_mlcl_constraints
 from .mlcl import _resolve_human_mlcl_pairs as _resolve_human_mlcl_pairs
@@ -67,6 +68,7 @@ __all__ = [
     "persist_incremental_results",
     "resolve_all_truth_tables",
     "resolve_clusters_uid_col",
+    "resolve_ltt_threshold_preset",
     "resolve_store_mlcl_pairs",
     "resolve_truth_table_and_col",
     "rollback_incremental_staging",

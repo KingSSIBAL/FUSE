@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
+import shutil
 import socket
 import types
 from contextlib import suppress
@@ -24,11 +26,12 @@ from fused_engine import schemas as _fused_schemas
 from fused_engine.api.deps import get_optional_store, set_active_store
 from fused_engine.app import create_app
 from fused_engine.cache import invalidate_cache_sync
+from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import job_manager
 from fused_engine.schemas import FuseBaseModel
 from fused_engine.sqlutil import resolve_resources_dir, sql_str
 from fused_engine.storage.database import create_sqlite_engine, init_db
-from fused_engine.storage.store import ProjectStore
+from fused_engine.storage.store import ProjectStore, duckdb_platform_dir
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Callable, Generator
@@ -74,6 +77,13 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
 
 
 _register_hypothesis_profiles()
+
+
+def capped_examples(cap: int) -> int:
+    """Cap per-test max_examples to the active Hypothesis profile so mutate/dev profiles stay fast."""
+    default_max = hyp_settings.default.max_examples if hyp_settings.default is not None else 50
+    return min(cap, default_max)
+
 
 _JSON_VALUE_STRATEGY: st.SearchStrategy[Any] = st.recursive(
     st.none()
@@ -349,6 +359,9 @@ def ephemeral_duckdb_con() -> Generator[duckdb.DuckDBPyConnection, None, None]:
     con = duckdb.connect(":memory:")
     con.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
     ext_root = resolve_resources_dir() / "duckdb_extensions"
+    plat_dir = ext_root / f"v{duckdb.__version__}" / duckdb_platform_dir()
+    if (ext_env := os.environ.get("FUSE_DUCKDB_EXTENSIONS_DIR", "").strip()) and not plat_dir.is_dir():
+        ext_root = Path(ext_env).expanduser()
     if ext_root.is_dir():
         con.execute(f"SET extension_directory = {sql_str(ext_root)};")
     try:
@@ -365,11 +378,29 @@ def temp_project_dir(tmp_path: Path) -> Path:
     return proj_dir
 
 
+@pytest.fixture(scope="session")
+def _template_project_dir(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Pre-initialized template project directory cloned per test to avoid repeating DDL/migrations."""
+    tpl_dir = tmp_path_factory.mktemp("project_template")
+    store = ProjectStore(tpl_dir)
+    store.initialize_layout("Test Project")
+    store.close()
+    return tpl_dir
+
+
 @pytest.fixture
-def temp_project_store(temp_project_dir: Path) -> Generator[ProjectStore, None, None]:
+def temp_project_store(temp_project_dir: Path, _template_project_dir: Path) -> Generator[ProjectStore, None, None]:
     """Provide an initialized file-backed ProjectStore inside a temporary directory."""
     store = ProjectStore(temp_project_dir)
-    store.initialize_layout("Test Project")
+    shutil.copytree(
+        _template_project_dir,
+        temp_project_dir,
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns(".fuse.lock", "*.sqlite-wal", "*.sqlite-shm"),
+    )
+    store.acquire_lock(allow_reentrant=True)
+    store.clean_orphan_spills()
+    store.get_sqlite_engine()
     try:
         yield store
     finally:
@@ -391,11 +422,27 @@ def dynamic_port() -> int:
         return int(s.getsockname()[1])
 
 
+@pytest.fixture(scope="session")
+def _shared_app() -> FastAPI:
+    """Session-scoped FastAPI app so routers and middleware are constructed once per worker."""
+    return create_app(defer_warmup=False)
+
+
 @pytest.fixture
-def app(temp_project_store: ProjectStore) -> FastAPI:
-    """Canonical FastAPI app fixture wired to temporary ProjectStore."""
+def app(_shared_app: FastAPI, temp_project_store: ProjectStore) -> Generator[FastAPI, None, None]:
+    """Canonical FastAPI app fixture wired to temporary ProjectStore with per-test state reset."""
+    event_bus.reset()
+    job_manager.reset()
+    _shared_app.dependency_overrides.clear()
+    _shared_app.state.warmup_error = None
+    _shared_app.state.warmup_complete.set()
+    _shared_app.state.shutdown_event = asyncio.Event()
     set_active_store(temp_project_store)
-    return create_app()
+    try:
+        yield _shared_app
+    finally:
+        _shared_app.dependency_overrides.clear()
+        set_active_store(None)
 
 
 @pytest.fixture

@@ -5,6 +5,7 @@
  * FUSE record linkage, deduplication, and entity resolution engine REST API
  * OpenAPI spec version: 0.8.0
  */
+import type { ReviewRoundCreateRequestSamplingStrategy } from './reviewRoundCreateRequestSamplingStrategy.ts';
 
 export interface ReviewRoundCreateRequest {
   /** @minLength 1 */
@@ -29,4 +30,6 @@ export interface ReviewRoundCreateRequest {
      * @maximum 1
      */
   mix_suspicious?: number;
+  sampling_strategy?: ReviewRoundCreateRequestSamplingStrategy;
+  ltt_clerical_only?: boolean;
 }

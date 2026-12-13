@@ -12,6 +12,7 @@ import fused_engine.splink_layer.training as _st
 from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
 from fused_engine.splink_layer._compat import linker_tf_column_names
+from fused_engine.splink_layer.em import check_bayes_factor_monotonicity
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.models import LabelSet, ReviewRound
 
@@ -384,6 +385,8 @@ def _save_trained_model(
         return
     if not saved.get("model_version"):
         linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
+        clamped_settings = _clamp_settings_probabilities(_as_dict(linker))
+        bf_diag = check_bayes_factor_monotonicity(clamped_settings)
         cur_cfg = store.read_config() if hasattr(store, "read_config") else {}
         meta: dict[str, Any] = {
             "kind": kind,
@@ -397,18 +400,12 @@ def _save_trained_model(
             ),
             "label_set_id": params.get("label_set_id"),
             "description": f"Trained model ({kind}, seed={seed})",
-            "metrics": {},
+            "metrics": {"bayes_factor_monotonicity": bf_diag},
             "applied": bool(params.get("applied", True)),
         }
         if params.get("threshold_weight") is not None:
             meta["threshold_weight"] = float(params["threshold_weight"])
-        mv = pkg.save_model_version(
-            None,
-            store,
-            _clamp_settings_probabilities(_as_dict(linker)),
-            meta,
-            session_charts=saved.get("session_charts"),
-        )
+        mv = pkg.save_model_version(None, store, clamped_settings, meta, session_charts=saved.get("session_charts"))
         saved["model_version"] = mv.version
     _done(ctx, "save_model", ckpt=(ckpt_file, saved))
 

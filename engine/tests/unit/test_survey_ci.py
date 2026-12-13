@@ -16,6 +16,7 @@ from fused_engine.api.routers.dashboard_stats import (
     ht_linearized_f1_variance,
 )
 from fused_engine.api.routers.dashboard_stats.survey_ci import wendell_schmee_joint_upper
+from tests.conftest import capped_examples
 
 
 def _rows(band: int, tp: int, fp: int, fn: int, tn: int) -> list[dict[str, Any]]:
@@ -107,7 +108,7 @@ def test_pr43_130_ht_linearized_f1_variance_zero_denom_returns_zero() -> None:
     n_h=st.integers(min_value=5, max_value=19),
     l_strata=st.integers(min_value=1, max_value=4),
 )
-@settings(max_examples=30, deadline=None)
+@settings(max_examples=capped_examples(30), deadline=None)
 def test_property_joint_ws_subadditive_and_finite(n_pop: int, n_h: int, l_strata: int) -> None:
     """Property: Joint WS bound across L identical strata is strictly <= L * single-stratum bound and >= single bound."""
     single = wendell_schmee_joint_upper([(float(n_pop), n_h)], alpha=0.025)
@@ -153,7 +154,7 @@ def test_joint_ws_exact_ceil_counterexample_matches_greedy() -> None:
         max_size=4,
     )
 )
-@settings(max_examples=50, deadline=None)
+@settings(max_examples=capped_examples(50), deadline=None)
 def test_property_joint_ws_matches_exact_greedy_waterfill(strata: list[tuple[int, int]]) -> None:
     """Property: Binary-search + greedy integer WS solver must equal exact greedy water-filling on small strata."""
     caps = [min(n - nh, 4) for n, nh in strata]

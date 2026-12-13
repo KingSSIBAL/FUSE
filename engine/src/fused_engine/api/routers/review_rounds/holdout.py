@@ -4,18 +4,27 @@ from __future__ import annotations
 
 import contextlib
 import math
+import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
 from fastapi import status
 from sqlalchemy import select, text
 
 from fused_engine.api.deps import prob
 from fused_engine.api.routers.review_common import is_holdout_round, round_labeled_counts, round_to_response
-from fused_engine.api.routers.review_rounds.sampling import _nonempty_table, _resolve_active_pool_sources
+from fused_engine.api.routers.review_rounds.sampling import (
+    _canon_batch_src,
+    _describe_pool_source,
+    _nonempty_table,
+    _norm_src_sql,
+    _PoolSourceMeta,
+    _resolve_active_pool_sources,
+)
 from fused_engine.predict import scored_files_cover_cutpoint
-from fused_engine.review import estimate_active_inference_metrics_duckdb
+from fused_engine.review import compute_oasis_f1_propensities_duckdb, estimate_active_inference_metrics_duckdb
 from fused_engine.schemas import HoldoutSampleRequest
 from fused_engine.schemas.review_outputs import (
     HoldoutSampleDetailResponse,
@@ -27,6 +36,7 @@ from fused_engine.sqlutil import (
     escape_identifier,
     match_probability_sql,
     match_weight_to_probability,
+    preferred_uid_from_cfg,
     resolve_project_seed,
     sql_str,
 )
@@ -219,18 +229,130 @@ def _pool_prob_source_sql(con: DuckCon, pool_src: Any) -> str | None:
     return match_probability_sql(src_expr, cols)
 
 
+def _load_active_decided_labels(store: ProjectStore, label_set_id: str) -> list[tuple[str, str, str, str, float]]:
+    sql = (
+        "SELECT lc.src_l, CAST(lc.uid_l AS TEXT), lc.src_r, CAST(lc.uid_r AS TEXT), lc.clerical_match_score "
+        "FROM labels_current lc JOIN label_sets ls ON ls.id = lc.label_set_id "
+        "WHERE ls.kind != 'holdout' AND lc.label_set_id = :lsid "
+        "AND typeof(lc.clerical_match_score) IN ('real', 'integer') "
+        "AND lc.clerical_match_score >= 0.0 AND lc.clerical_match_score <= 1.0 "
+        "ORDER BY lc.created_at DESC, lc.id DESC"
+    )
+    with store.get_sqlite_session() as session:
+        rows = session.execute(text(sql), {"lsid": label_set_id}).fetchall()
+    out: list[tuple[str, str, str, str, float]] = []
+    seen: set[tuple[str, str, str, str]] = set()
+    for sl, ul, sr, ur, raw_score in rows:
+        a, b = sorted(((_canon_batch_src(sl), str(ul)), (_canon_batch_src(sr), str(ur))))
+        key = (*a, *b)
+        if key not in seen:
+            seen.add(key)
+            out.append((*key, 1.0 if float(raw_score) >= 0.5 else 0.0))
+    return out
+
+
+def _run_oasis_metrics_with_labels(
+    con: DuckCon, meta: _PoolSourceMeta, decided: list[tuple[str, str, str, str, float]], thr_p: float
+) -> dict[str, float] | None:
+    pop_tbl = f"_fuse_oasis_pop_{uuid.uuid4().hex}"
+    lbl_tbl = f"_fuse_oasis_lbl_{uuid.uuid4().hex}"
+    q_pop, q_lbl = escape_identifier(pop_tbl), escape_identifier(lbl_tbl)
+    q_uid_l, q_uid_r = escape_identifier(meta.uid_l), escape_identifier(meta.uid_r)
+    ns_l, ns_r = _norm_src_sql(meta.src_l_expr), _norm_src_sql(meta.src_r_expr)
+    prop_tbl: str | None = None
+    try:
+        con.execute(
+            f"CREATE OR REPLACE TEMP TABLE {q_pop} AS "  # noqa: S608
+            f"SELECT ROW_NUMBER() OVER (ORDER BY ns_l ASC, u_l ASC, ns_r ASC, u_r ASC) - 1 AS row_idx, "
+            f"       ns_l, u_l, ns_r, u_r, match_probability "
+            f"FROM ("
+            f"  SELECT {ns_l} AS ns_l, CAST({q_uid_l} AS VARCHAR) AS u_l, "
+            f"         {ns_r} AS ns_r, CAST({q_uid_r} AS VARCHAR) AS u_r, "
+            f"         LEAST(1.0, GREATEST(0.0, CAST({meta.mp_expr} AS DOUBLE))) AS match_probability "
+            f"  FROM {meta.src_expr} "
+            f"  WHERE ({meta.mp_expr}) IS NOT NULL AND isfinite(CAST({meta.mp_expr} AS DOUBLE))"
+            f")"
+        )
+        prop_tbl, n_pop = compute_oasis_f1_propensities_duckdb(
+            con,
+            f"SELECT row_idx, match_probability FROM {q_pop}",  # noqa: S608
+            prob_col="match_probability",
+            threshold_p=thr_p,
+            order_by="row_idx ASC",
+        )
+        if not n_pop:
+            return None
+        lbl_rows = [
+            {"lbl_idx": idx, "s1": a, "u1": b, "s2": c, "u2": d, "y": y_val}
+            for idx, (s1, u1, s2, u2, y_val) in enumerate(decided)
+            for a, b, c, d in ((s1, u1, s2, u2), (s2, u2, s1, u1))
+        ]
+        lbl_schema = pa.schema(
+            [
+                ("lbl_idx", pa.int64()),
+                ("s1", pa.string()),
+                ("u1", pa.string()),
+                ("s2", pa.string()),
+                ("u2", pa.string()),
+                ("y", pa.float64()),
+            ]
+        )
+        con.register(lbl_tbl, pa.Table.from_pylist(lbl_rows, schema=lbl_schema))
+        q_prop = escape_identifier(prop_tbl)
+        join_pred = (
+            "p.u_l = l.u1 AND p.u_r = l.u2 "
+            "AND (l.s1 = 'default' OR p.ns_l = 'default' OR p.ns_l = l.s1) "
+            "AND (l.s2 = 'default' OR p.ns_r = 'default' OR p.ns_r = l.s2)"
+        )
+        matched = con.execute(
+            f"SELECT mp, y, prop FROM ("  # noqa: S608
+            f"  SELECT p.match_probability AS mp, l.y AS y, "
+            f"         COALESCE(pr.propensity, 1.0 / CAST({int(n_pop)} AS DOUBLE)) AS prop "
+            f"  FROM {q_lbl} l "
+            f"  JOIN {q_pop} p ON ({join_pred}) "
+            f"  LEFT JOIN {q_prop} pr ON pr.row_idx = p.row_idx "
+            f"  QUALIFY ROW_NUMBER() OVER (PARTITION BY l.lbl_idx ORDER BY p.row_idx ASC) = 1"
+            f") WHERE prop IS NOT NULL AND isfinite(prop) AND prop > 0.0"
+        ).fetchall()
+        sample_rows = [(float(mp), float(y_val), float(prop)) for mp, y_val, prop in matched]
+        return estimate_active_inference_metrics_duckdb(
+            con,
+            f"SELECT match_probability FROM {q_pop}",  # noqa: S608
+            sample_rows,
+            threshold_p=thr_p,
+        )
+    finally:
+        with contextlib.suppress(Exception):
+            con.unregister(lbl_tbl)
+        with contextlib.suppress(Exception):
+            con.execute(f"DROP TABLE IF EXISTS {q_pop}")
+        if prop_tbl:
+            with contextlib.suppress(Exception):
+                con.execute(f"DROP TABLE IF EXISTS {escape_identifier(prop_tbl)}")
+
+
 def _compute_round_oasis_metrics(
-    store: ProjectStore, model_ver: str, threshold_w: float
+    store: ProjectStore, model_ver: str, threshold_w: float, label_set_id: str
 ) -> OasisActiveInferenceMetrics | None:
+    if not math.isfinite(float(threshold_w)):
+        return None
+    thr_p = match_weight_to_probability(float(threshold_w))
+    decided: list[tuple[str, str, str, str, float]] = []
+    with contextlib.suppress(Exception):
+        decided = _load_active_decided_labels(store, label_set_id)
     with contextlib.suppress(Exception), contextlib.closing(store.get_duckdb_cursor()) as con:
         pool_src, _ = _resolve_active_pool_sources(con, store, model_ver)
-        if not (prob_sql := _pool_prob_source_sql(con, pool_src)):
-            return None
-        if not math.isfinite(float(threshold_w)):
-            return None
-        thr_p = match_weight_to_probability(float(threshold_w))
-        res = estimate_active_inference_metrics_duckdb(con, prob_sql, [], threshold_p=thr_p)
-        if res["population_size"] <= 0.0:
+        res: dict[str, float] | None = None
+        if decided:
+            pref_uid = preferred_uid_from_cfg(store.read_config())
+            meta = _describe_pool_source(con, pool_src, preferred_uid=pref_uid)
+            if meta is not None:
+                res = _run_oasis_metrics_with_labels(con, meta, decided, thr_p)
+        if res is None:
+            if not (prob_sql := _pool_prob_source_sql(con, pool_src)):
+                return None
+            res = estimate_active_inference_metrics_duckdb(con, prob_sql, [], threshold_p=thr_p)
+        if not res["population_size"]:
             return None
         return OasisActiveInferenceMetrics(
             precision=res["precision"],

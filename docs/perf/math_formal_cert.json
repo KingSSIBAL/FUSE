@@ -1,9 +1,9 @@
 {
   "schema_version": 1,
-  "git_commit": "1f158a12e3c9edc09bc4e4c6bc104c40d1623604",
+  "git_commit": "5e76480adb062cfe042faa31419ab4a2fab52734",
   "source_sha256": {
     "engine/src/fused_engine/api/routers/dashboard_stats/__init__.py": "ac1d1ef4a64193fd36eac9fa737bf4db7efea7dfef53f7ee57a8346a226db954",
-    "engine/src/fused_engine/api/routers/dashboard_stats/survey_ci.py": "11abbc7d12995f3ed27fced7182db046ebe85ab491e3403b95ffdb924fc78000",
+    "engine/src/fused_engine/api/routers/dashboard_stats/survey_ci.py": "a20c7f4c9e50ea5d7988c832173f550acb537e284199e2f38921dc9b150229f7",
     "engine/src/fused_engine/cluster/correlation/constraints.py": "85331c71574cc0e9ef0de44df8472b076a9096d58a74fc4c827b810198eac2b2",
     "engine/src/fused_engine/cluster/correlation/topology.py": "ac74a8a94ca71ed6f2a20a0b32c271710279adccea680480c80f6e5771c1832e",
     "engine/src/fused_engine/cluster/incremental_drift.py": "56b5bac985acf24d979088e40ee218702bf7f9abb6bca0ad0c1213b23e564a4a",
@@ -17,7 +17,7 @@
     "engine/src/fused_engine/splink_layer/em/probabilities.py": "15153a1bfc32c84808592a92bbc93aa72731a7b114a40e36ab425987932b4bb9",
     "engine/src/fused_engine/splink_layer/evaluation/truth_space.py": "1743efaf2f920ffe6853a098db82975d03cfc492c5c4284af6588679bb7586d2"
   },
-  "generated_at_utc": "2026-12-12T22:20:16.857771+00:00",
+  "generated_at_utc": "2026-12-13T07:55:51.213669+00:00",
   "oracle_versions": {
     "z3": "5.5.0",
     "scipy": "1.18.1",
@@ -25,7 +25,7 @@
     "sympy": "1.14.0",
     "networkx": "3.7"
   },
-  "elapsed_seconds": 24.245,
+  "elapsed_seconds": 22.039,
   "checks_passed": 21,
   "checks_total": 21,
   "all_passed": true,
@@ -87,7 +87,7 @@
       },
       "checks_passed": 4,
       "checks_total": 4,
-      "elapsed_seconds": 3.72
+      "elapsed_seconds": 3.379
     },
     "pillar_2_exact_enumeration_minimax": {
       "passed": true,
@@ -194,7 +194,7 @@
       },
       "checks_passed": 5,
       "checks_total": 5,
-      "elapsed_seconds": 17.586
+      "elapsed_seconds": 16.1
     },
     "pillar_3_sympy_algebraic_kkt": {
       "passed": true,
@@ -255,7 +255,7 @@
       },
       "checks_passed": 5,
       "checks_total": 5,
-      "elapsed_seconds": 1.124
+      "elapsed_seconds": 0.989
     },
     "pillar_4_independent_library_oracles": {
       "passed": true,
@@ -263,15 +263,15 @@
         "4_1a_betainc_and_ppf_mpmath50_scipy": {
           "passed": true,
           "betainc_cases": 13,
-          "betainc_max_err_mpmath50": 1.2279066652354231e-13,
+          "betainc_max_err_mpmath50": 1.3422596367718143e-13,
           "betainc_max_err_scipy": 5.319966689398825e-12,
           "betainc_asymmetric_max_err_scipy": 9.954074009499436e-08,
           "beta_ppf_cases": 7,
-          "beta_ppf_max_err_scipy": 4.6629367034256575e-15
+          "beta_ppf_max_err_scipy": 2.6645352591003757e-15
         },
         "4_1b_student_t_and_wendell_schmee": {
           "passed": true,
-          "survey_t975_max_rel_err": 1.1795393141154403e-10,
+          "survey_t975_max_rel_err": 2.3498613531516973e-12,
           "imputation_t975_max_rel_err": 4.331369705770879e-12,
           "imputation_t975_mpmath_tail_err": 1.5126788710517758e-15,
           "imputation_df_1e3_safe_cap_verified": true,
@@ -325,7 +325,7 @@
       },
       "checks_passed": 7,
       "checks_total": 7,
-      "elapsed_seconds": 1.742
+      "elapsed_seconds": 1.537
     }
   }
 }

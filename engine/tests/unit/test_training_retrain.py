@@ -23,6 +23,7 @@ from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.predict import score_pool_pairs
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -3619,7 +3620,7 @@ def test_retrain_threshold_shrinkage_hypothesis_invariants() -> None:
 
     import fused_engine.training.retrain_thresholds as rt_mod
 
-    @hyp_settings(max_examples=50, deadline=None)
+    @hyp_settings(max_examples=capped_examples(50), deadline=None)
     @given(
         scores_pos=st.lists(
             st.floats(min_value=-4.0, max_value=10.0, allow_nan=False, allow_infinity=False), min_size=3, max_size=12
@@ -4069,3 +4070,124 @@ def test_retrain_oof_end_to_end_prior_linker_and_tf_materialization(
     assert len(oof_calls) == 1
     assert oof_calls[0]["n_folds"] == 2
     assert any(c["cache_dir"] is not None and c["force"] is False for c in tf_mat_calls)
+
+
+def test_cleanlab_filter_empty_unmatched_missing_table_and_threshold_boundary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify filter_suspected_mislabels_in_table returns 0 on empty/unmatched tables, skips missing tables, and thresholds at 0.5."""
+    import fused_engine.training.cleanlab_filter as cl_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE lbl_empty (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, clerical_match_score DOUBLE);"
+        )
+        assert cl_mod.filter_suspected_mislabels_in_table(con, "lbl_empty", {}, {}, {}, tmp_path) == 0
+
+        con.execute(
+            "CREATE TABLE src_alpha (rec_id VARCHAR, fn VARCHAR); "
+            "INSERT INTO src_alpha VALUES ('1', 'Alice'), ('2', 'Bob'), ('3', 'Cara'), ('4', 'Dan'); "
+            "CREATE TABLE src_beta (rec_id VARCHAR, fn VARCHAR); "
+            "INSERT INTO src_beta VALUES ('1', 'Zed_Beta');"
+        )
+        con.execute(
+            "CREATE TABLE lbl_unmatched (rec_id_l VARCHAR, source_dataset_l VARCHAR, rec_id_r VARCHAR, source_dataset_r VARCHAR, clerical_match_score DOUBLE); "
+            "INSERT INTO lbl_unmatched VALUES ('999', 'alpha', '998', 'alpha', 1.0);"
+        )
+        assert (
+            cl_mod.filter_suspected_mislabels_in_table(
+                con, "lbl_unmatched", {"Src_Alpha": "src_alpha"}, {"unique_id_column_name": "rec_id"}, {}, tmp_path
+            )
+            == 0
+        )
+
+        # Pair with missing right record is skipped without aborting subsequent valid pairs; mixed-case source alias resolves via canonical lower key.
+        con.execute(
+            "CREATE TABLE lbl_mix (rec_id_l VARCHAR, source_dataset_l VARCHAR, rec_id_r VARCHAR, source_dataset_r VARCHAR, clerical_match_score DOUBLE); "
+            "INSERT INTO lbl_mix VALUES "
+            "('1', 'alpha', '999', 'alpha', 1.0), "
+            "('1', 'beta', '2', 'unknown_src', 0.5), "
+            "('1', 'alpha', '3', 'alpha', 0.49), "
+            "('2', 'alpha', '4', 'alpha', 1.0), "
+            "('3', 'alpha', '4', 'alpha', 0.0);"
+        )
+        captured: dict[str, Any] = {}
+
+        def _fake_score(
+            _con: Any, _s: Any, _td: Any, pairs: list[tuple[dict[str, Any], dict[str, Any]]], **_kw: Any
+        ) -> list[dict[str, Any]]:
+            captured["pairs"] = pairs
+            return [{"gamma_fn": True}, {"gamma_fn": float("nan")}, {"gamma_fn": None}, {"gamma_fn": 2.5}]
+
+        def _fake_detect(
+            features: list[tuple[float, ...]], labels: list[int], *, seed: int = 0
+        ) -> tuple[list[bool], list[int]]:
+            captured["features"] = features
+            captured["labels"] = labels
+            captured["seed"] = seed
+            return [True, False, True, True], [1]
+
+        monkeypatch.setattr(cl_mod, "score_pairs_wide", _fake_score)
+        monkeypatch.setattr(cl_mod, "detect_noisy_labels_confident_learning", _fake_detect)
+        excluded = cl_mod.filter_suspected_mislabels_in_table(
+            con,
+            "lbl_mix",
+            {"Src_Alpha": "src_alpha", "Src_Beta": "src_beta"},
+            {"unique_id_column_name": "rec_id"},
+            {},
+            tmp_path,
+        )
+        assert excluded == 1
+        assert captured["seed"] == 42
+        assert captured["labels"] == [0, 1, 1, 0]
+        assert captured["features"] == [(0.0,), (0.0,), (0.0,), (2.5,)]
+        # Verify canonical source lookup picked src_beta ('Zed_Beta') for ('1', 'beta') rather than by_uid ('Alice'),
+        # while 'unknown_src' fell back to by_uid ('Bob').
+        beta_pair = [p for p in captured["pairs"] if p[0]["fn"] == "Zed_Beta"]
+        assert len(beta_pair) == 1
+        assert beta_pair[0][1]["fn"] == "Bob"
+    finally:
+        con.close()
+
+
+def test_cleanlab_filter_uid_column_fallbacks_and_default_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _fetch_records_map falls back cleanly from preferred uid -> unique_id -> cols[0]."""
+    import fused_engine.training.cleanlab_filter as cl_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        # Table 1 has (tag, unique_id) with empty settings -> must resolve unique_id, not cols[0].
+        con.execute(
+            "CREATE TABLE t_uid (tag VARCHAR, unique_id VARCHAR); INSERT INTO t_uid VALUES ('x', 'u1'), ('y', 'u2');"
+        )
+        # Table 2 has (first_pk, name) with no unique_id -> must resolve cols[0] ('first_pk'), not cols[1].
+        con.execute(
+            "CREATE TABLE t_first (first_pk VARCHAR, name VARCHAR); INSERT INTO t_first VALUES ('p1', 'n1'), ('p2', 'n2');"
+        )
+        con.execute(
+            "CREATE TABLE lbl_fb (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, clerical_match_score DOUBLE); "
+            "INSERT INTO lbl_fb VALUES ('u1', 's1', 'u2', 's1', 1.0), ('p1', 's2', 'p2', 's2', 0.0);"
+        )
+        seen_pairs: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+        def _fake_score(
+            _con: Any, _s: Any, _td: Any, pairs: list[tuple[dict[str, Any], dict[str, Any]]], **_kw: Any
+        ) -> list[dict[str, Any]]:
+            seen_pairs.extend(pairs)
+            return [{"match_weight": 3.0}, {"match_weight": -2.0}]
+
+        monkeypatch.setattr(cl_mod, "score_pairs_wide", _fake_score)
+        monkeypatch.setattr(cl_mod, "detect_noisy_labels_confident_learning", lambda _f, _l, **_kw: ([True, True], []))
+        assert (
+            cl_mod.filter_suspected_mislabels_in_table(
+                con, "lbl_fb", {"s1": "t_uid", "s2": "t_first"}, {}, {}, tmp_path
+            )
+            == 0
+        )
+        assert len(seen_pairs) == 2
+        assert {p[0].get("unique_id") or p[0].get("first_pk") for p in seen_pairs} == {"u1", "p1"}
+    finally:
+        con.close()

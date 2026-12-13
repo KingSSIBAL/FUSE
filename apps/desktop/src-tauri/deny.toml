@@ -6,6 +6,9 @@ targets = [{ triple = "x86_64-pc-windows-msvc" }]
 [advisories]
 version = 2
 yanked = "deny"
+unmaintained = "workspace"
+# cargo-deny v2 uses LintScope ("all" denies unsound advisories across workspace + transitive deps).
+unsound = "all"
 
 [licenses]
 version = 2

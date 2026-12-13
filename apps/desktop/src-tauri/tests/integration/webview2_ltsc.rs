@@ -1,11 +1,6 @@
 //! Integration tests for Windows 10 LTSC / air-gapped `WebView2` pre-launch detection.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{unique_temp_dir, EnvVarGuard, TestResult, ENV_LOCK};
+use crate::common::{unique_temp_dir, EnvVarGuard, TestResult, ENV_LOCK};
 use fuse_desktop_lib::{
     build_missing_webview2_dialog_command, default_evergreen_install_dirs,
     detect_webview2_runtime_with, ensure_webview2_available, ensure_webview2_available_with,
@@ -14,7 +9,6 @@ use fuse_desktop_lib::{
     SIMULATE_MISSING_WEBVIEW2_ENV, WEBVIEW2_MISSING_TITLE,
 };
 use std::collections::HashMap;
-use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -210,7 +204,10 @@ fn format_missing_webview2_message_gives_offline_ltsc_guidance() {
 fn dialog_command_passes_untrusted_text_strictly_via_env_vars() {
     let payload = "bad'\"$(whoami);calc.exe";
     let cmd = build_missing_webview2_dialog_command(WEBVIEW2_MISSING_TITLE, payload);
-    assert_eq!(cmd.get_program(), OsStr::new("powershell.exe"));
+    assert_eq!(
+        cmd.get_program(),
+        fuse_desktop_lib::webview2_check::resolve_powershell_exe_path().as_os_str()
+    );
 
     let args: Vec<String> = cmd
         .get_args()

@@ -13,6 +13,7 @@ import pyarrow.parquet as pq
 from fused_engine import blocking as bc
 from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
+from fused_engine.predict.calibration import annotate_parquet_with_beta_calibration, extract_beta_calibration_params
 from fused_engine.predict.chunked import score_pairs_chunked
 from fused_engine.predict.metablock import _block_and_metablock
 from fused_engine.predict.pool import _finalize_review_pool, _find_prior_pool, _write_pool_link_type
@@ -278,11 +279,14 @@ def _run_pool_rescore_fast_path(
     linker: Linker,
     *,
     seed: int = 42,
+    beta_params: tuple[float, float, float] | None = None,
 ) -> None:
     sync_active = _pkg_attr("_sync_active_blocking_hash", _sync_active_blocking_hash)
     ctx.check_cancelled()
     ctx.report_progress(500, _PROGRESS_TOTAL, eta_s=2)
     _sp.score_pool_pairs(linker, prev_pool, pfile, threshold_match_weight=None, overwrite=True)
+    if beta_params is not None:
+        annotate_parquet_with_beta_calibration(con, pfile, beta_params)
     _write_pool_link_type(pfile, eff_link_type, seed=seed)
     ctx.record_checkpoint("pool", "0_0", str(pfile), pq.read_metadata(pfile).num_rows, 0)
     _sync_model_blocking_hash(ctx, mv, bhash)
@@ -300,15 +304,54 @@ def _score_and_persist_chunks(
     linker: Linker,
     floor: float,
     ctx: JobContext,
+    beta_params: tuple[float, float, float] | None = None,
 ) -> list[Path]:
     score_fn = _pkg_attr("score_pairs_chunked", score_pairs_chunked)
     _invalidate_stale_scored_floor(sdir, floor)
     sfiles: list[Path] = score_fn(
         con, bdir, sdir, linker=linker, threshold_match_weight=floor, ctx=ctx, blocked_files=bfiles
     )
+    if beta_params is not None:
+        for sf in sfiles:
+            annotate_parquet_with_beta_calibration(con, sf, beta_params)
     _prune_stale_pair_files(bdir, bfiles, sdir, sfiles)
     write_scored_floor(sdir, floor)
     return sfiles
+
+
+def _resolve_predict_beta_params(
+    mv: ModelVersion | None, params: Mapping[str, Any]
+) -> tuple[float, float, float] | None:
+    return extract_beta_calibration_params(mv) if bool(params.get("use_beta_calibration", False)) else None
+
+
+def _finalize_and_calibrate_pool(
+    con: duckdb.DuckDBPyConnection,
+    ctx: JobContext,
+    mv: ModelVersion | None,
+    base_dir: Path,
+    bhash: str,
+    params: dict[str, Any],
+    sfiles: list[Path],
+    pfile: Path,
+    center: float,
+    pool_size: int,
+    eff_link_type: str,
+    sdict: dict[str, Any],
+    mode: str,
+    *,
+    eff_seed: int,
+    beta_params: tuple[float, float, float] | None,
+) -> None:
+    sync_active = _pkg_attr("_sync_active_blocking_hash", _sync_active_blocking_hash)
+    _sync_model_blocking_hash(ctx, mv, bhash)
+    cfg = sync_active(ctx, bhash)
+    if not ctx.store.in_memory:
+        _restore_scored_pairs_count(ctx, base_dir, bhash, cfg)
+    _finalize_review_pool(con, ctx, cfg, params, sfiles, pfile, center, pool_size, eff_link_type, sdict, mode)
+    if beta_params is not None and pfile.is_file():
+        annotate_parquet_with_beta_calibration(con, pfile, beta_params)
+        _write_pool_link_type(pfile, eff_link_type, seed=eff_seed)
 
 
 def run_predict_job(ctx: JobContext) -> None:
@@ -317,12 +360,12 @@ def run_predict_job(ctx: JobContext) -> None:
     linker: Linker | None = None
     temp_views: list[str] = []
     psize_default = int(_pkg_attr("BLOCKING_PARTITION_SIZE", BLOCKING_PARTITION_SIZE))
-    sync_active = _pkg_attr("_sync_active_blocking_hash", _sync_active_blocking_hash)
     try:
         params = ctx.params or {}
         mode, pool_size = str(params.get("mode", "pool")).lower(), int(params.get("pool_size") or 200_000)
         partition_size = max(1, int(cs)) if (cs := params.get("chunk_size")) is not None else psize_default
         mv, mver, center, floor = _resolve_predict_model(ctx, params)
+        beta_params = _resolve_predict_beta_params(mv, params)
         ctx.report_progress(0, _PROGRESS_TOTAL, eta_s=10)
         ctx.check_cancelled()
         cfg = ctx.store.read_config()
@@ -360,7 +403,18 @@ def run_predict_job(ctx: JobContext) -> None:
         ):
             linker = _create_predict_linker(con, aligned_tables, sdict, temp_dir, ctx.store)
             _run_pool_rescore_fast_path(
-                con, ctx, mv, cfg, base_dir, bhash, prev_pool, pfile, eff_link_type, linker, seed=eff_seed
+                con,
+                ctx,
+                mv,
+                cfg,
+                base_dir,
+                bhash,
+                prev_pool,
+                pfile,
+                eff_link_type,
+                linker,
+                seed=eff_seed,
+                beta_params=beta_params,
             )
             return
         nchunks = _resolve_num_chunks(con, ctx, params, tbl_map, rules, base_dir, eff_link_type)
@@ -383,12 +437,26 @@ def run_predict_job(ctx: JobContext) -> None:
         )
         ctx.check_cancelled()
         ctx.report_progress(500, _PROGRESS_TOTAL, eta_s=4)
-        sfiles = _score_and_persist_chunks(con, bdir, sdir, bfiles, linker=linker, floor=floor, ctx=ctx)
-        _sync_model_blocking_hash(ctx, mv, bhash)
-        cfg = sync_active(ctx, bhash)
-        if not ctx.store.in_memory:
-            _restore_scored_pairs_count(ctx, base_dir, bhash, cfg)
-        _finalize_review_pool(con, ctx, cfg, params, sfiles, pfile, center, pool_size, eff_link_type, sdict, mode)
+        sfiles = _score_and_persist_chunks(
+            con, bdir, sdir, bfiles, linker=linker, floor=floor, ctx=ctx, beta_params=beta_params
+        )
+        _finalize_and_calibrate_pool(
+            con,
+            ctx,
+            mv,
+            base_dir,
+            bhash,
+            params,
+            sfiles,
+            pfile,
+            center,
+            pool_size,
+            eff_link_type,
+            sdict,
+            mode,
+            eff_seed=eff_seed,
+            beta_params=beta_params,
+        )
         ctx.report_progress(_PROGRESS_TOTAL, _PROGRESS_TOTAL, eta_s=0)
     finally:
         _cleanup_predict_cursor(con, linker, temp_views=temp_views)

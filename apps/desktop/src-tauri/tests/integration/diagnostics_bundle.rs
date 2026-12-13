@@ -1,12 +1,7 @@
 //! Integration tests for native diagnostics `.zip` bundle creation,
 //! PII/token redaction edge cases, offline degradation, and loopback proxy bypass.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{
+use crate::common::{
     read_zip_entries, unique_temp_dir, EnvVarGuard, MockHttpResponse, MockHttpServer, TestResult,
     ENV_LOCK,
 };

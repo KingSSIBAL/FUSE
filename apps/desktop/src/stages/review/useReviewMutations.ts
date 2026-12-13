@@ -10,10 +10,7 @@ import {
   submitLabelApiV1ReviewLabelsPost,
   updateRoundCursorApiV1ReviewRoundsRoundIdCursorPut,
 } from '@/api/generated/endpoints';
-import type {
-  ReviewCursorUpdateRequestStatus,
-  ReviewLabelSubmitRequestQueueSource,
-} from '@/api/generated/model';
+import type { ReviewCursorUpdateRequestStatus, ReviewLabelSubmitRequestQueueSource } from '@/api/generated/model';
 import { queryKeys } from '@/api/queryKeys';
 import type { EngineStatus } from '@/context/EngineContext';
 import type { SltDecisionPayload } from '@/features/review/SltIframeBridge';
@@ -55,6 +52,8 @@ export function useReviewMutations(p: {
   hideScores: boolean;
   totalPairs: number;
   activePairKey: string | null;
+  samplingStrategy?: 'cte' | 'oasis' | undefined;
+  lttClericalOnly?: boolean | undefined;
   onPostDecision?: ((payload: SltDecisionPayload) => void) | undefined;
   setRoundsError: (err: string | null) => void;
   setIsStartingRound: (v: boolean) => void;
@@ -86,6 +85,8 @@ export function useReviewMutations(p: {
     hideScores,
     totalPairs,
     activePairKey,
+    samplingStrategy = 'cte',
+    lttClericalOnly = false,
     onPostDecision,
     setRoundsError,
     setIsStartingRound,
@@ -95,70 +96,84 @@ export function useReviewMutations(p: {
     syncRoundProgress,
   } = p;
 
-  const handleStartRound = useCallback(async () => {
-    if (!client || !mountedRef.current || startingRoundRef.current) return;
-    const guard = seqRef.current;
-    const act = ++startRoundSeqRef.current;
-    const reqProject = useUIStore.getState().currentProjectId;
-    const isStale = () =>
-      !mountedRef.current ||
-      guard !== seqRef.current ||
-      act !== startRoundSeqRef.current ||
-      useUIStore.getState().currentProjectId !== reqProject;
-    startingRoundRef.current = true;
-    setIsStartingRound(true);
-    try {
-      setRoundsError(null);
-      const sets = unwrap(await listLabelSetsApiV1ReviewLabelSetsGet({ client }));
-      if (isStale()) return;
-      let setId = Array.isArray(sets)
-        ? (sets.find((s) => s.kind === 'human') ?? sets.find((s) => !s.kind || (s.kind !== 'holdout' && s.kind !== 'imported')))?.id
-        : undefined;
-      if (!setId) {
-        const created = unwrap(
-          await createLabelSetApiV1ReviewLabelSetsPost({ name: 'Default Review Set', kind: 'human' }, { client }),
+  const handleStartRound = useCallback(
+    async (opts?: { samplingStrategy?: 'cte' | 'oasis'; lttClericalOnly?: boolean }) => {
+      if (!client || !mountedRef.current || startingRoundRef.current) return;
+      const effStrategy = opts?.samplingStrategy ?? samplingStrategy;
+      const effLttOnly = opts?.lttClericalOnly ?? lttClericalOnly;
+      const guard = seqRef.current;
+      const act = ++startRoundSeqRef.current;
+      const reqProject = useUIStore.getState().currentProjectId;
+      const isStale = () =>
+        !mountedRef.current ||
+        guard !== seqRef.current ||
+        act !== startRoundSeqRef.current ||
+        useUIStore.getState().currentProjectId !== reqProject;
+      startingRoundRef.current = true;
+      setIsStartingRound(true);
+      try {
+        setRoundsError(null);
+        const sets = unwrap(await listLabelSetsApiV1ReviewLabelSetsGet({ client }));
+        if (isStale()) return;
+        let setId = Array.isArray(sets)
+          ? (sets.find((s) => s.kind === 'human') ?? sets.find((s) => !s.kind || (s.kind !== 'holdout' && s.kind !== 'imported')))?.id
+          : undefined;
+        if (!setId) {
+          const created = unwrap(
+            await createLabelSetApiV1ReviewLabelSetsPost({ name: 'Default Review Set', kind: 'human' }, { client }),
+          );
+          if (isStale()) return;
+          setId = created.id;
+        }
+        const createdRound = unwrap(
+          await createReviewRoundApiV1ReviewRoundsPost(
+            {
+              label_set_id: setId,
+              ...(effStrategy === 'oasis' ? { sampling_strategy: 'oasis' } : {}),
+              ...(effLttOnly ? { ltt_clerical_only: true } : {}),
+            },
+            { client },
+          ),
         );
         if (isStale()) return;
-        setId = created.id;
+        preferredRoundIdRef.current = createdRound.id ?? null;
+        preferHoldoutRef.current = false;
+        resumedIdxRef.current = 0;
+        priorLabeledRef.current = null;
+        decidedIdxRef.current = null;
+        useReviewStore.getState().resetReviewStore();
+        triggerRefresh();
+      } catch (e: unknown) {
+        if (!isStale()) setRoundsError(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (
+          guard === seqRef.current &&
+          act === startRoundSeqRef.current &&
+          useUIStore.getState().currentProjectId === reqProject
+        ) {
+          startingRoundRef.current = false;
+          if (mountedRef.current) setIsStartingRound(false);
+        }
       }
-      const createdRound = unwrap(await createReviewRoundApiV1ReviewRoundsPost({ label_set_id: setId }, { client }));
-      if (isStale()) return;
-      preferredRoundIdRef.current = createdRound?.id ?? null;
-      preferHoldoutRef.current = false;
-      const prevRoundId = useReviewStore.getState().activeRoundId;
-      if (prevRoundId) useReviewStore.getState().clearRoundResumeState(resumeKey(reqProject, prevRoundId));
-      resumedIdxRef.current = 0;
-      priorLabeledRef.current = null;
-      decidedIdxRef.current = null;
-      useReviewStore.getState().resetReviewStore();
-      triggerRefresh();
-    } catch (e: unknown) {
-      if (!isStale()) setRoundsError(e instanceof Error ? e.message : String(e));
-    } finally {
-      if (
-        guard === seqRef.current &&
-        act === startRoundSeqRef.current &&
-        useUIStore.getState().currentProjectId === reqProject
-      ) {
-        startingRoundRef.current = false;
-        if (mountedRef.current) setIsStartingRound(false);
-      }
-    }
-  }, [
-    client,
-    mountedRef,
-    seqRef,
-    startingRoundRef,
-    startRoundSeqRef,
-    preferredRoundIdRef,
-    preferHoldoutRef,
-    resumedIdxRef,
-    priorLabeledRef,
-    decidedIdxRef,
-    setRoundsError,
-    setIsStartingRound,
-    triggerRefresh,
-  ]);
+    },
+    [
+      client,
+      mountedRef,
+      seqRef,
+      startingRoundRef,
+      startRoundSeqRef,
+      preferredRoundIdRef,
+      preferHoldoutRef,
+      resumedIdxRef,
+      priorLabeledRef,
+      decidedIdxRef,
+      samplingStrategy,
+      lttClericalOnly,
+      setRoundsError,
+      setIsStartingRound,
+      triggerRefresh,
+    ],
+  );
 
   const syncCursor = useCallback(
     (payload?: { current_index: number; status?: ReviewCursorUpdateRequestStatus }) => {

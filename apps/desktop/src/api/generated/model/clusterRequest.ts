@@ -6,12 +6,14 @@
  * OpenAPI spec version: 0.8.0
  */
 import type { ClusterRequestMethod } from './clusterRequestMethod.ts';
+import type { ClusterRequestThresholdPreset } from './clusterRequestThresholdPreset.ts';
 import type { ClusterRequestTiesMethod } from './clusterRequestTiesMethod.ts';
 
 export interface ClusterRequest {
   model_version?: string | null;
   threshold?: number | null;
   threshold_match_weight?: number | null;
+  threshold_preset?: ClusterRequestThresholdPreset;
   auto_threshold?: boolean | null;
   method?: ClusterRequestMethod;
   ties_method?: ClusterRequestTiesMethod;

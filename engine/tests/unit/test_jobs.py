@@ -33,13 +33,14 @@ from fused_engine.jobs.context import (
 from fused_engine.jobs.events import EngineEvent, EventBus, event_bus
 from fused_engine.jobs.manager import JobManager, boot_recover
 from fused_engine.storage.models import Job, JobCheckpoint
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from httpx import AsyncClient
 
     from fused_engine.storage.store import ProjectStore
 
-_PROP_SETTINGS = settings(max_examples=50, deadline=None)
+_PROP_SETTINGS = settings(max_examples=capped_examples(50), deadline=None)
 
 
 @given(

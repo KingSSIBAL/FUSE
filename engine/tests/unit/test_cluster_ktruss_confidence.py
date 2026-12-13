@@ -13,6 +13,7 @@ from fused_engine.cluster.correlation import (
     compute_maxst_bottleneck_confidence,
     detect_hairball_ktruss_cascade,
 )
+from tests.conftest import capped_examples
 
 
 def _clique_edges(start: int, size: int) -> list[tuple[int, int]]:
@@ -418,7 +419,7 @@ def _simple_graph_and_probs(draw: st.DrawFn) -> tuple[int, list[tuple[int, int]]
 
 
 @given(data=_simple_graph_and_probs())
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_property_trussness_maxst_and_complete_bipartite_invariants(
     data: tuple[int, list[tuple[int, int]], list[float], int, int],
 ) -> None:
@@ -513,7 +514,7 @@ def _random_small_graph(draw: st.DrawFn) -> tuple[int, list[tuple[int, int]]]:
 
 
 @given(data=_random_small_graph())
-@settings(max_examples=40, deadline=None)
+@settings(max_examples=capped_examples(40), deadline=None)
 def test_prop_lanczos_fiedler_matches_exact_jacobi_eigensolver(data: tuple[int, list[tuple[int, int]]]) -> None:
     """Property: Lanczos _normalized_laplacian_fiedler matches exact Jacobi within 1e-5, in [0, n/(n-1)], and ==0 iff disconnected."""
     import math

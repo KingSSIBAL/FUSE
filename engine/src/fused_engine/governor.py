@@ -111,12 +111,13 @@ class MemoryGovernor:
     ) -> CalibrationResult:
         if not force and con is None and MemoryGovernor._cal is not None:
             return MemoryGovernor._cal
-        import duckdb
+        if con is None:
+            from fused_engine.sqlutil import open_ephemeral_duckdb
 
-        conn = con if con is not None else duckdb.connect()
+            conn = open_ephemeral_duckdb()
+        else:
+            conn = con
         try:
-            if con is None:
-                conn.execute("PRAGMA autoinstall_known_extensions=false; PRAGMA autoload_known_extensions=false;")
             n = max(1000, sample_pairs)
             t0 = perf_counter()
             conn.execute(f"SELECT AVG(jaro_winkler_similarity('a'||range,'b')) FROM range({n})")  # noqa: S608

@@ -1746,3 +1746,81 @@ def test_f083_and_f001_predict_job_blocking_hash_scoping_and_missing_model_no_fa
             f"SELECT unique_id_l, unique_id_r FROM read_parquet('{new_pool.as_posix()}')"
         ).fetchall()
         assert pair_uids == [(1, 3)]
+
+
+def test_predict_beta_calibration_parquet_column_preservation_and_default_disabled(tmp_path: Path) -> None:
+    """Verify annotate_parquet_with_beta_calibration preserves alpha-prefixed cols, deduplicates existing calibrated_probability, and run_predict_job defaults use_beta_calibration=False."""
+    import pyarrow as pa
+
+    from fused_engine.review import apply_beta_calibration
+
+    pq_file = tmp_path / "scored_cal.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "alpha_key": ["k1", "k2"],
+                "unique_id_l": [1, 2],
+                "unique_id_r": [3, 4],
+                "match_probability": [0.8, 0.2],
+                "Calibrated_Probability": [0.11, 0.22],
+            }
+        ),
+        pq_file,
+    )
+    params = (1.3, 0.7, 0.25)
+    with duckdb.connect(":memory:") as con:
+        pred_mod.annotate_parquet_with_beta_calibration(con, pq_file, params)
+    out = pq.read_table(pq_file)
+    assert out.column_names == [
+        "alpha_key",
+        "unique_id_l",
+        "unique_id_r",
+        "match_probability",
+        "calibrated_probability",
+    ]
+    assert out.column("alpha_key").to_pylist() == ["k1", "k2"]
+    assert out.column("calibrated_probability").to_pylist() == pytest.approx(
+        list(apply_beta_calibration([0.8, 0.2], *params))
+    )
+
+    with ProjectStore(tmp_path / "proj_cal_default") as st:
+        st.initialize_layout("CalDefault")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1,'S'),(2,'S')"
+        )
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        st.write_config({"blocking": rl, "comparisons": [cmp], "seed": 42})
+        mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_nocal", kind="score_full", status="running"),
+                    ModelVersion(
+                        version="v1",
+                        kind="em",
+                        applied=True,
+                        threshold_weight=-15.0,
+                        settings_json=mvc,
+                        metrics_json={"beta_calibration": {"a": 1.3, "b": 0.7, "c": 0.25}},
+                    ),
+                ]
+            )
+            s.commit()
+
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_nocal",
+                "score_full",
+                {"mode": "full", "model_version": "v1", "num_chunks": 1, "threshold": -15.0},
+                st,
+                threading.Event(),
+            )
+        )
+        scored_files = list(st.project_dir.glob("pairs/**/scored/**/*.parquet"))
+        pool_files = list(st.project_dir.glob("pairs/**/pool/*.parquet"))
+        assert scored_files
+        assert pool_files
+        assert "calibrated_probability" not in pq.read_schema(scored_files[0]).names
+        assert "calibrated_probability" not in pq.read_schema(pool_files[0]).names

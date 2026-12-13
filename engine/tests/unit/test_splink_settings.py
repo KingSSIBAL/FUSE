@@ -12,6 +12,7 @@ from splink import DuckDBAPI
 from splink.internals.dialects import SplinkDialect
 
 from fused_engine.splink_layer import _compat, cluster, predict, settings, slt_scoring, training
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -1582,7 +1583,7 @@ def test_pr43_property_threshold_sort_and_simplex_invariants() -> None:
     from hypothesis import settings as hyp_settings
     from hypothesis import strategies as st
 
-    @hyp_settings(max_examples=30, deadline=None)
+    @hyp_settings(max_examples=capped_examples(30), deadline=None)
     @given(
         ts=st.lists(
             st.floats(min_value=0.05, max_value=0.99, allow_nan=False, allow_infinity=False),
@@ -1602,7 +1603,7 @@ def test_pr43_property_threshold_sort_and_simplex_invariants() -> None:
         ]
         assert emitted == sorted(ts, reverse=True)
 
-    @hyp_settings(max_examples=30, deadline=None)
+    @hyp_settings(max_examples=capped_examples(30), deadline=None)
     @given(p0=st.floats(min_value=1e-12, max_value=1e-7, allow_nan=False, allow_infinity=False))
     def _check_simplex(p0: float) -> None:
         p1 = 0.5

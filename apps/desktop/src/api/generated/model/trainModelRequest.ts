@@ -21,4 +21,5 @@ export interface TrainModelRequest {
   materialize_tf_tables?: boolean;
   tf_adjustment_columns?: string[] | null;
   deterministic_matching_rules?: string[] | null;
+  exclude_suspected_mislabels?: boolean;
 }

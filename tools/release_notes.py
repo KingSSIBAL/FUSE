@@ -8,14 +8,14 @@ import re
 import sys
 from pathlib import Path
 
-SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$")
+SEMVER_RE = re.compile(r"^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)(?:-rc[1-9]\d*)?$")
 _SECTION_HEADING_RE = re.compile(r"^## \[([^\]]+)\](?:\s+-\s+.*)?$")
 _CHUNK_SIZE = 1024 * 1024
 
 
 def _validate_version(version: str) -> str:
     if not SEMVER_RE.fullmatch(version):
-        raise ValueError(f"Invalid semver {version!r}: expected strict X.Y.Z")
+        raise ValueError(f"Invalid semver {version!r}: expected strict X.Y.Z or X.Y.Z-rcN (e.g. 1.0.0, 1.0.0-rc1)")
     return version
 
 
@@ -97,13 +97,13 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     p_notes = sub.add_parser("extract-changelog", help="Extract a version section from CHANGELOG.md.")
-    p_notes.add_argument("--version", required=True, help="Target strict X.Y.Z semver")
+    p_notes.add_argument("--version", required=True, help="Target strict X.Y.Z or X.Y.Z-rcN semver")
     p_notes.add_argument("--changelog", type=Path, default=Path("CHANGELOG.md"), help="Path to CHANGELOG.md")
     p_notes.add_argument("--output", type=Path, required=True, help="Output markdown path")
 
     p_sums = sub.add_parser("write-checksums", help="Write .sha256 sidecars and sorted CHECKSUMS.txt.")
     p_sums.add_argument("--dist-dir", type=Path, default=Path("dist"), help="Directory containing release artifacts")
-    p_sums.add_argument("--version", required=True, help="Target strict X.Y.Z semver")
+    p_sums.add_argument("--version", required=True, help="Target strict X.Y.Z or X.Y.Z-rcN semver")
     return parser
 
 

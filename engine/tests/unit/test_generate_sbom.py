@@ -202,6 +202,11 @@ def test_real_repo_sbom_has_full_license_coverage() -> None:
     assert by_name["igraph"]["licenses"] == [{"license": {"id": "GPL-2.0-or-later"}}]
     assert by_name["doublemetaphone"]["licenses"] == [{"license": {"id": "Artistic-2.0"}}]
     assert by_name["duckdb"]["licenses"] == [{"license": {"id": "MIT"}}]
+    py_names = {c["name"] for c in mod._collect_python_components(_REPO_ROOT / "engine" / "uv.lock")}
+    assert {"fastapi", "duckdb", "splink"}.issubset(py_names)
+    assert not ({"pytest", "schemathesis", "hypothesis", "mypy", "ruff"} & py_names)
+    npm_names = {c["name"] for c in components if str(c.get("purl", "")).startswith("pkg:npm/")}
+    assert {"react", "@mantine/core", "vega-embed"}.issubset(npm_names)
     for prefix in ("pkg:pypi/", "pkg:npm/", "pkg:cargo/"):
         subset = [c for c in components if str(c.get("purl", "")).startswith(prefix)]
         assert len(subset) > 0

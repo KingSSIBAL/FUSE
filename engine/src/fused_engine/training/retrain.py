@@ -11,10 +11,11 @@ from sqlalchemy import func, select
 import fused_engine.splink_layer.training as _st
 from fused_engine import sqlutil as su
 from fused_engine.errors import FuseProblemError
-from fused_engine.splink_layer.em import ACTIVE_LEARNING_QUEUE_SOURCES
+from fused_engine.splink_layer.em import ACTIVE_LEARNING_QUEUE_SOURCES, check_bayes_factor_monotonicity
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound, resolve_model_version
 
+from .cleanlab_filter import filter_suspected_mislabels_in_table
 from .holdout_benchmark import _collect_non_holdout_seen_pairs as _collect_non_holdout_seen_pairs
 from .holdout_benchmark import _compute_source_row_counts as _compute_source_row_counts
 from .holdout_benchmark import _fallback_cfg_source_count as _fallback_cfg_source_count
@@ -296,12 +297,22 @@ def _retrain_save_model_stage(
     ckpt_file: Path,
     *,
     applied: bool = False,
+    cleanlab_exclusion_enabled: bool,
+    cleanlab_excluded_count: int,
 ) -> None:
     pkg = _tr_pkg()
     if not pkg._begin(ctx, "save_model", 95, saved, "model_version"):
         return
     if not (out_ver := str(saved.get("model_version") or "")):
         linker = cast("Any", _st.clamp_linker_probabilities(linker)) or linker
+        clamped_settings = _clamp_settings_probabilities(_as_dict(linker))
+        bf_diag = check_bayes_factor_monotonicity(clamped_settings)
+        out_metrics: dict[str, Any] = {
+            **metrics,
+            "bayes_factor_monotonicity": bf_diag,
+            "cleanlab_exclusion_enabled": bool(cleanlab_exclusion_enabled),
+            "cleanlab_excluded_count": int(cleanlab_excluded_count),
+        }
         meta = {
             "kind": "labels",
             "parent_version": saved.get("parent_version", parent_ver),
@@ -318,9 +329,9 @@ def _retrain_save_model_stage(
             "applied": applied,
             "description": f"Retrained model with label set {lsid} (seed={seed})",
             "seed": seed,
-            "metrics": metrics,
+            "metrics": out_metrics,
         }
-        mv = pkg.save_model_version(None, store, _clamp_settings_probabilities(_as_dict(linker)), meta)
+        mv = pkg.save_model_version(None, store, clamped_settings, meta)
         out_ver = mv.version
         saved.update(model_version=out_ver, threshold_weight=thr_w)
     _done(ctx, "save_model", lcnt, ckpt=(ckpt_file, saved))
@@ -353,6 +364,14 @@ def run_retrain_round_job(ctx: JobContext) -> None:
         )
         labels_tbl = _register_labels_table(
             con, input_tables, cfg, settings_dict, str(lsid), pylist, aligned_tables=aligned_tables
+        )
+        cleanlab_enabled = bool(params.get("exclude_suspected_mislabels", False))
+        cleanlab_excluded = (
+            filter_suspected_mislabels_in_table(
+                con, labels_tbl, aligned_tables, settings_dict, cfg, _resolve_temp_dir(store), seed=seed
+            )
+            if cleanlab_enabled
+            else 0
         )
         pos_cnt, neg_cnt, lcnt = _count_registered_labels(con, labels_tbl, str(lsid))
         linker = create_splink_linker(
@@ -451,6 +470,8 @@ def run_retrain_round_job(ctx: JobContext) -> None:
             saved,
             ckpt_file,
             applied=applied,
+            cleanlab_exclusion_enabled=cleanlab_enabled,
+            cleanlab_excluded_count=cleanlab_excluded,
         )
         out_ver = str(saved.get("model_version") or "")
         if rid and out_ver and pkg._begin(ctx, "update_round", 98):

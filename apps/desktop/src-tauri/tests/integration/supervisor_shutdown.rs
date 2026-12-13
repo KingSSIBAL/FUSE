@@ -1,12 +1,7 @@
 //! Integration tests for sidecar graceful shutdown, handshake error modes,
 //! `StdoutClosed` handling, and `WebView2`/path fallback resolution.
 
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-mod common;
-
-use common::{
+use crate::common::{
     read_zip_entries_with_py, require_python_interpreter, unique_temp_dir, write_platform_script,
     write_python_wrapper, EnvVarGuard, MockHttpServer, TestResult, ENV_LOCK,
 };

@@ -6,6 +6,7 @@ import hashlib
 import importlib.util
 import json
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -14,12 +15,15 @@ from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+import coverage
 import pytest
 import yaml
+from hypothesis import settings as hyp_settings
 
 from fused_engine import __version__
 from fused_engine.schemas import HealthResponse
 from fused_engine.storage.models import Meta
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from _pytest.capture import CaptureFixture
@@ -38,18 +42,18 @@ def _load_tool(name: str, filename: str) -> Any:
     return mod
 
 
+def _pwsh_cmd(*extra_args: str) -> list[str]:
+    exe = shutil.which("pwsh") or "powershell.exe"
+    cmd = [exe, "-NoLogo", "-NoProfile"]
+    if sys.platform == "win32":
+        cmd.extend(["-ExecutionPolicy", "Bypass"])
+    cmd.extend(extra_args)
+    return cmd
+
+
 def _load_ps1_modmap() -> dict[str, list[str]]:
     proc = subprocess.run(
-        [
-            "powershell.exe",
-            "-NoLogo",
-            "-NoProfile",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-File",
-            str(_REPO_ROOT / "tools/run_mutation.ps1"),
-            "-DumpModuleMap",
-        ],
+        _pwsh_cmd("-File", str(_REPO_ROOT / "tools/run_mutation.ps1"), "-DumpModuleMap"),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -62,6 +66,8 @@ def _load_ps1_modmap() -> dict[str, list[str]]:
 
 
 def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: str = "2026-12-03") -> None:
+    core = version.split("-", 1)[0]
+    pep440 = version.replace("-rc", "rc")
     (root / "apps/desktop/src-tauri/src").mkdir(parents=True, exist_ok=True)
     (root / "engine/src/fused_engine").mkdir(parents=True, exist_ok=True)
     (root / "site/assets").mkdir(parents=True, exist_ok=True)
@@ -72,16 +78,16 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     )
     (root / "apps/desktop/src-tauri/tauri.conf.json").write_text(json.dumps({"version": version}), encoding="utf-8")
     (root / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(
-        f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{version}.0" name="FUSE"/></assembly>',
+        f'<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"><assemblyIdentity version="{core}.0" name="FUSE"/></assembly>',
         encoding="utf-8",
     )
     (root / "apps/desktop/src-tauri/src/supervisor.rs").write_text(
         f'fn default_version() -> String {{ "{version}".to_string() }}\n', encoding="utf-8"
     )
     (root / "engine/pyproject.toml").write_text(
-        f'[project]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8"
+        f'[project]\nname = "fused-engine"\nversion = "{pep440}"\n', encoding="utf-8"
     )
-    (root / "engine/src/fused_engine/__init__.py").write_text(f'__version__ = "{version}"\n', encoding="utf-8")
+    (root / "engine/src/fused_engine/__init__.py").write_text(f'__version__ = "{pep440}"\n', encoding="utf-8")
     (root / "CITATION.cff").write_text(
         f'cff-version: 1.2.0\ntitle: "FUSE"\nauthors:\n  - family-names: "Agub"\nversion: "{version}"\ndate-released: "{rel_date}"\nlicense: "GPL-3.0-or-later"\n',
         encoding="utf-8",
@@ -94,7 +100,7 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
     (root / "site/assets/citation-studio.js").write_text(
         f'const CFF = `\nversion: "{version}"\ndate-released: "{rel_date}"\n`;\n', encoding="utf-8"
     )
-    major_minor = ".".join(version.split(".")[:2])
+    major_minor = ".".join(core.split(".")[:2])
     (root / "site/index.html").write_text(
         f'<span class="version-pill">v{version}</span><span>Published {rel_date}</span>\n', encoding="utf-8"
     )
@@ -105,12 +111,13 @@ def _write_synthetic_version_tree(root: Path, version: str = "0.3.0", rel_date: 
         f'version = 4\n\n[[package]]\nname = "fuse-desktop"\nversion = "{version}"\n', encoding="utf-8"
     )
     (root / "engine/uv.lock").write_text(
-        f'version = 1\n\n[[package]]\nname = "fused-engine"\nversion = "{version}"\n', encoding="utf-8"
+        f'version = 1\n\n[[package]]\nname = "fused-engine"\nversion = "{pep440}"\n', encoding="utf-8"
     )
     (root / "SECURITY.md").write_text(
         f"| `{major_minor}.x` | :white_check_mark: Yes |\n| `< {major_minor}.0` | :x: No |\n", encoding="utf-8"
     )
     (root / "THIRD_PARTY_NOTICES.txt").write_text(f"FUSE — Version {version}\n", encoding="utf-8")
+    (root / "CHANGELOG.md").write_text(f"# Changelog\n\n## [{version}] - {rel_date}\n\n- Release.\n", encoding="utf-8")
 
 
 def _html_page(
@@ -150,10 +157,18 @@ def _write_synthetic_site(root: Path) -> None:
     )
 
 
+def _live_repo_version() -> tuple[str, str, str]:
+    semver = str(json.loads((_REPO_ROOT / "package.json").read_text(encoding="utf-8"))["version"])
+    pep440 = semver.replace("-rc", "rc")
+    major_minor = ".".join(semver.split("-", 1)[0].split(".")[:2])
+    return semver, pep440, major_minor
+
+
 def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
-    """Verify check_version_parity succeeds on the live v0.8.0 repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
+    """Verify check_version_parity succeeds on the live repo and with both literal and env!(CARGO_PKG_VERSION) supervisor.rs."""
     drift = _load_tool("fuse_test_check_drift", "check_drift.py")
-    assert drift.check_version_parity(_REPO_ROOT) == "0.8.0"
+    live_semver, _, _ = _live_repo_version()
+    assert drift.check_version_parity(_REPO_ROOT) == live_semver
 
     _write_synthetic_version_tree(tmp_path, version="0.5.1", rel_date="2026-12-06")
     assert drift.check_version_parity(tmp_path) == "0.5.1"
@@ -165,6 +180,41 @@ def test_check_drift_real_repo_and_synthetic_happy_path(tmp_path: Path) -> None:
         'fn default_version() -> String {\n    env!("CARGO_PKG_VERSION").to_string()\n}\n', encoding="utf-8"
     )
     assert drift.check_version_parity(tmp_path) == "1.2.3"
+
+    _write_synthetic_version_tree(tmp_path, version="1.0.0-rc1", rel_date="2027-02-01")
+    assert drift.check_version_parity(tmp_path) == "1.0.0-rc1"
+
+
+def test_check_drift_rc_prerelease_strict_pep440_and_manifest_guards(tmp_path: Path) -> None:
+    """Verify check_version_parity enforces PEP-440 on Python files, core.0 on Win32 manifest, and rejects non-rc prereleases."""
+    drift = _load_tool("fuse_test_check_drift_rc_guards", "check_drift.py")
+
+    for bad_ver in ("1.0.0-beta", "1.0.0-rc0"):
+        _write_synthetic_version_tree(tmp_path, version=bad_ver)
+        with pytest.raises(RuntimeError, match=r"not X\.Y\.Z semver"):
+            drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path, version="1.0.0-rc1")
+    (tmp_path / "engine/pyproject.toml").write_text(
+        '[project]\nname = "fused-engine"\nversion = "1.0.0-rc1"\n', encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match=r"Version parity drift.*pyproject\.toml"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path, version="1.0.0-rc1")
+    (tmp_path / "engine/uv.lock").write_text(
+        'version = 1\n\n[[package]]\nname = "fused-engine"\nversion = "1.0.0-rc1"\n', encoding="utf-8"
+    )
+    with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*uv\.lock"):
+        drift.check_version_parity(tmp_path)
+
+    _write_synthetic_version_tree(tmp_path, version="1.0.0-rc1")
+    (tmp_path / "apps/desktop/src-tauri/windows-app-manifest.xml").write_text(
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1"><assemblyIdentity version="1.0.0.1" name="FUSE"/></assembly>',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match="windows-app-manifest"):
+        drift.check_version_parity(tmp_path)
 
 
 def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
@@ -214,9 +264,79 @@ def test_check_drift_version_and_citation_failure_modes(tmp_path: Path) -> None:
     with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*THIRD_PARTY_NOTICES\.txt"):
         drift.check_version_parity(tmp_path)
 
+    _write_synthetic_version_tree(tmp_path)
+    (tmp_path / "CHANGELOG.md").write_text("# Changelog\n\n## [0.2.0] - 2026-12-01\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Docs/site version parity drift.*CHANGELOG\.md"):
+        drift.check_version_parity(tmp_path)
+
     _write_synthetic_version_tree(tmp_path, version="0.3")
     with pytest.raises(RuntimeError, match=r"not X\.Y\.Z semver"):
         drift.check_version_parity(tmp_path)
+
+
+def test_check_drift_duckdb_extension_pin_parity(tmp_path: Path) -> None:
+    """Verify check_duckdb_extension_pin_parity passes on live repo and catches missing, extra, or mismatched digests."""
+    drift = _load_tool("fuse_test_check_drift_ext_pins", "check_drift.py")
+    live_pins = drift.check_duckdb_extension_pin_parity(_REPO_ROOT)
+    assert ("1.5.6", "windows_amd64", "excel.duckdb_extension") in live_pins
+    assert ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension") in live_pins
+
+    (tmp_path / "tools").mkdir(parents=True)
+    (tmp_path / "engine/src/fused_engine/storage").mkdir(parents=True)
+    h1 = "a" * 64
+    h2 = "b" * 64
+    pins_file = tmp_path / "tools/pins.toml"
+    rt_file = tmp_path / "engine/src/fused_engine/storage/duckdb_runtime.py"
+    pins_file.write_text(
+        "[duckdb_extensions]\n"
+        'version = "1.5.6"\n'
+        'platform = "windows_amd64"\n'
+        f'"resources/duckdb_extensions/v1.5.6/windows_amd64/splink_udfs.duckdb_extension" = "{h1}"\n'
+        f'"resources/duckdb_extensions/v1.5.6/windows_amd64/excel.duckdb_extension" = "{h2}"\n',
+        encoding="utf-8",
+    )
+    rt_file.write_text(
+        "BUNDLED_EXTENSION_SHA256: dict[tuple[str, str, str], str] = {\n"
+        f'    ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): "{h1}",\n'
+        f'    ("1.5.6", "windows_amd64", "excel.duckdb_extension"): "{h2}",\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    assert drift.check_duckdb_extension_pin_parity(tmp_path) == {
+        ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): h1,
+        ("1.5.6", "windows_amd64", "excel.duckdb_extension"): h2,
+    }
+
+    # Mismatched digest
+    rt_file.write_text(
+        "BUNDLED_EXTENSION_SHA256 = {\n"
+        f'    ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): "{"c" * 64}",\n'
+        f'    ("1.5.6", "windows_amd64", "excel.duckdb_extension"): "{h2}",\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"DuckDB extension SHA-256 drift.*mismatched=.*splink_udfs"):
+        drift.check_duckdb_extension_pin_parity(tmp_path)
+
+    # Missing digest
+    rt_file.write_text(
+        f'BUNDLED_EXTENSION_SHA256 = {{("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): "{h1}"}}\n',
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"DuckDB extension SHA-256 drift.*missing=.*excel"):
+        drift.check_duckdb_extension_pin_parity(tmp_path)
+
+    # Extra digest
+    rt_file.write_text(
+        "BUNDLED_EXTENSION_SHA256 = {\n"
+        f'    ("1.5.6", "windows_amd64", "splink_udfs.duckdb_extension"): "{h1}",\n'
+        f'    ("1.5.6", "windows_amd64", "excel.duckdb_extension"): "{h2}",\n'
+        f'    ("1.5.6", "windows_amd64", "extra.duckdb_extension"): "{"d" * 64}",\n'
+        "}\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(RuntimeError, match=r"DuckDB extension SHA-256 drift.*extra=.*extra\.duckdb_extension"):
+        drift.check_duckdb_extension_pin_parity(tmp_path)
 
 
 def test_check_drift_bundle_budget_ceiling_and_missing_chunk(tmp_path: Path) -> None:
@@ -585,10 +705,14 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
     modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
-    ui_items: list[dict[str, str]] = wf["jobs"]["mutate-ui"]["strategy"]["matrix"]["include"]
-    rust_shards: list[str] = wf["jobs"]["mutate-rust"]["strategy"]["matrix"]["shard"]
     assert 0 < len(matrix_items) <= 18
-    assert 1 + len(matrix_items) + len(ui_items) + len(rust_shards) <= 25
+    win_jobs = sum(
+        len(m["include"]) if "include" in m else (len(m["shard"]) if "shard" in m else 1)
+        for job in wf["jobs"].values()
+        if "windows" in str(job.get("runs-on", "")).lower()
+        for m in (job.get("strategy", {}).get("matrix", {}),)
+    )
+    assert win_jobs <= 25
 
     review_shards = {str(it["shard"]) for it in matrix_items if it["module"] == "review"}
     assert review_shards == {"0/2", "1/2"}
@@ -667,7 +791,7 @@ def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> Non
         "OFL-1.1",
         "Corresponding Source",
         "https://github.com/KingSSIBAL/FUSE",
-        "v0.8.0",
+        f"v{_live_repo_version()[0]}",
         "sbom.cdx.json",
     ):
         assert required_token in notices
@@ -692,12 +816,13 @@ def test_w3_s5_07_third_party_notices_portable_staging_and_release_gate() -> Non
 
 
 def test_w3_s5_08_sbom_cargo_toml_fallback_and_050_version_defaults(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
-    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and 0.8.0 defaults hold."""
-    assert __version__ == "0.8.0"
-    assert HealthResponse().version == "0.8.0"
+    """Verify generate_sbom.py reads Cargo.toml via tomllib when fuse-desktop is absent and canonical version defaults hold."""
+    live_semver, live_pep440, live_mm = _live_repo_version()
+    assert __version__ == live_pep440
+    assert HealthResponse().version == live_pep440
     col_default = Meta.__table__.c.fused_version.default
     assert col_default is not None
-    assert col_default.arg == "0.8.0"
+    assert col_default.arg == live_pep440
 
     sbom_src = (_REPO_ROOT / "tools/generate_sbom.py").read_text(encoding="utf-8")
     assert '"0.3.0"' not in sbom_src
@@ -714,17 +839,17 @@ def test_w3_s5_08_sbom_cargo_toml_fallback_and_050_version_defaults(tmp_path: Pa
 
     cargo_lock = tomllib.loads((_REPO_ROOT / "Cargo.lock").read_text(encoding="utf-8"))
     fuse_lock_vers = [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"]
-    assert fuse_lock_vers == ["0.8.0"]
+    assert fuse_lock_vers == [live_semver]
 
     uv_lock = tomllib.loads((_REPO_ROOT / "engine/uv.lock").read_text(encoding="utf-8"))
     eng_lock_vers = [p["version"] for p in uv_lock["package"] if p.get("name") == "fused-engine"]
-    assert eng_lock_vers == ["0.8.0"]
+    assert eng_lock_vers == [live_pep440]
 
     changelog = (_REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    assert "## [0.8.0] - 2026-12-13" in changelog
+    assert f"## [{live_semver}] - " in changelog
     security = (_REPO_ROOT / "SECURITY.md").read_text(encoding="utf-8")
-    assert "`0.8.x`" in security
-    assert "`< 0.8.0`" in security
+    assert f"`{live_mm}.x`" in security
+    assert f"`< {live_mm}.0`" in security
 
 
 def test_check_drift_bundle_only_runs_without_third_party_packages(tmp_path: Path) -> None:
@@ -935,8 +1060,190 @@ def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Pa
     with pytest.raises(RuntimeError, match="Runtime dependency footprint"):
         drift.check_runtime_footprint(_REPO_ROOT, ceiling_bytes=1024)
 
-    # verify-py PR workflow runs cold-start and runtime footprint gates
+    # verify-py PR workflow runs cold-start (directly or via `just ... py`) and runtime footprint gates
     ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
     py_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-py"]["steps"])
-    assert '-m "cold_start"' in py_runs
+    justfile_text = (_REPO_ROOT / "Justfile").read_text(encoding="utf-8")
+    py_recipe = re.search(r"^py:.*?(?=^\S|\Z)", justfile_text, flags=re.MULTILINE | re.DOTALL)
+    has_direct_cold_start = '-m "cold_start"' in py_runs
+    has_just_py_cold_start = (
+        bool(re.search(r"\bjust\b.*\bpy\b", py_runs))
+        and py_recipe is not None
+        and '-m "cold_start"' in py_recipe.group(0)
+    )
+    assert has_direct_cold_start or has_just_py_cold_start
     assert "check_drift.py --runtime-footprint" in py_runs
+    assert drift.RUNTIME_FOOTPRINT_WINDOWS_CEILING_BYTES == 200 * 1024 * 1024
+    rust_runs = "\n".join(str(s.get("run", "")) for s in ci_wf["jobs"]["verify-rust"]["steps"])
+    assert "check_drift.py --runtime-footprint" in rust_runs
+
+
+def test_check_drift_split_flags_and_orval_stdlib_only(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify --openapi-only, --orval-only (stdlib-only under python -S), and --sbom-only CLI flags."""
+    drift = _load_tool("fuse_test_check_drift_split", "check_drift.py")
+    calls: list[str] = []
+    monkeypatch.setattr(drift, "check_openapi_freshness", lambda: calls.append("openapi"))
+    monkeypatch.setattr(drift, "check_orval_drift", lambda: calls.append("orval"))
+    monkeypatch.setattr(drift, "check_sbom_smoke", lambda: calls.append("sbom"))
+    monkeypatch.setattr(drift, "check_contracts_and_sbom", lambda: calls.append("full"))
+
+    drift._main(["--openapi-only"])
+    drift._main(["--orval-only"])
+    drift._main(["--sbom-only"])
+    drift._main([])
+    assert calls == ["openapi", "orval", "sbom", "full"]
+
+    # Verify --orval-only runs cleanly with `python -S` (stdlib-only, no third-party site-packages).
+    desktop = tmp_path / "apps/desktop"
+    (desktop / "src/api/generated").mkdir(parents=True)
+    (desktop / "src/api/client.ts").write_text("export const client = {};\n", encoding="utf-8")
+    (desktop / "orval.config.ts").write_text("export default { fused: { output: {} } };\n", encoding="utf-8")
+    (desktop / "src/api/generated/endpoints.msw.ts").write_text("// msw\n", encoding="utf-8")
+    (tmp_path / "openapi.json").write_text("{}\n", encoding="utf-8")
+    tools_dir = (_REPO_ROOT / "tools").resolve()
+    script = (
+        "import pathlib, sys\n"
+        f"sys.path.insert(0, {str(tools_dir)!r})\n"
+        "import check_drift\n"
+        "def fake_run(cmd, check=False):\n"
+        "    out = pathlib.Path(cmd[-1]).parent / 'generated'\n"
+        "    out.mkdir(parents=True, exist_ok=True)\n"
+        "    (out / 'endpoints.msw.ts').write_text('// msw\\n', encoding='utf-8')\n"
+        "check_drift.subprocess.run = fake_run\n"
+        f"check_drift.check_orval_drift(pathlib.Path({str(tmp_path)!r}))\n"
+    )
+    proc = subprocess.run([sys.executable, "-S", "-c", script], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_capped_examples_respects_active_hypothesis_profile() -> None:
+    """Verify capped_examples scales down under mutate/dev profiles and preserves caps under ci/nightly."""
+    prev_default = hyp_settings.default
+    try:
+        hyp_settings.load_profile("mutate")
+        assert capped_examples(80) == 5
+        assert capped_examples(3) == 3
+
+        hyp_settings.load_profile("dev")
+        assert capped_examples(80) == 50
+        assert capped_examples(20) == 20
+
+        hyp_settings.load_profile("ci")
+        assert capped_examples(80) == 80
+
+        hyp_settings.load_profile("nightly")
+        assert capped_examples(80) == 80
+    finally:
+        if prev_default is not None:
+            hyp_settings.register_profile("_restore_prev", parent=prev_default)
+            hyp_settings.load_profile("_restore_prev")
+
+
+def test_cr_cov_select_uncovered_survived_and_test_selection(tmp_path: Path) -> None:
+    """Verify PR 3.1a marks uncovered mutants SURVIVED and orders covering tests fastest-first."""
+    sel = _load_tool("fuse_test_cr_cov_select", "cr_cov_select.py")
+    eng = tmp_path / "engine"
+    mod_file = eng / "src/fused_engine/sample_mod.py"
+    mod_file.parent.mkdir(parents=True)
+    mod_file.write_text(
+        "CONST_VAL = 42\n"
+        "def compute(x: int) -> int:\n"
+        "    if x > 0:\n"
+        "        return (\n"
+        "            x + CONST_VAL\n"
+        "        )\n"
+        "    return -1\n",
+        encoding="utf-8",
+    )
+
+    cov_file = tmp_path / ".coverage"
+    cd = coverage.CoverageData(basename=str(cov_file))
+    cd.set_context("")
+    cd.add_lines({str(mod_file.resolve()): [1, 2]})
+    cd.set_context("tests/unit/test_sample_mod.py::test_slow|run")
+    cd.add_lines({str(mod_file.resolve()): [3, 4]})
+    cd.set_context("tests/unit/test_sample_mod.py::test_fast|run")
+    cd.add_lines({str(mod_file.resolve()): [3, 4]})
+    cd.write()
+
+    junit_file = tmp_path / "junit.xml"
+    junit_file.write_text(
+        '<testsuite><testcase classname="tests.unit.test_sample_mod" name="test_slow" time="0.90"/>'
+        '<testcase classname="tests.unit.test_sample_mod" name="test_fast" time="0.05"/></testsuite>',
+        encoding="utf-8",
+    )
+
+    db = tmp_path / "cr.sqlite"
+    with closing(sqlite3.connect(db)) as con:
+        con.execute("CREATE TABLE work_items (job_id TEXT PRIMARY KEY)")
+        con.execute(
+            "CREATE TABLE mutation_specs (job_id TEXT, module_path TEXT, operator_name TEXT, "
+            "operator_args TEXT, occurrence INTEGER, start_pos_row INTEGER, start_pos_col INTEGER, "
+            "end_pos_row INTEGER, end_pos_col INTEGER, definition_name TEXT)"
+        )
+        con.execute(
+            "CREATE TABLE work_results (job_id TEXT PRIMARY KEY, worker_outcome TEXT, "
+            "output TEXT, test_outcome TEXT, diff TEXT)"
+        )
+        for jid, sr in (("j_const", 1), ("j_covered", 3), ("j_multiline", 5), ("j_uncovered", 7)):
+            con.execute("INSERT INTO work_items VALUES (?)", (jid,))
+            con.execute(
+                "INSERT INTO mutation_specs VALUES (?, 'src/fused_engine/sample_mod.py', 'core/Add', '{}', 0, ?, 0, ?, 1, NULL)",
+                (jid, sr, sr),
+            )
+        con.commit()
+
+    cov_map = sel.load_coverage_contexts(cov_file, eng)
+    durations = sel.load_junit_durations(junit_file)
+    uncovered_cnt, plan = sel.mark_uncovered_survived(db, cov_map, engine_root=eng, durations=durations)
+    expected_nodes = ["tests/unit/test_sample_mod.py::test_fast", "tests/unit/test_sample_mod.py::test_slow"]
+    assert uncovered_cnt == 1
+    assert plan["j_const"] is None
+    assert plan["j_covered"] == expected_nodes
+    assert plan["j_multiline"] == expected_nodes
+    assert "j_uncovered" not in plan
+
+    with closing(sqlite3.connect(db)) as con:
+        row = con.execute(
+            "SELECT worker_outcome, test_outcome FROM work_results WHERE job_id = 'j_uncovered'"
+        ).fetchone()
+    assert row == ("NORMAL", "SURVIVED")
+
+
+def test_cr_cov_select_module_cache_key_sensitivity(tmp_path: Path) -> None:
+    """Verify per-module mutation cache key changes on source, test, or shard changes."""
+    sel = _load_tool("fuse_test_cr_cov_select_hash", "cr_cov_select.py")
+    eng = tmp_path / "engine"
+    mod_file = eng / "src/fused_engine/sample_mod.py"
+    mod_file.parent.mkdir(parents=True)
+    mod_file.write_text("X = 1\n", encoding="utf-8")
+    test_file = eng / "tests/unit/test_sample_mod.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text("def test_ok(): pass\n", encoding="utf-8")
+    (eng / "uv.lock").write_text("version = 1\n", encoding="utf-8")
+    (tmp_path / "tools").mkdir(parents=True)
+    (tmp_path / "tools/cr_filter_annotations.py").write_text("# f\n", encoding="utf-8")
+    (tmp_path / "tools/cr_cov_select.py").write_text("# c\n", encoding="utf-8")
+
+    (eng / "tests/conftest.py").write_text("# shared fixtures\n", encoding="utf-8")
+    k1 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    k2 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    k_shard = sel.compute_module_cache_key(
+        tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"], shard="0/2"
+    )
+    assert k1 == k2
+    assert k1 != k_shard
+    (eng / "tests/conftest.py").write_text("# shared fixtures updated\n", encoding="utf-8")
+    k_conf = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    assert k_conf != k1
+    mod_file.write_text("X = 2\n", encoding="utf-8")
+    k3 = sel.compute_module_cache_key(tmp_path, "src/fused_engine/sample_mod.py", ["tests/unit/test_sample_mod.py"])
+    assert k3 != k_conf
+
+
+def test_justfile_mutate_rust_omits_jobs_flag_with_in_place() -> None:
+    """Verify Justfile mutate-rust splits $rawExtra before adding -j and omits -j when --in-place is passed."""
+    just_src = (_REPO_ROOT / "Justfile").read_text(encoding="utf-8")
+    assert 'if ($extraTokens -notcontains "--in-place") { $argsList += @("-j", "$wJobs") }' in just_src
+    assert "if ($extraTokens.Count -gt 0) { $argsList += $extraTokens }" in just_src
+    assert '"apps/desktop/src-tauri/Cargo.toml", "-j", "$wJobs"' not in just_src

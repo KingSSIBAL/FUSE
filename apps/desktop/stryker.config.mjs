@@ -1,7 +1,8 @@
 export default {
   testRunner: 'vitest',
   checkers: ['typescript'],
-  tsconfigFile: 'tsconfig.json',
+  tsconfigFile: 'tsconfig.stryker.json',
+  disableTypeChecks: false,
   plugins: [
     '@stryker-mutator/vitest-runner',
     '@stryker-mutator/typescript-checker',
@@ -25,7 +26,7 @@ export default {
     related: true,
   },
   coverageAnalysis: 'perTest',
-  concurrency: 6,
+  concurrency: process.env.CI ? 4 : 6,
   timeoutMS: 5000,
   timeoutFactor: 1.5,
   cleanTempDir: 'always',

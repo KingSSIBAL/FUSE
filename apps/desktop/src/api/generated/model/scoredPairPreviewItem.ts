@@ -13,4 +13,5 @@ export interface ScoredPairPreviewItem {
   match_probability: number;
   source_dataset_l?: string | null;
   source_dataset_r?: string | null;
+  calibrated_probability?: number | null;
 }

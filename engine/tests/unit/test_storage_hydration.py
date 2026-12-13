@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import tempfile
 from pathlib import Path
 from typing import Any
@@ -63,6 +64,8 @@ def test_a08_reopen_view_hydration_f03_atomic_parquet_and_g03_yaml(tmp_path: Pat
 
 def test_bundled_duckdb_extension_missing_and_abi_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify load_bundled_extensions surfaces DUCKDB_EXTENSION_MISSING and DUCKDB_EXTENSION_ABI_MISMATCH under FUSED_APPDIR."""
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.setattr(store_mod, "duckdb_platform_dir", lambda: "windows_amd64")
     res_d = tmp_path / "fake_app" / "resources"
     monkeypatch.setenv("FUSED_APPDIR", str(tmp_path / "fake_app"))
     monkeypatch.setenv("FUSE_RESOURCES_DIR", str(res_d))
@@ -84,11 +87,305 @@ def test_bundled_duckdb_extension_missing_and_abi_guards(tmp_path: Path, monkeyp
         assert "splink_udfs.duckdb_extension" in part_exc.value.detail
 
         (ext_dir / "splink_udfs.duckdb_extension").write_bytes(b"corrupt_binary")
+        executed: list[str] = []
+        orig_exec: Any = mc.execute
+
+        class _LoadSpyCon:
+            def execute(self, sql: str, *a: Any, **kw: Any) -> Any:
+                executed.append(sql)
+                return orig_exec(sql, *a, **kw)
+
+        spy_con: Any = _LoadSpyCon()
+        with pytest.raises(FuseProblemError) as csum_exc:
+            store_mod.load_bundled_extensions(spy_con)
+        assert csum_exc.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
+        assert executed == []
+
+        pinned_override = {
+            **duckdb_rt.BUNDLED_EXTENSION_SHA256,
+            (duckdb.__version__, store_mod.duckdb_platform_dir(), "splink_udfs.duckdb_extension"): hashlib.sha256(
+                b"corrupt_binary"
+            ).hexdigest(),
+        }
+        monkeypatch.setattr(duckdb_rt, "BUNDLED_EXTENSION_SHA256", pinned_override)
         with pytest.raises(FuseProblemError) as abi_exc:
-            store_mod.load_bundled_extensions(mc)
+            store_mod.load_bundled_extensions(spy_con)
         assert abi_exc.value.code == "DUCKDB_EXTENSION_ABI_MISMATCH"
+        assert len(executed) == 1
+        assert "LOAD " in executed[0]
     finally:
         mc.close()
+
+
+def _make_accepting_con() -> tuple[list[str], Any]:
+    loads: list[str] = []
+
+    class _AcceptingCon:
+        def execute(self, sql: str, *_a: Any, **_kw: Any) -> Any:
+            loads.append(sql)
+            return None
+
+    return loads, _AcceptingCon()
+
+
+def test_bundled_extension_sha256_tampered_and_unpinned_fail_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify tampered extensions and unpinned FUSED_APPDIR/resources extensions fail closed before LOAD."""
+    monkeypatch.setattr(duckdb_rt, "__file__", str(tmp_path / "a" / "b" / "c" / "d" / "duckdb_runtime.py"))
+    monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: tmp_path / "empty_res")
+    loads, accept_con = _make_accepting_con()
+
+    # 1. Tampered bundled extension under FUSED_APPDIR fails SHA-256 BEFORE LOAD even on an accepting connection.
+    app_root = tmp_path / "tampered_app"
+    app_ext = app_root / "resources" / "duckdb_extensions" / f"v{duckdb.__version__}" / "windows_amd64"
+    app_ext.mkdir(parents=True)
+    (app_ext / "splink_udfs.duckdb_extension").write_bytes(b"tampered_bytes")
+    (app_ext / "excel.duckdb_extension").write_bytes(b"tampered_excel")
+    monkeypatch.setenv("FUSED_APPDIR", str(app_root))
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    with pytest.raises(FuseProblemError) as tam_exc:
+        duckdb_rt.load_bundled_extensions(accept_con)
+    assert tam_exc.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
+    assert loads == []
+
+    # 2. Unpinned non-Windows platform under FUSED_APPDIR fails closed with DUCKDB_EXTENSION_UNPINNED before LOAD.
+    linux_app = tmp_path / "linux_app"
+    linux_app_ext = linux_app / "resources" / "duckdb_extensions" / f"v{duckdb.__version__}" / "linux_amd64"
+    linux_app_ext.mkdir(parents=True)
+    (linux_app_ext / "splink_udfs.duckdb_extension").write_bytes(b"linux_ext")
+    monkeypatch.setenv("FUSED_APPDIR", str(linux_app))
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "linux_amd64")
+    with pytest.raises(FuseProblemError) as unp_app_exc:
+        duckdb_rt.load_bundled_extensions(accept_con)
+    assert unp_app_exc.value.code == "DUCKDB_EXTENSION_UNPINNED"
+    assert loads == []
+
+    # 3. Unpinned non-Windows platform under repo resources/ (not FUSE_DUCKDB_EXTENSIONS_DIR) fails closed.
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    monkeypatch.delenv("FUSE_DUCKDB_EXTENSIONS_DIR", raising=False)
+    res_root = tmp_path / "repo_res"
+    linux_res_ext = res_root / "duckdb_extensions" / f"v{duckdb.__version__}" / "linux_amd64"
+    linux_res_ext.mkdir(parents=True)
+    (linux_res_ext / "splink_udfs.duckdb_extension").write_bytes(b"linux_ext")
+    monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: res_root)
+    with pytest.raises(FuseProblemError) as unp_res_exc:
+        duckdb_rt.load_bundled_extensions(accept_con)
+    assert unp_res_exc.value.code == "DUCKDB_EXTENSION_UNPINNED"
+    assert loads == []
+
+
+def test_bundled_extension_sha256_env_ci_fallback_and_windows_unpinned_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify FUSE_DUCKDB_EXTENSIONS_DIR allows unpinned non-Windows CI fallback but rejects unpinned Windows."""
+    monkeypatch.setattr(duckdb_rt, "__file__", str(tmp_path / "a" / "b" / "c" / "d" / "duckdb_runtime.py"))
+    monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: tmp_path / "empty_res")
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    loads, accept_con = _make_accepting_con()
+
+    env_ci = tmp_path / "ci_linux_ext"
+    env_ci_dir = env_ci / f"v{duckdb.__version__}" / "linux_amd64"
+    env_ci_dir.mkdir(parents=True)
+    (env_ci_dir / "splink_udfs.duckdb_extension").write_bytes(b"ci_linux_ext")
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "linux_amd64")
+    monkeypatch.setenv("FUSE_DUCKDB_EXTENSIONS_DIR", str(env_ci))
+    duckdb_rt.load_bundled_extensions(accept_con)
+    assert len(loads) == 1
+    assert "splink_udfs.duckdb_extension" in loads[0]
+
+    loads.clear()
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.setattr(duckdb_rt, "BUNDLED_EXTENSION_SHA256", {})
+    env_win = tmp_path / "ci_win_ext"
+    env_win_dir = env_win / f"v{duckdb.__version__}" / "windows_amd64"
+    env_win_dir.mkdir(parents=True)
+    (env_win_dir / "splink_udfs.duckdb_extension").write_bytes(b"unpinned_win")
+    monkeypatch.setenv("FUSE_DUCKDB_EXTENSIONS_DIR", str(env_win))
+    with pytest.raises(FuseProblemError) as unp_win_exc:
+        duckdb_rt.load_bundled_extensions(accept_con)
+    assert unp_win_exc.value.code == "DUCKDB_EXTENSION_UNPINNED"
+    assert loads == []
+
+
+def test_clean_orphan_spills_sweeps_non_parquet_tmp_part_and_models_orphans(tmp_path: Path) -> None:
+    """Verify clean_orphan_spills sweeps *.tmp, *.part, and *.tmp_* across all artifact dirs while preserving SQLite, lock, and protected outputs."""
+    from fused_engine.storage.models import Job, JobCheckpoint
+
+    proj_dir = tmp_path / "sigkill_orphans"
+    with ProjectStore.open_project(proj_dir, hydrate=False) as st:
+        with st.uow() as sess:
+            sess.add(Job(id="j_run", kind="predict", status="running"))
+            sess.add(
+                JobCheckpoint(
+                    job_id="j_run",
+                    step="chunk",
+                    chunk_key="0",
+                    status="done",
+                    output_path="pairs/abc/protected.tmp",
+                    row_count=1,
+                    duration_ms=1,
+                )
+            )
+        orphans = [
+            st.project_dir / "manifest.json.tmp",
+            st.sources_dir / "people.parquet.tmp",
+            st.cache_dir / ".norm_people.deadbeef.tmp",
+            st.pairs_dir / "abc" / "pool" / ".review_pool_v1.parquet.deadbeef.tmp",
+            st.exports_dir / "out.csv.deadbeef.part",
+            st.exports_dir / ".sidecar.deadbeef.tmp",
+            st.models_dir / ".v1.json.tmp_12345678",
+            st.project_dir / "review" / "round_1.tmp_abcd",
+        ]
+        for path in orphans:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(b"orphan")
+        protected = st.pairs_dir / "abc" / "protected.tmp"
+        protected.parent.mkdir(parents=True, exist_ok=True)
+        protected.write_bytes(b"keep_ckpt")
+        sqlite_guard = st.project_dir / "project.sqlite.tmp"
+        sqlite_guard.write_bytes(b"sqlite_guard")
+        healthy_model = st.models_dir / "v1.json"
+        healthy_model.write_text('{"ok": true}', encoding="utf-8")
+
+    with ProjectStore.open_project(proj_dir, hydrate=False) as reopened:
+        for path in orphans:
+            assert not path.exists(), f"Orphan survived clean_orphan_spills: {path}"
+        assert (reopened.pairs_dir / "abc" / "protected.tmp").is_file()
+        assert (reopened.project_dir / "project.sqlite.tmp").is_file()
+        assert (reopened.project_dir / "project.sqlite").is_file()
+        assert (reopened.project_dir / ".fuse.lock").is_file()
+        assert (reopened.models_dir / "v1.json").is_file()
+
+
+def test_governor_and_udfs_enforce_hardened_ephemeral_duckdb_settings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify MemoryGovernor.calibrate_hardware uses open_ephemeral_duckdb and register_phonetic_udfs locks extensions + SHA-256."""
+    from fused_engine import sqlutil
+    from fused_engine.governor import MemoryGovernor
+
+    observed_settings: list[dict[str, str]] = []
+    orig_open = sqlutil.open_ephemeral_duckdb
+
+    def _spy_open(memory_limit: str = "256MB") -> Any:
+        con = orig_open(memory_limit=memory_limit)
+        rows = con.execute(
+            "SELECT name, value FROM duckdb_settings() "
+            "WHERE name IN ('allow_community_extensions', 'autoinstall_known_extensions', 'autoload_known_extensions')"
+        ).fetchall()
+        observed_settings.append({str(k): str(v) for k, v in rows})
+        return con
+
+    monkeypatch.setattr(sqlutil, "open_ephemeral_duckdb", _spy_open)
+    monkeypatch.setattr(MemoryGovernor, "_cal", None)
+    gov = MemoryGovernor(override_mem_limit=512 << 20, override_threads=2)
+    cal = gov.calibrate_hardware(sample_pairs=1000, force=True)
+    assert cal.pairs_per_sec >= 5_000.0
+    assert observed_settings == [
+        {
+            "allow_community_extensions": "false",
+            "autoinstall_known_extensions": "false",
+            "autoload_known_extensions": "false",
+        }
+    ]
+
+    # register_phonetic_udfs locks allow_community_extensions = false and rejects tampered splink_udfs before LOAD.
+    tampered_dir = tmp_path / "tampered_udf_ext"
+    tampered_dir.mkdir()
+    (tampered_dir / "splink_udfs.duckdb_extension").write_bytes(b"tampered_udf")
+    monkeypatch.setattr(store_mod, "_find_bundled_extension_dir", lambda: tampered_dir)
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    raw_con = duckdb.connect(":memory:")
+    try:
+        with pytest.raises(FuseProblemError) as udf_exc:
+            store_mod.register_phonetic_udfs(raw_con)
+        assert udf_exc.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
+        flags = dict(
+            raw_con.execute(
+                "SELECT name, value FROM duckdb_settings() "
+                "WHERE name IN ('allow_community_extensions', 'autoinstall_known_extensions', 'autoload_known_extensions')"
+            ).fetchall()
+        )
+        assert flags == {
+            "allow_community_extensions": "false",
+            "autoinstall_known_extensions": "false",
+            "autoload_known_extensions": "false",
+        }
+    finally:
+        raw_con.close()
+
+
+def test_find_bundled_extension_dir_env_fallback_and_appdir_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify FUSE_DUCKDB_EXTENSIONS_DIR fallback works outside FUSED_APPDIR and is ignored under FUSED_APPDIR."""
+    fake_file = tmp_path / "a" / "b" / "c" / "d" / "duckdb_runtime.py"
+    monkeypatch.setattr(duckdb_rt, "__file__", str(fake_file))
+    monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: tmp_path / "empty_res")
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+
+    env_root = tmp_path / "ext_cache"
+    ver_plat = env_root / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
+    ver_plat.mkdir(parents=True)
+    (ver_plat / "excel.duckdb_extension").write_bytes(b"stub")
+    monkeypatch.setenv("FUSE_DUCKDB_EXTENSIONS_DIR", str(env_root))
+    assert store_mod._find_bundled_extension_dir() == ver_plat
+
+    flat_root = tmp_path / "ext_flat"
+    flat_root.mkdir()
+    (flat_root / "excel.duckdb_extension").write_bytes(b"stub")
+    monkeypatch.setenv("FUSE_DUCKDB_EXTENSIONS_DIR", str(flat_root))
+    assert store_mod._find_bundled_extension_dir() == flat_root
+
+    monkeypatch.setenv("FUSED_APPDIR", str(tmp_path / "isolated_app"))
+    assert store_mod._find_bundled_extension_dir() is None
+
+
+def test_ensure_excel_extension_verifies_sha256_before_load(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ensure_excel_extension rejects tampered or unpinned extensions before LOAD and skips LOAD when already loaded."""
+    import fused_engine.ingest as ingest_mod
+    from fused_engine.ingest import ensure_excel_extension
+
+    loads, accept_con = _make_accepting_con()
+    tampered_dir = tmp_path / "tampered_excel_ext"
+    tampered_dir.mkdir()
+    (tampered_dir / "excel.duckdb_extension").write_bytes(b"tampered_excel_bytes")
+    (tampered_dir / "unpinned_ext.duckdb_extension").write_bytes(b"unpinned_bytes")
+
+    monkeypatch.setattr(ingest_mod, "_find_bundled_extension_dir", lambda: tampered_dir)
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+
+    with pytest.raises(FuseProblemError) as mismatch_exc:
+        ensure_excel_extension(accept_con, "excel")
+    assert mismatch_exc.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
+    assert not any("LOAD " in q for q in loads)
+
+    loads.clear()
+    with pytest.raises(FuseProblemError) as unpinned_exc:
+        ensure_excel_extension(accept_con, "unpinned_ext")
+    assert unpinned_exc.value.code == "DUCKDB_EXTENSION_UNPINNED"
+    assert not any("LOAD " in q for q in loads)
+
+    # Already-loaded excel extension short-circuits without touching disk or issuing LOAD.
+    loaded_queries: list[str] = []
+
+    class _AlreadyLoadedCon:
+        def execute(self, sql: str, _params: Any = None) -> Any:
+            loaded_queries.append(sql)
+
+            class _Cur:
+                def fetchone(self) -> tuple[bool]:
+                    return (True,)
+
+            return _Cur()
+
+    ensure_excel_extension(_AlreadyLoadedCon(), "excel")  # type: ignore[arg-type]
+    assert len(loaded_queries) == 1
+    assert "duckdb_extensions()" in loaded_queries[0]
+    assert not any("LOAD " in q for q in loaded_queries)
 
 
 def test_reopen_yaml_sync_and_prelock_mkdir(tmp_path: Path) -> None:
@@ -394,6 +691,8 @@ def test_clean_orphan_spills_and_alt_temp_fallback(tmp_path: Path, monkeypatch: 
 def test_bundled_extension_resources_dir_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify load_bundled_extensions resolves versioned windows_amd64 extensions via resolve_resources_dir without FUSED_APPDIR."""
     monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    monkeypatch.setattr(duckdb_rt, "duckdb_platform_dir", lambda: "windows_amd64")
+    monkeypatch.setattr(store_mod, "duckdb_platform_dir", lambda: "windows_amd64")
     res_root = tmp_path / "fake_res"
     ext_dir = res_root / "duckdb_extensions" / f"v{duckdb.__version__}" / store_mod.duckdb_platform_dir()
     ext_dir.mkdir(parents=True)
@@ -403,7 +702,7 @@ def test_bundled_extension_resources_dir_resolution(tmp_path: Path, monkeypatch:
     try:
         with pytest.raises(FuseProblemError) as exc_info:
             store_mod.load_bundled_extensions(raw_con)
-        assert exc_info.value.code == "DUCKDB_EXTENSION_ABI_MISMATCH"
+        assert exc_info.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
     finally:
         raw_con.close()
 
@@ -749,3 +1048,54 @@ def test_f102_clean_orphan_spills_preserves_resumable_train_checkpoints_and_vali
         assert ctx2.is_checkpoint_done("estimate_u", "0") is True
         (reopened.temp_dir / "train_ckpt_j_train_run.json").write_text("{corrupt", encoding="utf-8")
         assert ctx2.is_checkpoint_done("estimate_u", "0") is False
+
+
+def test_is_env_extension_dir_empty_dir_skip_hash_oserror_and_orphan_nonrecursive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify is_env_extension_dir isolation, empty extension dir skipping, hash OSError, and non-recursive root orphan sweep."""
+    ver, plat = duckdb.__version__, duckdb_rt.duckdb_platform_dir()
+    env_root = tmp_path / "m_env_ext"
+    ver_plat = env_root / f"v{ver}" / plat
+    ver_plat.mkdir(parents=True)
+    (ver_plat / "excel.duckdb_extension").write_bytes(b"stub")
+
+    monkeypatch.setenv("FUSE_DUCKDB_EXTENSIONS_DIR", str(env_root))
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+    assert duckdb_rt.is_env_extension_dir(Path(str(ver_plat)), ver, plat) is True
+    assert duckdb_rt.is_env_extension_dir(Path(str(env_root)), ver, plat) is True
+    assert duckdb_rt.is_env_extension_dir(tmp_path / "aaa_before", ver, plat) is False
+    assert duckdb_rt.is_env_extension_dir(tmp_path / "zzz_after", ver, plat) is False
+
+    monkeypatch.setenv("FUSED_APPDIR", str(tmp_path / "app_root"))
+    assert duckdb_rt.is_env_extension_dir(ver_plat, ver, plat) is False
+    monkeypatch.delenv("FUSED_APPDIR", raising=False)
+
+    # An existing but empty resources extension dir must NOT match _has_duckdb_ext; fallback continues to env dir.
+    empty_res = tmp_path / "empty_res_dir"
+    (empty_res / "duckdb_extensions" / f"v{ver}" / plat).mkdir(parents=True)
+    monkeypatch.setattr(duckdb_rt, "__file__", str(tmp_path / "a" / "b" / "c" / "d" / "duckdb_runtime.py"))
+    monkeypatch.setattr(duckdb_rt, "resolve_resources_dir", lambda: empty_res)
+    assert store_mod._find_bundled_extension_dir() == ver_plat
+
+    # Missing pinned file raises DUCKDB_EXTENSION_CHECKSUM_MISMATCH via OSError handler.
+    missing_pinned = tmp_path / "splink_udfs.duckdb_extension"
+    with pytest.raises(FuseProblemError) as os_exc:
+        duckdb_rt.verify_bundled_extension_sha256(
+            missing_pinned, ver="1.5.6", plat_dir="windows_amd64", app_dir=None, from_env=False
+        )
+    assert os_exc.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
+    assert "Failed to hash" in os_exc.value.detail
+
+    # clean_orphan_spills sweeps root dotfiles (< '.fuse.lock') while NOT recursing into non-artifact dirs like libraries/.
+    proj_dir = tmp_path / "orphan_scope"
+    with ProjectStore.open_project(proj_dir, hydrate=False) as st:
+        dot_tmp = st.project_dir / ".a.tmp"
+        dot_tmp.write_bytes(b"dot_orphan")
+        lib_tmp = st.project_dir / "libraries" / "keep.tmp"
+        lib_tmp.parent.mkdir(parents=True, exist_ok=True)
+        lib_tmp.write_bytes(b"keep_in_libraries")
+
+    with ProjectStore.open_project(proj_dir, hydrate=False) as reopened:
+        assert not (reopened.project_dir / ".a.tmp").exists()
+        assert (reopened.project_dir / "libraries" / "keep.tmp").is_file()

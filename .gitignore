@@ -183,6 +183,7 @@ graphify-out/
 /docs/*
 !/docs/licenses.md
 !/docs/troubleshooting.md
+!/docs/RELEASE_RUNBOOK.md
 !/docs/manual/
 !/docs/manual/**
 !/docs/tutorials/

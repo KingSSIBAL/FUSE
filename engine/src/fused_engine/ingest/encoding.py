@@ -65,6 +65,7 @@ _LATIN = (
     "mac_roman",
     "mac_latin2",
     "mac_iceland",
+    "mac_turkish",
     "hp_roman8",
 )
 _MULTIBYTE = (

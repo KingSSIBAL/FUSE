@@ -41,6 +41,7 @@ from fused_engine.schemas import MacroDefinition, MacroStep
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.splink_layer.settings import compile_settings_dict
 from fused_engine.sqlutil import sql_str
+from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -545,7 +546,7 @@ def test_prop_org_simhash_algebraic_invariants() -> None:
             alphabet=st.sampled_from([" ", "\t", "-", "_", "/", ".", ",", "?", "!", ";", ":"]), min_size=0, max_size=12
         )
     )
-    @settings(max_examples=40, deadline=None)
+    @settings(max_examples=capped_examples(40), deadline=None)
     def _check_empty_maps_to_none(raw: str) -> None:
         assert simhash_128_from_text(raw) is None
         assert simhash_128_pyarrow_array([raw])[0].as_py() is None
@@ -556,7 +557,7 @@ def test_prop_org_simhash_algebraic_invariants() -> None:
         ),
         perm_seed=st.integers(0, 10_000),
     )
-    @settings(max_examples=40, deadline=None)
+    @settings(max_examples=capped_examples(40), deadline=None)
     def _check_word_perm(words: list[str], perm_seed: int) -> None:
         orig = simhash_128_from_text(" ".join(words), seed=42)
         assert orig is not None
@@ -575,7 +576,7 @@ def test_prop_org_simhash_algebraic_invariants() -> None:
         ),
         scale=st.floats(min_value=0.01, max_value=100.0, allow_nan=False, allow_infinity=False),
     )
-    @settings(max_examples=40, deadline=None)
+    @settings(max_examples=capped_examples(40), deadline=None)
     def _check_scale_and_negation(weights: dict[str, float], scale: float) -> None:
         sig = simhash_128_from_features(weights, seed=42)
         assert simhash_128_from_features({k: v * scale for k, v in weights.items()}, seed=42) == sig
@@ -604,7 +605,7 @@ def test_prop_org_simhash_sql_parity_and_branch_conflict() -> None:
                 max_size=8,
             )
         )
-        @settings(max_examples=25, deadline=None)
+        @settings(max_examples=capped_examples(25), deadline=None)
         def _check_sql_py_pa_parity(vals: list[str | None]) -> None:
             con.register("p_orgs", pa.table({"raw_name": pa.array(vals, type=pa.string())}))
             sql = compile_org_simhash_sql('SELECT DISTINCT "raw_name" AS "__raw_val" FROM "p_orgs"', seed=42)
@@ -620,7 +621,7 @@ def test_prop_org_simhash_sql_parity_and_branch_conflict() -> None:
         pred = branch_conflict_predicate_sql("company_name")
 
         @given(b1=st.integers(1, 99), b2=st.integers(1, 99), zeros1=st.integers(0, 3), zeros2=st.integers(0, 3))
-        @settings(max_examples=30, deadline=None)
+        @settings(max_examples=capped_examples(30), deadline=None)
         def _check_branch_conflict(b1: int, b2: int, zeros1: int, zeros2: int) -> None:
             n1 = f"ACME BRANCH {'0' * zeros1}{b1}"
             n2 = f"ACME BRANCH {'0' * zeros2}{b2}"

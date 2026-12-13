@@ -23,6 +23,7 @@ from fused_engine.splink_layer.em.estimation import (
 )
 from fused_engine.splink_layer.em.estimation import estimate_u_using_random_sampling as estimate_u_using_random_sampling
 from fused_engine.splink_layer.em.estimation import probe_em_rule_pair_count as probe_em_rule_pair_count
+from fused_engine.splink_layer.em.monotonicity import check_bayes_factor_monotonicity as check_bayes_factor_monotonicity
 from fused_engine.splink_layer.em.prior import (
     estimate_probability_two_random_records_match as estimate_probability_two_random_records_match,
 )
@@ -43,6 +44,7 @@ __all__ = [
     "PROB_EPSILON",
     "SPLINK_BLOCKING_ANALYSIS_LOCK",
     "build_oof_scored_labels_table",
+    "check_bayes_factor_monotonicity",
     "clamp_linker_probabilities",
     "compute_splink_n_largest_blocks",
     "count_splink_comparisons_from_blocking_rules",

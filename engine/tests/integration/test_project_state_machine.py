@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import os
 import shutil
 import sqlite3
 import tempfile
@@ -841,7 +842,10 @@ def test_fault_injection_winerror5_permission_retry_atomic_parquet_replace(
                 store.write_parquet_atomic(
                     "SELECT 99 AS unique_id, 'corrupt' AS first_name", target_pq, mount_view_as="norm_people"
                 )
-            assert getattr(exc_info.value, "winerror", None) == 5
+            if os.name == "nt":
+                assert getattr(exc_info.value, "winerror", None) == 5
+            else:
+                assert exc_info.value.errno == 13
 
         assert persistent_calls == 5
         assert list(store.cache_dir.glob("*.tmp*")) == []

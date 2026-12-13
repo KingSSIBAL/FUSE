@@ -16,6 +16,7 @@ import {
 import { useEngine } from '@/context/EngineContext';
 import { AccuracyDashboard, PairwiseLabelImportModal } from '@/features/dashboard/AccuracyDashboard';
 import { CalibrationAndLttPanel } from '@/features/review/CalibrationAndLttPanel';
+import { BayesMonotonicityAlert, RoundSamplingOptions } from '@/features/review/ReviewDiagnosticControls';
 import {
   BridgeInspectionBanner,
   HoldoutRoundBanner,
@@ -118,7 +119,11 @@ export function ReviewView(): React.JSX.Element {
       'r',
       () => {
         if (canRetrainHotkey && targetRoundId && useUIStore.getState().activeModal === null) {
-          s.retrain.mutate(targetRoundId);
+          s.retrain.mutate(
+            s.excludeSuspectedOnRetrain
+              ? { roundId: targetRoundId, excludeSuspectedMislabels: true }
+              : targetRoundId,
+          );
         }
       },
     ],
@@ -146,6 +151,15 @@ export function ReviewView(): React.JSX.Element {
     useReviewStore.getState().resetReviewStore();
     useUIStore.getState().setActiveStage('outputs', 'incremental');
   };
+  const samplingOptionsEl = (
+    <RoundSamplingOptions
+      samplingStrategy={s.samplingStrategy}
+      onSamplingStrategyChange={s.setSamplingStrategy}
+      lttClericalOnly={s.lttClericalOnly}
+      onLttClericalOnlyChange={s.setLttClericalOnly}
+      certifiedLtt={s.certifiedLtt}
+    />
+  );
   const summaryLabels = Math.max(s.labelledCount, s.activeRoundData?.labeled_count ?? 0);
   const summaryEl = (onNext: () => void) => (
     <RoundSummaryCard
@@ -169,11 +183,26 @@ export function ReviewView(): React.JSX.Element {
         ...(s.activeRoundData?.n_per_band !== undefined ? { nPerBand: s.activeRoundData.n_per_band } : {}),
         isRetrained: Boolean(s.activeRoundData?.model_out_version),
         ...(s.activeRoundData?.delta_f1 !== undefined ? { deltaF1: s.activeRoundData.delta_f1 } : {}),
+        oasisMetrics: s.activeRoundData?.oasis_metrics ?? null,
+        bayesMonotonicity: s.bayesMonotonicity,
+        cleanlabExcludedCount: s.cleanlabExcludedCount,
       }}
       isHoldout={s.isHoldout}
       roundId={targetRoundId}
+      excludeSuspectedOnRetrain={s.excludeSuspectedOnRetrain}
+      onExcludeSuspectedOnRetrainChange={s.setExcludeSuspectedOnRetrain}
+      roundSamplingSlot={samplingOptionsEl}
       onImportAnnotations={openHoldoutImport}
-      onRetrain={!s.isHoldout && targetRoundId ? () => s.retrain.mutate(targetRoundId) : undefined}
+      onRetrain={
+        !s.isHoldout && targetRoundId
+          ? () =>
+              s.retrain.mutate(
+                s.excludeSuspectedOnRetrain
+                  ? { roundId: targetRoundId, excludeSuspectedMislabels: true }
+                  : targetRoundId,
+              )
+          : undefined
+      }
       isRetraining={s.retrain.isPending || s.retrain.isPolling || s.isRetrainJob}
       isStartingNext={s.isStartingRound}
       isApplying={s.isApplying}
@@ -215,6 +244,7 @@ export function ReviewView(): React.JSX.Element {
         <Text size="xs" c="dimmed" maw={420}>
           Start a review round, generate a 4-band holdout dataset, or import external pairwise labels.
         </Text>
+        {samplingOptionsEl}
         <Group gap="xs" justify="center" wrap="wrap">
           <Button
             size="xs"
@@ -316,10 +346,18 @@ export function ReviewView(): React.JSX.Element {
       onToggleFocus={() => setFocusMode(!isFocusMode)}
       onHoldoutReady={openHoldoutReady}
       onError={s.setRoundsError}
+      activePairProbability={s.activePairProbability}
+      certifiedLtt={s.certifiedLtt}
+      betaCalibration={s.betaCalibration}
+      applyBetaInPreview={s.applyBetaInPreview}
+      onApplyBetaInPreviewChange={s.setApplyBetaInPreview}
     />
   );
   const alertsEl = (
     <>
+      {!isFinished && (isFocusMode || currentTab !== 'calibration') && (
+        <BayesMonotonicityAlert monotonicity={s.bayesMonotonicity} />
+      )}
       {s.roundsError && (
         <Alert color="orange" icon={<AlertCircle size={16} />} role="alert">
           Review Rounds Error: {s.roundsError}
@@ -458,7 +496,7 @@ export function ReviewView(): React.JSX.Element {
           <AccuracyDashboard defaultEvalMode={dashDefaultMode} />
         </Tabs.Panel>
         <Tabs.Panel value="calibration" pt="sm">
-          <CalibrationAndLttPanel />
+          <CalibrationAndLttPanel onDiagnosticsUpdated={s.triggerRefresh} />
         </Tabs.Panel>
       </Tabs>
       <PairwiseLabelImportModal

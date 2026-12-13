@@ -53,11 +53,15 @@ interface ProblemDetailsBody {
 }
 
 function resolvePythonExecutable(): string {
-  const engineVenvPython = path.resolve(process.cwd(), '../../engine/.venv/Scripts/python.exe');
+  const rel =
+    process.platform === 'win32'
+      ? '../../engine/.venv/Scripts/python.exe'
+      : '../../engine/.venv/bin/python';
+  const engineVenvPython = path.resolve(process.cwd(), rel);
   if (fs.existsSync(engineVenvPython)) {
     return engineVenvPython;
   }
-  return 'python';
+  return process.platform === 'win32' ? 'python' : 'python3';
 }
 
 function seedOrphanRunningJobInSqlite(sqlitePath: string, jobId: string): void {

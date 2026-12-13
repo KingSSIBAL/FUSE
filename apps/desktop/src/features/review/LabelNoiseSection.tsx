@@ -7,6 +7,7 @@ interface LabelNoiseSectionProps {
   noiseData: LabelNoiseResponse | null;
   visibleNoiseItems: LabelNoiseItem[];
   suspectedOnly: boolean;
+  cleanlabExcludedCount?: number | undefined;
   loading: boolean;
   disabled: boolean;
   onSuspectedOnlyChange: (checked: boolean) => void;
@@ -17,6 +18,7 @@ export function LabelNoiseSection({
   noiseData,
   visibleNoiseItems,
   suspectedOnly,
+  cleanlabExcludedCount = 0,
   loading,
   disabled,
   onSuspectedOnlyChange,
@@ -36,6 +38,11 @@ export function LabelNoiseSection({
             {noiseData && (
               <Badge size="xs" color={suspectedCount > 0 ? 'orange' : 'blue'}>
                 {suspectedCount} suspected / {totalLabeled} labeled
+              </Badge>
+            )}
+            {cleanlabExcludedCount > 0 && (
+              <Badge size="xs" color="blue" variant="light" data-testid="cleanlab-excluded-badge">
+                Cleanlab excluded {cleanlabExcludedCount} on retrain
               </Badge>
             )}
           </Group>

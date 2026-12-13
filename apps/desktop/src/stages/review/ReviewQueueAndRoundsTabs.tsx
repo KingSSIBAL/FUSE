@@ -3,6 +3,7 @@ import { Badge, Button, Group, Paper, Stack, Text } from '@mantine/core';
 import { ArrowRight, Award, PlusCircle } from 'lucide-react';
 import { WaterfallChartViewer } from '@/features/dashboard/AccuracyDashboard';
 import { HoldoutSampleButton } from '@/features/review/HoldoutAndBridgeControls';
+import { OasisMetricsReadout, RoundSamplingOptions } from '@/features/review/ReviewDiagnosticControls';
 import { PriorRoundsTable } from '@/features/review/ReviewRoundControls';
 import { SltIframeBridge, type SltBridgeHandle } from '@/features/review/SltIframeBridge';
 import type { useReviewSession } from './useReviewRoundLoader';
@@ -124,61 +125,77 @@ export function ReviewRoundsTabPanel({
         })
       ) : !s.activeRoundData ? (
         <Paper withBorder p="md" radius="md">
-          <Group justify="space-between" wrap="wrap" gap="sm">
-            <div>
-              <Text fw={700} size="sm">
-                {s.roundsList.length === 0 ? 'No Review Rounds Yet' : 'No active review round'}
-              </Text>
-              <Text size="xs" c="dimmed">
-                Start an active-learning review round or generate a 4-band holdout dataset.
-              </Text>
-            </div>
-            <Group gap="xs">
-              <HoldoutSampleButton onHoldoutReady={onHoldoutReady} onError={s.setRoundsError} />
-              <Button
-                size="xs"
-                loading={s.isStartingRound}
-                disabled={s.isStartingRound}
-                leftSection={<PlusCircle size={14} />}
-                onClick={() => {
-                  void s.handleStartRound();
-                  setQueueTab();
-                }}
-              >
-                Start Review Round
-              </Button>
+          <Stack gap="sm">
+            <Group justify="space-between" wrap="wrap" gap="sm">
+              <div>
+                <Text fw={700} size="sm">
+                  {s.roundsList.length === 0 ? 'No Review Rounds Yet' : 'No active review round'}
+                </Text>
+                <Text size="xs" c="dimmed">
+                  Start an active-learning review round or generate a 4-band holdout dataset.
+                </Text>
+              </div>
+              <Group gap="xs">
+                <HoldoutSampleButton onHoldoutReady={onHoldoutReady} onError={s.setRoundsError} />
+                <Button
+                  size="xs"
+                  loading={s.isStartingRound}
+                  disabled={s.isStartingRound}
+                  leftSection={<PlusCircle size={14} />}
+                  onClick={() => {
+                    void s.handleStartRound();
+                    setQueueTab();
+                  }}
+                >
+                  Start Review Round
+                </Button>
+              </Group>
             </Group>
-          </Group>
+            {typeof s.setSamplingStrategy === 'function' && (
+              <RoundSamplingOptions
+                samplingStrategy={s.samplingStrategy ?? 'cte'}
+                onSamplingStrategyChange={s.setSamplingStrategy}
+                lttClericalOnly={s.lttClericalOnly ?? false}
+                onLttClericalOnlyChange={s.setLttClericalOnly}
+                certifiedLtt={s.certifiedLtt ?? null}
+              />
+            )}
+          </Stack>
         </Paper>
       ) : (
         <Paper withBorder p="md" radius="md">
-          <Group justify="space-between" wrap="wrap" gap="sm">
-            <div>
-              <Group gap="xs">
-                <Text fw={700} size="sm">
-                  Review Round {s.activeRoundData?.round_number ?? 1} In Progress
-                </Text>
-                <Badge size="xs" color="blue">
-                  {s.activeRoundData?.status ?? 'in_progress'}
-                </Badge>
-                {s.isHoldout && (
-                  <Badge size="xs" color="grape" variant="light">
-                    Holdout Dataset
+          <Stack gap="sm">
+            <Group justify="space-between" wrap="wrap" gap="sm">
+              <div>
+                <Group gap="xs">
+                  <Text fw={700} size="sm">
+                    Review Round {s.activeRoundData?.round_number ?? 1} In Progress
+                  </Text>
+                  <Badge size="xs" color="blue">
+                    {s.activeRoundData?.status ?? 'in_progress'}
                   </Badge>
-                )}
+                  {s.isHoldout && (
+                    <Badge size="xs" color="grape" variant="light">
+                      Holdout Dataset
+                    </Badge>
+                  )}
+                </Group>
+                <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">
+                  {s.totalPairs > 0
+                    ? `${s.labelledCount.toLocaleString('en-US')} of ${s.totalPairs.toLocaleString('en-US')} pairs labeled`
+                    : 'Resume labeling in the Interactive Queue'}
+                </Text>
+              </div>
+              <Group gap="xs">
+                <Button size="xs" rightSection={<ArrowRight size={14} />} onClick={setQueueTab}>
+                  Resume Review Queue
+                </Button>
               </Group>
-              <Text size="xs" c="dimmed" ff="monospace" className="tabular-nums">
-                {s.totalPairs > 0
-                  ? `${s.labelledCount.toLocaleString('en-US')} of ${s.totalPairs.toLocaleString('en-US')} pairs labeled`
-                  : 'Resume labeling in the Interactive Queue'}
-              </Text>
-            </div>
-            <Group gap="xs">
-              <Button size="xs" rightSection={<ArrowRight size={14} />} onClick={setQueueTab}>
-                Resume Review Queue
-              </Button>
             </Group>
-          </Group>
+            {!s.isHoldout && s.activeRoundData?.oasis_metrics && (
+              <OasisMetricsReadout metrics={s.activeRoundData.oasis_metrics} />
+            )}
+          </Stack>
         </Paper>
       )}
       {s.roundsList.length > 0 && (
