@@ -62,9 +62,31 @@ export default defineConfig({
   },
   test: {
     environment: 'happy-dom',
+    environmentMatchGlobs: [
+      ['src/charts/fuseVegaTheme.test.ts', 'node'],
+      ['src/features/dashboard/clusterExplorerUtils.test.ts', 'node'],
+      ['src/features/matching/blockingRuleSql.test.ts', 'node'],
+      ['src/features/matching/comparisonLevelBuilders.test.ts', 'node'],
+      ['src/features/matching/comparisonLevelEnvelope.test.ts', 'node'],
+      ['src/features/review/labelValidator.test.ts', 'node'],
+      ['src/hooks/useJobEventSyncMetadata.test.ts', 'node'],
+      ['src/lib/format.test.ts', 'node'],
+      ['src/lib/toast.test.ts', 'node'],
+      ['src/stages/ingest/profileMappers.test.ts', 'node'],
+      ['src/stages/review/reviewSessionHelpers.test.ts', 'node'],
+      ['src/state/useJobProgressStore.test.ts', 'node'],
+      ['src/state/useJobProgressStoreCoalescing.test.ts', 'node'],
+      ['src/state/useReviewStoreUtils.test.ts', 'node'],
+      ['src/state/workspacePersistence.test.ts', 'node'],
+      ['src/state/workspacePersistenceRaces.test.ts', 'node'],
+    ],
     ...(isStrykerSandbox
       ? {}
-      : { poolOptions: { forks: { minForks: 1, maxForks: process.env['CI'] ? 4 : 6 } }, testTimeout: 10000 }),
+      : {
+          pool: 'threads',
+          poolOptions: { threads: { minThreads: 1, maxThreads: process.env['CI'] ? 4 : 6 } },
+          testTimeout: 10000,
+        }),
     include: isStrykerSandbox
       ? [
           'src/api/client.test.ts',
@@ -76,8 +98,6 @@ export default defineConfig({
           'src/features/review/labelValidator.test.ts',
           'src/hooks/useGlobalHotkeys.test.ts',
           'src/lib/columnUtils.test.ts',
-          'src/features/matching/**/*.test.{ts,tsx}',
-          'src/features/normalize/**/*.test.{ts,tsx}',
         ]
       : ['src/**/*.{test,spec}.{ts,tsx}'],
     setupFiles: ['./src/test/setup.ts'],
@@ -103,10 +123,14 @@ export default defineConfig({
         branches: 90,
       },
     },
-    server: {
-      deps: {
-        inline: ['react', 'react-dom', /@mantine\/.*/, /@tanstack\/.*/, /@react-querybuilder\/.*/],
-      },
-    },
+    ...(isStrykerSandbox
+      ? {
+          server: {
+            deps: {
+              inline: ['react', 'react-dom', /@mantine\/.*/, /@tanstack\/.*/, /@react-querybuilder\/.*/],
+            },
+          },
+        }
+      : {}),
   },
 });
