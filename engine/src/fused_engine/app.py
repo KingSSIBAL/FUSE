@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import gc
 import importlib
 import logging
 import os
@@ -126,6 +127,17 @@ def _warmup_heavy_imports() -> None:
     verify_splink_compat()
 
 
+def _trim_process_heap() -> None:
+    gc.collect()
+    if sys.platform == "linux":
+        with suppress(Exception):
+            import ctypes
+
+            trim_fn = ctypes.CDLL("libc.so.6").malloc_trim
+            trim_fn.argtypes = (ctypes.c_size_t,)
+            trim_fn(0)
+
+
 def _mount_all_routers(app: FastAPI) -> None:
     if getattr(app.state, "routers_mounted", False):
         return
@@ -155,6 +167,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 await asyncio.sleep(0)
                 await asyncio.to_thread(_warmup_heavy_imports)
                 _mount_all_routers(app)
+                _trim_process_heap()
             except Exception as exc:
                 app.state.warmup_error = exc
                 logger.exception("Background warmup task exception: %s", exc)
