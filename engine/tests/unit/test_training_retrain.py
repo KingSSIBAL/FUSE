@@ -3648,7 +3648,7 @@ def test_retrain_threshold_shrinkage_hypothesis_invariants() -> None:
         _, thr50 = rt_mod._select_retrain_threshold_metrics(
             recs, 25, 25, anchor_thr, anchor_thr, {}, anchor_thr=anchor_thr
         )
-        exp_50 = rt_mod._clamp_shrunk_threshold(recs, raw_thr, round(raw_thr, 1))
+        exp_50 = rt_mod._clamp_shrunk_threshold(recs, raw_thr, round(raw_thr, 1)) if best["f1"] > 0.0 else anchor_thr
         assert thr50 == pytest.approx(exp_50, abs=1e-9)
         assert abs(thr2 - exp_50) <= abs(thr1 - exp_50) + 0.1 + 1e-9
         if best["f1"] > 0.0:
