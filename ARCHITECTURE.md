@@ -28,7 +28,7 @@
                                    v
 +-----------------------------------------------------------------------------+
 | Python 3.12 FastAPI Sidecar (engine/src/fused_engine/)                      |
-| - 14 routers (92 paths / 101 ops) in openapi.json                           |
+| - 14 routers (93 paths / 102 ops) in openapi.json                           |
 | - Deferred heavy imports behind FUSED_READY warmup gate (<= 1.8 s boot)     |
 | - Dual-DB Storage:                                                          |
 |   * SQLite WAL (project.sqlite) -> config, jobs, models, labels, tombstones |
@@ -40,7 +40,7 @@
 ### Key Architectural Invariants
 
 1. **Zero Runtime Network Calls:** WebView2 launches with `--disable-background-networking` and W3C CSP Level 3 (`frame-src http://127.0.0.1:*` only for the local `slt.js` viewer); DuckDB sets `autoinstall_known_extensions=false` and `autoload_known_extensions=false`; fonts (`@fontsource-variable/{inter,jetbrains-mono}`), `d3`, `stdlib.js`, datasets, and seed libraries are bundled offline.
-2. **Process Supervision & Graceful Shutdown:** The Rust shell (`apps/desktop/src-tauri/src/`) spawns `python.exe -m fused_engine` (`CREATE_NO_WINDOW`, `PYTHONUTF8=1`) inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`), monitors `/health` via a circuit-breaker watchdog (`watchdog.rs`), and runs a `CloseRequested` cancel-and-drain guard (`close_guard.rs`) before teardown.
+2. **Process Supervision & Graceful Shutdown:** The Rust shell (`apps/desktop/src-tauri/src/` and `crates/fuse-shell-core/src/`) spawns `python.exe -m fused_engine` (`CREATE_NO_WINDOW`, `PYTHONUTF8=1`) inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`), monitors `/health` via a circuit-breaker watchdog (`watchdog.rs`), and runs a `CloseRequested` cancel-and-drain guard (`close_guard.rs`) before teardown.
 3. **Zero Pandas / NumPy & Out-of-Core Execution:** `fused_engine` uses DuckDB relations (`duckdb.DuckDBPyRelation`) and `pyarrow.Table` exclusively (enforced via `import-linter`). Large tables stream via `ZSTD` Parquet (`ROW_GROUP_SIZE 122880`), `MemoryGovernor` (`governor.py`) memory/thread caps, and 1D coarse blocking slices (`MAX_AUTO_BLOCK_SLICES = 256`) partitioned into 2M-pair chunks.
 
 ---
@@ -53,7 +53,7 @@ Module boundaries are enforced by `import-linter` (`api -> jobs -> feature modul
 
 | Package / Module | Responsibility |
 | :--- | :--- |
-| `api/` (`app.py`, `deps.py`, `routers/*`) | FastAPI app factory, `lifespan` warmup gate, RFC 9457 error handlers, and 14 API routers (`projects`, `ingest`, `profile`, `normalize`, `libraries`, `blocking`, `comparisons`, `training`, `predict`, `review`, `dashboard`, `outputs`, `charts`, `system`) |
+| `app.py`, `api/` (`deps.py`, `responses.py`, `routers/*`) | FastAPI app factory, `lifespan` warmup gate, RFC 9457 error handlers, and 14 API routers (`projects`, `ingest`, `profile`, `normalize`, `libraries`, `blocking`, `comparisons`, `training`, `predict`, `review`, `dashboard`, `outputs`, `charts`, `system`) |
 | `ingest/`, `profile/`, `libraries.py` | BOM/64 KB charset-sniffed CSV/XLSX/Parquet ingest, profiling/junk metrics, semantic type inference, and domain synonym libraries |
 | `normalize/` (`compiler.py`, `rare_tokens.py`, `org_signature.py`, `dba.py`, `runner.py`) | Spillable SQL macro compiler, `@distinct_values` joins, `B1` `rare_token_idf`, `S2_br` `org_simhash_128` + branch conflict gate, `strip_dba_boilerplate` |
 | `blocking/` (`rules.py`, `metablocking.py`, `counts.py`) | `sqlglot` AST equi-join validation, `OR` splitting, array explosion, ARCS RCNP / CBS CNP meta-blocking, cached rule counts |
@@ -67,15 +67,15 @@ Module boundaries are enforced by `import-linter` (`api -> jobs -> feature modul
 | `storage/` (`database.py`, `models.py`, `manifest.py`, `store.py`, `staleness.py`) | SQLite WAL + 6-pragma suite, `.fuse.lock` (`LockFileEx`), `:memory:` DuckDB view hydration, `.fuse` `1.0.0` manifest & upcasters |
 | `governor.py`, `jobs/`, `schemas/`, `sqlutil/`, `errors.py`, `cache.py`, `logging.py` | Hardware calibration, 4 Hz SSE job runner + 256-event replay, strict Pydantic v2 contracts, `sqlglot` quoting, seed determinism |
 
-### Rust Shell (`apps/desktop/src-tauri/src/`)
+### Rust Shell (`apps/desktop/src-tauri/src/` & `crates/fuse-shell-core/src/`)
 
-`lib.rs`, `main.rs`, `paths.rs`, `webview2_check.rs`, `supervisor.rs`, `watchdog.rs`, `close_guard.rs`, `sidecar_http.rs`, `ipc.rs`, `state.rs`, `boot_log.rs`, and `diagnostics/{mod,collect,redact,sql_redact,zip}.rs`.
+`apps/desktop/src-tauri/src/`: `lib.rs`, `main.rs`, `ipc.rs`, `supervisor.rs`, `watchdog.rs`, `close_guard.rs`, `state.rs`; `crates/fuse-shell-core/src/`: `lib.rs`, `paths.rs`, `webview2_check.rs`, `supervisor.rs`, `watchdog.rs`, `close_guard.rs`, `sidecar_http.rs`, `state.rs`, `boot_log.rs`, and `diagnostics/{mod,collect,redact,sql_redact,zip}.rs`.
 
 ---
 
 ## 3. `/api/v1` OpenAPI Stability Guarantees
 
-The sidecar HTTP surface is defined canonically by [`openapi.json`](openapi.json) (`92` paths / `101` operations across `14` routers, verified against FastAPI and Orval-generated TypeScript clients on every commit by `tools/check_drift.py` and Schemathesis stateful contract tests).
+The sidecar HTTP surface is defined canonically by [`openapi.json`](openapi.json) (`93` paths / `102` operations across `14` routers, verified against FastAPI and Orval-generated TypeScript clients on every commit by `tools/check_drift.py` and Schemathesis stateful contract tests).
 
 1. **Versioned Prefix (`/api/v1`):** All workbench endpoints live under `/api/v1/*` (except the unauthenticated liveness probe `GET /health` and sandboxed `slt.js` ticket page routes).
 2. **Additive Compatibility Within `v1`:** Within the `1.x` / `/api/v1` contract line, existing path signatures, required request fields, enum literals, and RFC 9457 `application/problem+json` error envelopes (`status`, `title`, `detail`, `code`, `remediation`) will not incur unannounced breaking removals or renames; new capabilities are introduced via additive optional fields with defaults or new endpoints.
@@ -134,7 +134,7 @@ Every mathematical subsystem is verified across **`R = 10,000` independent Monte
 
 ### 4-Pillar Formal Verification Certificate (`21/21` Checks)
 
-In addition to Monte Carlo testing, `tools/verify_math_formal.py` (`just verify-formal`, zero runtime dependency bloat via ephemeral `uv --with`) verifies **`21/21` formal checks (`all_passed = true`, `25.471 s`)** committed in [`docs/perf/math_formal_cert.json`](docs/perf/math_formal_cert.json) (`z3 5.5.0`, `scipy 1.18.1`, `mpmath 1.3.0`, `sympy 1.14.0`, `networkx 3.7`):
+In addition to Monte Carlo testing, `tools/verify_math_formal.py` (`just verify-formal`, zero runtime dependency bloat via ephemeral `uv --with`) verifies **`21/21` formal checks (`all_passed = true`, `24.809 s`)** committed in [`docs/perf/math_formal_cert.json`](docs/perf/math_formal_cert.json) (`z3 5.5.0`, `scipy 1.18.1`, `mpmath 1.3.0`, `sympy 1.14.0`, `networkx 3.7`):
 
 | Pillar | Checks | Verified Formal Properties | Status |
 | :--- | :---: | :--- | :---: |

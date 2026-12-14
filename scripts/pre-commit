@@ -8,6 +8,17 @@ if [ -f "$_HOOK_DIR/_hook_env.sh" ]; then . "$_HOOK_DIR/_hook_env.sh"; else . "$
 STAGED="$(git diff --cached --name-only)"
 [ -z "$STAGED" ] && exit 0
 
+GITLEAKS_BIN="$(_resolve_bin gitleaks.exe gitleaks)"
+if command -v "$GITLEAKS_BIN" >/dev/null 2>&1; then
+    if "$GITLEAKS_BIN" git --help >/dev/null 2>&1; then
+        "$GITLEAKS_BIN" git --staged --no-banner --redact --exit-code 1 .
+    else
+        "$GITLEAKS_BIN" protect --staged --no-banner --redact --exit-code 1
+    fi
+else
+    printf '%s\n' "pre-commit: gitleaks not found on PATH; skipping staged secret scan (CI still enforces gitleaks)." >&2
+fi
+
 if printf '%s\n' "$STAGED" | grep -qE '^(engine|tools)/'; then
     UV_BIN="$(_resolve_bin uv.exe uv)"
     "$UV_BIN" run --frozen --directory engine ruff check . ../tools

@@ -58,16 +58,24 @@ def _sha256_lf(path: Path) -> str:
     return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
+def _certified_paths() -> tuple[str, ...]:
+    formal_checks = tuple(
+        p.relative_to(ROOT_DIR).as_posix() for p in sorted((_TOOLS_DIR / "formal_checks").glob("*.py")) if p.is_file()
+    )
+    return (*VERIFIED_MATH_SOURCES, *formal_checks)
+
+
 def _collect_source_hashes() -> dict[str, str]:
-    return {rel: _sha256_lf(ROOT_DIR / rel) for rel in VERIFIED_MATH_SOURCES}
+    return {rel: _sha256_lf(ROOT_DIR / rel) for rel in _certified_paths()}
 
 
 def _git_commit_for_sources() -> str:
     git_bin = shutil.which("git")
     if git_bin is None:
         return "unknown"
+    paths = _certified_paths()
     for cmd in (
-        [git_bin, "-C", str(ROOT_DIR), "log", "-n", "1", "--format=%H", "--", *VERIFIED_MATH_SOURCES],
+        [git_bin, "-C", str(ROOT_DIR), "log", "-n", "1", "--format=%H", "--", *paths],
         [git_bin, "-C", str(ROOT_DIR), "rev-parse", "HEAD"],
     ):
         try:

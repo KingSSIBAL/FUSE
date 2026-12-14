@@ -50,7 +50,7 @@ pwsh -File tools/build_portable.ps1
 
 ## Code Signing Policy
 
-Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+Free code signing provided by SignPath.io, certificate by SignPath Foundation. SignPath Foundation HSM cutover is scheduled for ~`2026-12-29`; pre-cutover `v0.9.x` builds are unsigned previews.
 
 - **Official Releases:** Signed Windows binaries are published exclusively on [GitHub Releases](https://github.com/KingSSIBAL/FUSE/releases).
 - **Isolated CI Provenance:** Builds and signing requests originate exclusively from the isolated [`.github/workflows/release.yml`](.github/workflows/release.yml) workflow on tagged commits reachable from `main` or `release/*`, paired with SLSA Build L2 provenance and CycloneDX SBOM attestations.
