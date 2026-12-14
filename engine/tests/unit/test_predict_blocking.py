@@ -1786,3 +1786,678 @@ def test_pool_link_type_matches_lexicographic_mismatch(tmp_path: Path) -> None:
     pred_mod.write_pool_link_type(pq_lt, "link_only", seed=42)
     assert pred_mod._pool_link_type_matches(pq_lt, "dedupe_only", seed=42) is False
     assert pred_mod._pool_link_type_matches(pq_lt, "link_only", seed=42) is True
+
+
+def test_metablock_union_input_src_and_mode_resolution(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify metablock SQL union projection, input view creation, source col resolution, and filter modes."""
+    import fused_engine.predict.metablock as mb_mod
+    from fused_engine.splink_layer.slt_scoring import drop_temp_views
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        'CREATE TABLE tbl_mb_u (alpha INT, "SOURCE_DATASET" VARCHAR, zeta VARCHAR); '
+        "CREATE TABLE tbl_only_sd (source_dataset VARCHAR);"
+    )
+    assert (
+        mb_mod._mb_union_select(con, "src_a", "tbl_mb_u")
+        == 'SELECT \'src_a\' AS source_dataset, "alpha", "zeta" FROM "tbl_mb_u"'
+    )
+    assert (
+        mb_mod._mb_union_select(con, "src_b", "tbl_only_sd") == "SELECT 'src_b' AS source_dataset FROM \"tbl_only_sd\""
+    )
+
+    tvs1: list[str] = []
+    assert mb_mod._prepare_metablocking_input(con, {"a": "tbl_mb_u"}, tvs1) == ("tbl_mb_u", None)
+    assert tvs1 == []
+    tvs2: list[str] = []
+    vn2, sc2 = mb_mod._prepare_metablocking_input(con, {"a": "tbl_mb_u", "b": "tbl_mb_u"}, tvs2)
+    assert sc2 == "source_dataset"
+    assert len(tvs2) == 1
+    drop_temp_views(con, tvs2)
+    assert vn2.startswith("_fuse_mb_in_")
+
+    assert mb_mod._resolve_mb_src_cols(["source_dataset_l", "source_dataset_r"], None) == (
+        "source_dataset_l",
+        "source_dataset_r",
+    )
+    assert mb_mod._resolve_mb_src_cols(["origin_l", "origin_r"], "  Origin  ") == ("origin_l", "origin_r")
+    assert mb_mod._resolve_mb_src_cols(["origin_l"], "origin") is None
+    assert mb_mod._resolve_mb_src_cols(["source_dataset_l", "source_dataset_r"], "   ") == (
+        "source_dataset_l",
+        "source_dataset_r",
+    )
+
+    assert mb_mod._mb_filter_mode(["source_dataset_l", "source_dataset_r"], has_src=False) == "uid"
+    assert mb_mod._mb_filter_mode(["source_dataset_l", "source_dataset_r"], has_src=True) == "src_uid"
+    assert mb_mod._mb_filter_mode(["join_key_l", "join_key_r"], has_src=True) == "join_key"
+    assert mb_mod._mb_filter_mode(["join_key_l"], has_src=True) == "uid"
+    assert mb_mod._mb_filter_mode(["unique_id_l", "unique_id_r"], has_src=True) == "uid"
+
+
+def test_metablock_detect_custom_src_and_sql_builders(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify _detect_custom_src_col edge cases and symmetrized/semi-join SQL builders across modes."""
+    import fused_engine.predict.metablock as mb_mod
+
+    con = ephemeral_duckdb_con
+    bf = tmp_path / "custom_src.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "other": ["x"],
+                "_l": ["a"],
+                "_r": ["b"],
+                "a_bad_l": ["nope"],
+                "a_bad_r": ["a"],
+                "my_uid_l": ["a"],
+                "my_uid_r": ["b"],
+                "Origin_Col_l": ["a"],
+                "Origin_Col_r": ["b"],
+            }
+        ),
+        bf,
+    )
+    bf_rev = tmp_path / "custom_src_rev.parquet"
+    pq.write_table(pa.table({"Origin_Col_l": ["a"], "Origin_Col_r": ["nope"]}), bf_rev)
+    bf_null = tmp_path / "custom_src_null.parquet"
+    pq.write_table(
+        pa.table(
+            {"Origin_Col_l": pa.array([None], type=pa.string()), "Origin_Col_r": pa.array([None], type=pa.string())}
+        ),
+        bf_null,
+    )
+
+    cols = list(pq.read_schema(bf).names)
+    uid_pref = "my_" + "uid"
+    assert mb_mod._detect_custom_src_col(con, bf, cols, preferred_uid=uid_pref, known_sources=set()) is None
+    assert (
+        mb_mod._detect_custom_src_col(con, bf, cols, preferred_uid=uid_pref, known_sources={"a", "b"}) == "Origin_Col"
+    )
+    assert (
+        mb_mod._detect_custom_src_col(
+            con, bf_rev, ["Origin_Col_l", "Origin_Col_r"], preferred_uid=None, known_sources={"a", "b"}
+        )
+        is None
+    )
+    assert (
+        mb_mod._detect_custom_src_col(
+            con, bf_null, ["Origin_Col_l", "Origin_Col_r"], preferred_uid=None, known_sources={"a", "b"}
+        )
+        is None
+    )
+
+    m_src = "".join(["src_", "uid"])
+    m_jk = "".join(["join_", "key"])
+    m_uid = "".join(["ui", "d"])
+    assert "source_dataset_l AS VARCHAR" in mb_mod._symmetrized_mb_select_sql("mb_t", m_src)
+    assert "-__-" in mb_mod._symmetrized_mb_select_sql("mb_t", m_jk)
+    assert "source_dataset" not in mb_mod._symmetrized_mb_select_sql("mb_t", m_uid)
+
+    pred_jk = mb_mod._mb_join_predicate(["join_key_l", "join_key_r"], preferred_uid=None, mode=m_jk)
+    assert "m.jk_l" in pred_jk
+    assert "m.jk_r" in pred_jk
+    pred_src = mb_mod._mb_join_predicate(
+        ["source_dataset_l", "source_dataset_r", "custom_id_l", "custom_id_r"], preferred_uid="custom_id", mode=m_src
+    )
+    assert 'CAST(b."custom_id_l" AS VARCHAR) = m.ul' in pred_src
+    assert 'CAST(b."custom_id_r" AS VARCHAR) = m.ur' in pred_src
+    assert 'CAST(b."source_dataset_l" AS VARCHAR) = m.sl' in pred_src
+    assert 'CAST(b."source_dataset_r" AS VARCHAR) = m.sr' in pred_src
+    pred_uid = mb_mod._mb_join_predicate(
+        ["source_dataset_l", "source_dataset_r", "unique_id_l", "unique_id_r"], preferred_uid=None, mode=m_uid
+    )
+    assert "m.sl" not in pred_uid
+
+    fsql = mb_mod.build_metablocking_filter_sql(
+        bf, "mb_t", ["unique_id_l", "unique_id_r"], preferred_uid=None, has_src=False
+    )
+    assert "INNER JOIN _mb_pairs AS m" in fsql
+    semi_nosrc = mb_mod._canonical_mb_semi_join_sql(
+        bf,
+        "mb_t",
+        ["source_dataset_l", "source_dataset_r", "unique_id_l", "unique_id_r"],
+        preferred_uid=None,
+        has_src=False,
+    )
+    assert 'b."source_dataset_l"' not in semi_nosrc.split(" ON ", 1)[1]
+    semi_src = mb_mod._canonical_mb_semi_join_sql(
+        bf,
+        "mb_t",
+        ["source_dataset_l", "source_dataset_r", "unique_id_l", "unique_id_r"],
+        preferred_uid=None,
+        has_src=True,
+    )
+    assert 'b."source_dataset_l"' in semi_src.split(" ON ", 1)[1]
+    assert 'b."source_dataset_r"' in semi_src.split(" ON ", 1)[1]
+    semi_jk = mb_mod._canonical_mb_semi_join_sql(
+        bf, "mb_t", ["join_key_l", "join_key_r"], preferred_uid=None, has_src=True
+    )
+    assert 'b."join_key_l"' in semi_jk
+
+
+def test_metablock_chunk_cache_and_passthrough(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _is_metablock_chunk_cached and _copy_passthrough_blocked_files."""
+    import os
+    import time
+
+    import fused_engine.predict.metablock as mb_mod
+
+    raw_f = tmp_path / "raw_mb.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), raw_f)
+    assert mb_mod._is_metablock_chunk_cached(None, raw_f, raw_f) is False
+
+    with ProjectStore(tmp_path / "proj_mb_cache") as st:
+        st.initialize_layout("MbCache")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_mb_c", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j_mb_c", "score_full", {}, st, threading.Event())
+        tgt_f = tmp_path / "tgt_mb.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), tgt_f)
+        ctx.record_checkpoint("metablock_chunk", tgt_f.name, str(tgt_f), 1, 1)
+        ns = raw_f.stat().st_mtime_ns
+        os.utime(tgt_f, ns=(ns, ns))
+        assert mb_mod._is_metablock_chunk_cached(ctx, tgt_f, raw_f) is True
+
+        os.utime(tgt_f, ns=(ns - 10_000_000, ns - 10_000_000))
+        assert mb_mod._is_metablock_chunk_cached(ctx, tgt_f, raw_f) is False
+
+        fake_ctx: Any = type(
+            "_FakeCtx", (), {"check_cancelled": lambda _s: None, "is_checkpoint_done": lambda _s, *_a: True}
+        )()
+        with monkeypatch.context() as mp:
+            mp.setattr(su, "is_valid_parquet", lambda _p: True)
+            tgt_f.write_bytes(b"")
+            os.utime(tgt_f, ns=(ns, ns))
+            assert mb_mod._is_metablock_chunk_cached(fake_ctx, tgt_f, raw_f) is False
+            tgt_f.write_bytes(b"x")
+            os.utime(tgt_f, ns=(ns, ns))
+            assert mb_mod._is_metablock_chunk_cached(fake_ctx, tgt_f, raw_f) is True
+
+        nest_out = tmp_path / "mb_n1" / "mb_n2" / "copied.parquet"
+        out_noctx = mb_mod._copy_passthrough_blocked_files([(raw_f, raw_f), (raw_f, nest_out)], None)
+        assert out_noctx == [raw_f, nest_out]
+        assert nest_out.is_file()
+
+        nest_out2 = tmp_path / "mb_n1" / "mb_n2" / "copied2.parquet"
+        with monkeypatch.context() as mp:
+            mp.setattr(time, "perf_counter", iter([10.0, 11.5]).__next__)
+            mb_mod._copy_passthrough_blocked_files([(raw_f, nest_out2)], ctx)
+        with st.get_sqlite_session() as s:
+            ck = s.scalar(
+                select(JobCheckpoint).where(
+                    JobCheckpoint.job_id == "j_mb_c",
+                    JobCheckpoint.step == "metablock_chunk",
+                    JobCheckpoint.chunk_key == "copied2.parquet",
+                )
+            )
+            assert ck is not None
+            assert ck.duration_ms == 1500
+
+        with pytest.raises(FileNotFoundError):
+            mb_mod._copy_passthrough_blocked_files(
+                [(tmp_path / "no_such_raw.parquet", tmp_path / "fail.parquet")], None
+            )
+
+
+def test_metablock_filter_pending_chunks_branches(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _filter_pending_mb_chunks custom source detection, checkpoint guard, and cancellation."""
+    import time
+
+    import fused_engine.predict.metablock as mb_mod
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE OR REPLACE TABLE mb_pairs_tbl AS SELECT 'a' AS source_dataset_l, 1::BIGINT AS unique_id_l, 'b' AS source_dataset_r, 2::BIGINT AS unique_id_r"
+    )
+    rf_src = tmp_path / "rf_src.parquet"
+    rf_jk = tmp_path / "rf_jk.parquet"
+    rf_cust = tmp_path / "rf_cust.parquet"
+    pq.write_table(
+        pa.table({"source_dataset_l": ["a"], "unique_id_l": [1], "source_dataset_r": ["b"], "unique_id_r": [2]}), rf_src
+    )
+    pq.write_table(pa.table({"join_key_l": ["a-__-1"], "join_key_r": ["b-__-2"]}), rf_jk)
+    pq.write_table(pa.table({"origin_l": ["a"], "unique_id_l": [1], "origin_r": ["b"], "unique_id_r": [2]}), rf_cust)
+
+    with ProjectStore(tmp_path / "proj_mb_filt") as st:
+        st.initialize_layout("MbFilt")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_mb_f", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j_mb_f", "score_full", {}, st, threading.Event())
+
+        mb_mod._filter_pending_mb_chunks(
+            con,
+            [(rf_src, tmp_path / "o_noctx.parquet")],
+            "mb_pairs_tbl",
+            uid_col="unique_id",
+            has_src=True,
+            record_ckpt=True,
+            ctx=None,
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                mb_mod,
+                "_detect_custom_src_col",
+                lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not detect")),
+            )
+            mb_mod._filter_pending_mb_chunks(
+                con,
+                [(rf_src, tmp_path / "o_src.parquet")],
+                "mb_pairs_tbl",
+                uid_col="unique_id",
+                has_src=True,
+                record_ckpt=False,
+                ctx=ctx,
+                known_sources={"a", "b"},
+            )
+            mb_mod._filter_pending_mb_chunks(
+                con,
+                [(rf_jk, tmp_path / "o_jk.parquet")],
+                "mb_pairs_tbl",
+                uid_col="unique_id",
+                has_src=True,
+                record_ckpt=False,
+                ctx=ctx,
+                known_sources={"a", "b"},
+            )
+            mb_mod._filter_pending_mb_chunks(
+                con,
+                [(rf_cust, tmp_path / "o_nok.parquet")],
+                "mb_pairs_tbl",
+                uid_col="unique_id",
+                has_src=True,
+                record_ckpt=False,
+                ctx=ctx,
+                known_sources=None,
+            )
+
+        with monkeypatch.context() as mp:
+            mp.setattr(time, "perf_counter", iter([10.0, 11.5]).__next__)
+            mb_mod._filter_pending_mb_chunks(
+                con,
+                [(rf_cust, tmp_path / "o_cust.parquet")],
+                "mb_pairs_tbl",
+                uid_col="unique_id",
+                has_src=True,
+                record_ckpt=True,
+                ctx=ctx,
+                known_sources={"a", "b"},
+            )
+        with st.get_sqlite_session() as s:
+            ck2 = s.scalar(
+                select(JobCheckpoint).where(
+                    JobCheckpoint.job_id == "j_mb_f", JobCheckpoint.chunk_key == "o_cust.parquet"
+                )
+            )
+            assert ck2 is not None
+            assert ck2.duration_ms == 1500
+
+        can_ev = threading.Event()
+        can_ctx = JobContext("j_mb_f", "score_full", {}, st, can_ev)
+        can_ev.set()
+        with pytest.raises(JobCancelledException):
+            mb_mod._filter_pending_mb_chunks(
+                con,
+                [(rf_src, tmp_path / "o_can.parquet")],
+                "mb_pairs_tbl",
+                uid_col="unique_id",
+                has_src=True,
+                record_ckpt=False,
+                ctx=can_ctx,
+            )
+
+
+def test_metablock_apply_branches(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _mb_link_type_for_predict and apply_metablocking_to_blocked_files branches."""
+    import fused_engine.predict.metablock as mb_mod
+
+    assert mb_mod._mb_link_type_for_predict(None, "link_only") == "dedupe_only"
+    assert mb_mod._mb_link_type_for_predict("source_dataset", "".join(["link_", "only"])) == "link_only"
+    assert mb_mod._mb_link_type_for_predict("source_dataset", "".join(["link_and_", "dedupe"])) == "link_and_dedupe"
+    assert mb_mod._mb_link_type_for_predict("source_dataset", "".join(["dedupe_", "only"])) == "dedupe_only"
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE OR REPLACE TABLE t_mb_a (unique_id BIGINT, surname VARCHAR); INSERT INTO t_mb_a VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones');"
+    )
+    bf1 = tmp_path / "b_in1.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "join_key_l": [1], "join_key_r": [2]}), bf1)
+
+    assert (
+        mb_mod.apply_metablocking_to_blocked_files(
+            con, {"a": "t_mb_a"}, ["l.surname = r.surname"], [], uid_col="unique_id", link_type="dedupe_only"
+        )
+        == []
+    )
+    out_empty_at = tmp_path / "empty_at_dir"
+    assert mb_mod.apply_metablocking_to_blocked_files(
+        con, {}, ["l.surname = r.surname"], [bf1], uid_col="unique_id", link_type="dedupe_only", output_dir=out_empty_at
+    ) == [out_empty_at / bf1.name]
+
+    with ProjectStore(tmp_path / "proj_mb_apply") as st:
+        st.initialize_layout("MbApply")
+        ev = threading.Event()
+        ev.set()
+        ctx_can = JobContext("j_mb_can", "score_full", {}, st, ev)
+        with pytest.raises(JobCancelledException):
+            mb_mod.apply_metablocking_to_blocked_files(
+                con,
+                {"a": "t_mb_a"},
+                ["l.surname = r.surname"],
+                [bf1],
+                uid_col="unique_id",
+                link_type="dedupe_only",
+                ctx=ctx_can,
+            )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bc, "split_metablocking_rule_keys", lambda *_a, **_kw: ([], []))
+        assert mb_mod.apply_metablocking_to_blocked_files(
+            con,
+            {"a": "t_mb_a"},
+            ["l.surname = r.surname"],
+            [bf1],
+            uid_col="unique_id",
+            link_type="dedupe_only",
+            output_dir=None,
+        ) == [bf1]
+        no_keys_dir = tmp_path / "no_keys_out"
+        assert mb_mod.apply_metablocking_to_blocked_files(
+            con,
+            {"a": "t_mb_a"},
+            ["l.surname = r.surname"],
+            [bf1],
+            uid_col="unique_id",
+            link_type="dedupe_only",
+            output_dir=no_keys_dir,
+        ) == [no_keys_dir / bf1.name]
+
+
+def test_metablock_exact_rules_inplace_and_dispatch(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify exact_key_rules forwarding, in-place table drop, and _block_and_metablock dispatch."""
+    import fused_engine.predict.metablock as mb_mod
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE OR REPLACE TABLE t_mb_b (unique_id BIGINT, surname VARCHAR); INSERT INTO t_mb_b VALUES (1, 'Smith'), (2, 'Smith');"
+    )
+    bf1 = tmp_path / "b_in2.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "join_key_l": [1], "join_key_r": [2]}), bf1)
+
+    seen_prune: list[dict[str, Any]] = []
+    orig_prune = bc.prune_candidate_pairs_metablocking
+
+    def _spy_prune(*args: Any, **kwargs: Any) -> Any:
+        seen_prune.append(kwargs)
+        return orig_prune(*args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bc, "split_metablocking_rule_keys", lambda *_a, **_kw: ([], ["l.surname = r.surname"]))
+        mp.setattr(bc, "prune_candidate_pairs_metablocking", _spy_prune)
+        nest_dir = tmp_path / "mb_out1" / "mb_out2"
+        mb_mod.apply_metablocking_to_blocked_files(
+            con,
+            {"a": "t_mb_b"},
+            ["l.surname = r.surname"],
+            [bf1],
+            uid_col="unique_id",
+            link_type="dedupe_only",
+            output_dir=nest_dir,
+        )
+        assert seen_prune[-1]["k"] == 15
+        assert seen_prune[-1]["max_block_size"] == 400
+        assert seen_prune[-1]["exact_key_rules"] == ["l.surname = r.surname"]
+        assert not list(nest_dir.glob("._fuse_mb_*"))
+
+    created_mb_tables: list[str] = []
+
+    def _spy_prune_inplace(*args: Any, **kwargs: Any) -> Any:
+        res = orig_prune(*args, **kwargs)
+        created_mb_tables.append(res.output_table)
+        return res
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bc, "prune_candidate_pairs_metablocking", _spy_prune_inplace)
+        mb_mod.apply_metablocking_to_blocked_files(
+            con,
+            {"a": "t_mb_b"},
+            ["l.surname = r.surname"],
+            [bf1],
+            uid_col="unique_id",
+            link_type="dedupe_only",
+            output_dir=None,
+        )
+    assert len(created_mb_tables) == 1
+    assert (
+        con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name = ?", [created_mb_tables[0]]
+        ).fetchall()
+        == []
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pred_mod, "block_pairs_chunked", lambda *_a, **_kw: [bf1])
+        mp.setattr(
+            mb_mod,
+            "apply_metablocking_to_blocked_files",
+            lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("should not metablock")),
+        )
+        res_nomb = mb_mod._block_and_metablock(
+            con,
+            {"a": "t_mb_b"},
+            ["l.surname = r.surname"],
+            tmp_path / "b_nomb",
+            nchunks=1,
+            linker=MagicMock(),
+            ctx=MagicMock(),
+            partition_size=10,
+            uid_col="unique_id",
+            eff_link_type="dedupe_only",
+            mb_cfg=(False, "arcs_rcnp", 15, 400),
+        )
+        assert res_nomb == [bf1]
+
+        seen_mb_kw: list[dict[str, Any]] = []
+
+        def _spy_mb(*_a: Any, **kw: Any) -> list[Path]:
+            seen_mb_kw.append(kw)
+            return [bf1]
+
+        mp.setattr(mb_mod, "apply_metablocking_to_blocked_files", _spy_mb)
+        mb_mod._block_and_metablock(
+            con,
+            {"a": "t_mb_b"},
+            ["l.surname = r.surname"],
+            tmp_path / "b_yesmb",
+            nchunks=1,
+            linker=MagicMock(),
+            ctx=MagicMock(),
+            partition_size=10,
+            uid_col="unique_id",
+            eff_link_type="dedupe_only",
+            mb_cfg=(True, "arcs_rcnp", 7, 250),
+        )
+        assert seen_mb_kw[0]["k"] == 7
+        assert seen_mb_kw[0]["max_block_size"] == 250
+
+
+def test_preflight_constants_2d_sort_floors_hashes_and_metablock_cfg(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify MAX_AUTO_BLOCK_SLICES, 2D _part_sort_key, _resolve_metablocking_cfg, 3-table hashes, and score floor sidecars."""
+    import hashlib
+
+    import fused_engine.predict.preflight as pf_mod
+
+    assert pred_mod.MAX_AUTO_BLOCK_SLICES == 256
+    assert pred_mod._part_sort_key(Path("blocked_slice_2_128_part_4.parquet")) == (
+        2_000_128,
+        4,
+        "blocked_slice_2_128_part_4.parquet",
+    )
+
+    con = ephemeral_duckdb_con
+    with pytest.raises(IndexError):
+        pred_mod._fallback_est_pairs(con, {}, None, "link_only")
+
+    assert pf_mod._resolve_metablocking_cfg(None, None) == (False, "arcs_rcnp", 15, 400)
+    assert pf_mod._resolve_metablocking_cfg(None, {"metablocking": {"enabled": True}}) == (True, "arcs_rcnp", 15, 400)
+    assert pf_mod._resolve_metablocking_cfg({"metablocking": {"k": 10}}, None) == (False, "arcs_rcnp", 10, 400)
+    assert pf_mod._resolve_metablocking_cfg(
+        {"metablocking": {"enabled": True, "weighting_scheme": "".join(["cb", "s"]), "top_k": 9}}, None
+    ) == (True, "cbs_cnp", 9, 400)
+    assert pf_mod._resolve_metablocking_cfg({"metablocking": {"enabled": True, "weighting_scheme": "tfidf"}}, None) == (
+        True,
+        "arcs_rcnp",
+        15,
+        400,
+    )
+
+    con.execute("CREATE OR REPLACE TABLE t_h1 (unique_id INT, sn VARCHAR); INSERT INTO t_h1 VALUES (1, 'S');")
+    con.execute("CREATE OR REPLACE TABLE t_h2 (unique_id INT, sn VARCHAR); INSERT INTO t_h2 VALUES (2, 'S');")
+    con.execute("CREATE OR REPLACE TABLE t_h3 (unique_id INT, sn VARCHAR); INSERT INTO t_h3 VALUES (3, 'S');")
+    h3_lo = pred_mod.compute_blocking_hash(
+        con, {"a": "t_h1", "b": "t_h2", "c": "t_h3"}, ["l.sn = r.sn"], link_type="link_only"
+    )
+    h3_ld = pred_mod.compute_blocking_hash(
+        con, {"a": "t_h1", "b": "t_h2", "c": "t_h3"}, ["l.sn = r.sn"], link_type="link_and_dedupe"
+    )
+    assert h3_lo != h3_ld
+    fp1 = pred_mod.compute_table_fingerprint(con, "t_h1")
+    fp2 = pred_mod.compute_table_fingerprint(con, "t_h2")
+    assert (
+        pred_mod.compute_blocking_hash(con, "t_h1", ["l.sn = r.sn"])
+        == hashlib.sha256(f"l.sn = r.sn||{fp1}".encode()).hexdigest()[:16]
+    )
+    assert (
+        pred_mod.compute_blocking_hash(con, {"t_h1": "t_h1", "t_h2": "t_h2"}, ["l.sn = r.sn"], link_type="link_only")
+        == hashlib.sha256(f"l.sn = r.sn||{fp1}|{fp2}".encode()).hexdigest()[:16]
+    )
+
+    sdir = tmp_path / "scored_floors"
+    sdir.mkdir()
+    p1 = sdir / "part1.parquet"
+    assert pred_mod.scored_files_cover_cutpoint([], 0.0) is False
+    assert pred_mod.scored_files_cover_cutpoint([p1], -4.0) is True
+    assert pred_mod.scored_files_cover_cutpoint([p1], -4.1) is False
+    assert pred_mod.scored_files_cover_cutpoint([p1], -5.0) is False
+
+    pred_mod.write_scored_floor(sdir, -8.0)
+    pf_mod._invalidate_stale_scored_floor(sdir, -8.0)
+    assert pred_mod.read_scored_floor(sdir) == -8.0
+    pf_mod._invalidate_stale_scored_floor(sdir, -10.0)
+    assert pred_mod.read_scored_floor(sdir) == -8.0
+    pf_mod._invalidate_stale_scored_floor(sdir, -4.0)
+    assert pred_mod.read_scored_floor(sdir) is None
+
+    pred_mod.write_scored_floor(sdir, -8.0)
+    assert pred_mod.scored_files_cover_cutpoint([p1], -8.0) is True
+    assert pred_mod.scored_files_cover_cutpoint([p1], -7.5) is True
+    assert pred_mod.scored_files_cover_cutpoint([p1], -8.5) is False
+    assert pred_mod.scored_files_cover_cutpoint([p1], -8.0 - 5e-13) is True
+    assert pred_mod.scored_files_cover_cutpoint([p1], -8.0 - 1e-6) is False
+
+    file_blocker = tmp_path / "not_a_dir"
+    file_blocker.write_text("x", encoding="utf-8")
+    pred_mod.write_scored_floor(file_blocker, -5.0)
+
+
+def test_chunked_blocking_cache_and_abort(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _cached_block_files tot_r/0-byte, abort open writer, and batch_cap>=1."""
+    with ProjectStore(tmp_path / "proj_ch_edge") as st:
+        st.initialize_layout("ChEdge")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_ce", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j_ce", "score_full", {}, st, threading.Event())
+        target = tmp_path / "blocked_1_0.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), target)
+        ctx.record_checkpoint("block", "1_0", str(target), 1, 1)
+        assert pred_mod._cached_block_files(ctx, False, 0, "slice_1_of_1", "1_0", target, []) == [target]
+
+        fake_ctx: Any = type(
+            "_FakeCtx", (), {"check_cancelled": lambda _s: None, "is_checkpoint_done": lambda _s, *_a: True}
+        )()
+        target.write_bytes(b"")
+        with monkeypatch.context() as mp:
+            mp.setattr(su, "is_valid_parquet", lambda _p: True)
+            assert pred_mod._cached_block_files(fake_ctx, False, 0, "slice_1_of_1", "1_0", target, []) is None
+
+        out_ab = tmp_path / "ab_dir"
+        out_ab.mkdir()
+        tbl = pa.table({"unique_id_l": [1, 2], "unique_id_r": [3, 4]})
+        state = pred_mod._PartitionWriterState(out_ab, slice_idx=1, psize=10, schema=tbl.schema, pfiles=[])
+        state.write_slice(tbl.to_batches()[0])
+        assert state.writer is not None
+        assert state.pt is not None
+        pt_path = state.pt
+        state.abort(out_ab / "raw.parquet")
+        assert state.writer is None
+        assert not pt_path.exists()
+
+        b_cap0 = out_ab / "b_cap0.parquet"
+        pq.write_table(tbl, b_cap0)
+        with monkeypatch.context() as mp:
+            mp.setattr(pred_mod, "PARTITION_ARROW_BATCH_SIZE", 0)
+            parts = pred_mod._write_slice_partitions(b_cap0, out_ab, slice_idx=2, psize=2, ctx=None)
+        assert len(parts) == 1
+
+
+def test_chunked_blocking_timing_and_progress(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _report_stage_progress rows_out, _block_single_slice defaults/timing, and 4-slice cache progress."""
+    import time
+
+    import fused_engine.predict.chunked as ch_mod
+
+    with ProjectStore(tmp_path / "proj_ch_prog") as st:
+        st.initialize_layout("ChProg")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_cp", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j_cp", "score_full", {}, st, threading.Event())
+        prog: list[tuple[int, int, int | None]] = []
+        monkeypatch.setattr(ctx, "report_progress", lambda u, t, rows_out=None, **_kw: prog.append((u, t, rows_out)))
+        ch_mod._report_stage_progress(ctx, 1, 2, 100, 500, rows_out=5)
+        assert prog[-1] == (300, 1000, 5)
+
+        b_def = tmp_path / "b_def_pos"
+        b_def.mkdir()
+        t3 = pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6]})
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                splink_predict_mod,
+                "compute_blocked_pairs_for_chunk",
+                lambda *_a, **kw: pq.write_table(t3, kw["output_path"]),
+            )
+            mp.setattr(time, "perf_counter", iter([10.0, 11.5]).__next__)
+            ch_mod._block_single_slice(b_def, (1, 1, 1, 1), True, 2, MagicMock(), ctx, total_slices=1)
+        assert prog[-1] == (500, 1000, 3)
+        with st.get_sqlite_session() as s:
+            ck = s.scalar(
+                select(JobCheckpoint).where(
+                    JobCheckpoint.job_id == "j_cp",
+                    JobCheckpoint.step == "block_slice",
+                    JobCheckpoint.chunk_key == "slice_1_of_1",
+                )
+            )
+            assert ck is not None
+            assert ck.duration_ms == 1500
+
+        b_4s = tmp_path / "b_4s"
+        b_4s.mkdir()
+        ctx_4s = JobContext("j_cp", "score_full", {}, st, threading.Event())
+        monkeypatch.setattr(ctx_4s, "report_progress", lambda u, t, rows_out=None, **_kw: prog.append((u, t, rows_out)))
+        p_hit = b_4s / "blocked_slice_1_part_1.parquet"
+        pq.write_table(t3, p_hit)
+        ctx_4s.record_checkpoint("block_slice", "slice_1_of_4", str(p_hit), 3, 1)
+        prog.clear()
+        ch_mod._block_single_slice(b_4s, (1, 4, 1, 1), True, 10, MagicMock(), ctx_4s, slice_pos=1, total_slices=4)
+        assert prog == [(200, 1000, None)]

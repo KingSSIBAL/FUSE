@@ -1824,3 +1824,418 @@ def test_predict_beta_calibration_parquet_column_preservation_and_default_disabl
         assert pool_files
         assert "calibrated_probability" not in pq.read_schema(scored_files[0]).names
         assert "calibrated_probability" not in pq.read_schema(pool_files[0]).names
+
+
+def test_runner_settings_and_sync_retry(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify _build_predict_settings nt<2 clamp and _sync_model_blocking_hash retry/skip."""
+    import sqlite3
+
+    import fused_engine.predict.runner as runner_mod
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE OR REPLACE TABLE t_r1 (unique_id BIGINT, surname VARCHAR); INSERT INTO t_r1 VALUES (1, 'S')")
+    mv = ModelVersion(version="v1", kind="em", settings_json={"link_type": "link_only", "comparisons": [_sn_cmp()]})
+    built = runner_mod._build_predict_settings(
+        con,
+        mv,
+        {"link_mode": "link_only"},
+        "t_r1",
+        "link_only",
+        ["l.surname = r.surname"],
+        source_name="a",
+        num_tables=1,
+    )
+    assert built["link_type"] == "dedupe_only"
+
+    no_sess_ctx: Any = type("_CtxNo", (), {"store": type("_S", (), {})()})()
+    runner_mod._sync_model_blocking_hash(no_sess_ctx, ModelVersion(version="v1", kind="em", blocking_hash="a"), "b")
+
+    attempts = 0
+    row = ModelVersion(version="v1", kind="em", blocking_hash="old")
+
+    class _FlakySess:
+        def __init__(self, target_row: ModelVersion | None) -> None:
+            self._row = target_row
+
+        def __enter__(self) -> _FlakySess:
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+        def get(self, _cls: Any, _pk: str) -> ModelVersion | None:
+            return self._row
+
+        def add(self, _r: Any) -> None:
+            return None
+
+    flaky_ctx: Any = type(
+        "_CtxFlaky", (), {"store": type("_S", (), {"get_sqlite_session": staticmethod(lambda: _FlakySess(row))})()}
+    )()
+    runner_mod._sync_model_blocking_hash(flaky_ctx, ModelVersion(version="v1", kind="em", blocking_hash="old"), "new_h")
+    assert attempts == 2
+    assert row.blocking_hash == "new_h"
+
+    none_ctx: Any = type(
+        "_CtxNone", (), {"store": type("_S", (), {"get_sqlite_session": staticmethod(lambda: _FlakySess(None))})()}
+    )()
+    runner_mod._sync_model_blocking_hash(none_ctx, ModelVersion(version="v1", kind="em", blocking_hash="old"), "new_h")
+
+
+def test_runner_resolve_num_chunks_boundaries(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _resolve_num_chunks boundaries: tot_r < 100k, 10M cap, and estimated_pairs 0/1 with psize=1."""
+    import fused_engine.predict.runner as runner_mod
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE OR REPLACE TABLE t_r2 (unique_id BIGINT, surname VARCHAR); INSERT INTO t_r2 VALUES (1, 'S')")
+    with ProjectStore(tmp_path / "proj_nc_bounds") as st:
+        st.initialize_layout("NcBounds")
+        ctx = JobContext("j_nc", "score_full", {}, st, threading.Event())
+        seen_sf: list[float] = []
+
+        def _cap_est(pairs: int) -> Any:
+            def _fn(**kw: Any) -> pred_mod.PredictResourceEstimate:
+                seen_sf.append(float(kw["sample_fraction"]))
+                return pred_mod.PredictResourceEstimate(pairs, 0, 0.1, 10**10, True)
+
+            return _fn
+
+        with monkeypatch.context() as mp:
+            mp.setattr(su, "count_table_rows", lambda *_a, **_kw: 50_000)
+            mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 10_000_000 * 128 + 1024)
+            mp.setattr(pred_mod, "estimate_predict_resources", _cap_est(20_000_001))
+            assert (
+                runner_mod._resolve_num_chunks(
+                    con, ctx, {}, {"a": "t_r2"}, ["l.surname = r.surname"], st.project_dir, "dedupe_only"
+                )
+                == 3
+            )
+            assert seen_sf[-1] == 1.0
+
+            mp.setattr(pred_mod, "BLOCKING_PARTITION_SIZE", 1)
+            mp.setattr(st.governor, "calculate_duckdb_memory_limit", lambda: 128)
+            mp.setattr(pred_mod, "estimate_predict_resources", _cap_est(0))
+            assert (
+                runner_mod._resolve_num_chunks(
+                    con,
+                    ctx,
+                    {"sample_fraction": 1.0},
+                    {"a": "t_r2"},
+                    ["l.surname = r.surname"],
+                    st.project_dir,
+                    "dedupe_only",
+                )
+                == 1
+            )
+            mp.setattr(pred_mod, "estimate_predict_resources", _cap_est(1))
+            assert (
+                runner_mod._resolve_num_chunks(
+                    con,
+                    ctx,
+                    {"sample_fraction": 1.0},
+                    {"a": "t_r2"},
+                    ["l.surname = r.surname"],
+                    st.project_dir,
+                    "dedupe_only",
+                )
+                == 1
+            )
+
+
+def test_runner_prior_pool_floor_boundaries_fast_path_ckpt_and_beta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _resolve_reusable_prior_pool floor tolerances, fast-path duration_ms=0, and beta calibration paths."""
+    import pyarrow as pa
+
+    import fused_engine.predict.runner as runner_mod
+
+    with ProjectStore(tmp_path / "proj_pf_beta") as st:
+        st.initialize_layout("PfBeta")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_c VALUES (1, 'S'), (2, 'S')"
+        )
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        st.write_config({"blocking": rl, "comparisons": [cmp], "seed": 42})
+        mvc = {"link_type": "dedupe_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="jf_b", kind="score_full", status="running"),
+                    Job(id="jp_b", kind="score_pool", status="running"),
+                    ModelVersion(
+                        version="v1",
+                        kind="em",
+                        applied=False,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                        metrics_json={"beta_calibration": {"a": 1.2, "b": 0.8, "c": 0.1}},
+                    ),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=True,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                        metrics_json={"beta_calibration": {"a": 1.2, "b": 0.8, "c": 0.1}},
+                    ),
+                ]
+            )
+            s.commit()
+
+        bh = "0123456789abcdef"
+        pdir = tmp_path / "floor_test" / "pairs" / bh / "pool"
+        pdir.mkdir(parents=True)
+        prev = pdir / "review_pool_v1.parquet"
+        pfile = pdir / "review_pool_v2.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), prev)
+        pred_mod.write_pool_link_type(prev, "dedupe_only", seed=42)
+        sdir_v2 = pred_mod.get_scored_cache_dir(tmp_path / "floor_test", bh, "v2")
+        pred_mod.write_scored_floor(sdir_v2, -8.0)
+        assert (
+            runner_mod._resolve_reusable_prior_pool(
+                tmp_path / "floor_test",
+                bh,
+                "v2",
+                pfile,
+                None,
+                mode="pool",
+                floor=-8.0,
+                link_type="dedupe_only",
+                seed=42,
+            )
+            == prev
+        )
+        assert (
+            runner_mod._resolve_reusable_prior_pool(
+                tmp_path / "floor_test",
+                bh,
+                "v2",
+                pfile,
+                None,
+                mode="pool",
+                floor=-8.5,
+                link_type="dedupe_only",
+                seed=42,
+            )
+            is None
+        )
+        assert (
+            runner_mod._resolve_reusable_prior_pool(
+                tmp_path / "floor_test",
+                bh,
+                "v2",
+                pfile,
+                None,
+                mode="pool",
+                floor=-7.0,
+                link_type="dedupe_only",
+                seed=42,
+            )
+            == prev
+        )
+        assert runner_mod._latest_scored_floor(tmp_path / "no_scored_base", bh) is None
+
+        pred_mod.run_predict_job(
+            JobContext(
+                "jf_b",
+                "score_full",
+                {
+                    "mode": "full",
+                    "model_version": "v1",
+                    "num_chunks": 1,
+                    "threshold": -15.0,
+                    "use_beta_calibration": True,
+                },
+                st,
+                threading.Event(),
+            )
+        )
+        bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
+        sdir_v1 = pred_mod.get_scored_cache_dir(st.project_dir, bhash, "v1")
+        assert "calibrated_probability" in pq.read_schema(next(sdir_v1.glob("*.parquet"))).names
+        assert (
+            "calibrated_probability"
+            in pq.read_schema(st.project_dir / "pairs" / bhash / "pool" / "review_pool_v1.parquet").names
+        )
+
+        pred_mod.run_predict_job(
+            JobContext(
+                "jp_b",
+                "score_pool",
+                {"mode": "pool", "model_version": "v2", "pool_size": 10, "use_beta_calibration": True},
+                st,
+                threading.Event(),
+            )
+        )
+        assert (
+            "calibrated_probability"
+            in pq.read_schema(st.project_dir / "pairs" / bhash / "pool" / "review_pool_v2.parquet").names
+        )
+        with st.get_sqlite_session() as s:
+            ck = s.scalar(select(JobCheckpoint).where(JobCheckpoint.job_id == "jp_b", JobCheckpoint.step == "pool"))
+            assert ck is not None
+            assert ck.duration_ms == 0
+
+        b_dir = tmp_path / "b_kw"
+        s_dir = tmp_path / "s_kw"
+        b_dir.mkdir()
+        bf_kw = b_dir / "blocked_slice_1_part_1.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1.0]}), bf_kw)
+        with monkeypatch.context() as mp:
+            mp.setattr(runner_mod, "score_pairs_chunked", lambda *_a, **_kw: [s_dir / "scored_slice_1_part_1.parquet"])
+            s_dir.mkdir()
+            pq.write_table(
+                pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_probability": [0.7]}),
+                s_dir / "scored_slice_1_part_1.parquet",
+            )
+            out_s = runner_mod._score_and_persist_chunks(
+                con,
+                b_dir,
+                s_dir,
+                [bf_kw],
+                linker=MagicMock(),
+                floor=-8.0,
+                ctx=JobContext("jf_b", "score_full", {}, st, threading.Event()),
+                beta_params=(1.2, 0.8, 0.1),
+            )
+            assert "calibrated_probability" in pq.read_schema(out_s[0]).names
+
+
+def test_runner_link_type_precedence_aligned_clamp_and_metablock_k(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify eff_link_type precedence, aligned_tables<2 clamp, metablocking k forwarding, and cursor/count cleanups."""
+    import fused_engine.predict.runner as runner_mod
+
+    with ProjectStore(tmp_path / "proj_lt_mbk") as st:
+        st.initialize_layout("LtMbk")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE norm_a (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_a VALUES (1, 'S'); "
+            "CREATE TABLE norm_b (unique_id BIGINT, surname VARCHAR); INSERT INTO norm_b VALUES (2, 'S');"
+        )
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        st.write_config(
+            {
+                "link_mode": "link_and_dedupe",
+                "sources": [{"name": "a"}, {"name": "b"}],
+                "blocking": rl,
+                "comparisons": [cmp],
+                "metablocking": {"enabled": True, "k": 5, "max_block_size": 100},
+            }
+        )
+        mvc = {"link_type": "link_only", "blocking_rules_to_generate_predictions": rl, "comparisons": [cmp]}
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_mbk1", kind="score_full", status="running"),
+                    Job(id="j_mbk2", kind="score_full", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=-15.0, settings_json=mvc),
+                ]
+            )
+            s.commit()
+
+        seen_bh: list[dict[str, Any]] = []
+        orig_bh = pred_mod.compute_blocking_hash
+
+        def _spy_bh(*a: Any, **kw: Any) -> str:
+            seen_bh.append(kw)
+            return orig_bh(*a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(runner_mod, "compute_blocking_hash", _spy_bh)
+            pred_mod.run_predict_job(
+                JobContext(
+                    "j_mbk1",
+                    "score_full",
+                    {"mode": "full", "model_version": "v1", "num_chunks": 1},
+                    st,
+                    threading.Event(),
+                )
+            )
+        assert seen_bh[0]["link_type"] == "link_only"
+        assert seen_bh[0]["metablocking"] == {"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 100}
+
+        # len(aligned_tables) < 2 clamps eff_link_type to dedupe_only
+        seen_bh.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(runner_mod, "prepare_widened_multisource_views", lambda *_a, **_kw: {"a": "norm_a"})
+            mp.setattr(runner_mod, "compute_blocking_hash", _spy_bh)
+            pred_mod.run_predict_job(
+                JobContext(
+                    "j_mbk2",
+                    "score_full",
+                    {"mode": "full", "model_version": "v1", "num_chunks": 1},
+                    st,
+                    threading.Event(),
+                )
+            )
+        assert seen_bh[0]["link_type"] == "dedupe_only"
+
+        # Empty scored dir & cleanup non-dict _input_tables_dict & _resolve_predict_base_dir reuse
+        ctx = JobContext("j_mbk1", "score_full", {}, st, threading.Event())
+        (st.pairs_dir / "empty_bh" / "scored" / "v1").mkdir(parents=True)
+        runner_mod._restore_scored_pairs_count(ctx, st.project_dir, "empty_bh", {"active_model_version": "v1"})
+        assert st.get_table_count("scored_pairs") is None
+        mem_st = type("_Mem", (), {"in_memory": True, "_in_memory_base_dir": tmp_path / "mem_reused"})()
+        assert runner_mod._resolve_predict_base_dir(mem_st) == (
+            tmp_path / "mem_reused",
+            tmp_path / "mem_reused" / "temp",
+        )
+        runner_mod._cleanup_predict_cursor(
+            duckdb.connect(":memory:"), MagicMock(_input_tables_dict=None), temp_views=()
+        )
+
+
+def test_calibration_extraction_and_parquet_edge_cases(tmp_path: Path) -> None:
+    """Verify extract_beta_calibration_params and annotate_parquet_with_beta_calibration fallback paths."""
+    import pyarrow as pa
+
+    assert pred_mod.extract_beta_calibration_params(None) is None
+    assert (
+        pred_mod.extract_beta_calibration_params(
+            ModelVersion(version="v1", kind="em", metrics_json={"beta_calibration": "bad"})
+        )
+        is None
+    )
+    assert (
+        pred_mod.extract_beta_calibration_params(
+            ModelVersion(version="v1", kind="em", metrics_json={"beta_calibration": {"a": True, "b": 1.0, "c": 0.0}})
+        )
+        is None
+    )
+    assert (
+        pred_mod.extract_beta_calibration_params(
+            ModelVersion(
+                version="v1", kind="em", metrics_json={"beta_calibration": {"a": float("nan"), "b": 1.0, "c": 0.0}}
+            )
+        )
+        is None
+    )
+    assert pred_mod.extract_beta_calibration_params(
+        ModelVersion(version="v1", kind="em", metrics_json={"beta_calibration": {"a": 1.2, "b": 0.8, "c": 0.1}})
+    ) == (1.2, 0.8, 0.1)
+
+    with duckdb.connect(":memory:") as con:
+        pred_mod.annotate_parquet_with_beta_calibration(con, tmp_path / "missing.parquet", (1.0, 1.0, 0.0))
+
+        mw_pq = tmp_path / "mw_only.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1, 2], "match_weight": [2.0, None]}), mw_pq)
+        pred_mod.annotate_parquet_with_beta_calibration(con, mw_pq, (1.0, 1.0, 0.0))
+        assert "calibrated_probability" in pq.read_schema(mw_pq).names
+
+        no_score_pq = tmp_path / "no_score.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1]}), no_score_pq)
+        pred_mod.annotate_parquet_with_beta_calibration(con, no_score_pq, (1.0, 1.0, 0.0))
+        assert pq.read_table(no_score_pq).column("calibrated_probability").to_pylist() == pytest.approx([0.5])
