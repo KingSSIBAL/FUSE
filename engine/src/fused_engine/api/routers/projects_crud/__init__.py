@@ -64,7 +64,7 @@ from fused_engine.sqlutil import (
     resolve_project_seed,
 )
 from fused_engine.storage.models import Job
-from fused_engine.storage.store import ProjectLockError, ProjectStore
+from fused_engine.storage.store import ProjectLockError, ProjectStore, ProjectStoreClosedError
 
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
@@ -277,10 +277,19 @@ def list_recent_projects(store: ProjectStore | None = Depends(get_optional_store
     return items
 
 
-@router.get("/projects/status", response_model=ProjectStatusDetailResponse)
-def get_project_status(store: ProjectStore | None = Depends(get_optional_store)) -> ProjectStatusDetailResponse:
-    if store is None:
-        return ProjectStatusDetailResponse(is_open=False)
+def _count_project_jobs(store: ProjectStore) -> tuple[int, int]:
+    try:
+        with store.get_sqlite_session() as session:
+            active = session.scalar(select(func.count(Job.id)).where(Job.status.in_(["running", "queued"]))) or 0
+            total = session.scalar(select(func.count(Job.id))) or 0
+            return int(active), int(total)
+    except ProjectStoreClosedError:
+        raise
+    except Exception:
+        return 0, 0
+
+
+def _build_project_status(store: ProjectStore) -> ProjectStatusDetailResponse:
     summary = _project_summary(store)
     sqlite_size, duckdb_size, sources_count, sources_size, disk_free, disk_total = 0, 0, 0, 0, 0, 0
     if not store.in_memory and store.project_dir.exists():
@@ -301,10 +310,7 @@ def get_project_status(store: ProjectStore | None = Depends(get_optional_store))
             disk_free, disk_total = int(usage.free), int(usage.total)
     else:
         sources_count = len(store.read_config().get("sources") or [])
-    active_jobs, total_jobs = 0, 0
-    with contextlib.suppress(Exception), store.get_sqlite_session() as session:
-        active_jobs = session.scalar(select(func.count(Job.id)).where(Job.status.in_(["running", "queued"]))) or 0
-        total_jobs = session.scalar(select(func.count(Job.id))) or 0
+    active_jobs, total_jobs = _count_project_jobs(store)
     return ProjectStatusDetailResponse(
         is_open=True,
         project_name=summary.name,
@@ -332,6 +338,16 @@ def get_project_status(store: ProjectStore | None = Depends(get_optional_store))
         has_clusters=summary.has_clusters,
         updated_at=summary.updated_at,
     )
+
+
+@router.get("/projects/status", response_model=ProjectStatusDetailResponse)
+def get_project_status(store: ProjectStore | None = Depends(get_optional_store)) -> ProjectStatusDetailResponse:
+    if store is None:
+        return ProjectStatusDetailResponse(is_open=False)
+    try:
+        return _build_project_status(store)
+    except ProjectStoreClosedError:
+        return ProjectStatusDetailResponse(is_open=False)
 
 
 @router.get("/projects/stages", response_model=ProjectStagesResponse)

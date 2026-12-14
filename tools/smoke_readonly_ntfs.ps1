@@ -98,7 +98,7 @@ try {
     $BeforeSnapshot = Get-DirectorySnapshot -RootDir $InstallDir
 
     Invoke-NativeAllowStderr {
-        & icacls.exe $InstallDir /inheritance:r /grant:r "*${UserSid}:(OI)(CI)(RX)" "NT AUTHORITY\SYSTEM:(OI)(CI)(F)" /C /Q | Out-Null
+        & icacls.exe $InstallDir /inheritance:r /grant:r "*${UserSid}:(OI)(CI)(RX)" "NT AUTHORITY\SYSTEM:(OI)(CI)(F)" /deny "*${UserSid}:(OI)(CI)(WD,AD,WEA,WA,DC)" /C /Q | Out-Null
     }
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to apply read-only NTFS ACL to $InstallDir (icacls exit=$LASTEXITCODE)"
@@ -114,7 +114,8 @@ try {
             $canaryBlocked = $true
         }
         if (-not $canaryBlocked) {
-            throw "Read-only NTFS ACL verification failed: canary write succeeded at $canaryPath"
+            $aclDump = (& icacls.exe $InstallDir | Out-String).Trim()
+            throw "Read-only NTFS ACL verification failed: canary write succeeded at $canaryPath`n$aclDump"
         }
     }
     Write-Host "Applied and verified read-only NTFS ACL on simulated Program Files dir: $InstallDir"
@@ -255,8 +256,8 @@ try {
     Stop-StagedProcesses -RootDir $InstallDir -Names @("FUSE", "python")
     Stop-ScopedWebView2Processes -Wv2DataDir $ExternalWv2
     if ($AclApplied -and (Test-Path -LiteralPath $InstallDir)) {
-        Invoke-NativeAllowStderr { & icacls.exe $InstallDir /inheritance:e /C /Q | Out-Null }
         Invoke-NativeAllowStderr { & icacls.exe $InstallDir /remove:d "*$UserSid" /T /C /Q | Out-Null }
+        Invoke-NativeAllowStderr { & icacls.exe $InstallDir /inheritance:e /C /Q | Out-Null }
         Invoke-NativeAllowStderr { & icacls.exe $InstallDir /reset /T /C /Q | Out-Null }
     }
     Remove-Item -LiteralPath $InstallDir -Recurse -Force -ErrorAction SilentlyContinue

@@ -1491,3 +1491,141 @@ def test_app_host_guard_premount_auth_and_error_mapping() -> None:
         r_500 = client.get("/err-unhandled")
         assert r_500.status_code == 500
         assert r_500.json()["code"] == "FUSE_INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize(
+    ("dev_mode", "origin", "expect_allowed"),
+    [
+        ("1", "http://127.0.0.1:5173", True),
+        ("1", "http://tauri.localhost", True),
+        ("0", "http://tauri.localhost", True),
+        ("1", "https://evil.example", False),
+        ("0", "http://127.0.0.1:5173", False),
+    ],
+)
+def test_cors_headers_preserved_on_mapped_and_unhandled_exceptions(
+    monkeypatch: pytest.MonkeyPatch, dev_mode: str, origin: str, expect_allowed: bool
+) -> None:
+    """Verify mapped (409) and unhandled (500) exceptions pass through CORSMiddleware with strict origin checks."""
+    from fused_engine.storage.store import ProjectStoreClosedError
+
+    monkeypatch.setenv("FUSE_DEV_MODE", dev_mode)
+    app = create_app(defer_warmup=False)
+
+    @app.get("/_cors/closed")
+    async def _closed() -> None:
+        raise ProjectStoreClosedError("ProjectStore is closed")
+
+    @app.get("/_cors/boom")
+    async def _boom() -> None:
+        raise RuntimeError("unhandled boom")
+
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        r_409 = client.get("/_cors/closed", headers={"Origin": origin})
+        r_500 = client.get("/_cors/boom", headers={"Origin": origin})
+
+    assert r_409.status_code == 409
+    assert r_409.json()["code"] == "PROJECT_CLOSED"
+    assert r_500.status_code == 500
+    assert r_500.json()["code"] == "FUSE_INTERNAL_ERROR"
+    expected = origin if expect_allowed else None
+    assert r_409.headers.get("access-control-allow-origin") == expected
+    assert r_500.headers.get("access-control-allow-origin") == expected
+
+
+def test_w1b_security_headers_and_explicit_cors_allowlists(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify security headers (preserving S-03 review iframe) and explicit CORS method/header allowlists."""
+    from fastapi.middleware.cors import CORSMiddleware
+
+    monkeypatch.setenv("FUSED_TOKEN", "w1b-sec-token")
+    app = create_app(defer_warmup=False)
+    cors_mw: Any = next(m for m in app.user_middleware if getattr(m, "cls", None) is CORSMiddleware)
+    assert cors_mw.kwargs["allow_methods"] != ["*"]
+    assert cors_mw.kwargs["allow_headers"] != ["*"]
+    assert set(cors_mw.kwargs["allow_methods"]) == {"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"}
+    assert {str(h).lower() for h in cors_mw.kwargs["allow_headers"]} == {
+        "authorization",
+        "content-type",
+        "accept",
+        "x-request-id",
+        "last-event-id",
+        "cache-control",
+    }
+
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        r_ok = client.get("/health")
+        assert r_ok.headers.get("x-content-type-options") == "nosniff"
+        assert r_ok.headers.get("referrer-policy") == "no-referrer"
+
+        r_host = client.get("/health", headers={"Host": "evil.example"})
+        assert r_host.status_code == 400
+        assert r_host.headers.get("x-content-type-options") == "nosniff"
+        assert r_host.headers.get("referrer-policy") == "no-referrer"
+
+        r_tool = client.get("/api/v1/review/tool/invalid-ticket")
+        assert r_tool.headers.get("x-content-type-options") == "nosniff"
+        assert r_tool.headers.get("referrer-policy") == "no-referrer"
+        assert "x-frame-options" not in r_tool.headers
+        assert "content-security-policy" not in r_tool.headers
+
+        r_pre_ok = client.options(
+            "/api/v1/jobs/events",
+            headers={
+                "Origin": "tauri://localhost",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "Authorization, Last-Event-ID, Cache-Control, X-Request-Id",
+            },
+        )
+        assert r_pre_ok.status_code == 200
+        assert r_pre_ok.headers.get("access-control-allow-origin") == "tauri://localhost"
+
+        r_pre_bad_method = client.options(
+            "/api/v1/health", headers={"Origin": "tauri://localhost", "Access-Control-Request-Method": "TRACE"}
+        )
+        assert r_pre_bad_method.status_code == 400
+
+        r_pre_bad_hdr = client.options(
+            "/api/v1/health",
+            headers={
+                "Origin": "tauri://localhost",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "X-Evil-Header",
+            },
+        )
+        assert r_pre_bad_hdr.status_code == 400
+
+
+def test_w1b_lifespan_waits_for_worker_unwind_before_store_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify lifespan shutdown waits for an active running job worker to unwind BEFORE store.close()."""
+    from fused_engine.jobs.manager import job_manager
+
+    events: list[str] = []
+    started = threading.Event()
+    st = ProjectStore.open_project(tmp_path / "lifespan_unwind_proj")
+    orig_close = st.close
+
+    def _tracked_close() -> None:
+        events.append("store_close")
+        orig_close()
+
+    monkeypatch.setattr(st, "close", _tracked_close)
+    set_active_store(st)
+    try:
+        with TestClient(create_app(defer_warmup=False), base_url="http://127.0.0.1"):
+
+            def _cancellable_runner(ctx: Any) -> None:
+                started.set()
+                ctx.cancel_flag.wait(timeout=5.0)
+                time.sleep(0.05)
+                events.append("worker_unwound")
+
+            job_manager.submit_job(st, "predict", {}, _cancellable_runner, job_id="j_unwind_order")
+            assert started.wait(timeout=5.0)
+    finally:
+        job_manager.reset()
+        set_active_store(None)
+        if not st.is_closed:
+            orig_close()
+    assert events == ["worker_unwound", "store_close"]

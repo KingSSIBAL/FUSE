@@ -44,7 +44,7 @@ def update_table_count(store: Any, table_name: str, row_count: int) -> None:
 
     @retriable_uow()
     def _save() -> None:
-        with store.get_sqlite_session() as s:
+        with store.uow() as s:
             if (meta := s.get(Meta, 1)) is not None:
                 counts = dict(meta.table_counts_json or {})
                 if counts.get(table_name) != rc:
@@ -53,7 +53,7 @@ def update_table_count(store: Any, table_name: str, row_count: int) -> None:
                     meta.updated_at = _utc_now()
                     s.add(meta)
 
-    with store._lock:
+    with store._sqlite_lock, store._lock:
         store._ensure_open()
         if store._table_counts_cache.get(table_name) == rc:
             return
@@ -71,7 +71,7 @@ def update_table_count(store: Any, table_name: str, row_count: int) -> None:
 
 @retriable_uow()
 def _clear_table_counts_in_db(store: Any, table_names: tuple[str, ...]) -> None:
-    with store.get_sqlite_session() as s:
+    with store.uow() as s:
         if (meta := s.get(Meta, 1)) is not None and isinstance(meta.table_counts_json, dict):
             counts = dict(meta.table_counts_json)
             if any(k in counts for k in table_names):
@@ -85,7 +85,7 @@ def _clear_table_counts_in_db(store: Any, table_names: tuple[str, ...]) -> None:
 def clear_table_counts(store: Any, *table_names: str) -> None:
     if not table_names:
         return
-    with store._lock:
+    with store._sqlite_lock, store._lock:
         store._ensure_open()
         had_cached = any(k in store._table_counts_cache for k in table_names)
         if (had_cached or not store._table_counts_loaded) and (store.in_memory or store.sqlite_path.is_file()):
@@ -202,7 +202,7 @@ def write_config(store: Any, config: dict[str, Any]) -> None:
 
     @retriable_uow()
     def _save() -> None:
-        with store.get_sqlite_session() as s:
+        with store.uow() as s:
             if meta := s.get(Meta, 1):
                 meta.draft_config_json = payload
                 meta.updated_at = _utc_now()
@@ -210,7 +210,7 @@ def write_config(store: Any, config: dict[str, Any]) -> None:
             else:
                 s.add(_new_meta(payload))
 
-    with store._lock:
+    with store._sqlite_lock, store._lock:
         store._ensure_open()
         prev_ah = (
             str((store._config_cache or {}).get("active_blocking_hash") or "").strip()
