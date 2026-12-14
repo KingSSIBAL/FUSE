@@ -970,3 +970,114 @@ async def test_sequential_label_import_appends_and_rejects_human_set_collision(
     )
     assert r_rid_conf.status_code == 409
     assert r_rid_conf.json()["code"] == "LABEL_SET_KIND_CONFLICT"
+
+
+@pytest.mark.asyncio
+async def test_review_oracle_and_worksheet_error_and_edge_branches(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify oracle truth errors/guards and worksheet export 404/422/existing-labels branches."""
+    from unittest.mock import patch
+
+    import fused_engine.api.routers.review_oracle.oracle as ora_mod
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_o (unique_id VARCHAR, fn VARCHAR, cluster VARCHAR); INSERT INTO src_o VALUES ('1','Ada',NULL),('2','Ada',NULL)"
+    )
+    assert ora_mod._find_truth_column(con, "src_o", configured_truth_col="__none__") is None
+    assert ora_mod._batch_scored_candidates_with_sources(con, []) == {}
+    assert ora_mod._batch_scored_candidates_with_sources(con, [("1", ["o"])]) == {}
+
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "o", "unique_id_col": "unique_id", "truth_col": "cluster"}],
+            "link_mode": "dedupe_only",
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_ora", name="Ora", kind="simulation"))
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_o", applied=True))
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_null_t",
+                    label_set_id="ls_ora",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["1:2"],
+                ),
+                ReviewRound(
+                    id="rr_done",
+                    label_set_id="ls_ora",
+                    model_in_version="v1",
+                    status="completed",
+                    record_ids_json=["1:2"],
+                ),
+            ]
+        )
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_ora",
+                round_id="rr_null_t",
+                uid_l="1",
+                src_l="o",
+                uid_r="2",
+                src_r="o",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="manual",
+            )
+        )
+        s.commit()
+
+    # Worksheet 404, valid export with existing labels, and ValueError -> 422
+    assert (await client.post("/api/v1/review/rounds/missing_rr/export-worksheet")).status_code == 404
+    ws_csv = tmp_path / "ws.csv"
+    r_ws = await client.post(
+        "/api/v1/review/rounds/rr_null_t/export-worksheet", json={"destination_path": str(ws_csv), "format": "csv"}
+    )
+    assert r_ws.status_code == 200
+    assert r_ws.json()["row_count"] == 1
+    with patch("fused_engine.api.routers.review_oracle.worksheet.export_to_csv", side_effect=ValueError("bad_csv")):
+        assert (
+            await client.post(
+                "/api/v1/review/rounds/rr_null_t/export-worksheet",
+                json={"destination_path": str(ws_csv), "format": "csv"},
+            )
+        ).status_code == 422
+
+    # Auto-label round state errors + truth explosion / invalid oracle / no truth matched
+    assert (await client.post("/api/v1/review/rounds/missing_rr/auto-label")).status_code == 404
+    assert (await client.post("/api/v1/review/rounds/rr_done/auto-label")).json()["code"] == "INVALID_ROUND_STATE"
+    with patch(
+        "fused_engine.api.routers.review.verify_truth_cluster_cardinality",
+        side_effect=ValueError("TRUTH_CLUSTER_EXPLOSION boom"),
+    ):
+        assert (await client.post("/api/v1/review/rounds/rr_null_t/auto-label")).json()[
+            "code"
+        ] == "TRUTH_CLUSTER_EXPLOSION"
+    with patch(
+        "fused_engine.api.routers.review.verify_truth_cluster_cardinality", side_effect=ValueError("bad_oracle")
+    ):
+        assert (await client.post("/api/v1/review/rounds/rr_null_t/auto-label")).json()["code"] == "INVALID_ORACLE"
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ReviewRound(
+                id="rr_unm",
+                label_set_id="ls_ora",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=["99:100"],
+            )
+        )
+        s.commit()
+    assert (await client.post("/api/v1/review/rounds/rr_unm/auto-label")).json()["code"] == "NO_TRUTH_LABELS_MATCHED"
+    temp_project_store.update_config(
+        lambda c: c.update({"sources": [{"name": "o", "unique_id_col": "unique_id", "truth_col": "__none__"}]})
+    )
+    assert (await client.post("/api/v1/review/rounds/rr_unm/auto-label")).json()["code"] == "MISSING_TRUTH_COLUMN"

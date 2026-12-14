@@ -1145,3 +1145,147 @@ async def test_f009_label_csv_import_preserves_gt64bit_and_int_ids_with_canonica
         ("a", "-20000000000000000000", "a", "-10000000000000000000", 0.0),
         ("a", "12345678901234567890", "a", "abc", 1.0),
     }
+
+
+@pytest.mark.asyncio
+async def test_review_labels_empty_calibration_ltt_guards_and_import_branches(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify empty noise/calibration/LTT 422s, LTT split fallbacks, and label import error/holdout branches."""
+    import fused_engine.api.routers.review_labels.calibration as cal_mod
+    import fused_engine.api.routers.review_labels.importing as imp_mod
+
+    # Empty noise, calibrate-beta, ltt-thresholds
+    r_noise_0 = await client.get("/api/v1/review/label-noise")
+    assert r_noise_0.status_code == 200
+    assert r_noise_0.json()["total_labeled"] == 0
+    assert (await client.post("/api/v1/review/calibrate-beta", json={})).json()["code"] == "INSUFFICIENT_LABELS"
+    assert (await client.post("/api/v1/review/ltt-thresholds", json={})).json()["code"] == "INSUFFICIENT_LABELS"
+
+    # Import error branches: positive_only, missing score_col, missing uid_l_col, invalid_ltt_params, orphaned round label_set
+    pos_csv = tmp_path / "pos_only.csv"
+    pos_csv.write_text("unique_id_l,unique_id_r\n1,2\n", encoding="utf-8")
+    assert (
+        await client.post("/api/v1/review/labels/import", json={"file_path": str(pos_csv), "positive_only": True})
+    ).json()["positive_count"] == 1
+    assert (await client.post("/api/v1/review/labels/import", json={"file_path": str(pos_csv)})).json()[
+        "code"
+    ] == "INVALID_LABEL_SCHEMA"
+
+    no_uid_csv = tmp_path / "no_uid.csv"
+    no_uid_csv.write_text("foo,bar\n1,2\n", encoding="utf-8")
+    assert (await client.post("/api/v1/review/labels/import", json={"file_path": str(no_uid_csv)})).json()[
+        "code"
+    ] == "INVALID_LABEL_SCHEMA"
+
+    bad_duck_csv = tmp_path / "bad_duck.csv"
+    bad_duck_csv.write_text("unique_id_l,unique_id_r,clerical_match_score\n1,2,1.0\n", encoding="utf-8")
+    with patch(
+        "fused_engine.api.routers.review_labels._prepare_deduped_import", side_effect=duckdb.BinderException("bad")
+    ):
+        assert (
+            await client.post("/api/v1/review/labels/import", json={"file_path": str(bad_duck_csv)})
+        ).status_code == 422
+
+    # Calibration helper branches
+    assert cal_mod._scored_src_match_clause(False) == ""
+    assert cal_mod._to_prob_and_weight(None, 2.0)[1] == 2.0
+    assert cal_mod._apply_saved_beta(None, [0.4])[0] == 0.4
+    assert (
+        cal_mod._apply_saved_beta(
+            ModelVersion(version="v0", kind="em", metrics_json={"beta_calibration": "bad"}), [0.4]
+        )[0]
+        == 0.4
+    )
+    assert imp_mod._parse_pair_band_key("a:::1:::b:::2") == ("a", "1", "b", "2")
+    assert imp_mod._parse_record_id_to_canon_key("1:2", "a", {"a"}, single_src=True) == (("a", "1"), ("a", "2"))
+
+
+@pytest.mark.asyncio
+async def test_review_labels_calibration_split_importance_weights_and_invalid_ltt(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify calibration split reuse/disjoint/stratified paths, importance weight guards, and invalid LTT params."""
+    import fused_engine.api.routers.review_labels as rl_mod
+    import fused_engine.api.routers.review_labels.calibration as cal_mod
+    from fused_engine.schemas import LttThresholdsRequest
+
+    assert cal_mod._infer_single_label_src({}, []) == "default"
+    assert cal_mod._infer_single_label_src(None, [("1", "src_a", "2", "a")]) == "a"
+    assert cal_mod._oof_beta_calibrated_probs([0.2, 0.8], [0, 1], max_eta=0.2, weights=None, seed=42)
+    assert cal_mod._zone_empirical_stats([0.5], [1], None, 0.2, 0.8) == (0, 1, 0, None, None)
+    assert len(rl_mod._fit_beta_compat([0.1, 0.9], [0, 1], max_eta=0.2, weights=[1.0, 1.0])) == 4
+
+    pair_rows = [
+        cal_mod._LabeledScoredPair("1", "a", "2", "a", 1.0, 1, 0.9, (0.9,), "ls", None, "uncertain"),
+        cal_mod._LabeledScoredPair("3", "a", "4", "a", 0.0, 0, 0.1, (0.1,), "ls", None, "uncertain"),
+        cal_mod._LabeledScoredPair("5", "a", "6", "a", 1.0, 1, 0.8, (0.8,), "ls", None, "uncertain"),
+        cal_mod._LabeledScoredPair("7", "a", "8", "a", 0.0, 0, 0.2, (0.2,), "ls", None, "uncertain"),
+    ]
+    assert cal_mod._compute_active_importance_weights(temp_project_store, "v_none", pair_rows) == (None, None)
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR)")
+    assert cal_mod._compute_active_importance_weights(temp_project_store, "v_none", pair_rows) == (None, None)
+    con.execute(
+        "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1','2',2.0,0.9),('3','4',-2.0,0.1)"
+    )
+    mv_cal = ModelVersion(
+        version="v1",
+        kind="em",
+        applied=True,
+        metrics_json={
+            "beta_calibration": {"a": 1.0, "b": 0.0, "c": 0.0, "fitted_pair_keys": [r.pair_key for r in pair_rows]}
+        },
+    )
+    req_w_bad = LttThresholdsRequest(weights=[1.0])
+    assert len(rl_mod._prepare_ltt_calibration_split(temp_project_store, mv_cal, pair_rows, req_w_bad)[0]) == 4
+    req_split = LttThresholdsRequest(use_beta_calibration=True)
+    cert_r, _, _, _ = rl_mod._prepare_ltt_calibration_split(temp_project_store, mv_cal, pair_rows, req_split)
+    assert 0 < len(cert_r) < 4
+    mv_disj = ModelVersion(
+        version="v2",
+        kind="em",
+        applied=False,
+        metrics_json={"beta_calibration": {"a": 1.0, "b": 0.0, "c": 0.0, "fitted_pair_keys": [pair_rows[0].pair_key]}},
+    )
+    disj_r, _, _, _ = rl_mod._prepare_ltt_calibration_split(temp_project_store, mv_disj, pair_rows, req_split)
+    assert len(disj_r) == 3
+    small_r, _, _, _ = rl_mod._prepare_ltt_calibration_split(temp_project_store, mv_cal, pair_rows[:2], req_split)
+    assert len(small_r) == 2
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_inv_ltt", name="InvLtt", kind="human"))
+        s.add(ModelVersion(version="v1_ltt", kind="em", blocking_hash="h", applied=True))
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="il1",
+                    label_set_id="ls_inv_ltt",
+                    uid_l="1",
+                    src_l="default",
+                    uid_r="2",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="il2",
+                    label_set_id="ls_inv_ltt",
+                    uid_l="3",
+                    src_l="default",
+                    uid_r="4",
+                    src_r="default",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+            ]
+        )
+        s.commit()
+    r_bad_ltt = await client.post(
+        "/api/v1/review/ltt-thresholds", json={"label_set_id": "ls_inv_ltt", "weights": [1.0]}
+    )
+    assert r_bad_ltt.json()["code"] == "INVALID_LTT_PARAMS"
