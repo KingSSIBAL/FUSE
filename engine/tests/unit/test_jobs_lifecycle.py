@@ -907,3 +907,83 @@ def test_job_manager_permanent_shutdown_reset_worker_empty_timeout_and_duck_stor
         assert ev_null.is_set() is True
     finally:
         jm.shutdown()
+
+
+def test_events_norm_project_id_engine_event_and_replay_boundaries() -> None:
+    """Cover jobs/events.py EngineEvent, _norm_project_id, clear_buffer=False, and replay gap boundaries."""
+    import json
+
+    ev_dup = EngineEvent("job.done", {"project_id": "inner_p"}, seq=1, project_id="outer_p")
+    sse_dup = ev_dup.to_sse_event()
+    assert sse_dup.id == "1"
+    assert sse_dup.data is not None
+    assert json.loads(sse_dup.data)["project_id"] == "inner_p"
+    assert EngineEvent("job.step", {}, seq=0).to_sse_event().id is None
+
+    bus_def = EventBus()
+    assert bus_def._queue_maxsize == 256
+    assert bus_def._ring_buffer.maxlen == 256
+
+    bus = EventBus(replay_buffer_size=3)
+    bus.set_active_project("  /Work/ProjA/  ")
+    e1 = bus.publish_sync("job.step", {"job_id": "j1"}, project_id="/work/proja")
+    e2 = bus.publish_sync("job.step", {}, project_id="   ")
+    assert e2.project_id is None
+    bus.set_active_project("/work/projb", clear_buffer=False)
+    assert len(bus._ring_buffer) == 2
+
+    e3 = bus.publish_sync("job.step", {"job_id": "j2"}, project_id="/work/projb")
+    assert bus.get_replay_window(None) == ([], False)
+    assert bus.get_replay_window(" 1 ") == ([e2, e3], False)
+    replayed_no_gap, gap0 = bus.get_replay_window(0, job_id="j1", project_id="/work/proja")
+    assert gap0 is False
+    assert [ev.seq for ev in replayed_no_gap] == [e1.seq, e2.seq]
+
+    e4 = bus.publish_sync("job.step", {"job_id": "j1"}, project_id="/work/projb")
+    replayed_gap, gap1 = bus.get_replay_window(0)
+    assert gap1 is True
+    assert [ev.seq for ev in replayed_gap] == [e2.seq, e3.seq, e4.seq]
+    assert bus.get_replay_window(1) == ([e2, e3, e4], False)
+
+    bus.set_active_project("/work/projc", clear_buffer=True)
+    assert bus.get_replay_window(0) == ([], True)
+    assert bus.get_replay_window(e4.seq) == ([], False)
+
+
+@pytest.mark.asyncio
+async def test_events_subscribe_empty_resync_nonrunning_loop_and_publish_job_extra() -> None:
+    """Cover subscribe_events empty-buffer resync, loop exit on _shutting_down, non-running loop, and publish_job_event extras."""
+    import fused_engine.jobs.events as events_mod
+
+    bus = EventBus(replay_buffer_size=2)
+    bus.publish_sync("job.progress", {"job_id": "j1"})
+    bus.publish_sync("job.progress", {"job_id": "j2"})
+    bus.publish_sync("job.progress", {"job_id": "j3"})
+    bus.set_active_project("proj_x", clear_buffer=True)
+
+    seen_resync: list[EngineEvent] = []
+    async for ev in bus.subscribe_events(last_event_id=0):
+        seen_resync.append(ev)
+        bus._shutting_down = True
+    assert len(seen_resync) == 1
+    assert seen_resync[0].event_type == "engine.resync"
+    assert seen_resync[0].data["oldest_available_seq"] is None
+    bus.reset()
+
+    stopped_calls: list[Any] = []
+    fake_loop = SimpleNamespace(
+        is_running=lambda: False, is_closed=lambda: False, call_soon_threadsafe=lambda *a: stopped_calls.append(a)
+    )
+    sub = events_mod._Subscriber(asyncio.Queue(), fake_loop, None, None)  # type: ignore[arg-type]
+    bus._subscribers.add(sub)
+    bus.publish_sync("job.step", {"job_id": "j_skip"})
+    bus.shutdown()
+    assert stopped_calls == []
+
+    bus.reset()
+    ev_job = bus.publish_job_event(
+        "job.progress", "j_ex", "predict", 0.5, "half", project_id="p_kw", units_done=5, custom_tag="t1"
+    )
+    assert ev_job.data["units_done"] == 5
+    assert ev_job.data["custom_tag"] == "t1"
+    assert ev_job.data["project_id"] == "p_kw"
