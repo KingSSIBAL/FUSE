@@ -2457,7 +2457,7 @@ def test_pipeline_multiline_xlsx_types_steps_and_truth_priority(
 
 def test_pipeline_truth_priority_preserve_order_id_ref_and_job_submit(tmp_path: Path) -> None:
     """Verify ground_truth priority, non-weakref scope_key order isolation, and run_ingest_job profiling dispatch."""
-    from fused_engine.ingest import _preserve_insertion_order
+    import fused_engine.ingest as ingest_mod
 
     gt2_csv = tmp_path / "gt_prio2.csv"
     gt2_csv.write_text("id,__fuse_truth_cluster,ground_truth\n1,a,b\n", encoding="utf-8")
@@ -2488,7 +2488,7 @@ def test_pipeline_truth_priority_preserve_order_id_ref_and_job_submit(tmp_path: 
 
         con = st.get_duckdb_connection()
         con.execute("SET preserve_insertion_order = false")
-        with _preserve_insertion_order(con, scope_key=123456):
+        with ingest_mod._preserve_insertion_order(con, scope_key=123456):
             assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (True,)
         assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)
 
