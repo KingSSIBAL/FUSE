@@ -16,6 +16,7 @@ from fastapi import HTTPException
 from sqlalchemy.exc import OperationalError
 
 from fused_engine.api.deps import set_active_store
+from fused_engine.api.routers import outputs_bridges as bridges_router
 from fused_engine.api.routers import outputs_export as export_router
 from fused_engine.api.routers.outputs import (
     get_cluster_detail,
@@ -30,9 +31,10 @@ from fused_engine.cluster.runner import apply_bridge_resolution_to_clusters as r
 from fused_engine.errors import FuseProblemError
 from fused_engine.export import execute_clusters_export_job, run_export_job
 from fused_engine.jobs.context import JobContext
-from fused_engine.schemas import ExportRequest, IncrementalMatchRequest
+from fused_engine.schemas import BridgeResolveRequest, ExportRequest, IncrementalMatchRequest
 from fused_engine.sqlutil import drop_rel
 from fused_engine.storage.models import BridgeResolution, Job, Meta, ModelVersion
+from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -40,8 +42,6 @@ if TYPE_CHECKING:
     import duckdb
     from httpx import AsyncClient
     from sqlalchemy.orm import Session
-
-    from fused_engine.storage.store import ProjectStore
 
 
 def _exec_inc_job(ctx: JobContext, store: ProjectStore, req: IncrementalMatchRequest) -> None:
@@ -2828,3 +2828,473 @@ def test_incremental_and_delta_stage_remaining_branches(
         st.update_config(lambda c: c.__setitem__("sources", []))
         stg2.rollback(dcon)
         assert st.read_config()["sources"][0]["name"] == "ex"
+
+
+@pytest.mark.asyncio
+async def test_outputs_export_target_table_and_survivorship_default_limit(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill export target_table ternary mutants and PUT /outputs/survivorship default preview_limit mutants."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters SELECT 'c' || CAST(i AS VARCHAR), CAST(i AS VARCHAR) FROM range(1, 13) t(i);"
+    )
+    seen_idents: list[tuple[str, str]] = []
+
+    def _rec_ident(val: str, label: str) -> str:
+        seen_idents.append((val, label))
+        return val
+
+    with monkeypatch.context() as mp:
+        mp.setattr(export_router, "require_ident", _rec_ident)
+        mp.setattr("fused_engine.api.routers.outputs_export.job_manager.submit_job", lambda **_kw: "j_exp_m")
+        exp_types: tuple[Any, ...] = ("".join(["pai", "rs"]), "".join(["cluste", "rs"]), None, "golden_records")
+        for exp_type in exp_types:
+            req: Any = ExportRequest.model_construct(
+                table_name=None, export_type=exp_type, format="csv", destination_path="out.csv"
+            )
+            export_router.submit_export(req=req, store=temp_project_store)
+    assert seen_idents == [
+        ("scored_pairs", "table name"),
+        ("clusters", "table name"),
+        ("clusters", "table name"),
+        ("golden_records", "table name"),
+    ]
+
+    surv_body = {"enabled": True, "default_strategy": "most_frequent", "source_priority": [], "column_strategies": {}}
+    r_put = await client.put("/api/v1/outputs/survivorship", json=surv_body)
+    assert r_put.status_code == 200
+    assert len(r_put.json()["preview"]) == 10
+
+
+@pytest.mark.asyncio
+async def test_outputs_bridges_coverage_and_guards(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover remaining outputs_bridges.py branches (version filter, 404/500, default targets, rollback, no-job)."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1');"
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, applied=True))
+        s.add(Job(id="j_v1", kind="incremental_match", status="done", params_json={"model_version": "v0001"}))
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(
+                    id="br_v1",
+                    incremental_job_id="j_v1",
+                    uid="u_v1",
+                    src="s",
+                    candidate_cluster_ids_json=["c1", "c2"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_wt",
+                    incremental_job_id="j_v1",
+                    uid="u_wt",
+                    src="s",
+                    candidate_cluster_ids_json=[{"id": "c1", "weight": 1.0}, {"id": "c2", "weight": 5.0}],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_nojob",
+                    incremental_job_id="j_v1",
+                    uid="u_nj",
+                    src="s",
+                    candidate_cluster_ids_json=["c1"],
+                    status="pending",
+                ),
+            ]
+        )
+        s.commit()
+
+    r_v2 = await client.get("/api/v1/outputs/bridges", params={"model_version": "v0002"})
+    assert r_v2.status_code == 200
+    assert r_v2.json() == []
+
+    assert (
+        await client.post("/api/v1/outputs/bridges/missing_br/resolve", json={"action": "attach"})
+    ).status_code == 404
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            bridges_router,
+            "apply_bridge_resolution_to_clusters",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("apply_boom")),
+        )
+        r_500 = await client.post("/api/v1/outputs/bridges/br_v1/resolve", json={"action": "attach"})
+    assert r_500.status_code == 500
+
+    seen_targets: list[str] = []
+
+    def _rec_apply(*args: Any, **_kw: Any) -> Any:
+        seen_targets.append(str(args[4]))
+        return lambda _ok: None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridges_router, "apply_bridge_resolution_to_clusters", _rec_apply)
+        assert (
+            await client.post("/api/v1/outputs/bridges/br_wt/resolve", json={"action": "attach"})
+        ).status_code == 200
+        assert (
+            await client.post("/api/v1/outputs/bridges/br_nojob/resolve", json={"action": "merge"})
+        ).status_code == 200
+    assert seen_targets == ["c2", "c1"]
+
+    with pytest.raises(HTTPException) as exc_404:
+        bridges_router._commit_bridge_resolved(temp_project_store, "missing_br", "attach", "c1")
+    assert exc_404.value.status_code == 404
+    with pytest.raises(FuseProblemError) as exc_409:
+        bridges_router._commit_bridge_resolved(temp_project_store, "br_nojob", "attach", "c1")
+    assert exc_409.value.status_code == 409
+
+    fin_calls: list[bool] = []
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            bridges_router, "apply_bridge_resolution_to_clusters", lambda *_a, **_kw: lambda ok: fin_calls.append(ok)
+        )
+        mp.setattr(
+            bridges_router,
+            "_commit_bridge_resolved",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("commit_boom")),
+        )
+        with pytest.raises(RuntimeError, match="commit_boom"):
+            bridges_router.resolve_bridge("br_v1", BridgeResolveRequest(action="attach"), temp_project_store)
+    assert fin_calls == [False]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridges_router, "apply_bridge_resolution_to_clusters", lambda *_a, **_kw: None)
+        assert (
+            bridges_router.resolve_bridge("br_v1", BridgeResolveRequest(action="attach"), temp_project_store).status
+            == "resolved"
+        )
+    with temp_project_store.get_sqlite_session() as s:
+        bridges_router._update_parent_bridge_job_and_staleness(
+            s, BridgeResolution(id="br_stub", incremental_job_id="missing_job", uid="u", src="s"), "attach"
+        )
+
+
+def test_incremental_unit_guards_and_retry_mutants(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill remaining incremental.py helper, resolution, stale-mark, and retry mutants."""
+    assert inc_mod._tally_incremental_batch(
+        {
+            "assigned": [
+                {"status": "".join(["joi", "ned"])},
+                {"status": "".join(["single", "ton"])},
+                {"status": "a_skip"},
+            ],
+            "bridges_queued": [],
+        },
+        [],
+    ) == (1, 1, 0)
+    assert (
+        inc_mod._resolve_incremental_uid_col(
+            ["id", "name"], {"sources": [{"name": "alpha"}, {"alias": "alpha", "unique_id_col": "id"}]}, "alpha"
+        )
+        == "id"
+    )
+    assert (
+        inc_mod._resolve_incremental_uid_col(
+            ["id1", "id2", "name"],
+            {"sources": [{"name": "a", "unique_id_col": "id1"}, {"name": "b", "unique_id_col": "id2"}]},
+            "other",
+        )
+        == "unique_id"
+    )
+
+    con = temp_project_store.get_duckdb_connection()
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=1.0, applied=True))
+        s.add(ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, threshold_weight=2.0, applied=False))
+        meta = s.get(Meta, 1) or Meta(id=1)
+        meta.stage_state_json = {"export": {"status": "pending"}, "dashboard": {"status": "archived"}}
+        meta.updated_at = datetime(2024, 1, 1, tzinfo=UTC)
+        s.add_all([meta, Job(id="j_stat_ret", kind="incremental_match", status="running")])
+        s.commit()
+
+    res_mv = inc_mod._resolve_model_and_clusters_table(con, temp_project_store, {"active_model_version": "v0002"}, None)
+    assert res_mv[0] == "v0002"
+
+    con.execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR);")
+    with monkeypatch.context() as mp:
+        mp.setattr(inc_mod, "resolve_active_clusters_table", lambda _c: "".join(["cl", "usters"]))
+        assert inc_mod._resolve_model_and_clusters_table(con, temp_project_store, {}, None)[2] == "clusters"
+
+    con.execute("CREATE TABLE scored_v0002 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);")
+    assert inc_mod._resolve_incremental_edges_table(con, temp_project_store, "clusters_v0002", "v2") == "scored_v0002"
+    pq_v1 = temp_project_store.pairs_dir / "bh_e" / "scored" / "v0001" / "p.parquet"
+    pq_v1.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pq_v1)
+    assert (
+        inc_mod._resolve_incremental_edges_table(con, temp_project_store, "clusters_v0003", "v0003") == "scored_v0003"
+    )
+    assert not con.execute(
+        "SELECT 1 FROM information_schema.tables WHERE table_schema='main' AND table_name='scored_v0003'"
+    ).fetchone()
+
+    with temp_project_store.get_sqlite_session() as s:
+        inc_mod._mark_stages_stale(s, ("export", "dashboard"), "noop")
+        s.commit()
+    with temp_project_store.get_sqlite_session() as s:
+        m_chk = s.get(Meta, 1)
+        assert m_chk is not None
+        assert m_chk.updated_at.replace(tzinfo=UTC) == datetime(2024, 1, 1, tzinfo=UTC)
+        assert m_chk.stage_state_json == {"export": {"status": "pending"}, "dashboard": {"status": "archived"}}
+
+    orig_sess = temp_project_store.get_sqlite_session
+    attempts = 0
+
+    def _flaky_sess() -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OperationalError("SELECT jobs", {}, Exception("database is locked"))
+        return orig_sess()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(temp_project_store, "get_sqlite_session", _flaky_sess)
+        mp.setattr("fused_engine.storage.database.time.sleep", lambda _s: None)
+        inc_mod._save_incremental_job_stats(temp_project_store, "j_stat_ret", 3, 1, 2, 0, model_version="v0002")
+    assert attempts == 2
+    with temp_project_store.get_sqlite_session() as s:
+        j_row = s.get(Job, "j_stat_ret")
+        assert j_row is not None
+        assert (j_row.params_json or {})["model_version"] == "v0002"
+
+
+def test_incremental_batch_offset_stage_and_rollback_mutants(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill incremental.py chunk normalization, stage offset, base_offset arithmetic, persist=False, and rollback mutants."""
+    assert inc_mod._normalize_chunk_records([("x",)], ["a", "b"], "a", "s", 0) == [
+        {"a": "x", "unique_id": "x", "source_dataset": "s"}
+    ]
+    assert inc_mod._normalize_chunk_records([("u1", "Ada")], ["unique_id", "name"], "unique_id", "s", 0) == [
+        {"unique_id": "u1", "name": "Ada", "source_dataset": "s"}
+    ]
+    assert inc_mod._normalize_chunk_records([("Ada",)], ["name"], "cust_id", "s", 0) == [
+        {"name": "Ada", "unique_id": "inc_s_1", "source_dataset": "s"}
+    ]
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE empty_bak (unique_id VARCHAR);")
+    stg_empty = DeltaSourceSession(temp_project_store, "s", "unique_id", "x.csv", [("unique_id", "VARCHAR")])
+    assert inc_mod._existing_stage_row_offset(con, None) == 0
+    assert inc_mod._existing_stage_row_offset(con, stg_empty) == 0
+    stg_empty.bak_ref = "missing_bak_tbl"
+    assert inc_mod._existing_stage_row_offset(con, stg_empty) == 0
+    stg_empty.bak_ref = "empty_bak"
+    assert inc_mod._existing_stage_row_offset(con, stg_empty) == 0
+
+    con.execute("CREATE TABLE one_bak (name VARCHAR); INSERT INTO one_bak VALUES ('Old1');")
+    stg_one = DeltaSourceSession(temp_project_store, "s_bit", "unique_id", "x.csv", [("name", "VARCHAR")])
+    stg_one.bak_ref = "one_bak"
+    seen_match_kw: list[dict[str, Any]] = []
+    seen_uids: list[Any] = []
+
+    def _spy_match(*args: Any, **kw: Any) -> dict[str, Any]:
+        seen_match_kw.append(dict(kw))
+        seen_uids.extend(r["unique_id"] for r in args[2])
+        return {"assigned": [], "bridges_queued": []}
+
+    rel_stub = _TwoChunkRel(con.sql("SELECT 'N1' AS name"), [[("N1",)], [("N2",)]])
+    ctx = JobContext("j_bit", "incremental_match", {}, temp_project_store, threading.Event())
+    with (
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", side_effect=_spy_match),
+        patch("fused_engine.api.routers.outputs_export.persist_incremental_results"),
+    ):
+        inc_mod._run_incremental_batches(
+            ctx,
+            con,
+            temp_project_store,
+            rel_stub,
+            ["name"],
+            "unique_id",
+            IncrementalMatchRequest(source_name="s_bit"),
+            clusters_tbl="clusters",
+            threshold_w=0.0,
+            model_ver="v0001",
+            stage=stg_one,
+        )
+        assert seen_uids == ["inc_s_bit_2", "inc_s_bit_3"]
+        assert seen_match_kw[0]["persist"] is False
+        assert seen_match_kw[0]["force_rescore"] is False
+        seen_match_kw.clear()
+        inc_mod._run_incremental_batches(
+            ctx,
+            con,
+            temp_project_store,
+            None,
+            ["name"],
+            "unique_id",
+            IncrementalMatchRequest(source_name="s_bit"),
+            clusters_tbl="clusters",
+            threshold_w=0.0,
+            model_ver="v0001",
+            stage=None,
+        )
+        assert seen_match_kw[0]["persist"] is False
+
+    @contextlib.contextmanager
+    def _none_open(*_a: Any) -> Any:
+        yield None
+
+    rb_calls: list[bool] = []
+    orig_rb = DeltaSourceSession.rollback
+
+    def _spy_rb(self_s: DeltaSourceSession, c: Any) -> None:
+        rb_calls.append(True)
+        orig_rb(self_s, c)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(DeltaSourceSession, "rollback", _spy_rb)
+        mp.setattr(inc_mod, "open_delta_relation", _none_open)
+        mp.setattr(
+            export_router,
+            "match_incremental_subgraph",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("none_rel_boom")),
+        )
+        with pytest.raises(RuntimeError, match="none_rel_boom"):
+            export_router._execute_incremental_job(
+                ctx, temp_project_store, IncrementalMatchRequest(source_name="s_none", file_path="d.csv")
+            )
+    assert rb_calls == []
+
+
+def test_incremental_job_rollback_spy_and_inmem_delta_stage(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill incremental rollback spy and in-memory delta_stage mutants."""
+    rb_calls: list[bool] = []
+    orig_rb = DeltaSourceSession.rollback
+
+    def _spy_rb(self_s: DeltaSourceSession, c: Any) -> None:
+        rb_calls.append(True)
+        orig_rb(self_s, c)
+
+    ctx = JobContext("j_rb_s", "incremental_match", {}, temp_project_store, threading.Event())
+    csv_p = tmp_path / "rb_spy.csv"
+    csv_p.write_text("name\nAda\n", encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(DeltaSourceSession, "rollback", _spy_rb)
+        mp.setattr(
+            export_router,
+            "match_incremental_subgraph",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("stg_boom")),
+        )
+        with pytest.raises(RuntimeError, match="stg_boom"):
+            export_router._execute_incremental_job(
+                ctx, temp_project_store, IncrementalMatchRequest(source_name="s_rb", file_path=str(csv_p))
+            )
+    assert len(rb_calls) == 2
+
+    assert delta_mod._coerce_pa_col([1, 2.0, "x"]) == ["1", "2.0", "x"]
+    assert delta_mod._coerce_pa_col([b"raw"]) == [b"raw"]
+
+    with ProjectStore.open_project(":memory:", project_name="MemDelta", hydrate=False) as mem_st:
+        mcon = mem_st.get_duckdb_connection()
+        mem_st.project_dir = tmp_path / "mem_proj"
+        rel_in_mem = mem_st.project_dir / "mem_only.csv"
+        rel_in_mem.parent.mkdir(parents=True, exist_ok=True)
+        rel_in_mem.write_text("unique_id,name\n1,Ada\n", encoding="utf-8")
+        with pytest.raises(FuseProblemError), delta_mod.open_delta_relation(mcon, mem_st, "mem_only.csv"):
+            pass
+
+        mcon.execute("CREATE VIEW src_mv AS SELECT '0' AS unique_id, 'Old' AS name;")
+        stg_mem = DeltaSourceSession(
+            mem_st, "mv", "unique_id", "d.csv", [("unique_id", "VARCHAR"), ("name", "VARCHAR")]
+        )
+        assert len(stg_mem.tok) == 8
+        assert stg_mem.cfg_written is False
+        upd_calls: list[bool] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(mem_st, "update_config", lambda _fn: upd_calls.append(True))
+            stg_mem.rollback(mcon)
+        assert upd_calls == []
+
+        mcon.execute("CREATE OR REPLACE VIEW src_mv AS SELECT '0' AS unique_id, 'Old' AS name;")
+        stg_mem.snapshot(mcon)
+        stg_mem.append_chunk(mcon, [{"unique_id": "1", "name": "Ada"}])
+        stg_mem.commit(mcon)
+        assert stg_mem.bak_ref == stg_mem.bak_view
+        assert mcon.execute("SELECT COUNT(*) FROM src_mv").fetchone() == (2,)
+        stg_mem._update_cfg_sources(mcon, mem_st.project_dir / "inside.parquet", 2)
+        assert mem_st.read_config()["sources"][-1]["parquet_path"].endswith("inside.parquet")
+
+
+def test_delta_stage_mutants_and_macro_materialization(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill remaining delta_stage.py disk mutants and exercise valid MacroDefinition materialization."""
+
+    class _BareStore:
+        def read_config(self) -> dict[str, Any]:
+            return {}
+
+        def get_table_count(self, _k: str) -> int | None:
+            return None
+
+    with ProjectStore(tmp_path / "proj_ds_extra") as st:
+        st.initialize_layout("DeltaExtra")
+        con = st.get_duckdb_connection()
+        (st.sources_dir / "in_sources.csv").write_text("unique_id,name\n1,Ada\n", encoding="utf-8")
+        abs_missing = tmp_path / "missing_dir" / "in_sources.csv"
+        with pytest.raises(FuseProblemError), delta_mod.open_delta_relation(con, st, str(abs_missing)):
+            pass
+
+        DeltaSourceSession(_BareStore(), "x", "id", "d.csv", [("id", "VARCHAR")]).snapshot(con)  # type: ignore[arg-type]
+
+        pq.write_table(pa.table({"unique_id": ["1"]}), st.sources_dir / "src_both.parquet")
+        pq.write_table(pa.table({"unique_id": ["1"]}), st.sources_dir / "both.parquet")
+        stg_both = DeltaSourceSession(st, "both", "unique_id", "d.csv", [("unique_id", "VARCHAR")])
+        stg_both.snapshot(con)
+        assert stg_both.target_pq == st.sources_dir / "both.parquet"
+
+        stg_idx = DeltaSourceSession(st, "".join(["ex_", "1"]), "unique_id", "d.csv", [("unique_id", "VARCHAR")])
+        assert stg_idx._find_source_idx([{"name": "EX_1"}, {"name": "ex_1"}], "ex_1") == 1
+
+        st.write_config(
+            {
+                **st.read_config(),
+                "sources": ["bad_entry", {"name": "other"}, {"name": "ex_m"}],
+                "macros": [
+                    {
+                        "id": "m1",
+                        "name": "trim_name",
+                        "input_column": "name",
+                        "output_column": "name_clean",
+                        "steps": [{"type": "trim", "params": {}}],
+                    }
+                ],
+            }
+        )
+        con.execute(
+            "CREATE TABLE src_ex_m (unique_id VARCHAR, name VARCHAR); INSERT INTO src_ex_m VALUES ('0', ' Old ');"
+        )
+        stg_m = DeltaSourceSession(
+            st, "ex_m", "unique_id", "in_sources.csv", [("unique_id", "VARCHAR"), ("name", "VARCHAR")]
+        )
+        stg_m.snapshot(con)
+        stg_m.append_chunk(con, [{"unique_id": "1", "name": " Ada "}])
+        stg_m.commit(con)
+        assert dict(con.execute("SELECT unique_id, name_clean FROM norm_ex_m").fetchall()) == {"0": "Old", "1": "Ada"}
+
+        ext_pq = tmp_path / "outside.parquet"
+        stg_m._update_cfg_sources(con, ext_pq, 2)
+        assert st.read_config()["sources"][-1]["parquet_path"] == str(ext_pq).replace("\\", "/")
+
+        stg_rb = DeltaSourceSession(st, "ex_rb", "unique_id", "in_sources.csv", [("unique_id", "VARCHAR")])
+        stg_rb.snapshot(con)
+        stg_rb.append_chunk(con, [{"unique_id": "2"}])
+        with monkeypatch.context() as mp:
+            mp.setattr(stg_rb, "_sync_norm_and_caches", lambda _c: (_ for _ in ()).throw(RuntimeError("rb_macro")))
+            with pytest.raises(RuntimeError, match="rb_macro"):
+                stg_rb.commit(con)
+        stg_rb.bak_ref = stg_rb.bak_tbl
+        stg_rb.rollback(con)
+        names = [s.get("name") for s in st.read_config()["sources"] if isinstance(s, dict)]
+        assert "other" in names
+        assert "ex_rb" not in names
