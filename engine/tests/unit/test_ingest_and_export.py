@@ -38,23 +38,38 @@ from fused_engine.export import (
 )
 from fused_engine.ingest import (
     OLE2_MAGIC,
+    PARQUET_MAGIC,
     CorruptedFileError,
     EmptyFileError,
     IngestPipeline,
+    IngestSourceResult,
     LegacyExcelFormatError,
+    SheetNotFoundError,
+    SourceFormat,
+    UnsupportedFormatError,
     _resolve_preview_ref,
     _snapshot_existing_parquet,
     _transcode_utf16be_to_utf8,
+    build_read_sql,
     build_source_view_select_sql,
     detect_file_format,
     ensure_excel_extension,
+    get_effective_sources_dir,
     get_source_preview,
     get_xlsx_sheets,
     inspect_source,
+    invalidate_source_caches,
+    maybe_transcode_csv,
+    open_source_sql,
     register_source_view,
+    resolve_target_source,
+    resolve_unique_id_col,
     run_ingest_job,
+    sanitize_column_name,
     sanitize_column_names,
     sniff_csv_charset,
+    validate_local_file_path,
+    validate_unique_id_column,
 )
 from fused_engine.jobs.context import JobCancelledException, JobContext
 from fused_engine.presets import _BUNDLED_DATASETS, _PRESET_CONFIGS
@@ -2045,3 +2060,442 @@ def test_f010_preserve_insertion_order_isolated_across_distinct_duckdb_instances
         assert observed_b_setting == [True]
         assert con_a.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)
         assert con_b.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)
+
+
+def test_encoding_sniff_boundaries_and_cp1252_leading_ff(tmp_path: Path) -> None:
+    """Verify 64 KiB sniffing boundaries, latin-1/PAR1 fallback, short UTF-8 prefix, and 0xFF leading cp1252."""
+    p_64k_bad = tmp_path / "at_65536.csv"
+    p_64k_bad.write_bytes(b"a" * 65535 + b"\xff")
+    assert sniff_csv_charset(p_64k_bad) != "utf-8"
+
+    p_past_64k = tmp_path / "past_65536.csv"
+    p_past_64k.write_bytes(b"a" * 65536 + b"\xff")
+    assert sniff_csv_charset(p_past_64k) == "utf-8"
+
+    p_short_u8 = tmp_path / "short_u8.csv"
+    p_short_u8.write_bytes("id,x\n1,\u00e9\n".encode())
+    assert sniff_csv_charset(p_short_u8) == "utf-8"
+
+    p_bad_start = tmp_path / "bad_start.csv"
+    p_bad_start.write_bytes(b"id,x\n1,\xff\n")
+    assert sniff_csv_charset(p_bad_start) == "cp1252"
+
+    p_bad_cont = tmp_path / "bad_cont.csv"
+    p_bad_cont.write_bytes(b"id,x\n1,\xc3\x28\n")
+    assert sniff_csv_charset(p_bad_cont) == "cp1252"
+
+    p_lat1 = tmp_path / "raw_lat1.csv"
+    p_lat1.write_bytes(b"id,x\n1,\x81\n")
+    assert sniff_csv_charset(p_lat1) == "latin-1"
+
+    p_par1 = tmp_path / "par1_header.csv"
+    p_par1.write_bytes(PARQUET_MAGIC + b"\xe9\n")
+    assert sniff_csv_charset(p_par1) == "utf-8"
+
+    p_ff = tmp_path / "lead_ff.csv"
+    p_ff.write_bytes(
+        b"\xf0\x9f\x98\x80id,name\n" + "".join(f"{i},ok\n" for i in range(9000)).encode("ascii") + b"9000,Ren\xe9\n"
+    )
+    with ProjectStore(":memory:", in_memory=True) as st:
+        st.initialize_layout("LeadFF")
+        pv = get_source_preview(st, file_path=p_ff, limit=5)
+        assert pv.total_rows == 9001
+
+
+def test_maybe_transcode_csv_truncation_bom_tail_and_cleanup(tmp_path: Path) -> None:
+    """Verify maybe_transcode_csv BOM stripping, exact/partial max_bytes truncation, tail flush, and error cleanup."""
+    pq_file = tmp_path / "data.parquet"
+    pq_file.write_bytes(PARQUET_MAGIC)
+    assert maybe_transcode_csv(pq_file, SourceFormat.PARQUET, "utf-16be") == (pq_file, "utf-16be", None)
+
+    u16_file = tmp_path / "be_bom.csv"
+    u16_payload = b"\xfe\xff" + "id,v\n1,alpha\n2,beta\n".encode("utf-16-be")
+    u16_file.write_bytes(u16_payload)
+
+    tdir = tmp_path / "tdir"
+    tdir.mkdir()
+    with pytest.raises(CorruptedFileError, match="Unsupported CSV encoding"):
+        maybe_transcode_csv(u16_file, SourceFormat.CSV, "no-such-codec-xyz", temp_dir=tdir)
+    assert list(tdir.iterdir()) == []
+
+    eff_full, enc_full, tmp_full = maybe_transcode_csv(
+        u16_file, SourceFormat.CSV, "utf-16be", max_bytes=len(u16_payload), temp_dir=tdir
+    )
+    assert tmp_full is not None
+    assert enc_full == "utf-8"
+    txt_full = eff_full.read_text(encoding="utf-8")
+    assert not txt_full.startswith("\ufeff")
+    assert txt_full == "id,v\n1,alpha\n2,beta\n"
+    tmp_full.unlink()
+
+    eff_cut, _, tmp_cut = maybe_transcode_csv(
+        u16_file, SourceFormat.CSV, "utf-16be", max_bytes=len(u16_payload) - 4, temp_dir=tdir
+    )
+    assert tmp_cut is not None
+    assert eff_cut.read_text(encoding="utf-8") == "id,v\n1,alpha\n"
+    tmp_cut.unlink()
+
+    eff_nonl, _, tmp_nonl = maybe_transcode_csv(u16_file, SourceFormat.CSV, "utf-16be", max_bytes=6, temp_dir=tdir)
+    assert tmp_nonl is not None
+    assert eff_nonl.read_text(encoding="utf-8") == "id"
+    tmp_nonl.unlink()
+
+    odd_u16 = tmp_path / "odd_tail.csv"
+    odd_u16.write_bytes(b"\xfe\xff" + "id\n".encode("utf-16-be") + b"\x00")
+    eff_odd, _, tmp_odd = maybe_transcode_csv(odd_u16, SourceFormat.CSV, "utf-16be", temp_dir=tdir)
+    assert tmp_odd is not None
+    assert eff_odd.read_text(encoding="utf-8") == "id\n\ufffd"
+    tmp_odd.unlink()
+
+
+@pytest.mark.parametrize(
+    ("fmt", "kwargs", "expected_sql"),
+    [
+        (SourceFormat.CSV, {}, "read_csv('__P__', header=true, auto_detect=true, null_padding=true, parallel=false)"),
+        (
+            SourceFormat.TSV,
+            {},
+            "read_csv('__P__', header=true, auto_detect=true, null_padding=true, parallel=false, delim='\\t')",
+        ),
+        (
+            SourceFormat.CSV,
+            {"delimiter": "|", "header": False, "null_padding": False, "parallel": True, "encoding": "utf-8"},
+            "read_csv('__P__', header=false, auto_detect=true, null_padding=false, parallel=true, delim='|')",
+        ),
+        (
+            SourceFormat.CSV,
+            {"encoding": "utf-16le"},
+            "read_csv('__P__', header=true, auto_detect=true, null_padding=true, parallel=false, encoding='utf-16')",
+        ),
+        (
+            SourceFormat.CSV,
+            {"encoding": "latin-1"},
+            "read_csv('__P__', header=true, auto_detect=true, null_padding=true, parallel=false, encoding='latin-1')",
+        ),
+        (
+            SourceFormat.XLSX,
+            {"sheet": "S1", "header": False, "all_varchar": True},
+            "read_xlsx('__P__', header=false, sheet='S1', all_varchar=true)",
+        ),
+        (SourceFormat.PARQUET, {}, "read_parquet('__P__')"),
+    ],
+)
+def test_build_read_sql_exact_clauses(
+    tmp_path: Path, fmt: SourceFormat, kwargs: dict[str, Any], expected_sql: str
+) -> None:
+    """Verify build_read_sql emits exact DuckDB SQL clauses and rejects invalid formats."""
+    f = tmp_path / "sample.dat"
+    f.write_bytes(b"x")
+    pos = f.resolve().as_posix()
+    assert build_read_sql(f, fmt, **kwargs) == expected_sql.replace("__P__", pos)
+
+
+def test_formats_sanitize_and_xlsx_sheets_bounds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify sanitize_column_name(s), build_read_sql error guard, and get_xlsx_sheets byte bounds."""
+    assert sanitize_column_name("", 3) == "column_3"
+    assert sanitize_column_name("'") == "'"
+    assert sanitize_column_name('"unclosed') == '"unclosed'
+    assert sanitize_column_name("'  '", 2) == "column_2"
+    assert sanitize_column_names(["x", "x", "x", "__row"]) == ["x", "x_2", "x_3", "__row_2"]
+
+    with pytest.raises(UnsupportedFormatError, match="Unsupported format"):
+        build_read_sql(tmp_path / "x.csv", "json")  # type: ignore[arg-type]
+
+    xlsx_exact = tmp_path / "exact_limit.xlsx"
+    xml_body = b'<workbook><sheets><sheet name="Main" sheetId="1"/></sheets></workbook>'
+    _make_xlsx_with_workbook_xml(xlsx_exact, xml_body)
+    import fused_engine.ingest as ingest_mod
+
+    monkeypatch.setattr(ingest_mod, "_MAX_WORKBOOK_XML_BYTES", len(xml_body))
+    assert get_xlsx_sheets(xlsx_exact) == ["Main"]
+
+    xlsx_over = tmp_path / "over_limit.xlsx"
+    _make_xlsx_with_workbook_xml(xlsx_over, xml_body + b" ")
+    with pytest.raises(CorruptedFileError, match="exceeds 16 MiB limit"):
+        get_xlsx_sheets(xlsx_over)
+
+    bad_zip = tmp_path / "bad_zip.xlsx"
+    bad_zip.write_bytes(b"not-a-zip")
+    with pytest.raises(CorruptedFileError, match="Failed to inspect XLSX"):
+        get_xlsx_sheets(bad_zip)
+
+
+def test_formats_inspect_source_and_open_source_sql_fallbacks(tmp_path: Path) -> None:
+    """Verify inspect_source sheet errors, TSV delimiter, and open_source_sql encoding/temp_dir handling."""
+    xlsx_exact = tmp_path / "exact_ok.xlsx"
+    _make_xlsx_with_workbook_xml(xlsx_exact, b'<workbook><sheets><sheet name="Main" sheetId="1"/></sheets></workbook>')
+    hidden_xlsx = tmp_path / "hidden_only.xlsx"
+    _make_xlsx_with_workbook_xml(
+        hidden_xlsx, b'<workbook><sheets><sheet name="Hid" sheetId="1" state="hidden"/></sheets></workbook>'
+    )
+    con = duckdb.connect(":memory:")
+    try:
+        ensure_excel_extension(con)
+        with pytest.raises(EmptyFileError, match="no visible sheets"):
+            inspect_source(con, hidden_xlsx)
+        with pytest.raises(SheetNotFoundError, match="not found"):
+            inspect_source(con, xlsx_exact, sheet="Missing")
+
+        tsv_p = tmp_path / "sample.tsv"
+        tsv_p.write_text("id\tname\n1\tAda\n", encoding="utf-8")
+        fmt, cols, sh, delim, enc = inspect_source(con, tsv_p)
+        assert (fmt, cols, sh, delim, enc) == (SourceFormat.TSV, ["id", "name"], None, "\t", "utf-8")
+
+        bad_u8 = tmp_path / "bad_u8.csv"
+        bad_u8.write_bytes(
+            b"id,name\n1,"
+            + b"x" * 20
+            + b"\n"
+            + "".join(f"{i},ok\n" for i in range(2, 4000)).encode("ascii")
+            + b"4000,\xe9\n"
+        )
+        with pytest.raises(CorruptedFileError), open_source_sql(con, bad_u8, encoding="utf-8"):
+            pass
+
+        with ProjectStore(tmp_path / "p_open_td") as st:
+            st.initialize_layout("OpenTD")
+            if st.temp_dir.exists():
+                for p in st.temp_dir.iterdir():
+                    p.unlink()
+                st.temp_dir.rmdir()
+            u16_p = tmp_path / "u16_open.csv"
+            u16_p.write_bytes(b"\xfe\xff" + "id,name\n1,Ada\n".encode("utf-16-be"))
+            with open_source_sql(con, u16_p, st) as (f_fmt, f_sql):
+                assert f_fmt == SourceFormat.CSV
+                assert "read_csv" in f_sql
+            assert st.temp_dir.is_dir()
+            assert list(st.temp_dir.glob("fused_enc_*")) == []
+    finally:
+        con.close()
+
+
+def test_views_effective_dir_and_validate_uid_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify get_effective_sources_dir, validate_local_file_path expanduser, and validate_unique_id_column."""
+    expected_mem_dir = Path(tempfile.gettempdir()) / "fused_in_memory" / "sources"
+    assert get_effective_sources_dir(SimpleNamespace(in_memory=True, sources_dir=tmp_path)) == expected_mem_dir
+    assert get_effective_sources_dir(SimpleNamespace(in_memory=False, sources_dir=":memory:")) == expected_mem_dir
+    disk_sdir = tmp_path / "custom_disk_sdir"
+    assert get_effective_sources_dir(SimpleNamespace(in_memory=False, sources_dir=disk_sdir)) == disk_sdir
+    assert disk_sdir.is_dir()
+
+    tilde_csv = tmp_path / "tilde_real.csv"
+    tilde_csv.write_text("id,name\n1,Ada\n", encoding="utf-8")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    assert validate_local_file_path("~/tilde_real.csv", label="Custom file") == tilde_csv.resolve()
+
+    with pytest.raises(FuseProblemError, match="Custom file path cannot be empty"):
+        validate_local_file_path("   ", label="Custom file")
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE uid_tbl (id INT); INSERT INTO uid_tbl VALUES (1), (1), (2), (NULL)")
+        validate_unique_id_column(con, "uid_tbl", "")
+        validate_unique_id_column(con, "uid_tbl", "__row")
+        with pytest.raises(FuseProblemError) as exc_uid:
+            validate_unique_id_column(con, "uid_tbl", "id")
+        assert "1 NULL and 1 duplicate values across 4 rows" in exc_uid.value.detail
+    finally:
+        con.close()
+
+    assert resolve_unique_id_col("id", ["name"]) == "__row"
+    assert resolve_unique_id_col("__row", ["__row", "id"]) == "__row"
+    assert resolve_unique_id_col("id", ["id", "name"]) == "id"
+
+
+def test_views_resolve_target_source_and_invalidate_caches(tmp_path: Path) -> None:
+    """Verify resolve_target_source disk/profile fallbacks and invalidate_source_caches lock-free path."""
+    with ProjectStore(tmp_path / "p_res_tgt") as st:
+        st.initialize_layout("ResolveTarget")
+        pcon = st.get_duckdb_connection()
+        pq.write_table(pa.table({"id": [1]}), st.sources_dir / "default.parquet")
+        pq.write_table(pa.table({"id": [2]}), st.sources_dir / "sole_real.parquet")
+        assert resolve_target_source(st, "sole_real") == "sole_real"
+        assert resolve_target_source(st, "default") == "sole_real"
+
+        pcon.execute("CREATE VIEW profile_default AS SELECT 'id' AS column_name")
+        assert resolve_target_source(st, "default", include_profile_cache=False) == "sole_real"
+        assert resolve_target_source(st, "default", include_profile_cache=True) == "default"
+
+        pq.write_table(pa.table({"id": [3]}), st.sources_dir / "second_real.parquet")
+        assert resolve_target_source(st, "default") == "default"
+
+        pcon.execute("CREATE VIEW src_default AS SELECT 1 AS id")
+        assert resolve_target_source(st, "default") == "default"
+
+        norm_pq = st.cache_dir / "norm_sole_real.parquet"
+        norm_pq.write_bytes(b"stale")
+        fake_st = SimpleNamespace(
+            in_memory=False, cache_dir=st.cache_dir, _hydrated_views={"norm_sole_real"}, _lock=None
+        )
+        invalidate_source_caches(fake_st, pcon, "sole_real")
+        assert not norm_pq.exists()
+        assert "norm_sole_real" not in fake_st._hydrated_views
+
+        register_source_view(st, "sole_real", st.sources_dir / "sole_real.parquet")
+        assert st.get_duckdb_connection().execute("SELECT id FROM src_sole_real").fetchall() == [(2,)]
+
+
+def test_preview_clamping_counts_and_relative_catalog(tmp_path: Path) -> None:
+    """Verify get_source_preview limit/offset clamping, CSV count queries, 1-byte CSV, and relative disk catalog paths."""
+    one_byte = tmp_path / "one.csv"
+    one_byte.write_bytes(b"a")
+
+    csv_big = tmp_path / "rows_1005.csv"
+    csv_big.write_text("id,val\n" + "".join(f"{i},v{i}\n" for i in range(1005)), encoding="utf-8")
+
+    csv_small = tmp_path / "small.csv"
+    csv_small.write_text("id,val\n1,a\n2,b\n3,c\n", encoding="utf-8")
+
+    xlsx_one = tmp_path / "one_row.xlsx"
+    con0 = duckdb.connect(":memory:")
+    try:
+        ensure_excel_extension(con0)
+        con0.execute(f"COPY (SELECT 1 AS id, 'x' AS v) TO '{xlsx_one.as_posix()}' (FORMAT xlsx, HEADER true)")
+    finally:
+        con0.close()
+
+    with ProjectStore(tmp_path / "p_prev_bnd") as st:
+        st.initialize_layout("PrevBnd")
+        assert get_source_preview(st, file_path=one_byte).columns == ["a"]
+        assert len(get_source_preview(st, file_path=csv_big, limit=0, offset=-10).rows) == 1
+        assert len(get_source_preview(st, file_path=csv_big, limit=5000).rows) == 1000
+        assert len(get_source_preview(st, file_path=csv_big).rows) == 50
+        assert get_source_preview(st, file_path=csv_small, limit=5, offset=0).total_rows == 3
+        assert get_source_preview(st, file_path=csv_small, limit=5, offset=1).total_rows == 3
+        assert get_source_preview(st, file_path=csv_small, limit=2, offset=0).total_rows == 3
+        assert get_source_preview(st, file_path=xlsx_one, limit=5, offset=0).total_rows == 1
+
+        rel_csv = st.project_dir / "rel_data.csv"
+        rel_csv.write_text("id,name\n1,Ada\n2,Bob\n", encoding="utf-8")
+        st.write_config({**st.read_config(), "sources": [{"name": "rel_src", "file_path": "rel_data.csv"}]})
+        pv_rel = get_source_preview(st, "rel_src", limit=5)
+        assert pv_rel.total_rows == 2
+        assert st.get_table_count("rel_src") == 2
+
+        st.get_duckdb_connection().execute("CREATE VIEW src_cnt_src AS SELECT 1 AS id")
+        st.update_table_count("src_cnt_src", 77)
+        assert get_source_preview(st, "src_cnt_src") is not None
+        st.update_table_count("src_cnt_only", 88)
+        st.get_duckdb_connection().execute("CREATE VIEW src_cnt_only AS SELECT 1 AS id")
+        assert get_source_preview(st, "cnt_only").total_rows == 88
+
+        mixed_xlsx = tmp_path / "mixed_prev.xlsx"
+        _write_mixed_and_hidden_xlsx(mixed_xlsx)
+        pv_mix = get_source_preview(st, file_path=mixed_xlsx, limit=10, offset=2050)
+        assert pv_mix.columns == ["id", "zip", "amt"]
+        assert pv_mix.rows[-1]["zip"] == "ABC-99"
+        assert pv_mix.total_rows == 2054
+
+        pq.write_table(pa.table({"id": [1, 2], "v": ["a", "b"]}), st.sources_dir / "pq_fallback.parquet")
+        st.get_duckdb_connection().execute('DROP VIEW IF EXISTS "src_pq_fallback"')
+        pv_pq = get_source_preview(st, "pq_fallback", limit=5)
+        assert pv_pq.total_rows == 2
+
+
+def test_pipeline_multiline_xlsx_types_steps_and_truth_priority(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multiline CSV parallel fallback, XLSX BIGINT/DOUBLE rules, _step_done, and truth_col priority."""
+    csv_multi = tmp_path / "multiline.csv"
+    csv_multi.write_text('id,bio\n1,"line1\nline2"\n2,"ok"\n', encoding="utf-8")
+
+    xlsx_frn = tmp_path / "frn_dbl.xlsx"
+    con0 = duckdb.connect(":memory:")
+    try:
+        ensure_excel_extension(con0)
+        con0.execute(
+            f"COPY (SELECT 10 AS file_row_number, 1.0::DOUBLE AS exact_i, 1.5::DOUBLE AS frac_d, 9007199254740992.0::DOUBLE AS big_d) "
+            f"TO '{xlsx_frn.as_posix()}' (FORMAT xlsx, HEADER true)"
+        )
+    finally:
+        con0.close()
+
+    with ProjectStore(tmp_path / "p_pipe_bnd") as st:
+        st.initialize_layout("PipeBnd")
+        pipe = IngestPipeline(st)
+        res_multi = pipe.ingest_source("multi_src", csv_multi, unique_id_col="id")
+        assert isinstance(res_multi, IngestSourceResult)
+        assert (res_multi.row_count, res_multi.column_count, res_multi.unique_id_col) == (2, 3, "id")
+        assert res_multi.duration_ms >= 0
+
+        res_frn = pipe.ingest_source("xlsx_frn", xlsx_frn, unique_id_col="file_row_number")
+        assert (res_frn.schema["exact_i"], res_frn.schema["frac_d"], res_frn.schema["big_d"]) == (
+            "BIGINT",
+            "DOUBLE",
+            "DOUBLE",
+        )
+        pcon = st.get_duckdb_connection()
+        assert pcon.execute('SELECT "__row", file_row_number FROM "src_xlsx_frn"').fetchall() == [(1, 10)]
+        assert (
+            pcon.execute(
+                "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__xlsx_stg_')"
+            ).fetchall()
+            == []
+        )
+
+        gt_csv = tmp_path / "gt_prio.csv"
+        gt_csv.write_text("id,__fuse_truth_cluster,ground_truth,cluster\n1,a,b,c\n", encoding="utf-8")
+        with st.get_sqlite_session() as sess:
+            sess.add(Job(id="j_step", kind="import", status="running"))
+            sess.commit()
+        ctx = JobContext("j_step", "import", {}, st, threading.Event())
+        prog_calls: list[tuple[int, int, int | None, int | None]] = []
+        monkeypatch.setattr(
+            ctx,
+            "report_progress",
+            lambda units_done, units_total, eta_s=None, rows_out=None: prog_calls.append(
+                (units_done, units_total, eta_s, rows_out)
+            ),
+        )
+        pipe.ingest_source("gt_src", gt_csv, unique_id_col="id", job_ctx=ctx)
+        assert prog_calls == [(1, 3, None, 1), (2, 3, None, 1), (3, 3, 0, 1)]
+        gt_entry = next(s for s in st.read_config()["sources"] if s["name"] == "gt_src")
+        assert gt_entry["truth_col"] == "cluster"
+        assert gt_entry["file_size_bytes"] > 0
+
+
+def test_pipeline_truth_priority_preserve_order_id_ref_and_job_submit(tmp_path: Path) -> None:
+    """Verify ground_truth priority, non-weakref scope_key order isolation, and run_ingest_job profiling dispatch."""
+    from fused_engine.ingest import _preserve_insertion_order
+
+    gt2_csv = tmp_path / "gt_prio2.csv"
+    gt2_csv.write_text("id,__fuse_truth_cluster,ground_truth\n1,a,b\n", encoding="utf-8")
+    gt_re = tmp_path / "gt_re.csv"
+    gt_re.write_text("id,cluster\n1,x\n", encoding="utf-8")
+    no_col_csv = tmp_path / "empty_hdr.csv"
+    no_col_csv.write_text("\n", encoding="utf-8")
+
+    with ProjectStore(tmp_path / "p_pipe_gt") as st:
+        st.initialize_layout("PipeGT")
+        pipe = IngestPipeline(st)
+        pipe.ingest_source("gt_src2", gt2_csv, unique_id_col="id")
+        gt2_entry = next(s for s in st.read_config()["sources"] if s["name"] == "gt_src2")
+        assert gt2_entry["truth_col"] == "ground_truth"
+
+        pipe.ingest_source("gt_src2", gt_re, unique_id_col="id")
+        gt2_re_entry = next(s for s in st.read_config()["sources"] if s["name"] == "gt_src2")
+        assert gt2_re_entry["truth_col"] == "cluster"
+
+        with st.get_sqlite_session() as sess:
+            sess.add(Job(id="j_gt", kind="import", status="running"))
+            sess.commit()
+        with patch("fused_engine.ingest.submit_profile_job") as mock_sub:
+            run_ingest_job(
+                JobContext("j_gt", "import", {"name": "job_gt", "file_path": str(gt_re)}, st, threading.Event())
+            )
+            mock_sub.assert_called_once_with(st, "job_gt")
+
+        con = st.get_duckdb_connection()
+        con.execute("SET preserve_insertion_order = false")
+        with _preserve_insertion_order(con, scope_key=123456):
+            assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (True,)
+        assert con.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)
+
+        with (
+            patch(
+                "fused_engine.ingest.pipeline.inspect_source", return_value=(SourceFormat.CSV, [], None, None, "utf-8")
+            ),
+            pytest.raises(CorruptedFileError, match="no columns"),
+        ):
+            pipe.ingest_source("bad_hdr", gt_re, unique_id_col="id")
