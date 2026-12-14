@@ -5214,3 +5214,345 @@ def test_dashboard_stale_holdout_auto_skip_default_threshold_and_error_fallbacks
     with patch.object(temp_project_store, "get_duckdb_cursor", side_effect=RuntimeError("no duck")):
         rep_noduck = get_evaluation_report(store=temp_project_store, evaluation_mode="auto")
         assert (rep_noduck.total_errors, rep_noduck.error_pairs) == (0, [])
+
+
+def _seed_holdout_round(
+    store: ProjectStore,
+    *,
+    ls_id: str,
+    rr_id: str,
+    pairs: list[tuple[str, str, float | None]],
+    source_row_counts: dict[str, int] | None = None,
+    status: str = "completed",
+) -> None:
+    with store.get_sqlite_session() as sess:
+        if sess.get(ModelVersion, "v1") is None:
+            sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={}, applied=True))
+        sess.add(LabelSet(id=ls_id, name=ls_id, kind="holdout"))
+        sess.flush()
+        delta: dict[str, Any] = {
+            "kind": "holdout_4band",
+            "cutpoints": [-4.0, 0.0, 4.0],
+            "N_h": [10, 0, 0, 0],
+            "pair_band": {f"people:::{u1}:::people:::{u2}": 0 for u1, u2, _ in pairs},
+        }
+        if source_row_counts is not None:
+            delta["source_row_counts"] = source_row_counts
+        sess.add(
+            ReviewRound(
+                id=rr_id,
+                label_set_id=ls_id,
+                model_in_version="v1",
+                status=status,
+                record_ids_json=[f"people:::{u1}:::people:::{u2}" for u1, u2, _ in pairs],
+                metrics_delta_json=delta,
+            )
+        )
+        sess.flush()
+        for u1, u2, sc in pairs:
+            _add_lbl(sess, ls_id, u1, "people", u2, "people", sc, rid=rr_id)
+        sess.commit()
+
+
+def test_dashboard_kpis_mode_truth_col_bounds_and_eval_guards(temp_project_store: ProjectStore) -> None:
+    """Verify KPI mode comparisons, __none__ truth_col identity/bounds, CI gating, and label_set_kind."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_people (unique_id VARCHAR); INSERT INTO src_people VALUES ('1')")
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(LabelSet(id="ls_hum", name="Hum", kind="human"))
+        sess.flush()
+        sess.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={},
+                label_set_id="ls_hum",
+                metrics_json={"f1": 0.8, "precision_ci_95_lower": 0.7, "precision_ci_95_upper": 0.9},
+                applied=True,
+            )
+        )
+        _add_lbl(sess, "ls_hum", "1", "people", "2", "people", 1.0)
+        _add_lbl(sess, "ls_hum", "3", "people", "4", "people", 0.0)
+        sess.commit()
+
+    # Non-training mode keeps model_metrics and non-holdout CI/effective_n guards
+    for t_col in ("Cluster", "cluster"):
+        temp_project_store.write_config(
+            {**temp_project_store.read_config(), "sources": [{"name": "people", "truth_col": t_col}]}
+        )
+        k_mod = get_dashboard_kpis(store=temp_project_store, evaluation_mode=cast("Any", "z_mode"))
+        assert k_mod.evaluation_source == "model_metrics"
+        assert k_mod.f1 == pytest.approx(0.8)
+        assert k_mod.precision_ci_95 is None
+        assert k_mod.effective_sample_size == pytest.approx(2.0)
+        assert k_mod.label_set_kind == "human"
+
+    # Non-interned "__none__" still triggers metric clearing
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "people", "truth_col": "".join(["__no", "ne__"])}]}
+    )
+    k_none = get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto")
+    assert k_none.evaluation_source == "none"
+    assert k_none.f1 == 0.0
+
+    # Ground-truth mode with custom mode > "training" and human label_set_kind + suppressed holdout CIs
+    con.execute(
+        "DROP TABLE src_people; "
+        "CREATE TABLE src_people (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_people VALUES ('1', 'c1'); "
+        "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v1 VALUES ('g1', '1')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "people", "truth_col": "cluster"}]}
+    )
+    k_gt = get_dashboard_kpis(store=temp_project_store, evaluation_mode=cast("Any", "z_mode"))
+    assert k_gt.evaluation_source == "ground_truth"
+    assert k_gt.label_set_kind == "human"
+    assert k_gt.precision_ci_95 is None
+
+
+def test_dashboard_kpis_holdout_meta_non_interned_modes_and_default_threshold(temp_project_store: ProjectStore) -> None:
+    """Verify non-interned AUTO/HOLDOUT modes, unsure-only holdout meta, default threshold 0.0, and holdout label_count."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_people (unique_id VARCHAR); INSERT INTO src_people VALUES ('1'), ('2'), ('3'), ('4'); "
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1', '2', 0.5), ('3', '4', -0.5)"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "people", "unique_id_col": "unique_id"}]}
+    )
+
+    # Unsure-only holdout round: rows=[] so eval_source != "holdout"
+    _seed_holdout_round(temp_project_store, ls_id="ls_u", rr_id="rr_u", pairs=[("1", "2", None)])
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.metrics_json = {"f1": 0.77}
+        sess.commit()
+    k_auto_u = get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto")
+    assert k_auto_u.evaluation_source == "model_metrics"
+    assert k_auto_u.n_unsure == 0
+    assert k_auto_u.response_rate is None
+
+    k_ho_u = get_dashboard_kpis(store=temp_project_store, evaluation_mode=cast("Any", "HOLDOUT"))
+    assert k_ho_u.evaluation_source == "none"
+    assert k_ho_u.n_unsure == 1
+    assert k_ho_u.response_rate == 0.0
+
+    # Active holdout round with mv=None tests default threshold_w == 0.0 (separates 0.5 and -0.5) and labels_count == 2
+    from unittest.mock import patch
+
+    _seed_holdout_round(temp_project_store, ls_id="ls_ho2", rr_id="rr_ho2", pairs=[("1", "2", 1.0), ("3", "4", 0.0)])
+    with patch("fused_engine.api.routers.dashboard.get_model_version", return_value=None):
+        k_auto_ci = get_dashboard_kpis(store=temp_project_store, evaluation_mode=cast("Any", "AUTO"))
+    assert k_auto_ci.evaluation_source == "holdout"
+    assert k_auto_ci.labels_count == 2
+    assert k_auto_ci.precision == pytest.approx(1.0)
+    assert k_auto_ci.recall == pytest.approx(1.0)
+
+
+def test_dashboard_kpis_spies_cache_single_pass_and_exception_fallback(temp_project_store: ProjectStore) -> None:
+    """Verify snapshot forwarding, single label-count call, single-src skip, include_errors=False, and RuntimeError guard."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    import fused_engine.api.routers.dashboard as dash_mod
+    from fused_engine.api.routers.dashboard_holdout import compute_holdout_evaluation, resolve_single_holdout_src
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_people (unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_people VALUES ('1', 'c1'), ('2', 'c1'); "
+        "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_v1 VALUES ('g1', '1'), ('g1', '2'); "
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1', '2', 2.0)"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "people", "truth_col": "cluster"}]}
+    )
+    _seed_holdout_round(temp_project_store, ls_id="ls_spy", rr_id="rr_spy", pairs=[("1", "2", 1.0)])
+
+    orig_snap = dash_mod.snapshot_model_for_cluster_cache
+    snap_calls: list[Any] = []
+    cnt_calls = 0
+    ho_include_flags: list[bool] = []
+    single_calls = 0
+
+    def _wrap_snap(mv: Any) -> Any:
+        snap_calls.append(mv)
+        return orig_snap(mv)
+
+    def _wrap_cnt(sess: Any, cfg: Any) -> int:
+        nonlocal cnt_calls
+        cnt_calls += 1
+        return count_non_holdout_labels_sql(sess, cfg)
+
+    def _wrap_ho(*args: Any, **kwargs: Any) -> Any:
+        ho_include_flags.append(bool(kwargs.get("include_errors")))
+        return compute_holdout_evaluation(*args, **kwargs)
+
+    def _wrap_single(*args: Any, **kwargs: Any) -> Any:
+        nonlocal single_calls
+        single_calls += 1
+        return resolve_single_holdout_src(*args, **kwargs)
+
+    kpis_prefix = "fused_engine.api.routers.dashboard.kpis"
+    with (
+        patch(f"{kpis_prefix}.snapshot_model_for_cluster_cache", side_effect=_wrap_snap),
+        patch(f"{kpis_prefix}.count_non_holdout_labels_sql", side_effect=_wrap_cnt),
+        patch(f"{kpis_prefix}.resolve_single_holdout_src", side_effect=_wrap_single),
+    ):
+        k_gt = get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto")
+        assert k_gt.evaluation_source == "ground_truth"
+        assert len(snap_calls) == 1
+        assert cnt_calls == 1
+        assert single_calls == 0
+
+    # Zero-label auto mode still calls count_non_holdout_labels_sql only once when truth_col absent
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people"}]})
+    cnt_calls = 0
+    with (
+        patch(f"{kpis_prefix}.count_non_holdout_labels_sql", side_effect=_wrap_cnt),
+        patch(f"{kpis_prefix}.compute_holdout_evaluation", side_effect=_wrap_ho),
+    ):
+        get_dashboard_kpis(store=temp_project_store, evaluation_mode="holdout")
+        assert ho_include_flags == [False]
+    with (
+        patch(f"{kpis_prefix}.count_non_holdout_labels_sql", side_effect=_wrap_cnt),
+        temp_project_store.get_sqlite_session() as sess,
+    ):
+        sess.query(Label).delete()
+        sess.query(ReviewRound).delete()
+        sess.commit()
+    cnt_calls = 0
+    with patch(f"{kpis_prefix}.count_non_holdout_labels_sql", side_effect=_wrap_cnt):
+        get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto")
+        assert cnt_calls == 1
+
+    # None threshold_weight on returned mv object must not call float(None); RuntimeError inside try is caught
+    fake_mv = SimpleNamespace(
+        version="v1", threshold_weight=None, metrics_json={}, label_set_id=None, blocking_hash=None
+    )
+    with patch("fused_engine.api.routers.dashboard.get_model_version", return_value=fake_mv):
+        assert get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto").active_model_version == "v1"
+    with patch(f"{kpis_prefix}.resolve_truth_table_and_col", side_effect=RuntimeError("truth boom")):
+        assert get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto").evaluation_source == "none"
+
+
+def test_dashboard_curves_errors_cluster_metrics_and_report_guards(
+    temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify holdout row-count staleness in curves/errors, debug exc_info, blind flags, and report precomputed reuse."""
+    import logging
+    from dataclasses import replace
+    from unittest.mock import patch
+
+    from fused_engine.api.routers.dashboard import ClusterModelSnapshot, get_cluster_metrics, get_evaluation_report
+    from fused_engine.api.routers.dashboard_holdout import collect_dashboard_errors
+    from fused_engine.api.routers.dashboard_report import build_holdout_summary
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_people (unique_id VARCHAR); "
+        "INSERT INTO src_people VALUES ('1'), ('2'), ('3'); "
+        "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_v1 VALUES ('g1', '1'), ('g1', '2'), ('g2', '3'); "
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1', '2', -1.5), ('1', '3', 2.5)"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people"}]})
+    _seed_holdout_round(
+        temp_project_store, ls_id="ls_cr", rr_id="rr_cr", pairs=[("1", "2", 1.0)], source_row_counts={"people": 999}
+    )
+
+    # Row-count mismatch in auto curves & auto errors (no truth_col) skips stale holdout
+    c_auto = get_dashboard_curves(store=temp_project_store, evaluation_mode="auto")
+    assert c_auto.precision_recall == []
+    e_auto = get_dashboard_errors(store=temp_project_store, evaluation_mode="auto")
+    assert e_auto.total_errors == 0
+
+    # Custom mode > "training" triggers truth_curves_fallback
+    con.execute(
+        "DROP TABLE src_people; "
+        "CREATE TABLE src_people (unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_people VALUES ('1', 'c1'), ('2', 'c1'), ('3', 'c2')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "people", "truth_col": "cluster"}]}
+    )
+    c_custom = get_dashboard_curves(store=temp_project_store, evaluation_mode=cast("Any", "z_mode"))
+    assert len(c_custom.precision_recall) >= 1
+
+    # Cluster metrics DuckDB error logs exc_info=True
+    with (
+        caplog.at_level(logging.DEBUG, logger="fused_engine.api.routers.dashboard"),
+        patch("fused_engine.api.routers.dashboard.resolve_cached_cluster_metrics", side_effect=RuntimeError("cm boom")),
+    ):
+        get_cluster_metrics(model_version=None, store=temp_project_store)
+    assert any(r.exc_info is not None for r in caplog.records if "cluster metrics" in r.getMessage())
+
+    # Report reuse of precomputed errors/metrics, mv_snap skip, None threshold_weight, and non-bool include_error_pairs
+    precomp_errs: list[Any] = []
+    precomp_metrics: list[Any] = []
+
+    def _wrap_collect(*args: Any, **kwargs: Any) -> Any:
+        precomp_errs.append(kwargs.get("precomputed_ho_errors"))
+        return collect_dashboard_errors(*args, **kwargs)
+
+    def _wrap_summary(*args: Any, **kwargs: Any) -> Any:
+        precomp_metrics.append(kwargs.get("precomputed_metrics"))
+        return build_holdout_summary(*args, **kwargs)
+
+    with (
+        patch("fused_engine.api.routers.dashboard.collect_dashboard_errors", side_effect=_wrap_collect),
+        patch("fused_engine.api.routers.dashboard.build_holdout_summary", side_effect=_wrap_summary),
+        patch(
+            "fused_engine.api.routers.dashboard.kpis.snapshot_model_for_cluster_cache",
+            side_effect=AssertionError("should reuse mv_snap"),
+        ),
+    ):
+        rep_ho = get_evaluation_report(
+            store=temp_project_store, evaluation_mode="holdout", include_error_pairs=cast("Any", 0)
+        )
+        assert rep_ho.total_errors >= 1
+        assert len(precomp_errs) == 1
+        assert precomp_errs[0] is not None
+        assert len(precomp_metrics) == 1
+        assert precomp_metrics[0] is not None
+
+    ctx = HoldoutEvalContext(
+        round_id="rr_cr",
+        label_set_id="ls_cr",
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[10.0, 0.0, 0.0, 0.0],
+        pair_band_ci={"people:::1:::people:::2": 0},
+        rows=[("1", "2", 1.0, "people", "people")],
+    )
+    precomp_metrics.clear()
+    with (
+        patch("fused_engine.api.routers.dashboard.resolve_report_holdout_contexts", return_value=(ctx, replace(ctx))),
+        patch("fused_engine.api.routers.dashboard.build_holdout_summary", side_effect=_wrap_summary),
+    ):
+        get_evaluation_report(store=temp_project_store, evaluation_mode="holdout")
+        assert precomp_metrics == [None]
+
+    none_tw_mv = ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={}, threshold_weight=0.0)
+    none_tw_mv.threshold_weight = cast("Any", None)
+    fake_snap = ClusterModelSnapshot(version="v1", threshold_weight=0.0, metrics_json={})
+    with (
+        patch("fused_engine.api.routers.dashboard.get_model_version", return_value=none_tw_mv),
+        patch("fused_engine.api.routers.dashboard.snapshot_model_for_cluster_cache", return_value=fake_snap),
+    ):
+        assert get_evaluation_report(store=temp_project_store, evaluation_mode="auto").active_model_version == "v1"
+
+    _seed_holdout_round(
+        temp_project_store,
+        ls_id="ls_bl2",
+        rr_id="rr_bl2",
+        pairs=[("1", "2", 1.0), ("3", "4", None)],
+        status="in_progress",
+    )
+    rep_bl = get_evaluation_report(store=temp_project_store, evaluation_mode="auto", include_error_pairs=cast("Any", 1))
+    assert rep_bl.blind_holdout_locked is True
