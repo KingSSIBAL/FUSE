@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -16,7 +17,7 @@ import fused_engine.libraries as lib_mod
 from fused_engine.api.routers.libraries import export_library_csv
 from fused_engine.errors import FuseProblemError
 from fused_engine.ingest import _validate_source_file
-from fused_engine.libraries import SynonymStore, compile_synonym_replace_sql
+from fused_engine.libraries import SynonymStore, compile_nfkc_sql, compile_synonym_replace_sql
 from fused_engine.sqlutil import register_sql_macros
 from fused_engine.storage.database import create_session_factory, create_sqlite_engine, init_db
 from fused_engine.storage.models import Synonym, _uuid7_str
@@ -650,3 +651,270 @@ def test_f056_import_csv_enforces_extension_allowlist_and_vt_ff_formula_sanitiza
     assert lib_mod._sanitize_formula(" \u200b=CMD()") == "' \u200b=CMD()"
     assert lib_mod._sanitize_formula("\u00a0\ufeff=CMD()") == "'\u00a0\ufeff=CMD()"
     assert lib_mod._sanitize_formula("\u00a0safe") == "\u00a0safe"
+
+
+def test_nfkc_and_synonym_sql_boundary_cases(lib_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify fullwidth NFKC bounds, ligature expansion, placeholder encoding, sort order, and word boundaries."""
+    nfkc_expr = compile_nfkc_sql("v")
+    for raw_in, exp in (
+        ("\uff5e", "~"),
+        ("\uff5f", "\uff5f"),
+        ("\u3000\u00a0", "  "),
+        ("\ufb00\ufb01\ufb02\ufb03\ufb04\ufb05\ufb06", "fffiflffifflstst"),
+    ):
+        assert lib_con.execute(f"SELECT {nfkc_expr} FROM (SELECT ? AS v)", [raw_in]).fetchone() == (exp,)
+
+    assert lib_mod._ph_sql(2) == "chr(1) || chr(18) || chr(3)"
+    assert compile_synonym_replace_sql(input_expr="raw", mapping={"café": "café"}) == "CAST(raw AS VARCHAR)"
+
+    ordered_sql = compile_synonym_replace_sql("raw", {"ab": "VERY_LONG_CANON", "abcd": "S"})
+    assert lib_con.execute(f"SELECT {ordered_sql} FROM (SELECT 'abcd' AS raw)").fetchone() == ("S",)
+
+    chunk1_sql = compile_synonym_replace_sql("raw", {"aa": "A", "bb": "B"}, chunk_size=1)
+    assert chunk1_sql.count("FROM (SELECT") == 4
+    chunk0_sql = compile_synonym_replace_sql("raw", {"aa": "A"}, chunk_size=0)
+    assert lib_con.execute(f"SELECT {chunk0_sql} FROM (SELECT 'aa' AS raw)").fetchone() == ("A",)
+
+    boundary_map = {
+        "".join(["_", "tag"]): "TAG",
+        "-a": "DASH",
+        "~a": "TILDE",
+        "!a!": "BANG",
+        "_!": "UBANG",
+        "!x_": "BUND",
+        "!a_!": "BUND2",
+        "!a-": "BDASH",
+        "!a~": "BTILDE",
+    }
+    b_sql = compile_synonym_replace_sql("raw", boundary_map)
+    for raw_in, exp in (
+        (",_tag,", ",TAG,"),
+        (",-a ", ",-a "),
+        (",~a ", ",~a "),
+        (",!a! ", ",!a! "),
+        (",_! ", ",UBANG "),
+        (" !x_,", " BUND,"),
+        (" !a_!,", " !a_!,"),
+        (" !a_! ", " BUND2 "),
+        (" !a-,", " !a-,"),
+        (" !a~,", " !a~,"),
+    ):
+        assert lib_con.execute(f"SELECT {b_sql} FROM (SELECT ? AS raw)", [raw_in]).fetchone() == (exp,)
+
+
+def test_global_data_dir_and_pytest_cache_paths(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _global_data_dir APPDATA/home fallbacks outside pytest and pytest global factory cache keying."""
+    orig_g_fac = lib_mod._G_FAC
+    monkeypatch.delenv("FUSED_DATA_DIR", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    appdata = tmp_path / "appdata_nested"
+    st = ProjectStore(":memory:", in_memory=True)
+    try:
+        lib_mod._G_FAC = None
+        monkeypatch.setenv("APPDATA", str(appdata))
+        SynonymStore(st)
+        assert (appdata / "FUSE" / "global_libraries.sqlite").is_file()
+        assert lib_mod._G_FAC is not None
+        lib_mod._G_FAC.kw["bind"].dispose()
+
+        lib_mod._G_FAC = None
+        monkeypatch.delenv("APPDATA", raising=False)
+        fake_home = tmp_path / "fake_home"
+        monkeypatch.setattr(Path, "home", lambda: fake_home)
+        SynonymStore(st)
+        assert (fake_home / ".fuse" / "global_libraries.sqlite").is_file()
+        assert lib_mod._G_FAC is not None
+        lib_mod._G_FAC.kw["bind"].dispose()
+    finally:
+        lib_mod._G_FAC = orig_g_fac
+        st.close()
+
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "1")
+    nested_dir = tmp_path / "nested" / "gdir"
+    monkeypatch.setenv("FUSED_DATA_DIR", str(nested_dir))
+    st_pt = ProjectStore(tmp_path / "pt_proj")
+    st_pt.initialize_layout("PT")
+    try:
+        s1 = SynonymStore(st_pt)
+        assert (nested_dir / "global_libraries.sqlite").is_file()
+        monkeypatch.setenv("FUSED_DATA_DIR", "".join([str(nested_dir.parent), os.sep, "gdir"]))
+        s2 = SynonymStore(st_pt)
+        assert s2.global_session_factory is s1.global_session_factory
+        monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path / "nested" / "gdir_b"))
+        s3 = SynonymStore(st_pt)
+        assert s3.global_session_factory is not s1.global_session_factory
+    finally:
+        st_pt.close()
+
+
+def test_synonym_store_overlay_posargs_seed_and_pagination(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify overlay canonical filtering, positional args, seed checks, key order, and list pagination."""
+    seed_dir = tmp_path / "seed_res" / "libraries" / "seed"
+    seed_dir.mkdir(parents=True)
+    (seed_dir / "company_legal_forms.csv").write_text(
+        "term,canonical,variants\ncorp,Corporation,corp.\nempty_canon,,v\n", encoding="utf-8"
+    )
+    monkeypatch.setattr("fused_engine.libraries.resolve_resources_dir", lambda: tmp_path / "seed_res")
+
+    st = SynonymStore(temp_project_store)
+    assert st.last_export_count == 0
+    st.create_synonym("address_terms", "st_pre", "Street", ["st_pre"], "".join(["glo", "bal"]))
+    st.create_synonym("zz_custom", "z1", "ZCanon", [], "global")
+    comp_rows, comp_total = st.list_synonyms(category="company_suffixes")
+    assert comp_total == 1
+    assert comp_rows[0].term == "corp"
+    assert not any(r.term == "empty_canon" for r in st.list_synonyms()[0])
+
+    st.create_synonym("person_names", "bill", "William", scope="project")
+    pn_rows, _ = st.list_synonyms(category="".join(["person_", "names"]))
+    assert any(r.term == "bill" for r in pn_rows)
+
+    st.create_synonym("ov_cat", "g_in_pt", "SharedTerm", ["g_in_pt"], "global")
+    st.create_synonym("ov_cat", "p_other", "Other", ["SharedTerm"], "project")
+    st.create_synonym("ov_cat", "p_canon", "MidCanon", ["p_canon"], "project")
+    st.create_synonym("ov_cat", "g_low", "ZzzCanon", ["midcanon", "  ", ""], "global")
+    st.create_synonym("ov_cat", "g_high", "AaaCanon", ["midcanon"], "global")
+    ov_map = st.get_canonical_mapping("ov_cat")
+    assert "g_in_pt" not in ov_map
+    assert "midcanon" not in ov_map
+
+    st.create_synonym("ord_cat", "ab", "VERY_LONG_CANON_VALUE", ["ab"], "project")
+    st.create_synonym("ord_cat", "abcd", "S", ["abcd"], "project")
+    assert list(st.get_canonical_mapping("ord_cat").keys()) == ["abcd", "ab"]
+
+    for i in range(55):
+        st.create_synonym("page_cat", f"p_{i:02d}", f"Canon_{i}", [f"v_{i}"], "project")
+    def_items, def_total = st.list_synonyms(category="page_cat")
+    assert def_total == 55
+    assert len(def_items) == 50
+    sliced, _ = st.list_synonyms(category="page_cat", offset=2, limit=3)
+    assert [x.term for x in sliced] == ["p_02", "p_03", "p_04"]
+
+
+def test_import_alias_headers_and_scope_isolation(temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify CSV/TSV delimiter/header aliases and project-only scope matching on import."""
+    st = SynonymStore(temp_project_store)
+    tsv_comma_hdr = tmp_path / "comma_hdr.tsv"
+    tsv_comma_hdr.write_text('term\tcanonical\tvariants\textra,col\nt_tsv\tCanonTSV\t"v1,v2"\tok\n', encoding="utf-8")
+    assert st.import_csv(tsv_comma_hdr, category="tsv_hdr") == 1
+    assert st.get_canonical_mapping("tsv_hdr")["v2"] == "CanonTSV"
+
+    alias_csv = tmp_path / "aliases.csv"
+    alias_csv.write_text("\n".join(["key,replacement", ",SkipBlank", "k1,Rep1"]) + "\n", encoding="utf-8")
+    assert st.import_csv(alias_csv, category="alias_cat") == 1
+    for hdr, expected_val in (("raw,target\nr1,Tgt1\n", "Tgt1"), ("variant,target\nv1,Tgt2\n", "Tgt2")):
+        f_alias = tmp_path / f"{hdr.splitlines()[0].split(',')[0].strip()}.csv"
+        f_alias.write_text(hdr, encoding="utf-8")
+        assert st.import_csv(f_alias, category="alias_cat") == 1
+        assert st.get_canonical_mapping("alias_cat")[hdr.splitlines()[1].split(",")[0].lower()] == expected_val
+    syn_only = tmp_path / "synonym_only.csv"
+    syn_only.write_text("synonym\nOnlyRaw\n", encoding="utf-8")
+    assert st.import_csv(syn_only, category="alias_cat") == 1
+    syn_rows, _ = st.list_synonyms(category="alias_cat", search="onlyraw")
+    assert syn_rows[0].canonical == "OnlyRaw"
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(
+            Synonym(
+                id=_uuid7_str(),
+                category="scope_cat",
+                term="shared_t",
+                canonical="GlobalRow",
+                variants_json=["shared_t"],
+                scope="global",
+            )
+        )
+        sess.commit()
+    scope_csv = tmp_path / "scope_test.csv"
+    scope_csv.write_text("term,canonical\nshared_t,ProjectRow\n", encoding="utf-8")
+    assert st.import_csv(scope_csv, category="scope_cat") == 1
+    with temp_project_store.get_sqlite_session() as sess:
+        rows = sess.scalars(select(Synonym).where(Synonym.category == "scope_cat", Synonym.term == "shared_t")).all()
+        assert {(r.scope, r.canonical) for r in rows} == {("global", "GlobalRow"), ("project", "ProjectRow")}
+
+
+def test_export_limits_seed_skip_and_atomic_write_errors(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify export default limit, seed skip when categories exist, nested mkdir, and atomic OSError cleanup."""
+    import csv
+    import io
+
+    st = SynonymStore(temp_project_store)
+    for i in range(55):
+        st.create_synonym("exp_lim", f"e_{i:02d}", f"EC_{i}", [f"ev_{i}"], "project")
+    lim_csv = st.export_library_to_csv(category="exp_lim", unconstrained_export=False)
+    assert isinstance(lim_csv, str)
+    parsed_lim = list(csv.DictReader(io.StringIO(lim_csv)))
+    assert len(parsed_lim) == 50
+    assert json.loads(parsed_lim[0]["variants"]) == ["ev_0"]
+
+    seed_calls = 0
+    orig_seed = st.seed_default_libraries
+
+    def _spy_seed() -> None:
+        nonlocal seed_calls
+        seed_calls += 1
+        orig_seed()
+
+    monkeypatch.setattr(st, "seed_default_libraries", _spy_seed)
+    st.export_library_to_csv(category="no_such_cat")
+    assert seed_calls == 0
+
+    nested_out = tmp_path / "deep" / "sub" / "exported.csv"
+    assert st.export_library_to_csv(destination_path=nested_out, category="exp_lim") == nested_out.resolve()
+    assert nested_out.is_file()
+
+    monkeypatch.setattr(Path, "write_text", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("disk full")))
+    with pytest.raises(FuseProblemError) as write_exc:
+        st.export_library_to_csv(destination_path=tmp_path / "fail_dir" / "bad.csv", category="exp_lim")
+    assert write_exc.value.status_code == 400
+    assert write_exc.value.code == "INVALID_EXPORT_PATH"
+
+
+def test_synonym_store_crud_and_import_retry_on_sqlite_lock(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify @retriable_uow retries transient SQLITE_BUSY errors on create_synonym, delete_synonym, and import_csv."""
+    monkeypatch.setattr("fused_engine.storage.database.time.sleep", lambda _d: None)
+    st = SynonymStore(temp_project_store)
+
+    def _fail_once_on_session(fn: Any) -> Any:
+        attempts = 0
+        orig_get = st._get_session
+
+        @contextmanager
+        def _flaky(scope: str = "project") -> Generator[Any, None, None]:
+            nonlocal attempts
+            attempts += 1
+            with orig_get(scope) as sess:
+                if attempts == 1:
+                    monkeypatch.setattr(
+                        sess,
+                        "execute",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+                    )
+                    monkeypatch.setattr(
+                        sess,
+                        "scalars",
+                        lambda *_a, **_kw: (_ for _ in ()).throw(sqlite3.OperationalError("database is locked")),
+                    )
+                yield sess
+
+        monkeypatch.setattr(st, "_get_session", _flaky)
+        try:
+            res = fn()
+        finally:
+            monkeypatch.setattr(st, "_get_session", orig_get)
+        assert attempts == 2
+        return res
+
+    created = _fail_once_on_session(lambda: st.create_synonym("retry_cat", "rt", "RetryCanon", ["rv"], "project"))
+    assert created.canonical == "RetryCanon"
+    assert _fail_once_on_session(lambda: st.delete_synonym(created.id)) is True
+
+    csv_p = tmp_path / "retry.csv"
+    csv_p.write_text("term,canonical\nr_imp,RetryImp\n", encoding="utf-8")
+    assert _fail_once_on_session(lambda: st.import_csv(csv_p, category="retry_cat")) == 1

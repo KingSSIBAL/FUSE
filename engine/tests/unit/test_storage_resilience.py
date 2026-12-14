@@ -20,6 +20,10 @@ from sqlalchemy import text
 from sqlalchemy.exc import DatabaseError, OperationalError
 
 import fused_engine.storage.database as sdb
+import fused_engine.storage.manifest as sman
+import fused_engine.storage.models as mdl
+import fused_engine.storage.parquet_backup as pq_bak
+import fused_engine.storage.store_bootstrap as sboot
 from fused_engine.app import create_app
 from fused_engine.errors import FuseProblemError
 from fused_engine.ingest import IngestPipeline, get_source_preview
@@ -898,3 +902,165 @@ def test_store_bootstrap_load_existing_meta_dirty_flags(tmp_path: Path) -> None:
         c.commit()
     with ProjectStore.open_project(v12_dir) as mst:
         assert mst.read_config()["sources"][0]["path"] == "sources/legacy.parquet"
+
+
+def test_manifest_atomic_format_older_upgrade_sidecar_errors_and_mv_upcast(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify manifest formatting, older-version rewrite, sidecar error tolerance, and model_versions JSON upcast."""
+    nested_m = tmp_path / "deep" / "m_dir" / MANIFEST_FILENAME
+    sman._write_manifest_atomic(nested_m, {"z": "2", "a": "1"})
+    raw_text = nested_m.read_text(encoding="utf-8")
+    assert raw_text == '{\n  "a": "1",\n  "z": "2"\n}\n'
+
+    monkeypatch.setattr(sman, "replace_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("swap fail")))
+    with pytest.raises(OSError, match="swap fail"):
+        sman._write_manifest_atomic(nested_m, {"a": "1"})
+    assert list(nested_m.parent.glob("*.tmp")) == []
+    monkeypatch.undo()
+
+    old_dir = tmp_path / "old_fmt"
+    old_dir.mkdir()
+    (old_dir / MANIFEST_FILENAME).write_text(
+        json.dumps({"format_version": "0.9.0", "schema_version": sdb.CURRENT_SCHEMA_VERSION}), encoding="utf-8"
+    )
+    assert sman.validate_existing_manifest(old_dir) is not None
+    upgraded = sman.validate_or_create_manifest(old_dir, schema_version=sdb.CURRENT_SCHEMA_VERSION)
+    assert upgraded["format_version"] == CURRENT_FORMAT_VERSION
+
+    pairs = tmp_path / "err_pairs"
+    pdir = pairs / "h1" / "pool"
+    pdir.mkdir(parents=True)
+    (pdir / "bad_enc.link_type").write_bytes(b"\xff\xfe\x00\x00")
+    (pdir / "bad_pq.parquet").write_bytes(b"not_parquet")
+    (pdir / "bad_pq.link_type").write_text("dedupe_only|42", encoding="utf-8")
+    assert sman.migrate_legacy_pool_sidecars(pairs) == 0
+
+    mv_db = tmp_path / "mv_upcast.sqlite"
+    eng = sdb.create_sqlite_engine(mv_db)
+    try:
+        with eng.begin() as conn:
+            conn.execute(
+                text(
+                    "CREATE TABLE model_versions (version TEXT PRIMARY KEY, settings_json TEXT, metrics_json TEXT, lineage_json TEXT)"
+                )
+            )
+            conn.execute(
+                text(
+                    'INSERT INTO model_versions VALUES (\'v1\', \'{"__fuse_splink_version": "4.0.0", "link_type": "dedupe"}\', \'{}\', \'{"schema_version": "1.1.0"}\')'
+                )
+            )
+            sman.upcast_database_json_blobs(conn, project_dir=tmp_path)
+            row = conn.execute(
+                text("SELECT settings_json, metrics_json, lineage_json FROM model_versions WHERE version = 'v1'")
+            ).one()
+            assert json.loads(row[0])["link_type"] == "dedupe_only"
+            assert json.loads(row[1])["schema_version"] == "1.0.0"
+            assert json.loads(row[2])["schema_version"] == "1.1.0"
+    finally:
+        eng.dispose()
+
+
+def test_models_version_variants_utc_datetime_and_large_version_lookup(tmp_path: Path) -> None:
+    """Verify version_variants flags, UTCDateTime tz normalization, and >256 ModelVersion lookup."""
+    from datetime import UTC, datetime, timedelta, timezone
+
+    assert mdl.version_variants(" v1 ", include_bare=False) == [" v1 "]
+    assert mdl.version_variants(" v1 ", include_bare=True) == ["v1", "v0001", "1", "0001"]
+    assert mdl.version_variants("1", include_bare=False) == ["v1", "1", "v0001"]
+    assert mdl.version_variants("V12") == ["V12", "v12", "v0012", "12", "0012"]
+    assert mdl.version_variants("".join(["v", "12"])) == ["v12", "v0012", "12", "0012"]
+    assert mdl.version_variants("a12") == ["a12"]
+    assert mdl.version_variants("z12") == ["z12"]
+
+    dt_type = mdl.UTCDateTime()
+    assert dt_type.impl.timezone is True
+    assert dt_type.cache_ok is True
+    assert dt_type.process_bind_param(None, None) is None
+    naive = datetime(2026, 1, 1, 12, 0, tzinfo=UTC).replace(tzinfo=None)
+    assert dt_type.process_bind_param(naive, None) == datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    plus2 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone(timedelta(hours=2)))
+    assert dt_type.process_bind_param(plus2, None) == datetime(2026, 1, 1, 10, 0, tzinfo=UTC)
+
+    assert mdl._parse_version_num("a12") is None
+    assert mdl._parse_version_num("z12") is None
+    assert mdl._parse_version_num("v01000") == 1000
+
+    with ProjectStore.open_project(tmp_path / "large_mv") as st:
+        with st.uow() as s:
+            s.add(mdl.ModelVersion(version="v01000", kind="em", applied=False))
+        with st.get_sqlite_session() as s:
+            hit = mdl.resolve_model_version(s, "1000", fallback_active=False)
+            assert hit is not None
+            assert hit.version == "v01000"
+
+
+def test_parquet_backup_stage_multi_entry_and_missing_cleanup(tmp_path: Path) -> None:
+    """Verify ParquetBackupStage handles multi-file staging, idempotent Path copies, and missing-file restore/cleanup."""
+    stage = pq_bak.ParquetBackupStage()
+    assert len(stage.tok) == 8
+
+    f1 = tmp_path / "a.parquet"
+    f2 = tmp_path / "b.parquet"
+    f_new = tmp_path / "new.parquet"
+    f1.write_bytes(b"one")
+    f2.write_bytes(b"two")
+
+    bak1 = stage.stage(f1)
+    bak2 = stage.stage(f2)
+    assert stage.stage(Path(str(f1))) == bak1
+    assert stage.stage(Path(str(f2))) == bak2
+    assert stage.stage(f_new) is None
+    assert bak1 is not None
+    assert bak2 is not None
+
+    f1.write_bytes(b"one-mut")
+    f2.write_bytes(b"two-mut")
+    bak2.unlink()
+    restored = stage.restore()
+    assert restored == [f1]
+    assert f1.read_bytes() == b"one"
+    assert not f_new.exists()
+    stage.cleanup()
+
+
+def test_store_bootstrap_missing_table_ro_probe_governor_and_calibration(tmp_path: Path) -> None:
+    """Verify store_bootstrap error predicates, RO JSON edge cases, invalid governor overrides, and calibration flag."""
+    assert (
+        sboot._is_missing_sqlite_table(OperationalError("SELECT 1", {}, sqlite3.OperationalError("database is locked")))
+        is False
+    )
+    assert sboot._is_missing_sqlite_table(ValueError("no such table: x")) is False
+    assert (
+        sboot._is_missing_sqlite_table(
+            OperationalError("SELECT 1", {}, sqlite3.OperationalError("no such table: meta"))
+        )
+        is True
+    )
+
+    ro_db = tmp_path / "ro_edge.sqlite"
+    with sqlite3.connect(ro_db) as raw:
+        raw.execute("CREATE TABLE meta (id INT PRIMARY KEY, draft_config_json TEXT)")
+        raw.execute("INSERT INTO meta VALUES (1, '')")
+        raw.commit()
+    assert sboot._read_sqlite_config_ro(ro_db) is None
+    with sqlite3.connect(ro_db) as raw:
+        raw.execute("UPDATE meta SET draft_config_json = '{}' WHERE id = 1")
+        raw.commit()
+    assert sboot._read_sqlite_config_ro(ro_db) is None
+
+    yaml_bad_val = tmp_path / "bad_val.yaml"
+    yaml_bad_val.write_text("governor_memory_limit_mb: not_an_int\n", encoding="utf-8")
+    gov1 = sboot._load_initial_governor(tmp_path / "missing.sqlite", yaml_bad_val, in_memory=False)
+    assert gov1.override_mem_limit is None
+
+    yaml_bad_type = tmp_path / "bad_type.yaml"
+    yaml_bad_type.write_text("governor_memory_limit_mb: [1, 2]\n", encoding="utf-8")
+    gov2 = sboot._load_initial_governor(tmp_path / "missing.sqlite", yaml_bad_type, in_memory=False)
+    assert gov2.override_mem_limit is None
+
+    with ProjectStore.open_project(":memory:") as mem:
+        cfg_cal: dict[str, Any] = {}
+        assert sboot._ensure_calibration(mem, cfg_cal) is True
+        assert "calibration" in cfg_cal
+        assert sboot._ensure_calibration(mem, cfg_cal) is False

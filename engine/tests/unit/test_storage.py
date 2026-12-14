@@ -40,8 +40,12 @@ from sqlalchemy.pool import QueuePool, StaticPool
 
 import fused_engine.sqlutil as su
 import fused_engine.storage.database as sdb
+import fused_engine.storage.locking as lock_mod
 import fused_engine.storage.models as mdl
+import fused_engine.storage.staleness as stale_mod
 import fused_engine.storage.store as store_mod
+import fused_engine.storage.store_metadata as smeta
+import fused_engine.storage.udfs as udfs_mod
 from fused_engine import __version__
 from fused_engine.api.deps import set_active_store
 from fused_engine.app import FuseProblemError, _mount_all_routers, create_app
@@ -1931,3 +1935,293 @@ def test_f026_parquet_backup_stage_commit_and_rollback(tmp_path: Path) -> None:
     stage2.cleanup()
     assert not bak2.exists()
     assert existing.read_bytes() == b"original-bytes"
+
+
+def test_store_metadata_uninitialized_and_missing_table(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify store_metadata safely handles uninitialized stores and missing-table SQLite DBs."""
+    uninit = ProjectStore(tmp_path / "uninit_meta")
+    assert uninit.get_active_or_latest_model() is None
+    uninit.update_table_count("t1", 5)
+    assert uninit.get_table_count("t1") == 5
+    assert uninit.get_table_counts() == {"t1": 5}
+    uninit.clear_table_counts()
+    uninit.clear_table_counts("t1")
+    assert uninit.get_table_count("t1") is None
+    uninit.cache_dir.mkdir(parents=True)
+    (uninit.cache_dir / "norm_a.parquet").write_bytes(b"p")
+    (uninit.cache_dir / "tf_col.parquet").write_bytes(b"t")
+    uninit._config_cache = {}
+    monkeypatch.setattr(uninit, "invalidate_downstream_stages", lambda *_a, **_kw: {})
+    uninit.invalidate_normalization_artifacts()
+    assert not (uninit.cache_dir / "norm_a.parquet").exists()
+    assert not (uninit.cache_dir / "tf_col.parquet").exists()
+    uninit.close()
+
+    no_tbl_dir = tmp_path / "no_meta_tbl"
+    no_tbl_dir.mkdir()
+    sqlite3.connect(no_tbl_dir / "project.sqlite").close()
+    no_tbl = ProjectStore(no_tbl_dir)
+    assert no_tbl.get_active_or_latest_model() is None
+    no_tbl.update_table_count("t1", 7)
+    no_tbl.clear_table_counts("t1")
+    assert no_tbl.get_table_counts() == {}
+    smeta._clear_blocking_cache_rows(no_tbl)
+    no_tbl.close()
+
+
+def test_store_metadata_cache_invalidation_and_error_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify live metadata caching, blocking-hash sync, and real OperationalError propagation."""
+    with ProjectStore.open_project(tmp_path / "meta_live") as st:
+        st.update_table_count("t1", 5)
+        st.update_table_count("t1", 5)
+        st.clear_table_counts("nonexistent")
+        assert st.get_table_count("t1") == 5
+        st.clear_table_counts("t1")
+        assert st._table_counts_loaded is True
+        assert st.get_table_count("t1") is None
+
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE norm_src1 AS SELECT 1 AS id")
+        st._hydrated_views.add("norm_src1")
+        st.mark_stage_done("ingest")
+        st.mark_stage_done("normalize")
+        st.invalidate_normalization_artifacts(reason="custom_norm")
+        assert st.get_stage_state()["normalize"]["stale_reason"] == "custom_norm"
+        assert "norm_src1" not in st.hydrated_views
+
+        st._config_cache = None
+        st.write_config({**st.read_config(), "active_blocking_hash": "h1"})
+        st.write_config({**st.read_config(), "active_blocking_hash": ""})
+
+        bad_op = SAOperationalError("SELECT 1", {}, sqlite3.OperationalError("database disk image is malformed"))
+        monkeypatch.setattr(st, "get_sqlite_session", lambda: (_ for _ in ()).throw(bad_op))
+        for call in (
+            st.get_active_or_latest_model,
+            lambda: st.update_table_count("t2", 9),
+            lambda: st.clear_table_counts("t2"),
+            lambda: smeta.get_table_counts(st),
+        ):
+            st._table_counts_loaded = False
+            with pytest.raises(SAOperationalError):
+                call()
+        monkeypatch.setattr(st, "uow", lambda: (_ for _ in ()).throw(bad_op))
+        with pytest.raises(SAOperationalError):
+            st.invalidate_normalization_artifacts()
+
+
+def test_database_busy_timeouts_and_errorcode_detection(tmp_path: Path) -> None:
+    """Verify non-default busy_timeout PRAGMA and sqlite_errorcode lock detection."""
+    for timeout_s, expected_ms in ((5.0, 5000), (20.0, 20000)):
+        eng = sdb.create_sqlite_engine(tmp_path / f"to_{expected_ms}.sqlite", timeout=timeout_s)
+        try:
+            with eng.connect() as conn:
+                assert conn.execute(text("PRAGMA busy_timeout")).scalar() == expected_ms
+        finally:
+            eng.dispose()
+
+    for code, expected in ((5, True), (6, True), (7, False)):
+        err_obj = type("Err", (), {"sqlite_errorcode": code})()
+        assert sdb._is_sqlite_lock_contention(SAOperationalError("Q", {}, err_obj)) is expected
+
+
+def test_database_retriable_uow_rollback_on_retry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify retriable_uow rolls back arg/kwarg sessions only when rollback_on_retry=True."""
+    monkeypatch.setattr("fused_engine.storage.database.time.sleep", lambda _d: None)
+    rollbacks: list[str] = []
+
+    class _Sess:
+        def __init__(self, tag: str) -> None:
+            self.tag = tag
+
+        def rollback(self) -> None:
+            rollbacks.append(self.tag)
+
+    class _Holder:
+        def __init__(self, tag: str) -> None:
+            self.session = _Sess(tag)
+
+    for do_rb in (True, False):
+        attempts = 0
+        rollbacks.clear()
+
+        @sdb.retriable_uow(max_retries=2, base_delay=0.0, jitter=False, rollback_on_retry=do_rb)
+        def _target(_s: Any, *, holder: Any) -> str:
+            del holder
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise SAOperationalError("Q", {}, sqlite3.OperationalError("database is locked"))
+            return "ok"
+
+        assert _target.__name__ == "_target"
+        assert _target(_Sess("pos"), holder=_Holder("kw")) == "ok"
+        assert rollbacks == (["pos", "kw"] if do_rb else [])
+
+
+def test_database_backup_and_ensure_current_views(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify :memory: backup no-op, missing tmp cleanup on error, and _ensure_current_views drift check."""
+    db_p = tmp_path / "mig_edges.sqlite"
+    eng = sdb.create_sqlite_engine(db_p)
+    try:
+        sdb.init_db(eng)
+        sdb.backup_sqlite(eng, ":memory:")
+        assert not (tmp_path / ":memory:").exists()
+
+        with (
+            patch.object(eng, "connect", side_effect=RuntimeError("conn_boom")),
+            pytest.raises(RuntimeError, match="conn_boom"),
+        ):
+            sdb.backup_sqlite(eng, tmp_path / "never_written.sqlite")
+
+        recreate_calls = 0
+        orig_recreate = sdb._recreate_views
+
+        def _spy_recreate(c: Any) -> None:
+            nonlocal recreate_calls
+            recreate_calls += 1
+            orig_recreate(c)
+
+        monkeypatch.setattr(sdb, "_recreate_views", _spy_recreate)
+        sdb._ensure_current_views(eng)
+        assert recreate_calls == 0
+        with eng.begin() as c:
+            c.execute(text("DROP VIEW labels_current"))
+            c.execute(text("CREATE VIEW labels_current AS SELECT 1 AS x"))
+        sdb._ensure_current_views(eng)
+        assert recreate_calls == 1
+    finally:
+        eng.dispose()
+
+
+def test_database_ro_schema_probe_wal_snapshot_and_pre_migrate_restore(tmp_path: Path) -> None:
+    """Verify RO schema probe edge cases, non-empty WAL snapshot skip, and pre_migrate.bak restore."""
+    no_meta_db = tmp_path / "no_meta.sqlite"
+    sqlite3.connect(no_meta_db).close()
+    assert sdb._probe_sqlite_schema_version_ro(no_meta_db) == (True, None)
+
+    empty_ver_db = tmp_path / "empty_ver.sqlite"
+    with sqlite3.connect(empty_ver_db) as raw:
+        raw.execute("CREATE TABLE meta (id INT PRIMARY KEY, schema_version TEXT)")
+        raw.execute("INSERT INTO meta VALUES (1, '')")
+        raw.commit()
+    assert sdb._probe_sqlite_schema_version_ro(empty_ver_db) == (True, "1.0.0")
+
+    wal_db = tmp_path / "wal_restore.sqlite"
+    eng_wal = sdb.create_sqlite_engine(wal_db)
+    try:
+        with eng_wal.begin() as c:
+            c.execute(text("CREATE TABLE t (x INT)"))
+            c.execute(text("INSERT INTO t VALUES (1)"))
+        sdb.backup_sqlite(eng_wal, wal_db.with_name("project.sqlite.pre_migrate.bak"))
+        wal_db.with_name("wal_restore.sqlite-wal").write_bytes(b"nonempty")
+        assert sdb._snapshot_pre_migrate_raw(wal_db) is None
+        with eng_wal.begin() as c:
+            c.execute(text("INSERT INTO t VALUES (2)"))
+        sdb._restore_sqlite_after_failed_migration(eng_wal, wal_db, None)
+    finally:
+        eng_wal.dispose()
+    with sqlite3.connect(wal_db) as raw:
+        assert raw.execute("SELECT x FROM t").fetchall() == [(1,)]
+
+
+def test_store_commit_retry_reentrant_lock_legacy_upgrade_and_duckdb_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _commit_uow 5-attempt retry/exhaustion, acquire_lock(allow_reentrant=False), legacy upgrade gate, and DuckDB init cleanup."""
+    monkeypatch.setattr("fused_engine.storage.store.time.sleep", lambda _d: None)
+
+    class _FlakySess:
+        def __init__(self, fail_times: int) -> None:
+            self.is_active = True
+            self.attempts = 0
+            self.fail_times = fail_times
+
+        def commit(self) -> None:
+            self.attempts += 1
+            if self.attempts <= self.fail_times:
+                raise SAOperationalError("COMMIT", {}, sqlite3.OperationalError("database is locked"))
+
+    s_ok = _FlakySess(fail_times=4)
+    store_mod._commit_uow(s_ok)  # type: ignore[arg-type]
+    assert s_ok.attempts == 5
+
+    s_fail = _FlakySess(fail_times=5)
+    with pytest.raises(SAOperationalError):
+        store_mod._commit_uow(s_fail)  # type: ignore[arg-type]
+    assert s_fail.attempts == 5
+
+    with ProjectStore.open_project(tmp_path / "lock_reent") as st:
+        with pytest.raises(ProjectLockError):
+            st.acquire_lock(allow_reentrant=False)
+
+        up_calls = 0
+        monkeypatch.setattr(
+            store_mod, "upgrade_legacy_sqlite_payloads", lambda *_a: (_ for _ in ()).throw(RuntimeError("up_called"))
+        )
+        with pytest.raises(RuntimeError, match="up_called"):
+            st._upgrade_legacy_format_artifacts(
+                {"format_version": "0.9.0"}, had_existing_sqlite=True, ran_schema_migration=False
+            )
+        st._upgrade_legacy_format_artifacts(
+            {"format_version": "2.0.0"}, had_existing_sqlite=True, ran_schema_migration=False
+        )
+        assert up_calls == 0
+
+    st_duck = ProjectStore(tmp_path / "duck_cleanup")
+    st_duck.initialize_layout("DuckClean")
+    try:
+        st_duck._spills_cleaned = False
+        orphan = st_duck.temp_dir / "spill.tmp"
+        orphan.write_bytes(b"spill")
+        monkeypatch.setattr(
+            store_mod, "load_bundled_extensions", lambda _c: (_ for _ in ()).throw(RuntimeError("ext_fail"))
+        )
+        with pytest.raises(RuntimeError, match="ext_fail"):
+            st_duck.get_duckdb_connection()
+        assert not orphan.exists()
+        assert st_duck._duckdb_con is None
+    finally:
+        st_duck.close()
+
+
+def test_locking_staleness_and_udfs_edge_cases(tmp_path: Path) -> None:
+    """Verify locking PID/release guards, StalenessGraph gating, and phonetic soundex/UDF probes."""
+    with ProjectStore.open_project(tmp_path / "pid_lock", hydrate=False) as st:
+        lock_mod.release_project_lock(st)
+        assert st.holds_lock is False
+        assert int((tmp_path / "pid_lock" / ".fuse.lock").read_text(encoding="utf-8").strip()) == os.getpid()
+        lock_mod.release_project_lock(st)
+
+    with ProjectStore.open_project(":memory:") as mem:
+        lock_mod.release_project_lock(mem)
+        assert mem.holds_lock is False
+
+    s = StalenessGraph.ensure_initialized(None)
+    s = StalenessGraph.mark_stage_done(s, "ingest")
+    s = StalenessGraph.mark_stage_done(s, "blocking")
+    s = StalenessGraph.mark_stage_done(s, "normalize")
+    assert s["training"]["status"] == "locked"
+    s = StalenessGraph.mark_stage_done(s, "comparisons")
+    assert s["training"]["status"] == "ready"
+    s = StalenessGraph.mark_stage_done(s, "ingest", invalidate_downstream=True, reason="src_edit")
+    assert s["blocking"]["status"] == "stale"
+    assert s["blocking"]["stale_reason"] == "src_edit"
+    assert s["training"]["status"] == "ready"
+
+    assert udfs_mod.soundex(None) is None
+    assert udfs_mod.soundex("") == ""
+    assert udfs_mod.soundex("123") == ""
+    assert udfs_mod.soundex("Robert") == "R163"
+    assert udfs_mod.soundex("Rupert") == "R163"
+    assert udfs_mod.soundex("Ashcraft") == "A261"
+    assert udfs_mod.soundex("Pfister") == "P236"
+    assert stale_mod.StalenessGraph.ensure_initialized(None)["ingest"]["status"] == "ready"
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert udfs_mod._ok(con, "SELECT 1") is True
+        assert udfs_mod._ok(con, "SELECT * FROM nonexistent_table") is False
+    finally:
+        con.close()
