@@ -48,6 +48,18 @@ pwsh -File tools/build_portable.ps1
 | [`SECURITY.md`](SECURITY.md) | Offline desktop security model and private vulnerability reporting policy |
 | [`docs/licenses.md`](docs/licenses.md) | Third-party licenses and cryptographic supply-chain inventory |
 
+## Code Signing Policy
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+
+- **Official Releases:** Signed Windows binaries are published exclusively on [GitHub Releases](https://github.com/KingSSIBAL/FUSE/releases).
+- **Isolated CI Provenance:** Builds and signing requests originate exclusively from the isolated [`.github/workflows/release.yml`](.github/workflows/release.yml) workflow on tagged commits reachable from `main` or `release/*`, paired with SLSA Build L2 provenance and CycloneDX SBOM attestations.
+- **HSM Key Custody:** The private signing key is generated and stored solely inside SignPath Foundation's managed Hardware Security Module (HSM) and is never exported to developer machines or CI runners.
+- **Team Roles & MFA:** Committer, Reviewer, and Approver roles are enforced with multi-factor authentication (MFA) for maintainer Reijel C. Agub (`@KingSSIBAL`).
+- **Privacy & Zero Telemetry:** FUSE is strictly offline-first with zero telemetry, zero analytics, zero auto-updaters, and zero non-loopback network egress (`NFR-S1`); binaries do not transfer personal data to external servers.
+
+See [`SECURITY.md`](SECURITY.md#code-signing-policy) for checksum, Authenticode, and attestation verification commands.
+
 ## Methodological Attribution
 
 FUSE implements the classical Fellegi–Sunter probabilistic record linkage framework (Newcombe et al., 1959; Fellegi & Sunter, 1969; Good, 1950; Winkler, 1990) executed via Splink 5 (Linacre et al., 2022) on DuckDB (Raasveldt & Mühleisen, 2019). Its extended statistical and graph pipelines incorporate ARCS/CBS meta-blocking (Papadakis et al., 2014, 2016), OASIS active-inference sampling (Marchant & Rubinstein, 2017; Vitter, 1985), Horvitz–Thompson and survey-weighted confidence bounds (Horvitz & Thompson, 1952; Woodruff, 1971; Korn & Graubard, 1998; Wendell & Schmee, 1996; Manski, 1990), Confident Learning, Beta calibration, and weighted Learn-Then-Test calibration (Northcutt et al., 2021; Kull et al., 2017; Angelopoulos et al., 2025; Waudby-Smith & Ramdas, 2024), Leiden CPM correlation clustering and $k$-truss topology checks (Traag et al., 2011, 2019; Wang & Cheng, 2012), Extended B-Cubed evaluation (Bagga & Baldwin, 1998; Amigó et al., 2009), Sequential E-C2ST drift monitoring (Pandeva et al., 2024; Cappé & Moulines, 2009), and FD-consistent survivorship with Barnard–Rubin multiple imputation pooling (Bohannon et al., 2005; Rubin, 1987; Barnard & Rubin, 1999). Full APA 7th edition references are maintained in [`docs/manual/06-reproducibility-and-references.md`](docs/manual/06-reproducibility-and-references.md) and [`ARCHITECTURE.md`](ARCHITECTURE.md).

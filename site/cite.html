@@ -292,6 +292,16 @@ gh attestation verify .\FUSE-win-x64.zip --owner KingSSIBAL --predicate-type htt
 Get-AuthenticodeSignature .\FUSE-verified\FUSE\python\python.exe, .\FUSE-verified\FUSE\python\python312.dll |
     Format-Table Path, Status, SignerCertificate -AutoSize</code></pre>
         </div>
+
+        <h3>4. SignPath Foundation Code Signing Policy</h3>
+        <p>Free code signing provided by SignPath.io, certificate by SignPath Foundation.</p>
+        <ul>
+          <li><strong>Official distribution:</strong> Signed Windows binaries are published exclusively via <a href="https://github.com/KingSSIBAL/FUSE/releases">GitHub Releases</a>.</li>
+          <li><strong>Isolated CI provenance:</strong> Builds and signing requests originate exclusively from the isolated <code>.github/workflows/release.yml</code> workflow on tagged commits reachable from <code>main</code> or <code>release/*</code>, paired with SLSA Build L2 provenance and CycloneDX SBOM attestations.</li>
+          <li><strong>HSM key custody:</strong> The private signing key is generated and stored solely inside SignPath Foundation's managed Hardware Security Module (HSM) and is never exported to developer machines or CI runners.</li>
+          <li><strong>Team roles &amp; MFA:</strong> Committer, Reviewer, and Approver roles are enforced with multi-factor authentication (MFA) for maintainer Reijel C. Agub (<code>@KingSSIBAL</code>).</li>
+          <li><strong>Privacy &amp; zero telemetry:</strong> FUSE is strictly offline-first with zero telemetry, zero analytics, zero auto-updaters, and zero non-loopback network egress (<code>NFR-S1</code>); binaries do not transfer personal data to external servers.</li>
+        </ul>
       </section>
 
       <section id="sbom-and-pins" class="section-block">
