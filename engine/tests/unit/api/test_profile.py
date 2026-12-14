@@ -498,3 +498,114 @@ async def test_semantic_types_bare_fallback_multi_source_isolation_and_staleness
     assert r_bare.status_code == 200
     assert r_bare.json()["columns"][0]["suggested_semantic_type"] == "email"
     assert r_bare.json()["columns"][0]["recommended_normalizations"] == get_recommended_normalizations("email")
+
+
+@pytest.mark.asyncio
+async def test_profile_cache_ttl_and_include_profile_cache_fallback(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify 300s profile cache TTL, include_profile_cache fallback on POST/GET, and exact 'default' check."""
+    now = [1000.0]
+    monkeypatch.setattr("fused_engine.cache.time.monotonic", lambda: now[0])
+
+    con = temp_project_store.get_duckdb_connection()
+    save_column_profile(
+        con,
+        "cached_only",
+        ColumnProfile(
+            "name", "VARCHAR", 2, 0, 0.0, 2, "A", "B", 1.0, [], [], JunkStats(), "unknown", 0.5, datetime.now(UTC)
+        ),
+    )
+    pq_path = temp_project_store.cache_dir / "profile_cached_only.parquet"
+    pq_path.parent.mkdir(parents=True, exist_ok=True)
+    con.execute(f"COPY profile_cached_only TO {sql_str(pq_path)} (FORMAT PARQUET)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": []})
+
+    r_post = await client.post("/api/v1/profile", json={"source_name": "default"})
+    assert r_post.status_code == 404
+    assert "cached_only" in r_post.json()["detail"]
+
+    for missing in ("aaa_missing", "zzz_missing"):
+        r_miss = await client.get("/api/v1/profile", params={"source_name": missing})
+        assert r_miss.status_code == 404
+        assert r_miss.json()["code"] == "PROFILE_NOT_FOUND"
+
+    r_def = await client.get("/api/v1/profile")
+    assert r_def.status_code == 200
+    assert r_def.headers.get("x-fuse-cache") == "MISS"
+    assert r_def.json()["source"] == "cached_only"
+
+    now[0] = 1299.5
+    assert (await client.get("/api/v1/profile")).headers.get("x-fuse-cache") == "HIT"
+
+    now[0] = 1300.5
+    assert (await client.get("/api/v1/profile")).headers.get("x-fuse-cache") == "MISS"
+
+
+@pytest.mark.asyncio
+async def test_profile_in_progress_filters_by_kind_and_source_name_and_progress(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify PROFILE_IN_PROGRESS matches only kind=='profile', exact source_name, and int(progress*100)."""
+    with temp_project_store.get_sqlite_session() as session:
+        session.add_all(
+            [
+                Job(
+                    id="j_norm", kind="normalize", status="queued", progress=0.1, params_json={"source_name": "target"}
+                ),
+                Job(id="j_trn", kind="training", status="running", progress=0.2, params_json={"source_name": "target"}),
+                Job(
+                    id="j_lt", kind="profile", status="running", progress=0.3, params_json={"source_name": "aaa_other"}
+                ),
+            ]
+        )
+        session.commit()
+
+    r_404 = await client.get("/api/v1/profile", params={"source_name": "target"})
+    assert r_404.status_code == 404
+    assert r_404.json()["code"] == "PROFILE_NOT_FOUND"
+
+    with temp_project_store.get_sqlite_session() as session:
+        session.add(
+            Job(id="j_hit", kind="profile", status="running", progress=0.995, params_json={"source_name": "target"})
+        )
+        session.commit()
+
+    r_prog = await client.get("/api/v1/profile", params={"source_name": "target"})
+    assert r_prog.status_code == 404
+    assert r_prog.json()["code"] == "PROFILE_IN_PROGRESS"
+    assert "progress: 99%" in r_prog.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_semantic_types_empty_sources_lexicographic_bounds_and_validation(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify empty sources[], <'default' source names, and >'default' invalid source validation."""
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [], "semantic_types": {}})
+    r_def_empty = await client.put(
+        "/api/v1/profile/semantic-types", json={"source_name": "default", "semantic_types": {"code": "email"}}
+    )
+    assert r_def_empty.status_code == 200
+    assert r_def_empty.json()["semantic_types"] == {"code": "email"}
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [], "semantic_types": {}})
+    r_custom_empty = await client.put(
+        "/api/v1/profile/semantic-types", json={"source_name": "custom_src", "semantic_types": {"code": "email"}}
+    )
+    assert r_custom_empty.status_code == 200
+    assert r_custom_empty.json()["semantic_types"] == {"custom_src.code": "email", "code": "email"}
+
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "alpha"}, {"name": "beta"}], "semantic_types": {}}
+    )
+    r_alpha = await client.put(
+        "/api/v1/profile/semantic-types", json={"source_name": "alpha", "semantic_types": {"code": "postal_code"}}
+    )
+    assert r_alpha.status_code == 200
+    assert r_alpha.json()["semantic_types"] == {"alpha.code": "postal_code"}
+
+    r_bad_high = await client.put(
+        "/api/v1/profile/semantic-types", json={"source_name": "zzz!bad", "semantic_types": {"code": "email"}}
+    )
+    assert r_bad_high.status_code == 400

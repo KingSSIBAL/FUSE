@@ -618,3 +618,60 @@ async def test_normalize_cache_invalidation_output_col_guard_preview_duckdb_err_
 
     temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "bad!src"}]})
     assert (await client.post("/api/v1/normalize", json={})).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_libraries_fresh_db_project_scope_no_seed_and_global_scope_seeds(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify scope='project' does not seed an empty DB, while scope='global' seeds once and avoids re-seeding."""
+    del temp_project_store
+    with patch(
+        "fused_engine.libraries.SynonymStore.seed_default_libraries", side_effect=AssertionError("must not seed")
+    ):
+        r_proj = await client.get("/api/v1/libraries/synonyms", params={"scope": "project"})
+        assert r_proj.status_code == 200
+        assert r_proj.json()["total"] == 0
+
+    r_glob = await client.get("/api/v1/libraries/synonyms", params={"scope": "global"})
+    assert r_glob.status_code == 200
+    assert r_glob.json()["total"] > 0
+
+    with patch(
+        "fused_engine.libraries.SynonymStore.seed_default_libraries", side_effect=AssertionError("already seeded")
+    ):
+        r_all = await client.get("/api/v1/libraries/synonyms")
+        assert r_all.status_code == 200
+        assert r_all.json()["total"] > 0
+
+
+@pytest.mark.asyncio
+async def test_normalize_uppercase_output_col_configured_without_view_and_explicit_override(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify uppercase output_column (<'__row'), configured-only source target, and explicit macros bypassing bad config."""
+    ok_macro = {
+        "id": "m_up",
+        "name": "CleanUpperCol",
+        "input_column": "name",
+        "output_column": "NameClean",
+        "steps": [{"type": "trim"}],
+    }
+    r_put = await client.put("/api/v1/normalize/macros", json=[ok_macro])
+    assert r_put.status_code == 200
+
+    bad_cfg_macro = {
+        "id": "m_bad",
+        "name": "Bad",
+        "input_column": "name",
+        "output_column": "o",
+        "steps": [{"type": "no_such_step"}],
+    }
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "cfg_only"}], "macros": [bad_cfg_macro]}
+    )
+    with patch("fused_engine.api.routers.normalize.submit_normalize_job", return_value="job_cfg_only") as mock_sub:
+        r_trig = await client.post("/api/v1/normalize", json={"macros": [ok_macro]})
+    assert r_trig.status_code == 202
+    assert r_trig.json()["job_id"] == "job_cfg_only"
+    assert mock_sub.call_args.kwargs["source_name"] is None
