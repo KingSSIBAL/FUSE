@@ -10,13 +10,13 @@ export function useProjectGuard(onProjectChange?: () => void) {
   const projectRef = useRef(selectedProject);
   projectRef.current = selectedProject;
   const lastSeenRef = useRef({ sel: selectedProject, id: currentProjectId });
-  const prevEffectRef = useRef({ sel: selectedProject, id: currentProjectId, ep: 0 });
+  const prevEpRef = useRef(0);
   const cbRef = useRef(onProjectChange);
   cbRef.current = onProjectChange;
 
   useEffect(() => {
     mountedRef.current = true;
-    prevEffectRef.current.ep = seqRef.current;
+    prevEpRef.current = seqRef.current;
     const syncRefs = (sel: string | null, id: string | null): void => {
       if (lastSeenRef.current.sel !== sel || lastSeenRef.current.id !== id) {
         lastSeenRef.current = { sel, id };
@@ -37,29 +37,15 @@ export function useProjectGuard(onProjectChange?: () => void) {
   }, []);
 
   useEffect(() => {
-    if (
-      prevEffectRef.current.ep !== seqRef.current ||
-      prevEffectRef.current.sel !== selectedProject ||
-      prevEffectRef.current.id !== currentProjectId
-    ) {
-      prevEffectRef.current = { sel: selectedProject, id: currentProjectId, ep: seqRef.current };
+    if (prevEpRef.current !== seqRef.current) {
+      prevEpRef.current = seqRef.current;
       cbRef.current?.();
     }
-  }, [epoch, selectedProject, currentProjectId]);
+  }, [epoch]);
 
   const captureGuard = useCallback(() => {
     const ep = seqRef.current;
-    const reqProj = useUIStore.getState().selectedProject;
-    const reqId = useUIStore.getState().currentProjectId;
-    return (): boolean => {
-      const st = useUIStore.getState();
-      return (
-        !mountedRef.current ||
-        seqRef.current !== ep ||
-        st.selectedProject !== reqProj ||
-        st.currentProjectId !== reqId
-      );
-    };
+    return (): boolean => !mountedRef.current || seqRef.current !== ep;
   }, []);
 
   return { selectedProject, currentProjectId, projectRef, mountedRef, seqRef, captureGuard };

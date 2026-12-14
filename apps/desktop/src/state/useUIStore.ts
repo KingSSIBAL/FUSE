@@ -61,8 +61,8 @@ export const useUIStore = create<UIState>()((set, get) => {
     if (get().themePreference === 'system') set({ theme: dark ? 'dark' : 'light' });
   };
 
-  const applyThemePreference = (pref: ThemePreference, persist: boolean): void => {
-    if (persist) writeStorage(FUSE_THEME_KEY, pref);
+  const applyThemePreference = (pref: ThemePreference): void => {
+    writeStorage(FUSE_THEME_KEY, pref);
     if (pref === 'system') {
       const resolved = bindSystemThemeListener(syncSystemScheme);
       set({ themePreference: 'system', theme: resolved });
@@ -85,9 +85,15 @@ export const useUIStore = create<UIState>()((set, get) => {
     themePreference: initialPref,
     fitToScreenZoom: initialZoom.fitToScreenZoom,
     fitToScreenNoticeOpen: initialZoom.fitToScreenNoticeOpen,
-    setTheme: (pref) => applyThemePreference(pref, true),
-    setThemePreference: (pref) => applyThemePreference(pref, true),
-    toggleTheme: () => applyThemePreference(get().theme === 'dark' ? 'light' : 'dark', true),
+    setTheme: (pref) => {
+      applyThemePreference(pref);
+    },
+    setThemePreference: (pref) => {
+      applyThemePreference(pref);
+    },
+    toggleTheme: () => {
+      applyThemePreference(get().theme === 'dark' ? 'light' : 'dark');
+    },
     setFitToScreenZoom: (enabled) => {
       writeStorage(FUSE_FIT_ZOOM_KEY, String(enabled));
       if (!enabled) writeStorage(FUSE_FIT_ZOOM_NOTICE_KEY, 'true');
@@ -121,7 +127,9 @@ export const useUIStore = create<UIState>()((set, get) => {
       }));
       return true;
     },
-    setActiveSubStep: (stage, subStep) => set((s) => ({ activeSubStep: { ...s.activeSubStep, [stage]: subStep } })),
+    setActiveSubStep: (stage, subStep) => {
+      set((s) => ({ activeSubStep: { ...s.activeSubStep, [stage]: subStep } }));
+    },
     setSelectedProject: (id, metadata) => {
       if (!id) {
         projectStateEpoch += 1;
@@ -149,7 +157,7 @@ export const useUIStore = create<UIState>()((set, get) => {
         ...reset,
       });
     },
-    updateProjectMetadata: (partial) =>
+    updateProjectMetadata: (partial) => {
       set((s) => {
         if (!s.projectMetadata) return s;
         const meta = { ...s.projectMetadata, ...partial };
@@ -166,34 +174,50 @@ export const useUIStore = create<UIState>()((set, get) => {
           (prevVer != null && nextVer != null && normVer(nextVer) !== normVer(prevVer)) ||
           (!s.projectMetadata.isModelApplied && meta.isModelApplied);
         return { projectMetadata: meta, stageStatuses: next, ...(clearManual ? { manualThresholdProject: null } : {}) };
-      }),
-    setStageStatus: (stage, status, reason, origin) =>
+      });
+    },
+    setStageStatus: (stage, status, reason, origin) => {
       set((s) => ({
         stageStatuses: {
           ...s.stageStatuses,
           [stage]: { status, reason, ...(origin ? { origin } : {}) },
         },
-      })),
-    setManualThresholdProject: (manualThresholdProject) => set({ manualThresholdProject }),
-    openModal: (modalId, payload = null) =>
+      }));
+    },
+    setManualThresholdProject: (manualThresholdProject) => {
+      set({ manualThresholdProject });
+    },
+    openModal: (modalId, payload = null) => {
       set({
         activeModal: modalId,
         modalPayload: payload,
         commandPaletteOpen: modalId === 'command_palette',
-      }),
-    closeModal: () => set({ activeModal: null, modalPayload: null, commandPaletteOpen: false }),
-    setCommandPaletteOpen: (open) =>
+      });
+    },
+    closeModal: () => {
+      set({ activeModal: null, modalPayload: null, commandPaletteOpen: false });
+    },
+    setCommandPaletteOpen: (open) => {
       set((s) => ({
         commandPaletteOpen: open,
         activeModal: open ? 'command_palette' : s.activeModal === 'command_palette' ? null : s.activeModal,
-      })),
+      }));
+    },
     setSidebarCollapsed: (collapsed) => {
       if (get().sidebarCollapsed !== collapsed) set({ sidebarCollapsed: collapsed });
     },
-    toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
-    setFocusMode: (isFocusMode) => set({ isFocusMode }),
-    setPendingAction: (pendingAction) => set({ pendingAction }),
-    setIncrementalSession: (incrementalSession) => set({ incrementalSession }),
+    toggleSidebar: () => {
+      set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed }));
+    },
+    setFocusMode: (isFocusMode) => {
+      set({ isFocusMode });
+    },
+    setPendingAction: (pendingAction) => {
+      set({ pendingAction });
+    },
+    setIncrementalSession: (incrementalSession) => {
+      set({ incrementalSession });
+    },
     resetUIStore: () => {
       projectStateEpoch += 1;
       clearSystemThemeListener();

@@ -1,6 +1,6 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, renderHook, screen } from '@testing-library/react';
 import { useUIStore } from '@/state/useUIStore';
 import { useProjectGuard } from './useProjectGuard';
 
@@ -97,5 +97,70 @@ describe('useProjectGuard synchronous A -> B -> A batch handling', () => {
     fireEvent.click(actionBtn);
     expect(actionBtn.disabled).toBe(true);
     unmount();
+  });
+
+  it('tracks single-field changes, monotonic seqRef, unmount cleanup, and pre-mount switches', () => {
+    const onChangeSpy = vi.fn();
+    const mountedSnapshots: boolean[] = [];
+    const { result, unmount } = renderHook(() => {
+      const guard = useProjectGuard(onChangeSpy);
+      mountedSnapshots.push(guard.mountedRef.current);
+      return guard;
+    });
+
+    expect(mountedSnapshots[0]).toBe(true);
+    expect(result.current.seqRef.current).toBe(0);
+    const guardAtA = result.current.captureGuard();
+    expect(guardAtA()).toBe(false);
+
+    act(() => {
+      useUIStore.setState({ selectedProject: 'proj_b' });
+    });
+    expect(onChangeSpy).toHaveBeenCalledTimes(1);
+    expect(result.current.seqRef.current).toBe(1);
+    expect(guardAtA()).toBe(true);
+
+    const guardAtB = result.current.captureGuard();
+    expect(guardAtB()).toBe(false);
+    act(() => {
+      useUIStore.setState({ currentProjectId: 'proj_b' });
+    });
+    expect(onChangeSpy).toHaveBeenCalledTimes(2);
+    expect(result.current.seqRef.current).toBe(2);
+    expect(guardAtB()).toBe(true);
+
+    const guardBeforeUnmount = result.current.captureGuard();
+    unmount();
+    expect(result.current.mountedRef.current).toBe(false);
+    expect(result.current.seqRef.current).toBe(3);
+    expect(guardBeforeUnmount()).toBe(true);
+    const guardAfterUnmount = result.current.captureGuard();
+    expect(guardAfterUnmount()).toBe(true);
+
+    act(() => {
+      switchProject('proj_c');
+    });
+    expect(result.current.seqRef.current).toBe(3);
+    expect(onChangeSpy).toHaveBeenCalledTimes(2);
+
+    const siblingSpy = vi.fn();
+    function SiblingMutator(): null {
+      useEffect(() => {
+        switchProject('proj_d');
+      }, []);
+      return null;
+    }
+    function GuardConsumer(): null {
+      useProjectGuard(siblingSpy);
+      return null;
+    }
+    const tree = render(
+      <>
+        <SiblingMutator />
+        <GuardConsumer />
+      </>,
+    );
+    expect(siblingSpy).toHaveBeenCalledTimes(1);
+    tree.unmount();
   });
 });
