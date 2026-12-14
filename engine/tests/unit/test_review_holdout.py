@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
 
 import duckdb
 import pyarrow as pa
@@ -34,6 +35,7 @@ from fused_engine.api.routers.dashboard import (
     ht_linearized_precision_variance,
     ht_linearized_recall_variance,
 )
+from fused_engine.api.routers.dashboard_holdout_context import HoldoutEvalContext
 from fused_engine.errors import FuseProblemError
 from fused_engine.jobs.context import JobContext
 from fused_engine.jobs.manager import job_manager
@@ -45,7 +47,7 @@ from fused_engine.review import (
     sample_review_batch_cte,
 )
 from fused_engine.splink_layer.training import compute_horvitz_thompson_truth_space_from_scored
-from fused_engine.storage.models import Job, LabelSet, ModelVersion, ReviewRound
+from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 from tests.conftest import capped_examples
 
@@ -2600,3 +2602,657 @@ def test_holdout_band0_truncation_single_file_list_and_materialize_defaults(tmp_
         assert rows[1] == ("r01", pytest.approx(-6.0), pytest.approx(0.01))
     finally:
         con.close()
+
+
+def test_holdout_eval_error_formatting_extraction_and_unsure_bands() -> None:
+    """Kill mutants in _canon_error_pair, _err_row_sort_key, _format_holdout_error_pairs, _extract_error_rows_from_scored, and _expected_unsure_by_band."""
+    import fused_engine.api.routers.dashboard_holdout_eval as eval_mod
+
+    pair = eval_mod._canon_error_pair("2", "1", "s1", "s1", 1.23456, is_fn=False)
+    assert pair.match_weight == 1.2346
+    assert (pair.left_id, pair.right_id) == ("1", "2")
+
+    err_rows = [
+        {"uid_l": "1", "uid_r": "2", "src_l": "a", "src_r": "b", "match_weight": 0.2, "truth_status": "FA"},
+        {
+            "uid_l": "1",
+            "uid_r": "2",
+            "source_dataset_l": "a",
+            "source_dataset_r": "b",
+            "match_weight": 0.0,
+            "truth_status": "FP",
+        },
+        {
+            "uid_l": "1",
+            "uid_r": "2",
+            "source_dataset_l": "a",
+            "source_dataset_r": "a",
+            "match_weight": 0.0,
+            "truth_status": "FP",
+        },
+    ]
+    formatted, total = eval_mod._format_holdout_error_pairs(err_rows, 0.0)
+    assert total == 3
+    assert [(e.src_l, e.src_r, e.match_weight, e.error_type) for e in formatted] == [
+        ("a", "a", 0.0, "false_positive"),
+        ("a", "b", 0.0, "false_positive"),
+        ("a", "b", 0.2, "false_positive"),
+    ]
+
+    scored = [
+        {"uid_l": "1", "uid_r": "2", "clerical_match_score": 0.0, "match_weight": 1.0},
+        {"uid_l": "3", "uid_r": "4", "clerical_match_score": 0.5, "match_weight": 0.0, "found_by_blocking_rules": True},
+        {"uid_l": "5", "uid_r": "6", "clerical_match_score": 0.0, "match_weight": 0.0, "found_by_blocking_rules": True},
+        {
+            "uid_l": "7",
+            "uid_r": "8",
+            "clerical_match_score": 0.5,
+            "match_weight": -0.5,
+            "found_by_blocking_rules": True,
+        },
+        {
+            "uid_l": "9",
+            "uid_r": "10",
+            "clerical_match_score": 1.0,
+            "match_weight": 0.0,
+            "found_by_blocking_rules": True,
+        },
+        {
+            "uid_l": "11",
+            "uid_r": "12",
+            "clerical_match_score": 1.0,
+            "match_weight": 5.0,
+            "found_by_blocking_rules": False,
+        },
+    ]
+    extracted = eval_mod._extract_error_rows_from_scored(scored[:4], 0.0) + eval_mod._extract_error_rows_from_scored(
+        scored[4:], 0.5
+    )
+    assert [(r["uid_l"], r["truth_status"], r["match_weight"]) for r in extracted] == [
+        ("1", "FP", 1.0),
+        ("5", "FP", 0.0),
+        ("7", "FN", -0.5),
+        ("9", "FN", 0.0),
+        ("11", "FN", -999.0),
+    ]
+
+    uns_ctx = HoldoutEvalContext(
+        label_set_id="ls_u",
+        round_id="rr_u",
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[10.0, 10.0],
+        pair_band_ci={"a:::1:::a:::2": 0, "a:::3:::a:::4": 1},
+        rows=[],
+        unsure_rows=[("1", "2", "a", "a"), ("3", "4", "a", "a"), ("9", "10", "a", "a")],
+    )
+    assert eval_mod._expected_unsure_by_band(uns_ctx, "a") == {0: 2, 1: 1}
+
+
+def test_holdout_eval_known_truth_errors_and_rethrow_guards() -> None:
+    """Cover and kill mutants in is_holdout_band_error, raise_known_truth_error, and _rethrow_if_holdout_band_error."""
+    import fused_engine.api.routers.dashboard_holdout_eval as eval_mod
+
+    for code, msg in (
+        ("TRUTH_CLUSTER_EXPLOSION", "TRUTH_CLUSTER_EXPLOSION: too large"),
+        ("BCUBED_INVALID_UIDS", "BCUBED_INVALID_UIDS: null uid"),
+        ("HOLDOUT_INVALID_BANDS", "HOLDOUT_INVALID_BANDS: bad"),
+        ("HOLDOUT_INVALID_BANDS", "holdout missing band_id"),
+        ("HOLDOUT_INVALID_BANDS", "holdout non-positive population"),
+    ):
+        with pytest.raises(FuseProblemError) as ei:
+            eval_mod.raise_known_truth_error(ValueError(msg))
+        assert ei.value.status_code == 422
+        assert ei.value.code == code
+
+    for benign in ("unrelated", "holdout other error", "missing band_id"):
+        assert eval_mod.is_holdout_band_error(ValueError(benign)) is False
+        eval_mod.raise_known_truth_error(ValueError(benign))
+
+    eval_mod._rethrow_if_holdout_band_error(RuntimeError("HOLDOUT_INVALID_BANDS"))
+    with pytest.raises(ValueError, match="HOLDOUT_INVALID_BANDS"):
+        eval_mod._rethrow_if_holdout_band_error(ValueError("HOLDOUT_INVALID_BANDS"))
+
+
+def test_holdout_eval_empty_fallback_cache_eviction_and_interrupt(t_store: ProjectStore) -> None:
+    """Kill mutants in _eval_from_scored_holdout_rows, _evaluate_holdout_via_scored, and compute_holdout_evaluation."""
+    import fused_engine.api.routers.dashboard_holdout_context as ctx_mod
+    import fused_engine.api.routers.dashboard_holdout_eval as eval_mod
+
+    con = t_store.get_duckdb_connection()
+    empty_ctx = HoldoutEvalContext("ls_e", "rr_e", [-4.0, 0.0, 4.0], [10.0], {}, rows=[])
+    assert eval_mod.compute_holdout_evaluation(con, t_store, None, {}, empty_ctx, threshold_w=1.5) == (
+        [],
+        {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "f0_5": 0.0,
+            "f2": 0.0,
+            "mcc": 0.0,
+            "pr_auc": 0.0,
+            "max_f1": 0.0,
+            "optimal_threshold_weight": 1.5,
+        },
+        [],
+        0,
+    )
+    assert (
+        eval_mod._eval_from_scored_holdout_rows(
+            con, [{"clerical_match_score": 1.5, "match_weight": 1.0, "band_id": 0}], [10.0], 0.0, True
+        )[3]
+        == 0
+    )
+
+    mixed_sc: list[dict[str, Any]] = [
+        {"clerical_match_score": 1.0, "match_weight": 2.0, "band_id": 0, "found_by_blocking_rules": True},
+        {"clerical_match_score": 0.0, "match_weight": 2.0, "band_id": 0, "found_by_blocking_rules": True},
+        {"clerical_match_score": None, "match_weight": 2.0, "band_id": 0, "found_by_blocking_rules": True},
+        {"clerical_match_score": -1.0, "match_weight": 2.0, "band_id": 0, "found_by_blocking_rules": True},
+    ]
+    recs, m_default, errs_off, tot_off = eval_mod._eval_from_scored_holdout_rows(con, mixed_sc, [10.0], 0.0, False)
+    assert recs
+    assert errs_off == []
+    assert tot_off == 0
+    assert "f1_manski_lower" not in m_default
+    _, m_with_uns, _, _ = eval_mod._eval_from_scored_holdout_rows(con, mixed_sc, [10.0], 0.0, False, n_unsure=2)
+    assert m_with_uns["f1_manski_lower"] == pytest.approx(0.4)
+    with patch(
+        "fused_engine.api.routers.dashboard_holdout_eval.compute_horvitz_thompson_truth_space_from_scored",
+        return_value=[],
+    ):
+        assert eval_mod._eval_from_scored_holdout_rows(con, mixed_sc, [10.0], 0.0, True)[2:] == ([], 0)
+
+    con.execute(
+        "CREATE TABLE src_ev (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_ev VALUES ('1', 'Ada'), ('2', 'Ada')"
+    )
+    t_store.write_config({"link_mode": "dedupe_only", "sources": [{"name": "ev"}], "active_blocking_hash": "bh_1"})
+    no_src_ctx = HoldoutEvalContext("ls_ns", "rr_ns", [-4.0, 0.0, 4.0], [], {}, rows=[("1", "2", 1.0, "ev", "ev")])
+    assert eval_mod.compute_holdout_evaluation(con, t_store, None, t_store.read_config(), no_src_ctx)[0] == []
+
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1','2',2.0)"
+    )
+    bad_band_ctx = HoldoutEvalContext(
+        "ls_bb", "rr_bb", [-4.0, 0.0, 4.0], [10.0], {}, rows=[("1", "2", 1.0, "ev", "ev")]
+    )
+    with pytest.raises(ValueError, match="HOLDOUT_INVALID_BANDS"):
+        eval_mod._evaluate_holdout_via_scored(con, t_store, None, t_store.read_config(), bad_band_ctx, "ev", 0.0, False)
+    unstrat_ctx = HoldoutEvalContext(
+        "ls_us", "rr_us", [-4.0, 0.0, 4.0], [], {"ev:::1:::ev:::2": 0}, rows=[("1", "2", 1.0, "ev", "ev")]
+    )
+    _, m_unstrat, _, _ = eval_mod._evaluate_holdout_via_scored(
+        con, t_store, None, t_store.read_config(), unstrat_ctx, "ev", 0.0, False
+    )
+    assert "f1_ci95" not in m_unstrat
+
+    fn_cmp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    mv = ModelVersion(
+        version="v1",
+        kind="em",
+        settings_json={
+            "link_type": "dedupe_only",
+            "unique_id_column_name": "unique_id",
+            "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'],
+            "comparisons": [fn_cmp],
+        },
+    )
+    saved_cache = dict(ctx_mod._HOLDOUT_SCORED_CACHE)
+    try:
+        with ctx_mod._HOLDOUT_CACHE_LOCK:
+            ctx_mod._HOLDOUT_SCORED_CACHE.clear()
+            for i in range(15):
+                ctx_mod._HOLDOUT_SCORED_CACHE[("dummy", i)] = []
+        ho_1 = HoldoutEvalContext("ls_c1", "rr_c1", [-4.0, 0.0, 4.0], [], {}, rows=[("1", "2", 1.0, "ev", "ev")])
+        eval_mod.compute_holdout_evaluation(con, t_store, mv, t_store.read_config(), ho_1)
+        assert len(ctx_mod._HOLDOUT_SCORED_CACHE) == 16
+        ho_2 = HoldoutEvalContext("ls_c2", "rr_c2", [-4.0, 0.0, 4.0], [], {}, rows=[("1", "2", 0.0, "ev", "ev")])
+        eval_mod.compute_holdout_evaluation(con, t_store, mv, t_store.read_config(), ho_2)
+        assert len(ctx_mod._HOLDOUT_SCORED_CACHE) == 16
+        assert ("dummy", 0) not in ctx_mod._HOLDOUT_SCORED_CACHE
+
+        ho_int = HoldoutEvalContext("ls_int", "rr_int", [-4.0, 0.0, 4.0], [], {}, rows=[("1", "2", 0.5, "ev", "ev")])
+        with (
+            patch(
+                "fused_engine.api.routers.dashboard_holdout_eval.score_holdout_labels_with_linker",
+                side_effect=duckdb.InterruptException("stop"),
+            ),
+            pytest.raises(duckdb.InterruptException),
+        ):
+            eval_mod.compute_holdout_evaluation(con, t_store, mv, t_store.read_config(), ho_int)
+    finally:
+        with ctx_mod._HOLDOUT_CACHE_LOCK:
+            ctx_mod._HOLDOUT_SCORED_CACHE.clear()
+            ctx_mod._HOLDOUT_SCORED_CACHE.update(saved_cache)
+
+
+def test_linker_scoring_sql_builders_and_band_lookup() -> None:
+    """Kill mutants in linker_scoring SQL builders, _side_band_candidates, and _lookup_holdout_band."""
+    import fused_engine.api.routers.dashboard_holdout_eval.linker_scoring as ls_mod
+
+    assert ls_mod._holdout_band_col_sql("mw", (-4.0, 0.0, 4.0), True) == "l.band_id"
+    assert "CASE WHEN l.band_id >= 0" in ls_mod._holdout_band_col_sql("mw", (-4.0, 0.0, 4.0), False)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE sc_l_only (source_dataset_l VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)"
+        )
+        con.execute("INSERT INTO sc_l_only VALUES ('s1', '1', '2', 2.0)")
+        con.execute(
+            "CREATE TABLE lbl_in (_lbl_id INT, uid_l VARCHAR, uid_r VARCHAR, src_l VARCHAR, src_r VARCHAR, clerical_match_score DOUBLE, band_id INT)"
+        )
+        con.execute("INSERT INTO lbl_in VALUES (0, '1', '2', 's1', 's1', 1.0, -1)")
+        sql_def = ls_mod._build_scored_labels_join_sql(con, '"sc_l_only"', "lbl_in", None)
+        assert "band_id" not in sql_def
+        assert con.sql(sql_def).to_arrow_table().to_pylist() == [
+            {"clerical_match_score": 1.0, "found_by_blocking_rules": True, "match_weight": 2.0}
+        ]
+        sql_ids = ls_mod._build_scored_labels_join_sql(con, '"sc_l_only"', "lbl_in", None, include_ids=True)
+        assert set(con.sql(sql_ids).to_arrow_table().column_names) >= {"uid_l", "uid_r", "src_l", "src_r"}
+        sql_strict = ls_mod._build_scored_labels_join_sql(
+            con, '"sc_l_only"', "lbl_in", None, include_band=True, cutpoints=(-4.0, 0.0, 4.0), strict_bands=True
+        )
+        assert con.sql(sql_strict).to_arrow_table().to_pylist()[0]["band_id"] == -1
+        sql_rebin = ls_mod._build_scored_labels_join_sql(
+            con, '"sc_l_only"', "lbl_in", None, include_band=True, cutpoints=(-4.0, 0.0, 4.0), strict_bands=False
+        )
+        assert con.sql(sql_rebin).to_arrow_table().to_pylist()[0]["band_id"] == 2
+    finally:
+        con.close()
+
+    assert ls_mod._side_band_candidates("", "1", None)[0] == ["default", "src_default", "norm_default"]
+    assert "id:1" in ls_mod._side_band_candidates("s1", "s1:id:1", None)[1]
+    assert "99" in ls_mod._side_band_candidates("s1", "norm_src_s1:99", None)[1]
+    assert "99" not in ls_mod._side_band_candidates("s1", "acct:99", None)[1]
+    assert ls_mod._lookup_holdout_band({}, "s1", "1", "s1", "2", "s1") == -1
+    assert ls_mod._lookup_holdout_band({"1:2": 3}, "s1", "1", "s1", "2", None) == -1
+    assert ls_mod._lookup_holdout_band({"s1:::1:::s1:::2": 2}, "s1", "9", "s1", "8", "s1") == -1
+
+
+def test_linker_scoring_alias_map_and_normalization() -> None:
+    """Kill mutants in _build_source_alias_map, _normalize_holdout_side, and _register_holdout_arrow_table."""
+    import fused_engine.api.routers.dashboard_holdout_eval.linker_scoring as ls_mod
+
+    assert ls_mod._build_source_alias_map({}) == {}
+    am_one = ls_mod._build_source_alias_map({"SrcA": "norm_srca"})
+    assert am_one["default"] == "SrcA"
+    assert am_one[""] == "SrcA"
+    am_two = ls_mod._build_source_alias_map({"SrcA": "norm_tbla", "SrcB": "norm_tblb"})
+    assert "default" not in am_two
+    assert "" not in am_two
+
+    assert ls_mod._normalize_holdout_side("1", "src_srca", {"srca": "SrcA"}, "fb") == ("1", "SrcA")
+    assert ls_mod._normalize_holdout_side("1", "", {}, "") == ("1", "default")
+    assert ls_mod._normalize_holdout_side("1", "custom", {}, "") == ("1", "custom")
+    assert ls_mod._normalize_holdout_side("SrcA:x:y", "SrcA", am_two, "") == ("x:y", "SrcA")
+    non_int_src = "src" + "".join(["x"])
+    assert ls_mod._normalize_holdout_side(f"{non_int_src}:42", "", {}, "SrcX") == ("42", "SrcX")
+    assert ls_mod._normalize_holdout_side("aaaa:42", "", {}, "SrcX") == ("aaaa:42", "SrcX")
+    assert ls_mod._normalize_holdout_side("zzzz:42", "", {}, "SrcX") == ("zzzz:42", "SrcX")
+    assert ls_mod._normalize_holdout_side("norm_src_srca:42", "SrcA", {"srca": "SrcA"}, "") == ("42", "SrcA")
+
+    con = duckdb.connect(":memory:")
+    try:
+        ctx_2 = HoldoutEvalContext("ls2", "rr2", [-4.0, 0.0, 4.0], [], {}, rows=[("1", "2", 1.0, "unknown", "unknown")])
+        t2, _ = ls_mod._register_holdout_arrow_table(con, ctx_2, {"a": "tbl_a", "b": "tbl_b"}, "unique_id", None)
+        assert con.execute(f"SELECT source_dataset_l, source_dataset_r FROM {t2}").fetchone() == ("default", "default")
+        t1, _ = ls_mod._register_holdout_arrow_table(con, ctx_2, {"only": "tbl_a"}, "unique_id", "only")
+        assert con.execute(f"SELECT source_dataset_l, source_dataset_r FROM {t1}").fetchone() == ("only", "only")
+    finally:
+        con.close()
+
+
+def test_linker_scoring_3source_memory_cleanup_and_cache_keys(tmp_path: Path) -> None:
+    """Kill mutants in _holdout_linker_and_labels (3-source, :memory:, cleanup, tf_sdfs) and _holdout_cache_key."""
+    import fused_engine.api.routers.dashboard_holdout_eval.linker_scoring as ls_mod
+
+    fn_cmp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    settings_3 = {
+        "link_type": "link_only",
+        "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'],
+        "comparisons": [fn_cmp],
+    }
+    mem_store = ProjectStore.open_project(":memory:", project_name="mem_ls")
+    con = mem_store.get_duckdb_connection()
+    for sname in ("sa", "sb", "sc"):
+        con.execute(
+            f"CREATE TABLE src_{sname} (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_{sname} VALUES ('1', 'Ada')"
+        )
+    cfg = {"link_mode": "link_only", "sources": [{"name": "sa"}, {"name": "sb"}, {"name": "sc"}]}
+    in_tbls = {"sa": "src_sa", "sb": "src_sb", "sc": "src_sc"}
+    ho_ctx = HoldoutEvalContext("ls3", "rr3", [-4.0, 0.0, 4.0], [], {}, rows=[("1", "1", 1.0, "sa", "sc")])
+
+    def _enter_and_fail() -> None:
+        with ls_mod._holdout_linker_and_labels(con, mem_store, settings_3, cfg, in_tbls, ho_ctx, None) as (
+            linker,
+            lbl_tbl,
+        ):
+            assert set(linker._input_tables_dict.keys()) == {"sa", "sb", "sc"}
+            assert con.execute(f"SELECT COUNT(*) FROM {lbl_tbl}").fetchone() == (1,)
+            raise RuntimeError("boom_cleanup")
+
+    import importlib
+
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    sc_mod: Any = importlib.import_module("fused_engine.splink_layer._compat")
+
+    with (
+        patch(
+            "fused_engine.api.routers.dashboard_holdout_eval.linker_scoring.create_splink_linker",
+            wraps=create_splink_linker,
+        ) as spy_lnk,
+        patch(
+            "fused_engine.api.routers.dashboard_holdout_eval.linker_scoring._sc.drop_sdfs", wraps=sc_mod.drop_sdfs
+        ) as spy_drop,
+        patch(
+            "fused_engine.api.routers.dashboard_holdout_eval.linker_scoring.materialize_tf_tables",
+            return_value=["fake_tf_sdf"],
+        ) as spy_tf,
+        pytest.raises(RuntimeError, match="boom_cleanup"),
+    ):
+        _enter_and_fail()
+    assert spy_lnk.call_args.kwargs["validate_settings"] is False
+    assert Path(spy_lnk.call_args.kwargs["temp_dir"]).name != "temp"
+    assert spy_tf.call_args.kwargs["cache_dir"] is None
+    assert any(c.kwargs.get("force") is True and "fake_tf_sdf" in c.args for c in spy_drop.call_args_list)
+    assert any(c.kwargs.get("force") is True and "evict_linker" in c.kwargs for c in spy_drop.call_args_list)
+    assert (
+        con.execute("SELECT view_name FROM duckdb_views() WHERE temporary AND view_name LIKE '_fuse_ho_%'").fetchall()
+        == []
+    )
+    mem_store.close()
+
+    with ProjectStore.open_project(tmp_path / "disk_k1") as d1, ProjectStore.open_project(tmp_path / "disk_k2") as d2:
+        mv = ModelVersion(version="v1", kind="em", settings_json={})
+        c_no_rid = HoldoutEvalContext(None, "ls_a", [-4.0, 0.0, 4.0], [], {}, rows=[])
+        c_with_rid = HoldoutEvalContext("rr_a", "ls_a", [-4.0, 0.0, 4.0], [], {}, rows=[])
+        k1 = ls_mod._holdout_cache_key(d1, mv, {"a": 1, "b": 2}, {"sa": "src_sa"}, "dedupe_only", c_no_rid)
+        k1_perm = ls_mod._holdout_cache_key(d1, mv, {"b": 2, "a": 1}, {"sa": "src_sa"}, "dedupe_only", c_no_rid)
+        assert k1 == k1_perm
+        assert k1 != ls_mod._holdout_cache_key(d2, mv, {"a": 1, "b": 2}, {"sa": "src_sa"}, "dedupe_only", c_no_rid)
+        assert k1 != ls_mod._holdout_cache_key(d1, None, {"a": 1, "b": 2}, {"sa": "src_sa"}, "dedupe_only", c_no_rid)
+        assert k1 != ls_mod._holdout_cache_key(d1, mv, {"a": 1, "b": 2}, {"sa": "src_sa"}, "dedupe_only", c_with_rid)
+
+
+def test_clerical_sqlite_lsid_fallback_zero_and_errors_branches(t_store: ProjectStore) -> None:
+    """Kill mutants and cover missing branches in clerical.py SQLite helpers and dashboard_holdout_errors.py."""
+    import fused_engine.api.routers.dashboard_holdout_errors as err_mod
+    import fused_engine.api.routers.dashboard_holdout_eval.clerical as cl_mod
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE sp_err (source_dataset_l VARCHAR, source_dataset_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)"
+    )
+    con.execute("INSERT INTO sp_err VALUES ('a', 'a', '1', '2', 1.0)")
+    assert err_mod._scored_needs_source_join(con, "sp_err", []) is False
+    assert err_mod._is_dedupe_only_cfg(None, 0) is False
+
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1', '5', 2.0)"
+    )
+    with t_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_app", name="Applied", kind="human"))
+        s.add(LabelSet(id="ls_mv", name="MV", kind="human"))
+        s.add(ModelVersion(version="v1", kind="em", label_set_id="ls_app", applied=True))
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_app",
+                uid_l="1",
+                src_l="default",
+                uid_r="5",
+                src_r="default",
+                clerical_match_score=0.0,
+                reviewer="u",
+                queue_source="uncertainty",
+            )
+        )
+        s.commit()
+
+        assert cl_mod._effective_clerical_lsid(s, None, "ls_arg") == "ls_arg"
+        assert (
+            cl_mod._effective_clerical_lsid(s, ModelVersion(version="v2", kind="em", label_set_id="ls_mv"), None)
+            == "ls_mv"
+        )
+        assert cl_mod._effective_clerical_lsid(s, None, None) == "ls_app"
+
+        with cl_mod.sqlite_labels_predictions_sql(con, s, require_positive=True) as sql_pos:
+            assert sql_pos is None
+        with cl_mod.sqlite_labels_predictions_sql(con, s) as sql_all:
+            assert sql_all is not None
+
+        assert cl_mod.compute_metrics_from_sqlite_labels(con, s, 1.25) == {
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "f0_5": 0.0,
+            "f2": 0.0,
+            "mcc": 0.0,
+            "pr_auc": 0.0,
+            "max_f1": 0.0,
+            "optimal_threshold_weight": 1.25,
+        }
+        s.add(
+            Label(
+                label_set_id="ls_app",
+                uid_l="1",
+                src_l="default",
+                uid_r="5",
+                src_r="default",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="uncertainty",
+            )
+        )
+        s.commit()
+        with patch(
+            "fused_engine.api.routers.dashboard_holdout_eval.clerical.compute_splink_truth_space_from_scored",
+            side_effect=RuntimeError("boom"),
+        ):
+            assert cl_mod.compute_metrics_from_sqlite_labels(con, s, 0.5)["precision"] == 0.0
+        assert cl_mod.truth_space_from_scored_rows(con, []) == []
+        with cl_mod.sqlite_labels_predictions_sql(con, s, label_set_id="ls_empty") as sql_emp:
+            assert sql_emp is None
+
+
+def _seed_clerical_store(t_store: ProjectStore) -> tuple[Any, ModelVersion, dict[str, Any]]:
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_cl (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_cl VALUES ('1', 'Ada'), ('5', 'Ada')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1', '5', 2.0)"
+    )
+    fn_cmp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    mv = ModelVersion(
+        version="v1",
+        kind="em",
+        label_set_id="ls_cl",
+        applied=True,
+        settings_json={
+            "link_type": "dedupe_only",
+            "unique_id_column_name": "unique_id",
+            "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'],
+            "comparisons": [fn_cmp],
+        },
+    )
+    with t_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_cl", name="CL", kind="human"))
+        s.add(mv)
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_cl",
+                uid_l="1",
+                src_l="cl",
+                uid_r="5",
+                src_r="cl",
+                clerical_match_score=0.0,
+                reviewer="u",
+                queue_source="unc",
+            )
+        )
+        s.commit()
+    return con, mv, {"link_mode": "dedupe_only", "sources": [{"name": "cl"}]}
+
+
+def test_clerical_unfloored_linker_guards_and_cache_eviction(t_store: ProjectStore) -> None:
+    """Kill mutants and cover missing lines in clerical.py unfloored guards, caching, and eviction."""
+    import fused_engine.api.routers.dashboard_holdout_context as ctx_mod
+    import fused_engine.api.routers.dashboard_holdout_eval.clerical as cl_mod
+
+    con, mv, cfg = _seed_clerical_store(t_store)
+    saved_cache = dict(ctx_mod._HOLDOUT_SCORED_CACHE)
+    try:
+        with t_store.get_sqlite_session() as s:
+            assert cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv, {}, "ls_cl", require_positive=True) == []
+            assert cl_mod.evaluate_clerical_kpis(con, t_store, s, mv, cfg, "v1", "ls_cl", 0.0, None) == {
+                "precision": 0.0,
+                "recall": 0.0,
+                "f1": 0.0,
+                "f0_5": 0.0,
+                "f2": 0.0,
+                "mcc": 0.0,
+                "pr_auc": 0.0,
+                "max_f1": 0.0,
+                "optimal_threshold_weight": 0.0,
+            }
+            mv_nocmp = ModelVersion(version="v_nocmp", kind="em", settings_json={})
+            assert cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv_nocmp, cfg, "ls_cl") is None
+            con_empty = duckdb.connect(":memory:")
+            try:
+                assert cl_mod.score_clerical_labels_unfloored(con_empty, t_store, s, mv, {}, "ls_cl") is None
+            finally:
+                con_empty.close()
+            assert len(cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv, cfg, None) or []) == 1
+
+            s.add(
+                Label(
+                    label_set_id="ls_cl",
+                    uid_l="1",
+                    src_l="cl",
+                    uid_r="5",
+                    src_r="cl",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="unc",
+                )
+            )
+            s.commit()
+            with ctx_mod._HOLDOUT_CACHE_LOCK:
+                ctx_mod._HOLDOUT_SCORED_CACHE.clear()
+                for i in range(15):
+                    ctx_mod._HOLDOUT_SCORED_CACHE[("cl_dummy", i)] = []
+            from fused_engine.splink_layer.training import score_holdout_labels_with_linker
+
+            with patch(
+                "fused_engine.api.routers.dashboard_holdout_eval.score_holdout_labels_with_linker",
+                wraps=score_holdout_labels_with_linker,
+                create=True,
+            ) as spy_s:
+                res1 = cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv, cfg, "ls_cl")
+                res2 = cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv, cfg, "ls_cl")
+                assert spy_s.call_count == 1
+                assert res1 == res2
+                assert len(ctx_mod._HOLDOUT_SCORED_CACHE) == 16
+                mv_db = s.get(ModelVersion, "v1")
+                assert mv_db is not None
+                mv_db.label_set_id = None
+                s.commit()
+                cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv_db, cfg, None)
+                assert len(ctx_mod._HOLDOUT_SCORED_CACHE) == 16
+                assert ("cl_dummy", 0) not in ctx_mod._HOLDOUT_SCORED_CACHE
+    finally:
+        with ctx_mod._HOLDOUT_CACHE_LOCK:
+            ctx_mod._HOLDOUT_SCORED_CACHE.clear()
+            ctx_mod._HOLDOUT_SCORED_CACHE.update(saved_cache)
+
+
+def test_clerical_unfloored_error_paths_and_kpis_fallback(t_store: ProjectStore) -> None:
+    """Kill mutants in clerical.py error handlers, empty score fallback, and evaluate_clerical_kpis fallback_any."""
+    import fused_engine.api.routers.dashboard_holdout_context as ctx_mod
+    import fused_engine.api.routers.dashboard_holdout_eval.clerical as cl_mod
+
+    con, mv, cfg = _seed_clerical_store(t_store)
+    saved_cache = dict(ctx_mod._HOLDOUT_SCORED_CACHE)
+    try:
+        with ctx_mod._HOLDOUT_CACHE_LOCK:
+            ctx_mod._HOLDOUT_SCORED_CACHE.clear()
+        with t_store.get_sqlite_session() as s:
+            s.add(
+                Label(
+                    label_set_id="ls_cl",
+                    uid_l="1",
+                    src_l="cl",
+                    uid_r="5",
+                    src_r="cl",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="unc",
+                )
+            )
+            s.commit()
+            with patch(
+                "fused_engine.api.routers.dashboard_holdout_eval.score_holdout_labels_with_linker",
+                return_value=[],
+                create=True,
+            ):
+                assert cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv, cfg, "ls_cl") is None
+            with patch(
+                "fused_engine.api.routers.dashboard_holdout_eval.score_holdout_labels_with_linker",
+                side_effect=ValueError("fail"),
+                create=True,
+            ):
+                assert cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv, cfg, "ls_cl") is None
+            with (
+                patch(
+                    "fused_engine.api.routers.dashboard_holdout_eval.score_holdout_labels_with_linker",
+                    side_effect=duckdb.InterruptException("stop"),
+                    create=True,
+                ),
+                pytest.raises(duckdb.InterruptException),
+            ):
+                cl_mod.score_clerical_labels_unfloored(con, t_store, s, mv, cfg, "ls_cl")
+
+            pq_dir = t_store.pairs_dir / ("b" * 16) / "scored" / "v2"
+            pq_dir.mkdir(parents=True, exist_ok=True)
+            pq.write_table(
+                pa.table({"unique_id_l": ["1"], "unique_id_r": ["5"], "match_weight": [2.0]}), pq_dir / "s.parquet"
+            )
+            con.execute("DROP TABLE scored_pairs")
+            t_store.write_config({**cfg, "active_blocking_hash": "b" * 16})
+            assert (
+                cl_mod.evaluate_clerical_kpis(con, t_store, s, None, t_store.read_config(), "v1", "ls_cl", 0.0, None)
+                is None
+            )
+            fb_kpis = cl_mod.evaluate_clerical_kpis(
+                con, t_store, s, None, t_store.read_config(), None, "ls_cl", 0.0, None
+            )
+            assert fb_kpis is not None
+            assert fb_kpis["precision"] == pytest.approx(1.0)
+    finally:
+        with ctx_mod._HOLDOUT_CACHE_LOCK:
+            ctx_mod._HOLDOUT_SCORED_CACHE.clear()
+            ctx_mod._HOLDOUT_SCORED_CACHE.update(saved_cache)

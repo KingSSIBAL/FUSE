@@ -1724,3 +1724,209 @@ def test_oasis_degenerate_variances_extreme_scale_and_adaptive_update_exact() ->
     assert len(update_oasis_f1_propensities([0.2, 0.8], [0], [1], [0.5], max_population=2)[0]) == 2
     with pytest.raises(ValueError, match="max_population"):
         update_oasis_f1_propensities([0.2, 0.8, 0.6], [0], [1], [0.5], max_population=2)
+
+
+def test_kish_effective_n_edge_guards_and_exact_weighting() -> None:
+    """Kill mutants in compute_kish_effective_n (None/empty, band bounds, N_h<=0/n_h>N_h, exact Kish rounding)."""
+    assert compute_kish_effective_n(None) is None
+
+    def _ctx(rows: list[tuple[str, str, float, str, str]], pops: list[float], pb: dict[str, int]) -> HoldoutEvalContext:
+        return HoldoutEvalContext(
+            label_set_id="ls",
+            round_id="rr",
+            cutpoints=[-4.0, 0.0, 4.0],
+            band_populations=pops,
+            pair_band_ci=pb,
+            rows=rows,
+        )
+
+    assert compute_kish_effective_n(_ctx([], [10.0], {"a:::1:::a:::2": 0})) is None
+    r1 = [("1", "2", 1.0, "a", "a")]
+    assert compute_kish_effective_n(_ctx(r1, [], {})) == 1.0
+    assert compute_kish_effective_n(_ctx(r1, [10.0], {})) is None
+    assert compute_kish_effective_n(_ctx(r1, [10.0, 10.0], {"a:::1:::a:::2": 2})) is None
+    assert compute_kish_effective_n(_ctx(r1, [10.0, 10.0], {"a:::1:::a:::2": 5})) is None
+    assert compute_kish_effective_n(_ctx(r1, [0.0], {"a:::1:::a:::2": 0})) is None
+    assert compute_kish_effective_n(_ctx(r1, [-1.0], {"a:::1:::a:::2": 0})) is None
+    assert compute_kish_effective_n(_ctx(r1, [1.0], {"a:::1:::a:::2": 0})) == 1.0
+
+    r2 = [("1", "2", 1.0, "a", "a"), ("3", "4", 0.0, "a", "a")]
+    pb2 = {"a:::1:::a:::2": 0, "a:::3:::a:::4": 0}
+    assert compute_kish_effective_n(_ctx(r2, [2.0], pb2)) == 2.0
+    assert compute_kish_effective_n(_ctx(r2, [1.5], pb2)) is None
+    assert compute_kish_effective_n(_ctx(r1, [0.5], {"a:::1:::a:::2": 0})) is None
+
+    rows_w = [(str(i), str(i + 10), 1.0, "a", "a") for i in range(5)]
+    pb_w = {"a:::0:::a:::10": 0, "a:::1:::a:::11": 0, "a:::2:::a:::12": 1, "a:::3:::a:::13": 1, "a:::4:::a:::14": 1}
+    assert compute_kish_effective_n(_ctx(rows_w, [100.0, 20.0], pb_w)) == 2.81
+
+
+def test_oasis_holdout_finite_real_parse_filters_and_zero_fallback() -> None:
+    """Kill mutants in _is_finite_real, _parse_oasis_decided_rows, and empty-parsed OASIS return dict."""
+    con = duckdb.connect(":memory:")
+    try:
+        valid_row = {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 2.0, "found_by_blocking_rules": True}
+        assert compute_oasis_holdout_metrics(con, [valid_row], [1.0], threshold_w=True) == {}
+
+        bad_rows: list[dict[str, Any]] = [
+            {"clerical_match_score": True, "match_weight": 1.0},
+            {"clerical_match_score": "bad", "match_weight": 1.0},
+            {"clerical_match_score": float("nan"), "match_weight": 1.0},
+            {"clerical_match_score": 1.0, "match_weight": float("inf")},
+            {"clerical_match_score": -0.1, "match_weight": 1.0},
+            {"clerical_match_score": 1.1, "match_weight": 1.0},
+        ]
+        empty_res = compute_oasis_holdout_metrics(con, bad_rows, [-0.5, 1.0, 4.0], 0.0)
+        assert empty_res == {
+            "oasis_precision": 0.0,
+            "oasis_recall": 0.0,
+            "oasis_f1": 0.0,
+            "oasis_tp": 0.0,
+            "oasis_fp": 0.0,
+            "oasis_fn": 0.0,
+            "oasis_total_matches": 0.0,
+            "oasis_sample_size": 0.0,
+            "oasis_population_size": 5.0,
+        }
+
+        mixed_rows: list[dict[str, Any]] = [
+            *bad_rows,
+            {"clerical_match_score": 1.0, "match_weight": 2.0},
+            {"band_id": -1, "clerical_match_score": 1.0, "match_weight": 2.0, "found_by_blocking_rules": False},
+            {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 0.0, "found_by_blocking_rules": True},
+        ]
+        res_mix = compute_oasis_holdout_metrics(con, mixed_rows, [10.0, 20.0], 0.0)
+        assert res_mix["oasis_sample_size"] == 3.0
+        assert res_mix["oasis_tp"] == pytest.approx(10.0)
+        assert res_mix["oasis_fn"] == pytest.approx(1.0)
+        assert res_mix["oasis_fp"] == pytest.approx(0.0)
+    finally:
+        con.close()
+
+
+def test_oasis_cov_probs_consistent_ht_mean_and_se_boundaries() -> None:
+    """Kill all arithmetic/comparison/tolerance mutants in _oasis_cov_probs_consistent and _resolve_oasis_covered_bands."""
+    import fused_engine.api.routers.dashboard_holdout_eval as eval_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE sc_emp (match_probability DOUBLE)")
+        assert eval_mod._oasis_prob_stats(con, 'SELECT match_probability FROM "sc_emp"') is None
+        con.execute("CREATE TABLE sc_one_row (match_probability DOUBLE); INSERT INTO sc_one_row VALUES (0.75)")
+        assert eval_mod._oasis_prob_stats(con, 'SELECT match_probability FROM "sc_one_row"') == (1, 0.75, 0.75, 0.75)
+        con.execute("CREATE TABLE sc_asym (match_probability DOUBLE); INSERT INTO sc_asym VALUES (0.1), (0.9), (0.9)")
+        stats_asym = eval_mod._oasis_prob_stats(con, 'SELECT match_probability FROM "sc_asym"')
+        assert stats_asym is not None
+        assert stats_asym[1:] == pytest.approx((0.1, 0.9, 1.9 / 3.0))
+
+        assert eval_mod._resolve_oasis_covered_bands(con, None, [10.0], True) == (None, set(), None)
+        assert eval_mod._resolve_oasis_covered_bands(con, '"sc_one_row"', [10.0], False) == (None, set(), None)
+        con.execute("CREATE TABLE sc_300 (match_probability DOUBLE); INSERT INTO sc_300 SELECT 0.5 FROM range(300)")
+        _, cov_300, _ = eval_mod._resolve_oasis_covered_bands(con, '"sc_300"', [-0.5, 1.0, 299.0], True)
+        assert cov_300 == {1, 2}
+        assert eval_mod._resolve_oasis_covered_bands(con, '"sc_one_row"', [20.0, 40.0], True) == (None, set(), None)
+
+        # _oasis_cov_probs_consistent boundaries: missing covered band, n_h==N_h vs n_h>N_h, min_p/max_p, var_sum/tol
+        cov_rows = [(0, 0.2, 0.0), (0, 0.5, 1.0), (0, 0.8, 1.0)]
+        stats_100 = (100, 0.2, 0.8, 0.5)
+        assert eval_mod._oasis_cov_probs_consistent(cov_rows, {0, 1}, {0: 3}, {0: 100.0, 1: 10.0}, stats_100) is False
+        assert eval_mod._oasis_cov_probs_consistent([(0, 0.5, 1.0)], {0}, {0: 1}, {0: 1.0}, (1, 0.5, 0.5, 0.5)) is True
+        assert (
+            eval_mod._oasis_cov_probs_consistent(
+                [(0, 0.5, 1.0), (0, 0.5, 0.0)], {0}, {0: 2}, {0: 2.0}, (2, 0.5, 0.5, 0.5)
+            )
+            is True
+        )
+        assert (
+            eval_mod._oasis_cov_probs_consistent(
+                [(0, 0.5, 1.0), (0, 0.5, 0.0)], {0}, {0: 2}, {0: 1.5}, (2, 0.5, 0.5, 0.5)
+            )
+            is False
+        )
+        assert eval_mod._oasis_cov_probs_consistent([(0, 0.4, 0.0)], {0}, {0: 1}, {0: 1.0}, (1, 0.5, 0.8, 0.4)) is False
+        assert eval_mod._oasis_cov_probs_consistent([(0, 0.9, 1.0)], {0}, {0: 1}, {0: 1.0}, (1, 0.5, 0.8, 0.9)) is False
+        assert (
+            eval_mod._oasis_cov_probs_consistent([(0, 0.49995, 1.0)], {0}, {0: 1}, {0: 1.0}, (1, 0.5, 0.8, 0.5)) is True
+        )
+
+        se = math.sqrt(291.0) / 100.0
+        assert (
+            eval_mod._oasis_cov_probs_consistent(cov_rows, {0}, {0: 3}, {0: 100.0}, (100, 0.2, 0.8, 0.5 + 3.5 * se))
+            is True
+        )
+        assert (
+            eval_mod._oasis_cov_probs_consistent(cov_rows, {0}, {0: 3}, {0: 100.0}, (100, 0.2, 0.8, 0.5 + 4.5 * se))
+            is False
+        )
+        # Exact tol equality (<= tol vs < tol) and var_sum < 1.0 (> 0.0 vs > 1.0)
+        assert (
+            eval_mod._oasis_cov_probs_consistent(
+                [(0, 0.5, 0.0), (0, 0.5, 1.0)], {0}, {0: 2}, {0: 2.0}, (2, 0.5, 0.5, 0.5 + 1e-4)
+            )
+            is True
+        )
+        assert (
+            eval_mod._oasis_cov_probs_consistent(
+                [(0, 0.5, 0.0), (0, 0.5, 1.0)], {0}, {0: 2}, {0: 2.0}, (2, 0.5, 0.5, 0.5 + 2e-4)
+            )
+            is False
+        )
+        assert (
+            eval_mod._oasis_cov_probs_consistent(
+                [(0, 0.5, 0.0), (0, 0.55, 1.0)], {0}, {0: 2}, {0: 4.0}, (4, 0.5, 0.55, 0.525 + 0.05)
+            )
+            is True
+        )
+    finally:
+        con.close()
+
+
+def test_oasis_read_parquet_scored_src_and_sub_unit_denoms(tmp_path: Path) -> None:
+    """Kill _scored_prob_query read_parquet/quotes mutants and compute_oasis_holdout_metrics sub-unit denominator mutants."""
+    import fused_engine.api.routers.dashboard_holdout_eval as eval_mod
+
+    pq_path = tmp_path / "sc_div.parquet"
+    pq.write_table(pa.table({"match_probability": [0.95] * 9 + [0.55]}), pq_path)
+    con = duckdb.connect(":memory:")
+    try:
+        pq_sql = eval_mod._scored_prob_query(con, f"read_parquet('{pq_path.as_posix()}')")
+        assert pq_sql is not None
+        dec_div = [
+            {
+                "band_id": 0,
+                "clerical_match_score": 0.0,
+                "match_weight": math.log2(0.55 / 0.45),
+                "found_by_blocking_rules": True,
+            },
+            {
+                "band_id": 0,
+                "clerical_match_score": 1.0,
+                "match_weight": math.log2(0.95 / 0.05),
+                "found_by_blocking_rules": True,
+            },
+        ]
+        m_pq = compute_oasis_holdout_metrics(
+            con, dec_div, [10.0], 0.0, scored_src=f"read_parquet('{pq_path.as_posix()}')"
+        )
+        assert m_pq["oasis_tp"] == pytest.approx(6.6)
+        assert m_pq["oasis_precision"] == pytest.approx(0.66)
+
+        # Sub-unit denominators (0 < tp+fp < 1, 0 < tp+fn < 1, 0 < 2tp+fp+fn < 1) kill > 1.0 and * > 0.0 mutants
+        sub_tp = [{"band_id": 0, "clerical_match_score": 1.0, "match_weight": 1.0, "found_by_blocking_rules": True}]
+        m_sub = compute_oasis_holdout_metrics(con, sub_tp, [0.5], 0.0)
+        assert m_sub["oasis_precision"] == pytest.approx(1.0)
+        assert m_sub["oasis_recall"] == pytest.approx(1.0)
+        assert m_sub["oasis_f1"] == pytest.approx(1.0)
+
+        # Sub-unit with tp > 0 and fp > 0 + fn > 0 (total < 1.0)
+        sub_mix = [
+            {"band_id": 0, "clerical_match_score": 1.0, "match_weight": 1.0, "found_by_blocking_rules": True},
+            {"band_id": 0, "clerical_match_score": 0.0, "match_weight": 1.0, "found_by_blocking_rules": True},
+            {"band_id": 0, "clerical_match_score": 1.0, "match_weight": -1.0, "found_by_blocking_rules": True},
+        ]
+        m_sub_mix = compute_oasis_holdout_metrics(con, sub_mix, [0.9], 0.0)
+        assert m_sub_mix["oasis_precision"] == pytest.approx(0.5)
+        assert m_sub_mix["oasis_recall"] == pytest.approx(0.5)
+        assert m_sub_mix["oasis_f1"] == pytest.approx(0.5)
+    finally:
+        con.close()
