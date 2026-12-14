@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Any
 
 import duckdb
+import pytest
 
-from fused_engine.cluster.metrics import resolve_all_truth_tables, resolve_truth_table_and_col
+from fused_engine.cluster.metrics import resolve_all_truth_tables, resolve_truth_table_and_col, truth_resolution
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -210,5 +211,97 @@ def test_truth_resolution_native_colon_peer_and_preferred_uid(tmp_path: Path) ->
             )
             con.execute("DROP TABLE src_alpha")
             assert resolve_truth_table_and_col(con, store, cfg=cfg) is None
+        finally:
+            con.close()
+
+
+def test_truth_resolution_kwonly_guards_and_null_uid_summary() -> None:
+    """Enforce keyword-only signatures on truth_resolution helpers and zero-UID cluster exclusion in singletons."""
+    con = duckdb.connect(":memory:")
+    try:
+        with pytest.raises(TypeError):
+            truth_resolution._strip_pfx_uid_sql("u", None, True)  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            truth_resolution._truth_cardinality_query_sql("t", "cluster", {}, True)  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            truth_resolution._has_native_src_colon_pks(  # type: ignore[call-arg]
+                con, "tr", "unique_id", "source_dataset", None, "peer", "unique_id"
+            )
+
+        con.execute(
+            "CREATE TABLE cl_null_uid (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_null_uid VALUES ('c0', NULL), ('c1', '1')"
+        )
+        summ = truth_resolution.summarize_cluster_sizes(con, "cl_null_uid")
+        assert (summ["total_clusters"], summ["singletons"], summ["multi_record_clusters"]) == (2, 1, 1)
+
+        con.execute(
+            "CREATE TABLE tr_p_only (source_dataset VARCHAR, unique_id VARCHAR); INSERT INTO tr_p_only VALUES ('a', '1'); "
+            "CREATE TABLE peer_only (unique_id VARCHAR); INSERT INTO peer_only VALUES ('a:a:1');"
+        )
+        assert (
+            truth_resolution._has_native_src_colon_pks(
+                con, "tr_p_only", "unique_id", "source_dataset", None, peer_ident="peer_only", q_peer_uid=None
+            )
+            is False
+        )
+    finally:
+        con.close()
+
+
+def test_truth_cardinality_value_equality_zero_pairs_and_max_size() -> None:
+    """Verify non-interned __fuse_truth_cluster, lexicographic truth_col, zero-pair return, and explosion max_size."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            'CREATE TABLE tr_lex ("A" VARCHAR, cluster VARCHAR); '
+            "INSERT INTO tr_lex VALUES ('e1','s1'),('e1','s2'),('e1','s3'),('e2','s4');"
+        )
+        non_interned = "".join(["__fuse_", "truth_cluster"])
+        assert truth_resolution.verify_truth_cluster_cardinality(con, "tr_lex", truth_col=non_interned) == 0
+        assert truth_resolution.verify_truth_cluster_cardinality(con, "tr_lex", truth_col="A") == 3
+
+        con.execute("CREATE TABLE tr_exp (cluster VARCHAR); INSERT INTO tr_exp VALUES ('e1'),('e1'),('e1'),('e1');")
+        with pytest.raises(ValueError, match=r"generates 6 positive pairs \(max cluster size 4\)"):
+            truth_resolution.verify_truth_cluster_cardinality(con, "tr_exp", truth_col="cluster", max_pairs=5)
+    finally:
+        con.close()
+
+
+def test_truth_resolution_alias_prefix_non_interned_none_and_single_ms(tmp_path: Path) -> None:
+    """Verify alias-only src candidates, norm_-stripped src_cfg fallback, non-interned __none__, and 1-table MS passthrough."""
+    assert truth_resolution._src_table_candidates({"alias": "only_alias"}) == (
+        "only_alias",
+        ["norm_only_alias", "src_only_alias", "only_alias"],
+    )
+    assert (
+        truth_resolution._shared_multi_truth_col([("a", "ta", "id", "GT_Col"), ("b", "tb", "id", "gt_col")]) == "GT_Col"
+    )
+
+    with ProjectStore(tmp_path / "tr_1ms") as store:
+        store.initialize_layout("Tr1Ms")
+        con = duckdb.connect(":memory:")
+        try:
+            con.execute("CREATE TABLE norm_alpha (unique_id VARCHAR, alpha_gt VARCHAR, cluster VARCHAR)")
+            hit = truth_resolution._resolve_single_truth_entry(
+                con, "norm_alpha", "norm_alpha", {}, {"alpha": "alpha_gt"}, None, {}
+            )
+            assert hit == ("alpha", "norm_alpha", "unique_id", "alpha_gt")
+
+            dyn_none = "".join(["__no", "ne__"])
+            assert (
+                truth_resolution._resolve_single_truth_entry(
+                    con, "alpha", "norm_alpha", {}, {"alpha": dyn_none}, None, {}
+                )
+                is None
+            )
+            assert (
+                truth_resolution._resolve_single_truth_entry(con, "alpha", "norm_alpha", {}, {}, dyn_none, {}) is None
+            )
+
+            cfg_1ms: dict[str, Any] = {
+                "link_mode": "link_and_dedupe",
+                "sources": [{"name": "alpha", "truth_col": "alpha_gt"}],
+            }
+            assert resolve_truth_table_and_col(con, store, cfg=cfg_1ms) == ("norm_alpha", "unique_id", "alpha_gt")
         finally:
             con.close()
