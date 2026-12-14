@@ -1861,3 +1861,544 @@ async def test_f001_review_holdout_and_tickets_reject_nonexistent_model_version(
     r_pg = await client.get(f"/api/v1/review/tool/{forged_tid}")
     assert r_pg.status_code == 404
     assert r_pg.json()["code"] == "MODEL_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_review_rounds_ltt_band_oasis_sampling_pruning_and_chain_model(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify LTT clerical band filtering/422, OASIS active sampling with seen exclusions, candidate pruning, and model chaining."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob'),('5','Cat')"
+    )
+    con.execute(
+        "CREATE TABLE src_b (unique_id VARCHAR, name VARCHAR); INSERT INTO src_b VALUES ('10','Ada'),('20','Ada'),('30','Bob'),('40','Bob'),('50','Cat')"
+    )
+    pool_dir = temp_project_store.pairs_dir / "h_rev" / "pool"
+    scored_dir = temp_project_store.pairs_dir / "h_rev" / "scored" / "v10"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    scored_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a", "a", "a", "a"],
+                "unique_id_l": ["1", "2", "3", "4"],
+                "source_dataset_r": ["b", "b", "b", "b"],
+                "unique_id_r": ["10", "20", "30", "40"],
+                "match_weight": [3.0, 0.0, -3.0, 1.0],
+                "match_probability": [0.9, 0.5, 0.1, 0.67],
+            }
+        ),
+        pool_dir / "review_pool_v10.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a", "a", "a", "a"],
+                "unique_id_l": ["1", "2", "3", "4"],
+                "source_dataset_r": ["b", "b", "b", "b"],
+                "unique_id_r": ["10", "20", "30", "40"],
+                "match_weight": [3.0, 0.0, -3.0, 1.0],
+            }
+        ),
+        scored_dir / "scored_v10.parquet",
+    )
+    pq.write_table(pa.table({"unique_id_l": pa.array([], type=pa.string())}), scored_dir / "empty.parquet")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_only",
+            "active_blocking_hash": "h_rev",
+            "sources": [{"name": "a", "unique_id_col": "unique_id"}, {"name": "b", "unique_id_col": "unique_id"}],
+            "ltt": {"enabled": True, "certified": True, "lower_threshold": 0.4, "upper_threshold": 0.7},
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all([LabelSet(id="ls_h1", name="H1", kind="human"), LabelSet(id="ls_imp", name="Imp", kind="imported")])
+        s.add_all(
+            [
+                ModelVersion(version="v2", kind="em", blocking_hash="h_rev", threshold_weight=0.0, applied=True),
+                ModelVersion(
+                    version="v10",
+                    kind="em",
+                    blocking_hash="h_rev",
+                    threshold_weight=0.0,
+                    applied=False,
+                    metrics_json={
+                        "suspicious_uids": ["4"],
+                        "cluster_metrics": {"suspicious_clusters": [{"bridge_edges": [["1", "10"], ["solo"]]}]},
+                    },
+                ),
+                ModelVersion(version="v99", kind="em", blocking_hash="h_rev", threshold_weight=0.0, applied=False),
+            ]
+        )
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_prior_done",
+                label_set_id="ls_h1",
+                model_in_version="v2",
+                model_out_version="v10",
+                status="completed",
+                record_ids_json=["a:1:b:10"],
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_prior_abort",
+                label_set_id="ls_h1",
+                model_in_version="v2",
+                model_out_version="v99",
+                status="aborted",
+                record_ids_json=["a:2"],
+            )
+        )
+        s.add(
+            Label(
+                label_set_id="ls_imp",
+                uid_l="3",
+                src_l="a",
+                uid_r="30",
+                src_r="b",
+                clerical_match_score=0.0,
+                reviewer="imp",
+                queue_source="import",
+            )
+        )
+        s.commit()
+
+    stale_cand = temp_project_store.project_dir / "review" / "round_rr_prior_done_candidates.parquet"
+    stale_cand.parent.mkdir(parents=True, exist_ok=True)
+    stale_cand.write_bytes(b"stale")
+
+    r_oasis = await client.post(
+        "/api/v1/review/rounds",
+        json={"label_set_id": "ls_h1", "sample_size": 3, "sampling_strategy": "oasis", "ltt_clerical_only": True},
+    )
+    assert r_oasis.status_code == 200
+    body = r_oasis.json()
+    assert body["model_in_version"] == "v10"
+    assert body["is_holdout"] is False
+    assert body["labeled_count"] == 0
+    assert body["oasis_metrics"] is not None
+    assert not stale_cand.exists()
+    assert "a:1:b:10" not in body["record_ids"]
+    assert "a:3:b:30" not in body["record_ids"]
+    assert (temp_project_store.project_dir / "review" / f"round_{body['id']}_candidates.parquet").is_file()
+
+    temp_project_store.update_config(
+        lambda c: c.update({"ltt": {"enabled": True, "certified": True, "tau_lo": 0.95, "tau_hi": 0.99}})
+    )
+    r_ltt_empty = await client.post(
+        "/api/v1/review/rounds", json={"label_set_id": "ls_h1", "sample_size": 2, "ltt_clerical_only": True}
+    )
+    assert r_ltt_empty.status_code == 422
+    assert r_ltt_empty.json()["code"] == "LTT_CLERICAL_ZONE_EMPTY"
+
+    r_list = await client.get("/api/v1/review/rounds", params={"label_set_id": "ls_h1"})
+    assert r_list.status_code == 200
+    assert any(r["oasis_metrics"] is not None for r in r_list.json())
+
+
+@pytest.mark.asyncio
+async def test_review_rounds_cursor_retrain_holdout_guards_and_weight_prob_sources(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify round cursor backup/completion guards, retrain holdout 409, holdout-sample validation/reuse, and prob-only pools."""
+    from fused_engine.jobs.manager import job_manager
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob')"
+    )
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',0.9), ('3','4',0.5), ('1','3',1.0), ('2','4',0.0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "s", "unique_id_col": "unique_id"}],
+            "ltt": {"enabled": False, "certified": True, "lower_threshold": 0.1, "upper_threshold": 0.9},
+        }
+    )
+
+    ls_ho = (await client.post("/api/v1/review/label-sets", json={"name": "HO_Set", "kind": "holdout"})).json()
+    ls_hu = (await client.post("/api/v1/review/label-sets", json={"name": "HU_Set", "kind": "human"})).json()
+    assert len((await client.get("/api/v1/review/label-sets")).json()) >= 2
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_p", threshold_weight=0.0, applied=True))
+        s.commit()
+
+    r_ho_forbid = await client.post("/api/v1/review/rounds", json={"label_set_id": ls_ho["id"], "sample_size": 2})
+    assert r_ho_forbid.status_code == 409
+    assert r_ho_forbid.json()["code"] == "HOLDOUT_ACTIVE_ROUND_FORBIDDEN"
+
+    r_prob_oasis = await client.post(
+        "/api/v1/review/rounds",
+        json={"label_set_id": ls_hu["id"], "sample_size": 2, "sampling_strategy": "oasis", "ltt_clerical_only": True},
+    )
+    assert r_prob_oasis.status_code == 200
+
+    con.execute(
+        "CREATE OR REPLACE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',2.2), ('3','4',0.0), ('1','3',5.0), ('2','4',-5.0)"
+    )
+    r_cte = await client.post(
+        "/api/v1/review/rounds", json={"label_set_id": ls_hu["id"], "sample_size": 3, "ltt_clerical_only": True}
+    )
+    assert r_cte.status_code == 200
+    rr_id = r_cte.json()["id"]
+
+    backup_calls: list[int] = []
+    monkeypatch.setattr(temp_project_store, "backup_sqlite", lambda: backup_calls.append(1))
+    assert (await client.put("/api/v1/review/rounds/missing_rr/cursor", json={"current_index": 0})).status_code == 404
+    assert (
+        await client.put(f"/api/v1/review/rounds/{rr_id}/cursor", json={"current_index": 1, "status": "in_progress"})
+    ).status_code == 200
+    assert backup_calls == []
+    r_comp = await client.put(f"/api/v1/review/rounds/{rr_id}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_comp.status_code == 200
+    assert r_comp.json()["finished_at"] is not None
+    assert len(backup_calls) == 1
+
+    monkeypatch.setattr(job_manager, "submit_job", lambda **_kw: "j_ret_1")
+    r_ret_ok = await client.post(
+        f"/api/v1/review/rounds/{rr_id}/retrain", params={"exclude_suspected_mislabels": "true"}
+    )
+    assert r_ret_ok.status_code == 202
+    assert r_ret_ok.json()["job_id"] == "j_ret_1"
+
+    assert (await client.post("/api/v1/review/rounds/missing_rr/retrain")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_review_holdout_sample_guards_and_force_resample(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify holdout-sample cutpoint validation, missing pipeline config 409, incomplete/retrain 409s, and force_resample."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "s", "unique_id_col": "unique_id"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_p", threshold_weight=0.0, applied=True))
+        s.commit()
+
+    for bad_cuts in ([-1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 2.0, 1.0]):
+        assert (await client.post("/api/v1/review/holdout-sample", json={"cutpoints": bad_cuts})).status_code == 422
+
+    r_no_cfg = await client.post("/api/v1/review/holdout-sample")
+    assert r_no_cfg.status_code == 409
+    assert r_no_cfg.json()["code"] == "MISSING_PIPELINE_CONFIG"
+
+    con.execute(
+        "CREATE TABLE blocked_pairs (join_key_l VARCHAR, join_key_r VARCHAR); "
+        "INSERT INTO blocked_pairs VALUES ('s-__-1','s-__-2'), ('s-__-1','s-__-3'), ('s-__-2','s-__-4')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('s','1','s','2',5.0),('s','1','s','3',-5.0)"
+    )
+    r_ho_ready = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 1, "seed": 42})
+    assert r_ho_ready.status_code == 200
+    ho_id = r_ho_ready.json()["round_id"]
+
+    r_ho_inc = await client.put(
+        f"/api/v1/review/rounds/{ho_id}/cursor", json={"current_index": 1, "status": "completed"}
+    )
+    assert r_ho_inc.status_code == 409
+    assert r_ho_inc.json()["code"] == "HOLDOUT_INCOMPLETE"
+
+    r_ho_ret = await client.post(f"/api/v1/review/rounds/{ho_id}/retrain")
+    assert r_ho_ret.status_code == 409
+    assert r_ho_ret.json()["code"] == "HOLDOUT_RETRAIN_FORBIDDEN"
+
+    r_ho_force = await client.post(
+        "/api/v1/review/holdout-sample", json={"n_per_band": 2, "seed": 43, "force_resample": True}
+    )
+    assert r_ho_force.status_code == 200
+    assert r_ho_force.json()["round_id"] != ho_id
+
+
+def test_review_rounds_dedup_format_batch_and_in_memory_fallback(temp_project_store: ProjectStore) -> None:
+    """Verify dedup_and_format_batch deduplication/truncation, single-source seen UIDs, and OASIS with human labels."""
+    from fused_engine.api.routers.review_rounds import dedup_and_format_batch
+
+    batch: list[dict[str, Any]] = [
+        {"unique_id": "1", "source_dataset": "src_a", "best_candidate_id": "2", "best_candidate_src": "norm_b"},
+        {"unique_id": "2", "source_dataset": "b", "best_candidate_id": "1", "best_candidate_src": "a"},
+        {
+            "unique_id": "u:colon",
+            "source_dataset": "default",
+            "best_candidate_id": "9",
+            "best_candidate_src": "default",
+        },
+        {"unique_id": "solo", "source_dataset": "default", "best_candidate_id": None, "best_candidate_src": None},
+    ]
+    dedup, ids = dedup_and_format_batch(batch, sample_size=2)
+    assert len(dedup) == 2
+    assert ids == ["src_a:1:norm_b:2", "default:u:colon:default:9"]
+    dedup_all, ids_all = dedup_and_format_batch(batch, sample_size=4)
+    assert len(dedup_all) == 3
+    assert ids_all[-1] == "solo"
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s VALUES ('1','Ada'),('2','Ada'),('3','Bob')"
+    )
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO review_pool VALUES ('1','2',2.0),('2','3',-1.0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "s", "unique_id_col": "unique_id"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_s1", name="S1", kind="human"))
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True))
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_s1",
+                uid_l="1",
+                src_l="s",
+                uid_r="2",
+                src_r="s",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="manual",
+            )
+        )
+        s.commit()
+
+    rr = create_review_round(
+        ReviewRoundCreateRequest(label_set_id="ls_s1", sample_size=2, sampling_strategy="oasis"),
+        store=temp_project_store,
+    )
+    assert rr.record_ids == ["2:3"]
+    assert rr.oasis_metrics is not None
+    assert rr.oasis_metrics.sample_size == 1
+
+
+@pytest.mark.asyncio
+async def test_review_holdout_completion_benchmark_queue_and_oasis_topup(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify holdout completion after annotation, benchmark job queuing, and OASIS/CTE pass-2 top-up with seen UIDs."""
+    from fused_engine.jobs.manager import job_manager
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_t (unique_id VARCHAR, name VARCHAR); INSERT INTO src_t VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob')"
+    )
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',1.5), ('3','4',0.5)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "t", "unique_id_col": "unique_id"}],
+            "blocking": ["l.name = r.name"],
+            "comparisons": [{"output_column_name": "name", "comparison_levels": [{"sql_condition": "ELSE"}]}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                LabelSet(id="ls_hu2", name="Hu2", kind="human"),
+                LabelSet(id="ls_ho_empty", name="EmptyHO", kind="holdout"),
+            ]
+        )
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_q", threshold_weight=0.0, applied=True))
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_hu2",
+                uid_l="1",
+                src_l="t",
+                uid_r="2",
+                src_r="t",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="manual",
+            )
+        )
+        s.commit()
+
+    r_top = await client.post(
+        "/api/v1/review/rounds", json={"label_set_id": "ls_hu2", "sample_size": 2, "sampling_strategy": "oasis"}
+    )
+    assert r_top.status_code == 200
+    assert r_top.json()["record_ids"] == ["3:4"]
+
+    monkeypatch.setattr(job_manager, "submit_job", lambda **_kw: "j_bench_1")
+    r_q = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 1, "seed": 7})
+    assert r_q.status_code == 200
+    assert r_q.json()["status"] == "queued"
+    assert r_q.json()["job_id"] == "j_bench_1"
+    assert r_q.json()["label_set_id"] == "ls_ho_empty"
+
+    with temp_project_store.get_sqlite_session() as s:
+        rr_ho = ReviewRound(
+            id="rr_ho_comp",
+            label_set_id="ls_ho_empty",
+            model_in_version="v1",
+            status="in_progress",
+            record_ids_json=["1:2", "3:4"],
+            metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [1, 0, 0, 1]},
+        )
+        s.add(rr_ho)
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    label_set_id="ls_ho_empty",
+                    round_id="rr_ho_comp",
+                    uid_l="1",
+                    src_l="t",
+                    uid_r="2",
+                    src_r="t",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+                Label(
+                    label_set_id="ls_ho_empty",
+                    round_id="rr_ho_comp",
+                    uid_l="3",
+                    src_l="t",
+                    uid_r="4",
+                    src_r="t",
+                    clerical_match_score=None,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+            ]
+        )
+        s.commit()
+
+    r_done = await client.put(
+        "/api/v1/review/rounds/rr_ho_comp/cursor", json={"current_index": 2, "status": "completed"}
+    )
+    assert r_done.status_code == 200
+    assert r_done.json()["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_review_holdout_mismatch_matrix_ltt_invalid_and_in_memory_round(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify holdout reuse mismatch branches, invalid LTT config fallthroughs, NaN OASIS fallback, and in-memory rounds."""
+    from fused_engine.jobs.manager import job_manager
+    from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_m (unique_id VARCHAR, name VARCHAR); "
+        "INSERT INTO src_m VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob'),('5','Cat'),('6','Cat'),('7','Dan'),('8','Dan'),('9','Eve'),('10','Eve')"
+    )
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',1.0),('3','4',1.0),('5','6',1.0),('7','8',1.0),('9','10',1.0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "m", "unique_id_col": "unique_id"}],
+            "blocking": ["l.name = r.name"],
+            "comparisons": [{"output_column_name": "name", "comparison_levels": [{"sql_condition": "ELSE"}]}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [LabelSet(id="ls_ho_m", name="HO_M", kind="holdout"), LabelSet(id="ls_hu_m", name="HU_M", kind="human")]
+        )
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_new", threshold_weight=0.0, applied=True))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_ho_m",
+                label_set_id="ls_ho_m",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=["1:2"],
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "n_per_band": 1,
+                    "seed": 42,
+                    "blocking_hash": "h_old",
+                },
+            )
+        )
+        s.commit()
+
+    monkeypatch.setattr(job_manager, "submit_job", lambda **_kw: "j_b_m")
+    for payload in (
+        {"cutpoints": [-3.0, 0.0, 3.0], "n_per_band": 1, "seed": 42},
+        {"cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 2, "seed": 42},
+        {"cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 1, "seed": 99},
+        {"cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 1, "seed": 42},
+    ):
+        r_m = await client.post("/api/v1/review/holdout-sample", json=payload)
+        assert r_m.status_code == 200
+        assert r_m.json()["status"] == "queued"
+
+    for bad_ltt in (
+        {"lower_threshold": 0.2, "upper_threshold": 0.8},
+        {"enabled": True, "lower_threshold": True, "upper_threshold": 0.8},
+        {"enabled": True, "lower_threshold": "bad", "upper_threshold": 0.8},
+        {"enabled": True, "lower_threshold": 0.8, "upper_threshold": 0.2},
+    ):
+        temp_project_store.write_config({**temp_project_store.read_config(), "ltt": bad_ltt})
+        r_ok = await client.post(
+            "/api/v1/review/rounds", json={"label_set_id": "ls_hu_m", "sample_size": 1, "ltt_clerical_only": True}
+        )
+        assert r_ok.status_code == 200
+
+    mem = RuntimeProjectStore(":memory:", in_memory=True)
+    mem.initialize_layout("MemRev")
+    mem_con = mem.get_duckdb_connection()
+    mem_con.execute("CREATE TABLE src_m (unique_id VARCHAR); INSERT INTO src_m VALUES ('1'),('2')")
+    mem_con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',1.0)"
+    )
+    mem.update_config(lambda c: c.update({"sources": [{"name": "m", "unique_id_col": "unique_id"}]}))
+    with mem.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_mem", name="Mem", kind="human"))
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True))
+        s.commit()
+    set_active_store(mem)
+    try:
+        r_mem = await client.post(
+            "/api/v1/review/rounds", json={"label_set_id": "ls_mem", "sample_size": 1, "sampling_strategy": "oasis"}
+        )
+        assert r_mem.status_code == 200
+        mem_con.execute("DELETE FROM review_pool")
+        assert (
+            await client.post("/api/v1/review/rounds", json={"label_set_id": "ls_mem", "sample_size": 1})
+        ).status_code == 422
+    finally:
+        set_active_store(temp_project_store)
+        mem.close()
