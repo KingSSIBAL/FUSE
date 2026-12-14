@@ -370,3 +370,67 @@ def test_responses_js_safe_max_and_orjson_render_boundaries(monkeypatch: pytest.
     )
     with pytest.raises(pydantic_core.PydanticSerializationError, match="custom failure"):
         CustomORJSONResponse(None).render({"ok": 1})
+
+
+def test_responses_edge_containers_leaf_types_and_serialize_errors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover standalone dict/list/tuple/set big-int coercion, leaf types, dataclass-type guard, and TypeError paths."""
+    import datetime
+    import uuid
+    from pathlib import Path
+
+    import pydantic_core
+
+    from fused_engine.api.responses import custom_orjson_default
+
+    over_max = 1 << 53
+    resp = CustomORJSONResponse({"ok": 1})
+    assert resp.media_type == "application/json"
+    assert resp.headers["content-type"] == "application/json"
+
+    assert json.loads(resp.render({"a": over_max})) == {"a": str(over_max)}
+    assert json.loads(resp.render({over_max: "a"})) == {str(over_max): "a"}
+    assert json.loads(resp.render([over_max])) == [str(over_max)]
+    assert json.loads(resp.render((over_max,))) == [str(over_max)]
+    assert json.loads(resp.render({over_max})) == [str(over_max)]
+    assert json.loads(resp.render(_StrictDummy(name="m", count=over_max))) == {"name": "m", "count": str(over_max)}
+
+    uid = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    leaf_payload: dict[str, Any] = {
+        "s": "ok",
+        "f": 1.5,
+        "b": False,
+        "n": None,
+        "u": uid,
+        "p": Path("a/b"),
+        "d": datetime.date(2026, 2, 3),
+        "t": datetime.time(4, 5, 6),
+    }
+    leaf_out = json.loads(resp.render(leaf_payload))
+    assert (leaf_out["d"], leaf_out["t"], leaf_out["n"]) == ("2026-02-03", "04:05:06", None)
+    mixed_out = json.loads(resp.render({**leaf_payload, "over": over_max}))
+    assert (mixed_out["over"], mixed_out["u"]) == (str(over_max), str(uid))
+
+    @dataclass
+    class _DcType:
+        x: int
+
+    with pytest.raises(TypeError):
+        resp.render(_DcType)
+
+    class _FakeCallableAttrs:
+        model_dump = "not_callable"
+        isoformat = 123
+
+        def __init__(self) -> None:
+            self.ok = True
+
+    assert custom_orjson_default(_FakeCallableAttrs()) == {"ok": True}
+
+    for msg in ("Unable to serialize unknown type", "Value is not JSON serializable"):
+        monkeypatch.setattr(
+            pydantic_core,
+            "to_json",
+            lambda *_a, _m=msg, **_kw: (_ for _ in ()).throw(pydantic_core.PydanticSerializationError(_m)),
+        )
+        with pytest.raises(TypeError, match=r"serialize|serializable"):
+            resp.render({"ok": 1})

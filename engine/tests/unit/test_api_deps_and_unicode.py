@@ -687,3 +687,266 @@ def test_deps_fetch_records_by_uids_mappings_and_edge_cases(temp_project_store: 
         {},
         "first_name",
     )
+
+
+def test_deps_kwonly_signatures_and_bearer_auto_error(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enforce keyword-only API contracts and HTTPBearer(auto_error=False) behavior in api/deps.py."""
+    from fastapi import Depends, FastAPI
+    from fastapi.testclient import TestClient
+
+    from fused_engine.api.deps import bearer_scheme, mark_seed_dependents_stale, mount_scored_table, prob
+
+    assert bearer_scheme.auto_error is False
+    monkeypatch.setenv("FUSED_TOKEN", "kw-secret")
+    mini = FastAPI()
+
+    @mini.get("/chk", dependencies=[Depends(verify_token)])
+    def _chk() -> dict[str, bool]:
+        return {"ok": True}
+
+    tc = TestClient(mini, base_url="http://127.0.0.1")
+    r_missing = tc.get("/chk")
+    assert r_missing.status_code == 401
+    assert r_missing.json()["detail"] == "Invalid or missing authentication token"
+    assert r_missing.headers["www-authenticate"] == "Bearer"
+
+    assert prob(422, "C", detail="d", remediation="r", title="T").title == "T"
+    assert find_scored_source(temp_project_store, model_version=None) is None
+    con = temp_project_store.get_duckdb_connection()
+    with mount_scored_table(con, temp_project_store, mv_version=None) as res:
+        assert res == (None, None)
+    dest = write_safe_text_export("exports/kw_only.md", (".md",), "hi", store=temp_project_store)
+    assert dest.is_file()
+    from fused_engine.api.deps import fetch_records_by_uids
+
+    assert fetch_records_by_uids(con, {}, uids=[]) == ({}, {}, "unique_id")
+    mark_seed_dependents_stale(temp_project_store, new_seed=42)
+
+    bad_calls: tuple[tuple[Any, tuple[Any, ...]], ...] = (
+        (prob, (422, "C", "d", "r", "T")),
+        (find_scored_source, (temp_project_store, None, True)),
+        (mount_scored_table, (con, temp_project_store, None, True)),
+        (write_safe_text_export, ("exports/kw2.md", (".md",), "hi", temp_project_store, "E")),
+        (fetch_records_by_uids, (con, {}, [], True)),
+        (mark_seed_dependents_stale, (temp_project_store, 42, True)),
+    )
+    for fn, args in bad_calls:
+        with pytest.raises(TypeError):
+            fn(*args)
+
+
+def test_deps_pagination_empty_past_end_and_decided_labels_zero(temp_project_store: ProjectStore) -> None:
+    """Verify paginate_stmt arithmetic/bounds and count_decided_labels zero-count fallback."""
+    from sqlalchemy import func, select, text
+
+    from fused_engine.api.deps import count_decided_labels, paginate_stmt
+    from fused_engine.storage.models import ModelVersion
+
+    with temp_project_store.get_sqlite_session() as s:
+        assert count_decided_labels(s) == 0
+        empty_page = paginate_stmt(
+            s,
+            select(ModelVersion).order_by(ModelVersion.version),
+            select(func.count(ModelVersion.version)),
+            0,
+            2,
+            lambda mv: mv.version,
+        )
+        assert (empty_page.rows, empty_page.total, empty_page.next_offset) == ([], 0, None)
+
+        s.add_all([ModelVersion(version=f"v000{i}", kind="em", settings_json={}) for i in range(1, 5)])
+        s.commit()
+
+        q = select(ModelVersion).order_by(ModelVersion.version)
+        cq = select(func.count(ModelVersion.version))
+        p_mid = paginate_stmt(s, q, cq, 1, 1, lambda mv: mv.version)
+        p_shift = paginate_stmt(s, q, cq, 2, 1, lambda mv: mv.version)
+        p_past = paginate_stmt(s, q, cq, 5, 2, lambda mv: mv.version)
+        assert (p_mid.rows, p_mid.total, p_mid.next_offset) == (["v0002"], 4, 2)
+        assert (p_shift.rows, p_shift.total, p_shift.next_offset) == (["v0003"], 4, 3)
+        assert (p_past.rows, p_past.total, p_past.next_offset) == ([], 4, None)
+
+        s.execute(text("DROP VIEW IF EXISTS labels_current"))
+        assert count_decided_labels(s) == 0
+
+
+def test_deps_find_scored_mount_defaults_and_temp_names(temp_project_store: ProjectStore) -> None:
+    """Verify find_scored_source and mount_scored_table default flags, fb logic, and _fuse_scored_ length."""
+    from fused_engine.api.deps import mount_scored_table
+    from fused_engine.sqlutil import drop_rel
+
+    st = temp_project_store
+    bh = "d" * 16
+    st.write_config({**st.read_config(), "active_blocking_hash": bh, "active_model_version": "v0001"})
+    con = st.get_duckdb_connection()
+
+    con.execute("CREATE OR REPLACE TABLE review_pool AS SELECT '1' AS unique_id_l, '2' AS unique_id_r")
+    with mount_scored_table(con, st, None, include_pool=True) as res_pool:
+        assert res_pool == ("review_pool", '"review_pool"')
+    drop_rel(con, "review_pool")
+
+    pool_dir = st.project_dir / "pairs" / bh / "pool"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    tbl = pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [2.0]})
+    pq.write_table(tbl, pool_dir / "review_pool_v0001.parquet")
+
+    assert find_scored_source(st, "v0001") is None
+    with mount_scored_table(con, st, "v0001") as res_no_pool:
+        assert res_no_pool == (None, None)
+
+    scored_dir = st.project_dir / "pairs" / bh / "scored" / "v0001"
+    scored_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(tbl, scored_dir / "p0.parquet")
+    assert "read_parquet(" in (find_scored_source(st, "v_missing") or "")
+
+    with mount_scored_table(con, st, "v_missing") as res_miss:
+        assert res_miss == (None, None)
+    with mount_scored_table(con, st, "v_missing", fallback_any=True) as (tbl_name, src_sql):
+        assert tbl_name is not None
+        assert len(tbl_name) == len("_fuse_scored_") + 8
+        assert src_sql is not None
+        assert src_sql.startswith("read_parquet(")
+
+
+def test_deps_write_safe_text_export_tmp_hex_length(temp_project_store: ProjectStore) -> None:
+    """Verify write_safe_text_export creates an 8-hex-char temporary staging filename before atomic replace."""
+    from fused_engine.sqlutil import replace_atomic as real_replace
+
+    seen_tmps: list[Path] = []
+
+    def _capture(src: Path, dst: Path) -> None:
+        seen_tmps.append(src)
+        real_replace(src, dst)
+
+    with patch("fused_engine.sqlutil.replace_atomic", side_effect=_capture):
+        dest = write_safe_text_export("exports/hex_len.md", (".md",), "ok", temp_project_store)
+
+    assert dest.is_file()
+    assert len(seen_tmps) == 1
+    parts = seen_tmps[0].name.split(".")
+    assert parts[-1] == "tmp"
+    assert len(parts[-2]) == 8
+
+
+def _setup_source_resolution_tables(st: ProjectStore) -> Any:
+    con = st.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE TABLE tbl_alpha AS SELECT 'a1' AS unique_id, 'a9' AS my_uid, 'A' AS label")
+    con.execute("CREATE OR REPLACE TABLE tbl_gamma AS SELECT 'g1' AS g_uid, 'G' AS label")
+    con.execute("CREATE OR REPLACE TABLE delta AS SELECT 'd1' AS d_uid, 'D' AS label")
+    con.execute("CREATE OR REPLACE TABLE src_epsilon AS SELECT 'e1' AS e_uid, 'E' AS label")
+    con.execute("CREATE OR REPLACE TABLE tbl_zeta AS SELECT 'z1' AS unique_id, 'Z' AS label")
+    con.execute("CREATE OR REPLACE TABLE tbl_theta AS SELECT 't0' AS unique_id, 't1' AS mapped_top, 'T' AS label")
+    con.execute("CREATE OR REPLACE TABLE tbl_z_first AS SELECT 'zf1' AS z_id, 'ZF' AS label")
+    con.execute("CREATE OR REPLACE TABLE tbl_sec AS SELECT 's1' AS second_id, 'S' AS label")
+    con.execute("CREATE OR REPLACE TABLE tbl_uid_first AS SELECT 'u1' AS unique_id, 'UF' AS label")
+    con.execute("CREATE OR REPLACE TABLE tbl_int_cols AS SELECT 1 AS __row, 'x' AS __z_secret, 'ok' AS val")
+    st.write_config(
+        {
+            **st.read_config(),
+            "unique_id_column_name": "raw_top",
+            "sources": [
+                {"alias": "no_name_alias"},
+                {"name": "src_empty_canon", "alias": "src_"},
+                {"name": "alpha_src", "alias": "custom_alias", "unique_id_col": "my_uid"},
+                {"name": "gamma", "unique_id_col": "g_uid"},
+                {"name": "delta", "unique_id_col": "d_uid"},
+                {"name": "src_epsilon", "unique_id_col": "e_uid"},
+                {"name": "zeta", "unique_id_col": "missing_pk"},
+                {"name": "theta", "mapping": {"raw_top": "mapped_top"}},
+                {"name": "z_first", "unique_id_col": "z_id"},
+                {"name": "sec", "unique_id_col": "second_id"},
+                {"name": "uid_first", "unique_id_col": "unique_id"},
+            ],
+        }
+    )
+    return con
+
+
+def test_deps_fetch_records_source_resolution_and_uid_edge_cases(temp_project_store: ProjectStore) -> None:
+    """Verify _build_source_entry_map, _resolve_table_uid_col, internal col filtering, and fallback_ucol rules."""
+    from fused_engine.api.deps import fetch_records_by_uids
+
+    con = _setup_source_resolution_tables(temp_project_store)
+    by_key, _, ucol_alpha = fetch_records_by_uids(
+        con, {"custom_alias": "tbl_alpha"}, ["a9"], cfg=temp_project_store.read_config()
+    )
+    assert ucol_alpha == "my_uid"
+    assert by_key[("custom_alias", "a9")]["label"] == "A"
+
+    for inp, uid, exp_ucol in (
+        ({"src_gamma": "tbl_gamma"}, "g1", "g_uid"),
+        ({"alias_delta": "delta"}, "d1", "d_uid"),
+        ({"alias_eps": "src_epsilon"}, "e1", "e_uid"),
+        ({"zeta": "tbl_zeta"}, "z1", "unique_id"),
+        ({"theta": "tbl_theta"}, "t1", "mapped_top"),
+    ):
+        bk, _, uc = fetch_records_by_uids(con, inp, [uid], cfg=temp_project_store.read_config())
+        assert uc == exp_ucol
+        assert len(bk) > 0
+
+    bk_def, _, _ = fetch_records_by_uids(
+        con, {"int_t": "tbl_int_cols"}, ["1"], cfg={"sources": [{"name": "int_t", "unique_id_col": "__row"}]}
+    )
+    assert "__row" in bk_def[("int_t", "1")]
+    bk_skip, _, _ = fetch_records_by_uids(
+        con,
+        {"int_t": "tbl_int_cols"},
+        ["1"],
+        skip_internal_cols=True,
+        cfg={"sources": [{"name": "int_t", "unique_id_col": "__row"}]},
+    )
+    assert set(bk_skip[("int_t", "1")]) == {"__row", "val"}
+
+    bk_str, _, _ = fetch_records_by_uids(
+        con, {"zeta": "tbl_zeta"}, ["z1", "uid_1"], cfg=temp_project_store.read_config()
+    )
+    assert ("zeta", "z1") in bk_str
+
+    _, _, ucol_gt = fetch_records_by_uids(
+        con, {"z_first": "tbl_z_first", "sec": "tbl_sec"}, ["zf1"], cfg=temp_project_store.read_config()
+    )
+    assert ucol_gt == "z_id"
+
+    _, _, ucol_uid_is = fetch_records_by_uids(
+        con, {"uid_first": "tbl_uid_first", "sec": "tbl_sec"}, ["u1", "s1"], cfg=temp_project_store.read_config()
+    )
+    assert ucol_uid_is == "second_id"
+
+    with patch("fused_engine.sqlutil.resolve_unique_id_col", return_value="missing_resolved"):
+        bk_skip_missing, _, _ = fetch_records_by_uids(
+            con,
+            {"empty_src": "tbl_zeta", "gamma": "tbl_gamma"},
+            ["g1"],
+            cfg={"sources": [{"name": "gamma", "unique_id_col": "g_uid"}]},
+        )
+    assert ("gamma", "g1") in bk_skip_missing
+
+
+def test_deps_seed_defaults_and_large_seed_idempotency(temp_project_store: ProjectStore) -> None:
+    """Verify mark_seed_dependents_stale defaults clear caches and persist_project_seed handles large ints."""
+    from fused_engine.api.deps import mark_seed_dependents_stale
+
+    invalidate_cache_sync()
+
+    @cache(expire=60, namespace="profile")
+    def _prof(x: int) -> int:
+        return x
+
+    @cache(expire=60, namespace="charts")
+    def _chart(x: int) -> int:
+        return x
+
+    _prof(1)
+    _chart(1)
+    mark_seed_dependents_stale(temp_project_store, 888)
+    rp, rc = Response(), Response()
+    _prof(1, __fused_cache_response=rp)  # type: ignore[call-arg]
+    _chart(1, __fused_cache_response=rc)  # type: ignore[call-arg]
+    assert (rp.headers["x-fuse-cache"], rc.headers["x-fuse-cache"]) == ("MISS", "MISS")
+
+    assert persist_project_seed(temp_project_store, 1000) is True
+    temp_project_store.mark_stage_done("training")
+    assert persist_project_seed(temp_project_store, 1000) is False
+    assert temp_project_store.get_stage_state()["training"]["status"] == "done"
