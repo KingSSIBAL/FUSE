@@ -21,7 +21,7 @@ from starlette.responses import Response
 
 from fused_engine.api import deps
 from fused_engine.app import create_app
-from fused_engine.cache import cache, fused_key_builder, get_cache_size, invalidate_cache_sync
+from fused_engine.cache import cache, fused_key_builder, get_cache_generation, get_cache_size, invalidate_cache_sync
 from fused_engine.jobs.context import CancellableCursor, get_recent_sql_traces
 from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import job_manager
@@ -1016,3 +1016,50 @@ def test_redact_sql_literals_long_eof_boundaries_and_jl_diag() -> None:
     assert _jl('{"message": "ok"}\r') == '{"message":"ok"}\r'
     assert _jl(r"err C:\Users\Alice\a.csv") == r"err C:\Users\<REDACTED_USER>\a.csv"
     assert _jl(r"err C:\\Users\\Alice\\a.csv") == r"err C:\\Users\\<REDACTED_USER>\\a.csv"
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected_sql"),
+    [
+        ("a 'unclosed\n ' order by x", "a '?' order by x"),
+        ("x--\r\n'secret'", "x \r\n'?'"),
+        (" '\nae' \\' 'ok'", "'?'\nae' \\'?'ok'"),
+        ("a 'unclosed\n' AND 's", "a '?'\n'?'s"),
+        ("aa 'unclosed\n' AND 's", "aa '?'\n'?'s"),
+        ("a 'unclosed\nv ' \\", "a '?'\nv '?'"),
+        ("'uu\nv'    'ok'", "'?'    '?'"),
+        ("a 'u\nE'    '' \\' 's", "a '?'\n'?'s"),
+        ("a 'u\nv'  don'as 'x", "a '?'  don'as '?'"),
+        ("a 'u\nv' '1' 'x E' \\' 's", "a '?'\nv' '?' '?' \\'?'s"),
+        ("a 'u\nv' 'a E'\\' ", "a '?' '?'\\'?'"),
+        ("SELECT 'secret\\", "SELECT '?'"),
+        ("'a\\'", "'?'"),
+        ("$$a$$ $$b\n$$ AND $$c", "'?' '?'\n'?'c"),
+        ("$$a$$ $$b\n$$ AND $$c$$ keep", "'?' '?' AND '?' keep"),
+    ],
+)
+def test_redact_sql_literals_closing_keywords_escapes_and_dollar_cursors(raw_sql: str, expected_sql: str) -> None:
+    """Verify closing SQL keywords, CR comments, backslash/apostrophe/E-prefix edges, and multi-tag dollar cursors."""
+    assert redact_sql_literals(raw_sql) == expected_sql
+
+
+def test_cache_generation_and_problem_unknown_status() -> None:
+    """Verify get_cache_generation counters and FuseProblemError fallback title for unknown HTTP status codes."""
+    from fused_engine.errors import FuseProblemError
+
+    invalidate_cache_sync()
+    g0, ns0 = get_cache_generation()
+    assert ns0 == 0
+    invalidate_cache_sync("obs_gen_ns")
+    g1, ns1 = get_cache_generation()
+    assert g1 == g0
+    assert ns1 == 1
+    invalidate_cache_sync()
+    g2, ns2 = get_cache_generation()
+    assert g2 == g0 + 1
+    assert ns2 == 0
+
+    err = FuseProblemError(599, "custom non-standard status")
+    assert err.status_code == 599
+    assert err.title == "HTTP Error"
+    assert err.code == "FUSE_ERROR"

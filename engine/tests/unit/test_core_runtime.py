@@ -1300,3 +1300,193 @@ def test_sql_scanner_helper_boundary_invariants() -> None:
     st_d2 = flog._SqlScanState()
     assert flog._scan_dollar_quote("$$a\nb$$ $$c$$", 0, 2, st_d2) == 7
     assert st_d2.dollar_cursors["$$"] == 2
+
+
+def test_sql_scanner_low_level_edge_boundaries() -> None:
+    """Verify low-level _line_end_from, tag, quote, E-prefix, and quoted-ident boundary invariants."""
+    assert flog._line_end_from("a\r", 0) == 1
+    assert flog._line_end_from("a\n\r", 0) == 1
+    assert flog._line_end_from("\n\r", 0) == 0
+    assert flog._line_end_from("a\r\n", 0) == 1
+    assert flog._match_dollar_tag("$", 5) is None
+    assert flog._match_dollar_tag("!", 0) is None
+    assert flog._read_word_lower("a", 5) == ""
+    assert flog._is_opening_pos_on_line("Ea", 1) is False
+    assert flog._is_opening_pos_on_line("aE'x", 2) is False
+    assert flog._is_e_prefix_before("  ae'x", 4) is False
+    assert flog._is_e_prefix_before("'e", 0) is False
+    assert flog._is_e_prefix_before("e'a", 1) is True
+
+    st = flog._SqlScanState()
+    assert st.ensure_dollar_index("$$x$$") == {"$$": [0, 3], "$x$": [1]}
+    assert flog._scan_single_quote("'a'", quote_pos=0, allow_backslash=False, state=st) == 3
+    with pytest.raises(TypeError):
+        flog._scan_single_quote("'a'", 0, False, st)  # type: ignore[call-arg]
+
+    st_eq = flog._SqlScanState()
+    st_eq.unclosed_sq_from = 1
+    assert flog._scan_single_quote("x'a'c", 1, allow_backslash=False, state=st_eq) == 5
+
+    st_lt = flog._SqlScanState()
+    st_lt.unclosed_sq_from = 3
+    assert flog._scan_single_quote("x'a' 'b'", 1, allow_backslash=False, state=st_lt) == 4
+
+    st_big = flog._SqlScanState()
+    st_big.unclosed_sq_from = 300
+    assert flog._scan_single_quote(("x" * 300) + "'a'c", 300, allow_backslash=False, state=st_big) == 304
+
+    st_nl = flog._SqlScanState()
+    st_nl.unclosed_sq_from = 1
+    assert flog._scan_single_quote("x'\na'", 1, allow_backslash=False, state=st_nl) == 2
+
+    assert flog._scan_quoted_ident('"a""', 0) == 4
+    assert flog._scan_quoted_ident('"abc""d"', 0) == 8
+
+
+def test_logging_non_interned_job_id_closed_stream_and_kw_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify non-interned job_id matching, closed stderr guard, and keyword-only max_retained."""
+
+    class _ClosedTrapStream:
+        closed = True
+
+        def write(self, _data: str) -> int:
+            raise AssertionError("must not write to closed stream")
+
+        def flush(self) -> None:
+            return None
+
+    pfx = "job_"
+    non_intern_key = f"{pfx}id"
+    rec = logging.LogRecord("fused.t", logging.INFO, __file__, 1, "msg", (), None)
+    rec.structured_data = {non_intern_key: "j-non", "x": 1}
+    flog.clear_context_vars()
+    formatted = flog.ConsoleStderrFormatter().format(rec)
+    assert "[job_id=j-non]" in formatted
+    assert "x=1" in formatted
+    assert "job_id=" not in formatted.split(": msg", 1)[1]
+
+    dyn = flog._DynamicStderrHandler()
+    dyn.setFormatter(flog.ConsoleStderrFormatter())
+    monkeypatch.setattr(sys, "stderr", _ClosedTrapStream())
+    dyn.emit(rec)
+    monkeypatch.undo()
+
+    with flog.job_file_log_context(logs_dir=None, job_id="j1") as lf_kw:
+        assert lf_kw is None
+    with pytest.raises(TypeError):
+        flog.job_file_log_context(None, "j1", 5)  # type: ignore[call-arg]
+
+    root = logging.getLogger()
+    orig_handlers, orig_level = list(root.handlers), root.level
+    target_jid = "".join(["job-", "mid"])
+    non_intern_jid = "".join(["job", "-mid"])
+    assert target_jid == non_intern_jid
+    assert target_jid is not non_intern_jid
+    try:
+        with flog.job_file_log_context(tmp_path / "jlogs", target_jid) as lf:
+            assert lf is not None
+            fh = next(h for h in root.handlers if isinstance(h, logging.FileHandler) and h not in orig_handlers)
+            flt: Any = fh.filters[-1]
+            r_rec = logging.LogRecord("fused.t", logging.INFO, __file__, 2, "ok", (), None)
+            r_rec.job_id = non_intern_jid
+            flog.clear_context_vars()
+            assert flt(r_rec) is True
+            r_rec.job_id = "other"
+            flog.bind_context_vars(job_id=non_intern_jid)
+            assert flt(r_rec) is True
+    finally:
+        _restore_root_logger(orig_handlers, orig_level)
+
+
+def test_app_warmup_lifecycle_and_cors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify deferred warmup mounting, idempotent router mount, task cancel on shutdown, and dev CORS origins."""
+    monkeypatch.setenv("FUSED_FRONTEND_PORT", "5173")
+    origins_ok = app_mod._allowed_cors_origins(dev_mode=True)
+    assert "http://localhost:5173" in origins_ok
+    assert "http://127.0.0.1:5173" in origins_ok
+
+    monkeypatch.setenv("FUSED_FRONTEND_PORT", "99999")
+    origins_bad = app_mod._allowed_cors_origins(dev_mode=True)
+    assert all("99999" not in o for o in origins_bad)
+
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
+    warm_app = create_app(defer_warmup=True)
+    with TestClient(warm_app, base_url="http://127.0.0.1", headers=auth_hdrs) as client:
+        resp = client.get("/api/v1/comparisons/palette")
+        assert resp.status_code == 200
+        assert warm_app.state.routers_mounted is True
+        app_mod._mount_all_routers(warm_app)
+        assert warm_app.state.routers_mounted is True
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_warmup() -> None:
+        entered.set()
+        release.wait(timeout=5.0)
+
+    cancel_app = create_app(defer_warmup=True)
+    try:
+        with (
+            patch.object(app_mod, "_warmup_heavy_imports", side_effect=_blocking_warmup),
+            TestClient(cancel_app, base_url="http://127.0.0.1"),
+        ):
+            assert entered.wait(timeout=5.0)
+    finally:
+        release.set()
+
+
+def test_app_host_guard_premount_auth_and_error_mapping() -> None:
+    """Verify host header allowlist, premount projects auth failure, and disk-full/reader/unhandled error mapping."""
+    import errno
+    import sqlite3
+
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
+    pre_app = create_app(defer_warmup=True)
+    unauth = TestClient(pre_app, base_url="http://127.0.0.1").get("/api/v1/projects")
+    assert unauth.status_code == 401
+
+    err_app = create_app(defer_warmup=False)
+
+    class IngestReaderError(Exception):
+        pass
+
+    @err_app.get("/err-enospc")
+    async def _err_enospc() -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    @err_app.get("/err-sqlite-full")
+    async def _err_sqlite_full() -> None:
+        exc = sqlite3.OperationalError("disk full")
+        exc.sqlite_errorname = "SQLITE_FULL"
+        raise exc
+
+    @err_app.get("/err-ingest")
+    async def _err_ingest() -> None:
+        raise IngestReaderError("bad csv encoding")
+
+    @err_app.get("/err-unhandled")
+    async def _err_unhandled() -> None:
+        raise RuntimeError("unexpected boom")
+
+    with TestClient(err_app, base_url="http://127.0.0.1", headers=auth_hdrs, raise_server_exceptions=False) as client:
+        r_host_bracket = client.get("/health", headers={"Host": "[::1"})
+        assert r_host_bracket.status_code == 400
+        assert r_host_bracket.json()["code"] == "INVALID_HOST_HEADER"
+        assert app_mod._is_allowed_loopback_host(["127.0.0.1", "localhost"]) is False
+
+        r_disk = client.get("/err-enospc")
+        assert r_disk.status_code == 507
+        assert r_disk.json()["code"] == "DISK_FULL"
+
+        r_sq = client.get("/err-sqlite-full")
+        assert r_sq.status_code == 507
+        assert r_sq.json()["code"] == "DISK_FULL"
+
+        r_ing = client.get("/err-ingest")
+        assert r_ing.status_code == 400
+        assert r_ing.json()["code"] == "INGEST_READER_ERROR"
+
+        r_500 = client.get("/err-unhandled")
+        assert r_500.status_code == 500
+        assert r_500.json()["code"] == "FUSE_INTERNAL_ERROR"
