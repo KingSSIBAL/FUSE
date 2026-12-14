@@ -1,6 +1,6 @@
 [package]
 name = "fuse-shell-core"
-version = "0.8.0"
+version = "0.9.0"
 description = "FUSE Shell Core: Tauri-Free Sidecar Supervisor, Diagnostics, Watchdog, Paths & Loopback HTTP"
 authors = ["Reijel C. Agub"]
 license = "GPL-3.0-or-later"

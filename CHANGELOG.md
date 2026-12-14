@@ -2,6 +2,21 @@
 
 All notable changes to **FUSE** are documented in this file.
 
+## [0.9.0] - 2026-12-15
+
+### Highlights
+- **Hardening, Live Stack Wiring & Release Readiness (`PR #48`):**
+  - Wired Stacks B/C/D live across evaluation, active-learning review, and clustering, added subprocess `SIGKILL` chaos recovery and zero-egress smoke coverage (`tools/smoke_zero_egress.ps1`), and added `docs/RELEASE_RUNBOOK.md`.
+- **Workspace Split, CI Acceleration & Mutation Schemata (`PR #50`, `PR #52`):**
+  - Split `crates/fuse-shell-core` out of the Tauri desktop crate and accelerated CI/mutation workflows via PR path filtering, `accuracy`/`lowmem` test splits, 2-shard worker E2E, Linux fork mutation pooling, and mutant schemata + kill history.
+- **37-Finding Audit Remediation & Nightly Shard Split (`PR #55`, `37/37` findings closed `F-001`–`F-037`):**
+  - Remediated all 37 audit findings (`F-001`..`F-037`), unified the 3-stack redaction contract, refreshed `docs/perf/math_formal_cert.json`, and split Nightly Assurance across `26` Python + `8` UI shards.
+- **SignPath Code Signing Policy & Automated CI Firewall Audit (`PR #68`, Wave 1):**
+  - Published the SignPath Foundation Code Signing Policy across `README.md`, `SECURITY.md`, `site/index.html`, and `site/cite.html`.
+  - Added the automated Windows Firewall (`mpssvc`) + WFP/ETW (`auditpol`) `NFR-S1` zero-egress audit gate (`tools/smoke_zero_egress.ps1 -StageDir dist\FUSE -RequireFirewallAudit`) to `.github/workflows/release.yml`.
+- **Dependency Rollups & Isolated Runtime Fixes (`PR #49`, `PR #69`):**
+  - Rolled up Dependabot updates (`PR #49`, plus `PR #69` covering `#59`–`#63`, `#66`: `rand 0.10`, `setup-uv v10.4.2`, `cyclonedx-bom 9.0.2`, `react-error-boundary 6.1.7`, `@fontsource-variable/*`, and Python dev/test dependencies) alongside the `test_core_runtime.py` isolated logger fix.
+
 ## [0.8.0] - 2026-12-13
 
 ### Highlights

@@ -232,6 +232,23 @@ jobs:
           pwsh -NoLogo -NoProfile -File tools/build_portable.ps1 @buildArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Audit zero-egress via Windows Firewall and ETW (NFR-S1)
+        run: |
+          $fwSvc = Get-Service -Name "mpssvc" -ErrorAction Stop
+          if ($fwSvc.Status -ne "Running") {
+            throw "Windows Firewall service 'mpssvc' is not Running (status=$($fwSvc.Status))."
+          }
+          auditpol /set /subcategory:"Filtering Platform Packet Drop" /failure:enable
+          if ($LASTEXITCODE -ne 0) {
+            throw "auditpol failed to enable 'Filtering Platform Packet Drop' failure auditing (exit=$LASTEXITCODE)."
+          }
+          auditpol /set /subcategory:"Filtering Platform Connection" /failure:enable
+          if ($LASTEXITCODE -ne 0) {
+            throw "auditpol failed to enable 'Filtering Platform Connection' failure auditing (exit=$LASTEXITCODE)."
+          }
+          pwsh -NoLogo -NoProfile -File tools/smoke_zero_egress.ps1 -StageDir dist\FUSE -RequireFirewallAudit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Verify release artifacts, GPL-3.0 compliance, checksums, and signatures
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}

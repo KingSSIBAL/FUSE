@@ -100,7 +100,7 @@ def test_bump_version_updates_all_real_tracked_files_and_passes_check_drift(tmp_
     assert drift.check_version_parity(tmp_path) == "9.9.0"
 
     for rel in bumper.TRACKED_VERSION_FILES:
-        if rel in ("Cargo.lock", "engine/uv.lock"):
+        if rel in ("Cargo.lock", "engine/uv.lock", "engine/pyproject.toml"):
             continue
         text = (tmp_path / rel).read_text(encoding="utf-8")
         assert re.search(rf"(?<![0-9.]){re.escape(live_semver)}(?![0-9.])", text) is None, (
@@ -110,6 +110,9 @@ def test_bump_version_updates_all_real_tracked_files_and_passes_check_drift(tmp_
             f"Stale {live_pep440} found in {rel}"
         )
 
+    assert (
+        tomllib.loads((tmp_path / "engine/pyproject.toml").read_text(encoding="utf-8"))["project"]["version"] == "9.9.0"
+    )
     cargo_lock = tomllib.loads((tmp_path / "Cargo.lock").read_text(encoding="utf-8"))
     assert [p["version"] for p in cargo_lock["package"] if p.get("name") == "fuse-desktop"] == ["9.9.0"]
     uv_lock = tomllib.loads((tmp_path / "engine/uv.lock").read_text(encoding="utf-8"))

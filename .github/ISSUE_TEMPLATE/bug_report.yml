@@ -12,8 +12,8 @@ body:
     id: version
     attributes:
       label: FUSE Version & Distribution
-      description: e.g., v0.8.0 portable .zip, NSIS setup .exe, or WiX .msi
-      placeholder: "v0.8.0 (portable .zip)"
+      description: e.g., v0.9.0 portable .zip, NSIS setup .exe, or WiX .msi
+      placeholder: "v0.9.0 (portable .zip)"
     validations:
       required: true
   - type: input
