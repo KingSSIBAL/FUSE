@@ -1886,3 +1886,20 @@ async def test_f033_and_f034_predict_pairs_and_preflight_guard_nan_and_inf_weigh
     assert pf["estimated_pairs"] == 1
     assert pf["estimated_clusters"] == 1
     assert pf["estimated_singletons"] == 3
+
+
+def test_predict_status_clusters_snapshot_lookup_exception_falls_back_to_count(
+    temp_project_store: ProjectStore,
+) -> None:
+    """Cover _match_clusters_model_snapshot exception fallback to DuckDB COUNT(DISTINCT cluster_id)."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id INT); INSERT INTO clusters_v0002 VALUES ('c1', 1), ('c2', 2)"
+    )
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, settings_json={}, applied=True))
+        sess.commit()
+
+    with patch("fused_engine.api.routers.predict.lookup_model_version", side_effect=RuntimeError("db lookup failed")):
+        st = get_predict_status(store=temp_project_store)
+    assert (st.clusters_model_version, st.clusters_count) == ("v0002", 2)

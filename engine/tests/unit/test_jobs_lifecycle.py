@@ -987,3 +987,117 @@ async def test_events_subscribe_empty_resync_nonrunning_loop_and_publish_job_ext
     assert ev_job.data["units_done"] == 5
     assert ev_job.data["custom_tag"] == "t1"
     assert ev_job.data["project_id"] == "p_kw"
+
+
+def test_events_bus_project_scoping_replay_gaps_and_job_defaults() -> None:
+    """Kill surviving EventBus mutants in project scoping, empty-buffer replay gap math, keyword args, and payload defaults."""
+    import json
+
+    ev_default = EngineEvent("job.step", {})
+    assert ev_default.seq == 0
+    assert ev_default.to_sse_event().id is None
+    assert EngineEvent("job.step", {}, seq=-1).to_sse_event().id is None
+
+    sse_pid = EngineEvent("job.step", {"a": 1}, seq=1, project_id="proj_p").to_sse_event()
+    assert sse_pid.data is not None
+    assert json.loads(sse_pid.data)["project_id"] == "proj_p"
+
+    bus = EventBus(replay_buffer_size=4)
+    bus.set_active_project(project_id="proj_a")
+    assert bus.active_project_id == "proj_a"
+
+    e1 = bus.publish_sync(event_type="job.step", data={"job_id": "j1"}, project_id="proj_a")
+    assert e1.data["project_id"] == "proj_a"
+    e_no_pid = bus.publish_sync("job.step", {"job_id": "j1"}, project_id=None)
+    assert "project_id" not in e_no_pid.data
+
+    assert bus.get_replay_events(0) == [e1, e_no_pid]
+    assert bus.get_replay_window("not-an-int") == ([], False)
+    assert bus.get_replay_window(-1) == ([], False)
+
+    # Empty buffer after clear_buffer=True default with seq_head=3 (odd) and min_seq=2
+    bus.publish_sync("job.step", {"job_id": "j1"})
+    bus.set_active_project("proj_b")
+    assert bus.get_replay_window(2) == ([], True)
+    assert bus.get_replay_window(3) == ([], False)
+
+    # Event for proj_z (> proj_b) must be treated as stale and excluded from replay
+    stale_ev = bus.publish_sync("job.step", {"job_id": "j2"}, project_id="proj_z")
+    assert bus.get_replay_window(0, project_id="proj_b") == ([], True)
+    assert stale_ev.seq == 4
+
+    ev_job_def = bus.publish_job_event("job.started", job_id="j_def")
+    assert ev_job_def.data["progress"] == 0.0
+    assert "units_done" not in ev_job_def.data
+    assert "project_id" not in ev_job_def.data
+
+
+@pytest.mark.asyncio
+async def test_events_subscribe_live_resync_sentinel_and_backpressure_eviction() -> None:
+    """Cover subscribe_events live stream, project resync metadata, _should_deliver, sentinel break, and progress eviction."""
+    import fused_engine.jobs.events as events_mod
+
+    bus = EventBus(replay_buffer_size=2)
+    bus.shutdown()
+    assert [ev async for ev in bus.subscribe_events()] == []
+    bus.reset()
+
+    bus.set_active_project("act_p")
+    for idx in range(3):
+        bus.publish_sync("job.progress", {"job_id": f"j{idx}"}, project_id="sub_p")
+
+    seen: list[EngineEvent] = []
+
+    async def _consume() -> None:
+        async for ev in bus.subscribe_events(job_id="j_target", last_event_id=0, project_id="sub_p"):
+            seen.append(ev)
+            if ev.event_type == "job.done":
+                break
+
+    task = asyncio.create_task(_consume())
+    await asyncio.sleep(0)
+    assert seen
+    assert seen[0].event_type == "engine.resync"
+    assert seen[0].project_id == "sub_p"
+    assert seen[0].data["last_event_id"] == "0"
+
+    bus.publish_sync("job.progress", {"job_id": "j_other"}, project_id="sub_p")
+    bus.publish_sync("job.progress", {"job_id": "j_target"}, project_id="other_p")
+    bus.publish_sync("job.done", {"job_id": "j_target"}, project_id="sub_p")
+    await asyncio.wait_for(task, timeout=2.0)
+    assert [e.event_type for e in seen] == ["engine.resync", "job.done"]
+
+    # Sentinel None breaks out of subscribe_events even if trailing event exists, and shutdown wakes running loop
+    bus2 = EventBus()
+    gen = bus2.subscribe_events()
+    t2 = asyncio.create_task(gen.__anext__())
+    await asyncio.sleep(0)
+    sub_obj = next(iter(bus2._subscribers))
+    sub_obj.queue.put_nowait(None)
+    sub_obj.queue.put_nowait(EngineEvent("job.done", {"job_id": "after_none"}, seq=99))
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(t2, timeout=2.0)
+
+    broken_loop = SimpleNamespace(
+        is_running=lambda: True,
+        is_closed=lambda: False,
+        call_soon_threadsafe=lambda *_a: (_ for _ in ()).throw(RuntimeError("loop closed")),
+    )
+    bus2._subscribers.add(events_mod._Subscriber(asyncio.Queue(), broken_loop, None, None))  # type: ignore[arg-type]
+    bus2.publish_sync("job.step", {"job_id": "j_err"})
+
+    gen_shut = bus2.subscribe_events()
+    t_shut = asyncio.create_task(gen_shut.__anext__())
+    await asyncio.sleep(0)
+    bus2.shutdown()
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(t_shut, timeout=2.0)
+
+    # Backpressure evicts job.progress (even non-interned) before job.step (> "job.progress")
+    q: asyncio.Queue[EngineEvent | None] = asyncio.Queue(maxsize=2)
+    prog_str = "".join(["job", ".", "progress"])
+    EventBus.put_subscriber_event(q, EngineEvent("job.step", {"job_id": "j1"}))
+    EventBus.put_subscriber_event(q, EngineEvent(prog_str, {"job_id": "j2"}))
+    EventBus.put_subscriber_event(q, EngineEvent("job.step", {"job_id": "j3"}))
+    kept = [it.data["job_id"] for it in (q.get_nowait(), q.get_nowait()) if it]
+    assert kept == ["j1", "j3"]
