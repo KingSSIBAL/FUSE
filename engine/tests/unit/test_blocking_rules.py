@@ -9,10 +9,12 @@ from unittest.mock import patch
 import pytest
 import splink.blocking_rule_library as brl
 import splink.comparison_library as cl
+import sqlglot
 from fastapi import HTTPException
 from splink.blocking_rule_library import CustomRule
 from sqlalchemy import select
 
+import fused_engine.blocking.rules as rules_mod
 from fused_engine.api.routers.blocking import (
     analyse_blocking_rules,
     estimate_suggestion_pairs,
@@ -27,6 +29,7 @@ from fused_engine.blocking import (
     expand_blocking_rule,
     extract_rule_sql,
     filter_branch_arrays,
+    filter_rules_for_tables,
     is_id_like_column,
     normalize_sql_ast,
     split_top_level_or_rules,
@@ -620,3 +623,92 @@ async def test_analyse_overlapping_or_rule_deduplicates_union_and_clamps_sampled
             con, ["sug_big"], ["k"], "dedupe_only", [{"k": "k"}], seed=42, store=temp_project_store
         )
     assert est_clamped == 500
+
+
+def test_rules_ast_validation_if_paren_dialect_and_equi_keys() -> None:
+    """Kill AST, IF-condition, Paren-unnest, dialect, and _fmt_side_expr mutants in blocking/rules.py."""
+    ast = normalize_sql_ast("l.a = r.a", known=None, dialect="sqlite")
+    assert ast is not None
+    assert str(ast.sql("sqlite")) == "l.a = r.a"
+
+    with pytest.raises(ValueError, match="explicit length comparison"):
+        validate_blocking_sql("l.a = r.a AND IF(list_intersect(l.tags, r.tags), 1, 0) = 1")
+    assert validate_blocking_sql("l.a = r.a AND IF(l.b = 1, list_intersect(l.tags, r.tags), [1]) = [1]")
+    assert validate_blocking_sql("(l.a = r.a)")
+    assert validate_blocking_sql("((l.a = r.a) AND l.b = r.b)")
+
+    assert validate_blocking_sql("l.a = r.a AND l.b = current_schema", dialect="bigquery")
+    with pytest.raises(ValueError, match="Replacement scans"):
+        validate_blocking_sql("l.a = r.a AND l.b = current_schema", dialect="".join(["duck", "db"]))
+
+    col_ast = sqlglot.parse_one('l."select"', read="duckdb")
+    assert rules_mod._fmt_side_expr(col_ast, qual="order") == '"order"."select"'
+    assert rules_mod._equi_keys(sqlglot.parse_one("l.a = r.b", read="duckdb")) == ['"a"']
+
+
+def test_rules_expand_and_filter_for_tables_edges(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Kill OR-branch array preservation, AST normalization inference, and single-col filter_rules_for_tables mutants."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE t_fn (fn VARCHAR); INSERT INTO t_fn VALUES ('Ada'), ('Ada');")
+
+    exp_keep = expand_blocking_rule({"rule_sql": "l.zip = r.zip OR l.tags = r.tags", "arrays_to_explode": ["tags"]})
+    assert exp_keep == ["l.zip = r.zip", {"blocking_rule": "l.tags = r.tags", "arrays_to_explode": ["tags"]}]
+
+    exp_lr = expand_blocking_rule(
+        {"rule_sql": "l.zip = r.zip OR array_has_any(tags_l, tags_r)", "arrays_to_explode": ["other"]}
+    )
+    assert exp_lr == ["l.zip = r.zip", {"blocking_rule": "ARRAY_HAS_ANY(tags_l, tags_r)", "arrays_to_explode": []}]
+
+    assert filter_rules_for_tables(con, ["t_fn"], ["l.fn = r.fn", "l.missing = r.missing"]) == ["l.fn = r.fn"]
+    assert filter_rules_for_tables(con, ["t_fn"], ["l.fn = r.fn AND flag = 1", "l.missing = r.missing"]) == [
+        "l.fn = r.fn AND flag = 1"
+    ]
+
+
+def test_rules_uid_resolution_and_normalization_edges(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Kill _resolve_count_uid and _normalize_blocking_rules mutants across raw_uid, cfg_uids, and _l/_r rules."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ru_a (unique_id INT, alt_id INT, fn VARCHAR); INSERT INTO ru_a VALUES (1, 1, 'Ada'), (1, 2, 'Ada'); "
+        "CREATE TABLE ru_b (unique_id INT, alt_id INT, fn VARCHAR); INSERT INTO ru_b VALUES (10, 10, 'Ada'); "
+        "CREATE TABLE ru_empty (other_id INT, fn VARCHAR); "
+        "CREATE TABLE ru_non_id (tag_txt INT, fn VARCHAR); INSERT INTO ru_non_id VALUES (1, 'Ada'), (1, 'Ada'); "
+        "CREATE TABLE ru_sa (person_id INT, fn VARCHAR); INSERT INTO ru_sa VALUES (1, 'Ada'), (1, 'Ada'); "
+        "CREATE TABLE ru_sb (other_id INT, person_id INT, fn VARCHAR); INSERT INTO ru_sb VALUES (10, 10, 'Ada'); "
+        "CREATE TABLE ru_na (custom_col INT, fn VARCHAR); INSERT INTO ru_na VALUES (1, 'Ada'), (1, 'Ada'); "
+        "CREATE TABLE ru_nb (custom_col INT, fn VARCHAR); INSERT INTO ru_nb VALUES (10, 'Ada');"
+    )
+
+    assert (
+        count_comparisons(con, ["ru_a", "ru_b"], ["l.fn = r.fn"], link_type="link_and_dedupe", unique_id_col="alt_id")[
+            0
+        ].pair_count
+        == 3
+    )
+    assert (
+        count_comparisons(
+            con, ["ru_a", "ru_b"], ["l.fn = r.fn"], link_type="link_and_dedupe", unique_id_col="unique_id"
+        )[0].pair_count
+        == 2
+    )
+    assert count_comparisons(con, ["ru_a", "ru_b"], ["l.fn = r.fn"], link_type="link_and_dedupe")[0].pair_count == 2
+    assert count_comparisons(con, ["ru_sa", "ru_sb"], ["l.fn = r.fn"], link_type="link_and_dedupe")[0].pair_count == 3
+    assert (
+        count_comparisons(
+            con,
+            ["ru_na", "ru_nb"],
+            ["l.fn = r.fn"],
+            link_type="link_and_dedupe",
+            cfg={"unique_id_column_name": "custom_col"},
+        )[0].pair_count
+        == 2
+    )
+    assert (
+        count_comparisons(con, ["ru_non_id", "ru_empty"], ["l.fn = r.fn"], link_type="link_and_dedupe")[0].pair_count
+        == 0
+    )
+    assert rules_mod._resolve_count_uid(con, ["ru_a", "ru_empty"], "dedupe_only", None, None) == "unique_id"
+    assert [r.rule_id for r in count_comparisons(con, "ru_a", ["fn_l = fn_r", "alt_id_l = alt_id_r"])] == [
+        "rule_1",
+        "rule_2",
+    ]
