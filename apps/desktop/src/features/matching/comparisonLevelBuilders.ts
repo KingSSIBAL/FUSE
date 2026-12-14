@@ -246,14 +246,14 @@ export function buildPresetComparisonLevels(
   const cast = isNonStringColumnType(columnType);
   const cl = cast ? `CAST("${c}_l" AS VARCHAR)` : `"${c}_l"`;
   const cr = cast ? `CAST("${c}_r" AS VARCHAR)` : `"${c}_r"`;
-  const nullPlain = mkLevel('Null', buildSentinelNullSql(c), { isSentinelHoisted: true });
+  const nullPlain = mkLevel('Null', buildSentinelNullSql(col), { isSentinelHoisted: true });
   const exact = mkLevel('Exact match', `"${c}_l" = "${c}_r"`, { tfAdjustment: true });
   const elseLvl = mkLevel('All other comparisons', 'ELSE', { isTerminalElse: true });
   if (preset === 'exact') return [nullPlain, exact, elseLvl];
   if (preset === 'levenshtein' || preset === 'damerau_levenshtein') {
     const fn = preset === 'levenshtein' ? 'levenshtein' : 'damerau_levenshtein';
     return [
-      mkLevel('Null', buildSentinelNullSql(c, fn, cast), { isSentinelHoisted: true }),
+      mkLevel('Null', buildSentinelNullSql(col, fn, cast), { isSentinelHoisted: true }),
       exact,
       mkLevel(`${fn} <= 1`, `${fn}(${cl}, ${cr}) <= 1`),
       mkLevel(`${fn} <= 2`, `${fn}(${cl}, ${cr}) <= 2`),
@@ -271,7 +271,7 @@ export function buildPresetComparisonLevels(
     return [
       dobNull,
       mkLevel('Exact match', `"${c}_l" = "${c}_r"`),
-      buildQuickComparisonLevel('date_diff', c, undefined, columnType),
+      buildQuickComparisonLevel('date_diff', col, undefined, columnType),
       mkLevel(
         'Within 365 days',
         `abs(date_diff('day', TRY_CAST("${c}_l" AS DATE), TRY_CAST("${c}_r" AS DATE))) <= 365`,
@@ -298,12 +298,12 @@ export function buildPresetComparisonLevels(
         { isSentinelHoisted: true },
       ),
       mkLevel(`Exact ${c} + ${o}`, `("${c}_l" = "${c}_r") AND ("${o}_l" = "${o}_r")`),
-      buildQuickComparisonLevel('columns_reversed', c, o, columnType),
+      buildQuickComparisonLevel('columns_reversed', col, otherCol, columnType),
       exact,
       elseLvl,
     ];
   }
-  const jwNull = mkLevel('Null', buildSentinelNullSql(c, 'jaro_winkler_similarity', cast), {
+  const jwNull = mkLevel('Null', buildSentinelNullSql(col, 'jaro_winkler_similarity', cast), {
     isSentinelHoisted: true,
   });
   const jw = [
@@ -311,10 +311,10 @@ export function buildPresetComparisonLevels(
     mkLevel('Jaro-Winkler >= 0.80', `jaro_winkler_similarity(${cl}, ${cr}) >= 0.80`),
   ];
   if (preset === 'name_phonetic') {
-    return [jwNull, exact, ...jw, buildQuickComparisonLevel('dmetaphone', c, undefined, columnType), elseLvl];
+    return [jwNull, exact, ...jw, buildQuickComparisonLevel('dmetaphone', col, undefined, columnType), elseLvl];
   }
   return preset === 'name'
-    ? [jwNull, exact, buildQuickComparisonLevel('columns_reversed', c, o, columnType), ...jw, elseLvl]
+    ? [jwNull, exact, buildQuickComparisonLevel('columns_reversed', col, otherCol, columnType), ...jw, elseLvl]
     : [jwNull, exact, ...jw, elseLvl];
 }
 

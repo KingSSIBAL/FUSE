@@ -82,6 +82,12 @@ describe('IncrementalMatchingView concurrent resolve and candidate rendering', (
             resolvePostRunBridges = r;
           });
         }
+        if (bridgesCall >= 3) {
+          return HttpResponse.json([
+            { id: 'br_1', record_id: 'rec_1', candidate_cluster_ids: ['C_A', 'C_B'] },
+            { id: 'br_2', record_id: 'rec_2', candidate_cluster_ids: ['C_C', 'C_D'] },
+          ]);
+        }
         return HttpResponse.json([{ id: 'br_1', record_id: 'rec_1', candidate_cluster_ids: ['C_A', 'C_B'] }]);
       }),
       http.post('*/api/v1/outputs/incremental', () => HttpResponse.json({ job_id: 'job_inc_concurrent' })),

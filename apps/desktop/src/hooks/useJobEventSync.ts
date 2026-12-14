@@ -7,6 +7,7 @@ import { showToast } from '../lib/toast';
 import { ApiClient, unwrap, type EngineEndpoint } from '../api/client';
 import { listModelsApiV1TrainingModelsGet } from '../api/generated/endpoints';
 import { markDownstreamStale } from '../lib/columnUtils';
+import { isTerm } from '../state/jobStoreUtils';
 import { useJobProgressStore } from '../state/useJobProgressStore';
 import { getProjectStateEpoch, useUIStore } from '../state/useUIStore';
 import { queryKeys } from '../api/queryKeys';
@@ -122,7 +123,6 @@ function invalidateByKind(qc: ReturnType<typeof useQueryClient>, rawKind: string
   else if (k.includes('incremental_match') ||
     k.includes('match_incremental'))
     [
-      ['outputs-bridges'],
       queryKeys.outputs.all,
       queryKeys.dashboard.all,
       queryKeys.charts.all,
@@ -306,10 +306,15 @@ export function useJobEventSync(endpointProp?: EngineEndpoint | null): void {
       const progressState = useJobProgressStore.getState();
       const activeId = progressState.activeJobId;
       const jobId = ev.job_id ?? 'unknown';
+      const storedStatus = ev.job_id ? useJobStore.getState().jobs[ev.job_id]?.status : undefined;
+      const isAlreadyTerminal = storedStatus !== undefined && isTerm(storedStatus);
       const isTerminal = ev.event_type === 'job.failed' ||
         ev.event_type === 'job.cancelled' ||
         ev.event_type === 'job.interrupted';
-      if (ev.event_type === 'job.progress' || ev.event_type === 'job.started' || ev.event_type === 'job.step') {
+      if (
+        (ev.event_type === 'job.progress' || ev.event_type === 'job.started' || ev.event_type === 'job.step') &&
+        !isAlreadyTerminal
+      ) {
         const progress = ev.progress ??
           (ev.event_type === 'job.step' &&
             activeId === jobId
