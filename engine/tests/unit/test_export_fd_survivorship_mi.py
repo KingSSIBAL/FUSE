@@ -1399,3 +1399,156 @@ def test_f017_overlapping_fd_groups_with_list_and_struct_columns(temp_project_st
     assert by_cid["c1"]["tags"] == ["alpha", "beta"]
     assert by_cid["c1"]["meta"] == {"city": "Manila", "code": 1000}
     assert by_cid["c1"]["region"] == "NCR"
+
+
+def test_imputation_betacf_and_tail_precision_boundaries() -> None:
+    """Verify _betacf 200-step loop, _reg_inc_beta branch threshold, and _student_t_two_sided_tail asymptotics."""
+    from fused_engine.export import imputation as imp_mod
+
+    assert imp_mod._betacf(1.0, 3.0, 0.5) == pytest.approx(14.0 / 3.0, rel=1e-12)
+    assert imp_mod._betacf(1e6, 1e6, 0.5) == pytest.approx(1773.5630881520221, rel=1e-12)
+
+    assert imp_mod._reg_inc_beta(1e6, 1e6, 0.5) == pytest.approx(0.4996871529632122, abs=1e-9)
+    assert imp_mod._reg_inc_beta(1e6, 1e6, 0.4999) == pytest.approx(0.38864881915702637, abs=1e-9)
+    assert imp_mod._reg_inc_beta(1e6, 1e6, 0.5001) == pytest.approx(0.6113511808429737, abs=1e-9)
+    assert imp_mod._reg_inc_beta(1e6, 2e6, 0.333) == pytest.approx(0.11032284003810118, abs=1e-9)
+    assert imp_mod._reg_inc_beta(1e6, 2e6, 0.334) == pytest.approx(0.9928335645124943, abs=1e-9)
+
+    assert imp_mod._student_t_two_sided_tail(2.0, 0.5) == pytest.approx(2.0 / 3.0, abs=1e-13)
+    assert imp_mod._student_t_two_sided_tail(2.0, -0.5) == 1.0
+    assert imp_mod._student_t_two_sided_tail(1e-320, 1e6 + 0.5) == 1.0
+    assert imp_mod._student_t_two_sided_tail(1e-320, 1e6) == 0.0
+    assert imp_mod._student_t_two_sided_tail(1e-313, 500_000.0) == 0.0
+    assert imp_mod._student_t_two_sided_tail(4.0, 2e6) == pytest.approx(
+        imp_mod._reg_inc_beta(2.0, 0.5, 4.0 / (4.0 + 4e12)), abs=1e-16
+    )
+    assert imp_mod._student_t_two_sided_tail(1.0, 1.01e6) == pytest.approx(6.303166063042265e-07, rel=1e-13)
+    assert imp_mod._student_t_975(9_999_999.5) > imp_mod._Z_975
+    assert imp_mod._student_t_975(1e8) == imp_mod._Z_975
+
+
+def test_imputation_rubin_validation_and_underflow_bet_raw() -> None:
+    """Verify length-mismatch > m, negative df_com, and b_var==0 returning bet_raw==0.0."""
+    with pytest.raises(ValueError, match="equal length"):
+        pool_rubin_rules([1.0, 2.0], [0.1, 0.1, 0.1])
+    with pytest.raises(ValueError, match="df_com"):
+        pool_rubin_rules([1.0, 2.0], [0.1, 0.1], df_com=-1.0)
+    r_under = pool_rubin_rules([0.0, 1e-165], [1.0, 1.0])
+    assert r_under["b_var"] == 0.0
+    assert r_under["t_var"] == 1.0
+
+
+def test_survivorship_helpers_kwonly_meta_sources_and_coerce(temp_project_store: Any) -> None:
+    """Verify survivorship meta cols, ordering SQL, source resolution, prefix detection, and _coerce_arrow_col."""
+    from fused_engine.export import preview_golden_records
+    from fused_engine.export import survivorship as surv_mod
+    from fused_engine.schemas import SurvivorshipConfig
+
+    assert "record_id" in surv_mod._survivorship_meta_cols("record_id")
+    assert surv_mod._survivorship_meta_cols("") == surv_mod._survivorship_meta_cols(None)
+    assert surv_mod._deterministic_cluster_order_sql(["name"]) == ""
+    assert surv_mod._deterministic_cluster_order_sql(["cluster_id", "name"]) == ' ORDER BY "cluster_id"'
+
+    assert surv_mod._coerce_arrow_col([None, None, None]) == [None, None, None]
+    assert surv_mod._coerce_arrow_col([1, 2.5, None]) == [1, 2.5, None]
+    assert surv_mod._coerce_arrow_col([1, "x", None]) == ["1", "x", None]
+    assert surv_mod._coerce_arrow_col([{"a": 1}, {"a": 2}]) == [{"a": 1}, {"a": 2}]
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE custom_alpha (record_id VARCHAR, __hidden VARCHAR, name VARCHAR)")
+    con.execute("INSERT INTO custom_alpha VALUES ('1', 'x', 'Ada')")
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR)")
+    con.execute(
+        "INSERT INTO clusters VALUES ('c1', 'a:1', 's1'), ('c2', 'b:2', NULL), ('c3', 'c:3', ''), ('c4', 'd:4', 's2')"
+    )
+
+    cfg_src: dict[str, Any] = {"sources": ["bad", {"name": ""}, {"name": "s1"}, {"name": "s1"}]}
+    assert surv_mod._available_sources_from_cfg_and_table(con, cfg_src, "clusters", ["source_dataset"]) == ["s1", "s2"]
+    in_tbls = surv_mod._resolve_survivorship_input_tables(
+        con, {"sources": ["bad", {"name": ""}, {"name": "alpha", "table": "custom_alpha"}]}
+    )
+    assert in_tbls["alpha"] == "custom_alpha"
+
+    assert surv_mod._clusters_has_prefixed_uids(con, "clusters", "unique_id", {}, {}) is False
+    assert surv_mod._clusters_has_prefixed_uids(con, "clusters", "unique_id", {"a": "custom_alpha"}, {}) is False
+    assert surv_mod._clusters_use_composite_keys(con, "clusters", {}, None, {}, "unique_id") is True
+
+    cols, attrs, grouped = surv_mod._group_cluster_rows(
+        cur=con, tbl="clusters", cluster_ids=["c1"], uid_col="unique_id"
+    )
+    assert cols == ["cluster_id", "unique_id", "source_dataset"]
+    assert attrs == []
+    assert len(grouped["c1"]) == 1
+
+    # 11 clusters -> default preview limit=10
+    con.execute(
+        "CREATE OR REPLACE TABLE clusters AS SELECT 'c' || printf('%02d', i) AS cluster_id, 'u' || i::VARCHAR AS unique_id, 'N' || i::VARCHAR AS name FROM range(11) t(i)"
+    )
+    prev = preview_golden_records(cur=con, store=temp_project_store, surv_cfg=SurvivorshipConfig(enabled=True))
+    assert len(prev["preview"]) == 10
+
+
+def test_survivorship_chunk_boundaries_and_fd_singleton_count(
+    temp_project_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify FD singleton count initialization, req_cols extra_work exclusion, and 1,000-cluster chunk boundaries."""
+    from fused_engine import sqlutil as su
+    from fused_engine.export import survivorship as surv_mod
+    from fused_engine.schemas import SurvivorshipConfig
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR, zip VARCHAR, city VARCHAR)"
+    )
+    con.execute("INSERT INTO clusters VALUES ('c1', 'u1', 'a', '10001', 'NYC'), ('c2', 'u2', 'b', '90210', 'LA')")
+    cfg = temp_project_store.read_config()
+    cfg["survivorship"] = SurvivorshipConfig(
+        enabled=True, default_strategy="fd_mpd", fd_groups=[["zip", "city"]]
+    ).model_dump(mode="json")
+    temp_project_store.write_config(cfg)
+
+    tmp_fd, meta_fd = surv_mod._materialize_golden_records_temp(con, temp_project_store, None, False, None)
+    assert meta_fd["golden_clusters_count"] == 2
+    su.drop_rel(con, tmp_fd)
+
+    seen_work_cols: list[list[str]] = []
+    orig_work = surv_mod._build_golden_work_table
+
+    def _spy_work(
+        cur: Any, eff_tbl: str, base_tbl: str, work_cols: list[str], uid_col: str, *, only_multi: bool
+    ) -> tuple[str, int]:
+        seen_work_cols.append(list(work_cols))
+        return orig_work(
+            cur=cur, eff_tbl=eff_tbl, base_tbl=base_tbl, work_cols=work_cols, uid_col=uid_col, only_multi=only_multi
+        )
+
+    monkeypatch.setattr(surv_mod, "_build_golden_work_table", _spy_work)
+    cfg["survivorship"] = SurvivorshipConfig(
+        enabled=True, default_strategy="source_priority", source_priority=["a", "b"]
+    ).model_dump(mode="json")
+    temp_project_store.write_config(cfg)
+    tmp_req, _ = surv_mod._materialize_golden_records_temp(con, temp_project_store, None, False, ["city"])
+    assert seen_work_cols == [["city", "unique_id", "source_dataset"]]
+    su.drop_rel(con, tmp_req)
+
+    # 1,001 multi-record clusters -> exact chunk bounds (1, 1000) and (1001, 1001)
+    con.execute(
+        """
+        CREATE OR REPLACE TABLE clusters AS
+        SELECT 'mc_' || printf('%04d', i) AS cluster_id, 'u_' || (2 * i)::VARCHAR AS unique_id, 'a' AS source_dataset, 'N_' || i::VARCHAR AS name FROM range(1001) t(i)
+        UNION ALL
+        SELECT 'mc_' || printf('%04d', i) AS cluster_id, 'u_' || (2 * i + 1)::VARCHAR AS unique_id, 'b' AS source_dataset, 'N_' || i::VARCHAR AS name FROM range(1001) t(i)
+        """
+    )
+    chunk_bounds: list[tuple[int, int]] = []
+    orig_chunk = surv_mod._resolve_golden_chunk
+
+    def _spy_chunk(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int]:
+        chunk_bounds.append((int(args[7]), int(args[8])))
+        return orig_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(surv_mod, "_resolve_golden_chunk", _spy_chunk)
+    tmp_1001, meta_1001 = surv_mod._materialize_golden_records_temp(con, temp_project_store, None, False, None)
+    assert meta_1001["golden_clusters_count"] == 1001
+    assert chunk_bounds == [(1, 1000), (1001, 1001)]
+    su.drop_rel(con, tmp_1001)
