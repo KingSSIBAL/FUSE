@@ -340,60 +340,63 @@ describe('useJobEventSync restartSeq, job.progress skip & onStatusChange guards'
     const origHandleJobEvent = useJobStore.getState().handleJobEvent;
     const handleJobEventSpy = vi.fn(origHandleJobEvent);
     useJobStore.setState({ handleJobEvent: handleJobEventSpy });
-
-    let jobsCalls = 0;
-    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
-    const enc = new TextEncoder();
-    server.use(
-      http.get('http://127.0.0.1:8001/api/v1/jobs', () => {
-        jobsCalls += 1;
-        return HttpResponse.json(
-          jobsCalls >= 2
-            ? buildPagedJobsResponse([buildJobResponse({ id: 'j_rseq', kind: 'profile', status: 'interrupted', progress: 0.2 })])
-            : buildPagedJobsResponse([]),
-        );
-      }),
-      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
-        new HttpResponse(
-          new ReadableStream<Uint8Array>({
-            start(c) {
-              ctrl = c;
-              c.enqueue(enc.encode(': ok\n\n'));
-            },
-          }),
-          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    try {
+      let jobsCalls = 0;
+      let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+      const enc = new TextEncoder();
+      server.use(
+        http.get('http://127.0.0.1:8001/api/v1/jobs', () => {
+          jobsCalls += 1;
+          return HttpResponse.json(
+            jobsCalls >= 2
+              ? buildPagedJobsResponse([buildJobResponse({ id: 'j_rseq', kind: 'profile', status: 'interrupted', progress: 0.2 })])
+              : buildPagedJobsResponse([]),
+          );
+        }),
+        http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+          new HttpResponse(
+            new ReadableStream<Uint8Array>({
+              start(c) {
+                ctrl = c;
+                c.enqueue(enc.encode(': ok\n\n'));
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+          ),
         ),
-      ),
-    );
-    let rSeq = 0;
-    mocks.useEngine.mockImplementation(() => ({
-      endpoint: ENDPOINT_8001,
-      status: 'online',
-      error: null,
-      isTauriMode: false,
-      restartSeq: rSeq,
-      client: new ApiClient(ENDPOINT_8001),
-      retryConnect: async () => {},
-    }));
-    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
-    const { rerender, unmount } = renderHook(() => useJobEventSync(), { wrapper: makeWrapper(qc) });
-    await waitFor(() => expect(ctrl).toBeDefined());
-    await waitFor(() => expect(jobsCalls).toBe(1));
+      );
+      let rSeq = 0;
+      mocks.useEngine.mockImplementation(() => ({
+        endpoint: ENDPOINT_8001,
+        status: 'online',
+        error: null,
+        isTauriMode: false,
+        restartSeq: rSeq,
+        client: new ApiClient(ENDPOINT_8001),
+        retryConnect: async () => {},
+      }));
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const { rerender, unmount } = renderHook(() => useJobEventSync(), { wrapper: makeWrapper(qc) });
+      await waitFor(() => expect(ctrl).toBeDefined());
+      await waitFor(() => expect(jobsCalls).toBe(1));
 
-    await act(async () => {
-      ctrl.enqueue(enc.encode('event: job.progress\ndata: {"job_id":"j_p_skip","progress":0.4}\n\n'));
-      await Promise.resolve();
-    });
-    await waitFor(() => expect(useJobProgressStore.getState().activeJobId).toBe('j_p_skip'));
-    expect(handleJobEventSpy).not.toHaveBeenCalled();
+      await act(async () => {
+        ctrl.enqueue(enc.encode('event: job.progress\ndata: {"job_id":"j_p_skip","progress":0.4}\n\n'));
+        await Promise.resolve();
+      });
+      await waitFor(() => expect(useJobProgressStore.getState().activeJobId).toBe('j_p_skip'));
+      expect(handleJobEventSpy).not.toHaveBeenCalled();
 
-    rSeq = 1;
-    rerender();
-    await waitFor(() => expect(jobsCalls).toBeGreaterThanOrEqual(2));
-    await waitFor(() => expect(useJobStore.getState().jobs['j_rseq']?.status).toBe('interrupted'));
+      rSeq = 1;
+      rerender();
+      await waitFor(() => expect(jobsCalls).toBeGreaterThanOrEqual(2));
+      await waitFor(() => expect(useJobStore.getState().jobs['j_rseq']?.status).toBe('interrupted'));
 
-    ctrl.close();
-    unmount();
+      ctrl.close();
+      unmount();
+    } finally {
+      useJobStore.setState({ handleJobEvent: origHandleJobEvent });
+    }
   });
 
   it('deduplicates pending reconnect timers and ignores post-dispose onStatusChange callbacks', async () => {
