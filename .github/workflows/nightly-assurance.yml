@@ -10,6 +10,21 @@ on:
         required: false
         default: ""
         type: string
+      scope:
+        description: "Mutation scope to run (default: all)"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - py
+          - ui
+          - rust
+      shard_filter:
+        description: "Optional comma-separated matrix labels (no spaces, e.g. api,hooks-sync,pipeline-b-storage) to run only selected shards"
+        required: false
+        default: ""
+        type: string
 
 permissions: {}
 
@@ -20,6 +35,7 @@ concurrency:
 jobs:
   nightly-hypothesis:
     name: Deep Hypothesis Suites
+    if: github.event_name != 'workflow_dispatch' || (inputs.scope == 'all' && inputs.shard_filter == '')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -77,6 +93,7 @@ jobs:
 
   mutate-py:
     name: Python Mutation (${{ matrix.label }})
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'py'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -118,12 +135,14 @@ jobs:
         shell: pwsh
     steps:
       - name: Checkout repository
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9 # v9.0.0
         with:
           python-version: "3.12"
@@ -131,22 +150,26 @@ jobs:
           cache-dependency-glob: "engine/uv.lock"
 
       - name: Install Python dependencies
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         run: uv sync --directory engine --frozen
 
       - name: Cache Linux DuckDB extensions
         id: duckdb-ext-cache
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fuse-duckdb-extensions
           key: duckdb-ext-v1.5.6-${{ runner.os }}-${{ hashFiles('engine/uv.lock') }}
 
       - name: Install Linux DuckDB extensions (excel, splink_udfs)
-        if: steps.duckdb-ext-cache.outputs.cache-hit != 'true'
+        if: (github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))) && steps.duckdb-ext-cache.outputs.cache-hit != 'true'
         run: |
           uv run --frozen --directory engine python -c 'import duckdb, os, pathlib; ext = pathlib.Path(os.environ["FUSE_DUCKDB_EXTENSIONS_DIR"]).expanduser(); ext.mkdir(parents=True, exist_ok=True); c = duckdb.connect(":memory:", config={"extension_directory": str(ext)}); c.execute("INSTALL excel"); c.execute("INSTALL splink_udfs FROM community")'
 
-      - name: Cache per-module Python mutation results
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache per-module Python mutation results (restore)
+        id: mut-py-cache
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fuse-mutation
           key: fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-${{ hashFiles('engine/uv.lock', 'tools/cr_filter_annotations.py', 'tools/cr_cov_select.py', 'tools/run_mutation_fork.py', 'tools/cr_schemata.py') }}-${{ github.sha }}
@@ -155,6 +178,7 @@ jobs:
             fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Run Python mutation testing (cosmic-ray)
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         env:
           MODULE: ${{ matrix.module }}
           SHARD: ${{ matrix.shard }}
@@ -174,8 +198,16 @@ jobs:
           uv run --frozen --directory engine just --justfile ../Justfile mutate "$env:MODULE" "" 4 "$diffRef" "$env:SHARD"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Save per-module Python mutation results
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))) && steps.mut-py-cache.outcome == 'success' && steps.mut-py-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/fuse-mutation
+          key: ${{ steps.mut-py-cache.outputs.cache-primary-key }}
+
   mutate-ui:
     name: Frontend Mutation (${{ matrix.label }})
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'ui'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -184,9 +216,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: "state-jobs", target: "src/state/jobStoreUtils.ts,src/state/useJobProgressStore.ts,src/state/useJobStore.ts", test_files: "" }
-          - { label: "state-review", target: "src/state/reviewPairUtils.ts,src/state/useReviewStore.ts", test_files: "" }
-          - { label: "state-ui", target: "src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts,src/state/useUIStore.ts", test_files: "" }
+          - { label: "state-jobs", target: "src/state/jobStoreUtils.ts,src/state/useJobProgressStore.ts,src/state/useJobStore.ts", test_files: "src/state/jobStoreUtils.test.ts,src/state/useJob*.test.ts,src/state/workspacePersistence*.test.ts,src/hooks/useJobEventSync*.test.ts,src/api/waitForJob.test.ts,src/api/client.test.ts,src/api/sseReconnect.test.ts" }
+          - { label: "state-review", target: "src/state/reviewPairUtils.ts,src/state/useReviewStore.ts", test_files: "src/state/reviewPairUtils.test.ts,src/state/useReviewStore*.test.ts,src/state/workspacePersistence*.test.ts,src/stages/review/reviewSessionHelpers.test.ts,src/stages/review/useReviewMutations.test.tsx,src/stages/review/useReviewRoundsQuery.test.tsx" }
+          - { label: "state-ui", target: "src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts,src/state/useUIStore.ts", test_files: "src/state/useUIStore*.test.ts,src/state/workspacePersistence*.test.ts,src/state/useJobStore*.test.ts,src/state/useReviewStore*.test.ts,src/hooks/useJobEventSync*.test.ts,src/hooks/useGlobalHotkeys*.test.ts,src/lib/columnUtils.test.ts" }
           - { label: "state-persist-lib", target: "src/state/workspacePersistence.ts,src/lib/columnUtils.ts", test_files: "" }
           - { label: "hooks-sync", target: "src/hooks/useJobEventSync.ts", test_files: "src/hooks/useJobEventSync*.test.ts,src/api/clientEngineSync.test.tsx,src/stages/ProjectsAndIngest.test.tsx,src/stages/projects/useProjectsLoader.test.tsx,src/features/review/HoldoutAndBridgeControls.test.tsx,src/features/review/useReviewHooks.test.tsx,src/components/shell/AppShell.test.tsx" }
           - { label: "hooks-misc", target: "src/hooks/useGlobalHotkeys.ts,src/hooks/useProjectGuard.ts", test_files: "" }
@@ -194,15 +226,18 @@ jobs:
           - { label: "review-bridge", target: "src/features/review/SltIframeBridge.tsx,src/features/review/labelValidator.ts", test_files: "" }
     steps:
       - name: Checkout repository
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ inputs.diff_ref == '' && 1 || 0 }}
           persist-credentials: false
 
       - name: Set up pnpm
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Set up Node.js
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ".node-version"
@@ -210,10 +245,13 @@ jobs:
           cache-dependency-path: "pnpm-lock.yaml"
 
       - name: Install Node.js dependencies
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         run: pnpm install --frozen-lockfile
 
-      - name: Cache Stryker incremental results
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - name: Cache Stryker incremental results (restore)
+        id: stryker-cache
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apps/desktop/reports/stryker-incremental.json
           key: stryker-${{ runner.os }}-${{ matrix.label }}-${{ github.sha }}
@@ -221,6 +259,7 @@ jobs:
             stryker-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Run frontend mutation testing (Stryker)
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         shell: bash
         env:
           MUTATE_TARGET: ${{ matrix.target }}
@@ -259,8 +298,16 @@ jobs:
           fi
           pnpm --dir apps/desktop exec stryker run "${stryker_args[@]}"
 
+      - name: Save Stryker incremental results
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))) && steps.stryker-cache.outcome == 'success' && steps.stryker-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: apps/desktop/reports/stryker-incremental.json
+          key: ${{ steps.stryker-cache.outputs.cache-primary-key }}
+
   mutate-rust-core:
     name: Rust Core Mutation (${{ matrix.shard }}, Linux x64)
+    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'rust'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -278,12 +325,14 @@ jobs:
         shell: pwsh
     steps:
       - name: Checkout repository
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install lld linker
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         shell: bash
         run: |
           set -euo pipefail
@@ -291,15 +340,18 @@ jobs:
           sudo apt-get install -y --no-install-recommends lld
 
       - name: Set up Rust toolchain
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
 
       - name: Cache Rust build artifacts
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "rust-linux-core-v1"
           workspaces: ". -> target"
 
       - name: Install Cargo mutation tools
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just, cargo-mutants, cargo-nextest
@@ -307,6 +359,7 @@ jobs:
           fallback: none
 
       - name: Run Rust core mutation testing (cargo-mutants)
+        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         env:
           SHARD: ${{ matrix.shard }}
           DIFF_REF: ${{ inputs.diff_ref }}
@@ -326,6 +379,7 @@ jobs:
 
   mutate-rust:
     name: Rust Mutation (Windows x64)
+    if: github.event_name != 'workflow_dispatch' || ((inputs.scope == 'all' || inputs.scope == 'rust') && (inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), ',rust-win,')))
     runs-on: windows-latest
     timeout-minutes: 60
     env:
