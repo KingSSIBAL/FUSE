@@ -6593,3 +6593,1696 @@ def test_inc_scoring_views_build_new_splink_view() -> None:
             sqlutil.drop_rel(con, t)
     finally:
         con.close()
+
+
+def test_wave5_staging_state_version_and_bridge_queries(tmp_path: Path) -> None:
+    """Cover staging_state keyword-only seams, version matching, SQLite bridge status/join filters, and use_cmp."""
+    from fused_engine.cluster.incremental import staging_state as ss_mod
+    from fused_engine.storage.models import BridgeResolution, Job, ModelVersion
+
+    assert (
+        ss_mod._sqlite_bridge_matches_version(jparams={"model_version": "v2"}, canon_mv="v0001", is_active=True)
+        is False
+    )
+    assert ss_mod._sqlite_bridge_matches_version({"model_version": "0001"}, "v0001", is_active=False) is True
+    assert ss_mod._sqlite_bridge_matches_version({"model_version": "v2"}, "v0001", is_active=False) is False
+    assert ss_mod._sqlite_bridge_matches_version({"model_version": "v1"}, "v0002", is_active=False) is False
+
+    with ProjectStore(tmp_path / "wave5_ss") as st:
+        st.initialize_layout("Wave5SS")
+        with st.uow() as sess:
+            sess.add_all(
+                [
+                    ModelVersion(version="v0001", kind="em", applied=False, threshold_weight=0.0, settings_json={}),
+                    ModelVersion(version="v0002", kind="em", applied=False, threshold_weight=0.0, settings_json={}),
+                    ModelVersion(version="v0003", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    Job(id="j1", kind="incremental_match", status="done", params_json={"model_version": "v0001"}),
+                    Job(id="j2", kind="incremental_match", status="done", params_json={"model_version": "v0002"}),
+                ]
+            )
+            sess.flush()
+            sess.add_all(
+                [
+                    BridgeResolution(uid="b_app", src="SrcA", status="approved", incremental_job_id="j1"),
+                    BridgeResolution(uid="b_rej", src="SrcA", status="rejected", incremental_job_id="j1"),
+                    BridgeResolution(uid="b1", src="SrcA", status="pending", incremental_job_id="j1"),
+                    BridgeResolution(uid="b2", src="SrcA", status="pending", incremental_job_id="j2"),
+                    BridgeResolution(uid="SrcA:b3", src="SrcA", status="pending", incremental_job_id="j1"),
+                ]
+            )
+        con = st.get_duckdb_cursor()
+        try:
+            ss_mod._stage_pending_bridge_uids(
+                con=con, bridges=[{"uid": "SrcA:9", "src": None}], src_canon_map={}, is_ms=True
+            )
+            assert ss_mod._load_pending_bridge_uids(
+                con=con, store=None, clusters_table="clusters", model_version="v0001", src_canon_map={}, is_ms=True
+            ) == {"SrcA:9", "srca:9"}
+            assert ss_mod._load_pending_bridge_uids(
+                con=con,
+                store=None,
+                clusters_table="clusters",
+                model_version="v0001",
+                src_canon_map={"srca": "SalesA"},
+                is_ms=False,
+            ) == {"SrcA:9", "salesa:9"}
+            assert ss_mod._load_pending_bridge_uids(
+                con=con, store=None, clusters_table="clusters", model_version="v0001", src_canon_map={}, is_ms=False
+            ) == {"SrcA:9"}
+
+            con.execute("DROP TABLE _fused_inc_bridge_uids")
+            out_v1 = ss_mod._load_pending_bridge_uids(
+                con=con, store=st, clusters_table="clusters", model_version="v0001", src_canon_map={}, is_ms=True
+            )
+            assert out_v1 == {"SrcA:b1", "srca:b1", "SrcA:b3", "srca:b3"}
+            out_v2 = ss_mod._load_pending_bridge_uids(
+                con=con, store=st, clusters_table="clusters", model_version="v0002", src_canon_map={}, is_ms=True
+            )
+            assert out_v2 == {"SrcA:b2", "srca:b2"}
+            out_ss = ss_mod._load_pending_bridge_uids(
+                con=con, store=st, clusters_table="clusters", model_version="v0001", src_canon_map={}, is_ms=False
+            )
+            assert "srca:b3" not in out_ss
+            assert "SrcA:b3" in out_ss
+        finally:
+            con.close()
+
+
+def test_wave5_staging_state_new_cids_and_targets() -> None:
+    """Cover _stage_in_job_new_cids status filter and _stage_unpersisted_incremental active targets."""
+    from fused_engine.cluster.incremental import staging_state as ss_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        ss_mod._stage_in_job_new_cids(
+            con,
+            [
+                {"unique_id": "b1", "cluster_id": "b1", "status": "bridge_pending"},
+                {"unique_id": "s1", "cluster_id": "s1", "status": "singleton"},
+            ],
+        )
+        assert ss_mod._load_in_job_new_cids(con) == {"s1"}
+
+        for cl_tbl in ("clusters_v2", "cl_a"):
+            con.execute("DROP VIEW IF EXISTS clusters; DROP TABLE IF EXISTS clusters")
+            con.execute(f"DROP VIEW IF EXISTS {cl_tbl}; DROP TABLE IF EXISTS {cl_tbl}")
+            con.execute(
+                f"CREATE TABLE {cl_tbl} (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO {cl_tbl} VALUES ('c0', 'u0')"
+            )
+            ss_mod._stage_unpersisted_incremental(
+                con=con,
+                assigned=[{"unique_id": "u1", "cluster_id": "c1", "status": "singleton"}],
+                bridges=[],
+                clusters_table=cl_tbl,
+                src_canon_map={},
+                is_ms=False,
+                update_active=True,
+            )
+            assert sorted(con.execute("SELECT unique_id FROM clusters").fetchall()) == [("u0",), ("u1",)]
+    finally:
+        con.close()
+
+
+def test_wave5_partition_fetch_and_prepare_records() -> None:
+    """Cover partition._fetch_existing_clusters_for_targets and partition._prepare_records edge cases."""
+    from fused_engine.cluster.incremental import partition as pt_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert (
+            pt_mod._fetch_existing_clusters_for_targets(
+                con=con,
+                clusters_table="missing_cl",
+                new_records=[{"unique_id": "u1", "candidate_links": [{"target_uid": "t1"}]}],
+                edges_by_uid={},
+            )
+            == {}
+        )
+        con.execute(
+            "CREATE TABLE cl_bare (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_bare VALUES ('c1', '1'), ('c_t', 't1'), ('c_ex', 't_extra');"
+        )
+        # Default is_ms=False keeps bare '1' and excludes self-target; shared t1 across recs & edges; extra_targets kept
+        res_def = pt_mod._fetch_existing_clusters_for_targets(
+            con,
+            "cl_bare",
+            [
+                {
+                    "unique_id": "1",
+                    "source_dataset": "src_a",
+                    "candidate_links": [{"target_uid": "t1"}, {"target_uid": "t_extra"}],
+                }
+            ],
+            {"1": [{"target_uid": "t1"}]},
+            extra_targets={"t_extra"},
+        )
+        assert res_def == {"t1": "c_t", "t_extra": "c_ex"}
+        res_ex = pt_mod._fetch_existing_clusters_for_targets(con, "cl_bare", [], {}, extra_targets={"t_extra"})
+        assert res_ex == {"t_extra": "c_ex"}
+
+        # Mixed-case canon map + pending_bridge_uids + is_ms=True vs is_ms=False
+        con.execute(
+            "CREATE TABLE cl_ms (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_ms VALUES ('c_sa', 'SalesA:1'), ('c_b', 'SrcB:2'), ('c_p', 'SrcA:9');"
+        )
+        res_ms = pt_mod._fetch_existing_clusters_for_targets(
+            con=con,
+            clusters_table="cl_ms",
+            new_records=[
+                {
+                    "unique_id": "1",
+                    "source_dataset": "SrcA",
+                    "candidate_links": [{"target_uid": "srca:1"}, {"target_uid": "srca:9"}, {"target_uid": "srcb:2"}],
+                }
+            ],
+            edges_by_uid={},
+            is_ms=True,
+            pending_bridge_uids={"SrcA:9"},
+        )
+        assert res_ms == {"srcb:2": "c_b"}
+        res_cm = pt_mod._fetch_existing_clusters_for_targets(
+            con=con,
+            clusters_table="cl_ms",
+            new_records=[],
+            edges_by_uid={"x": [{"target_uid": "salesa:1"}]},
+            is_ms=False,
+            source_canon_map={"a": "SalesA"},
+        )
+        assert res_cm == {"salesa:1": "c_sa"}
+    finally:
+        con.close()
+
+    # _prepare_records source_uid_map, default_uid_lowers, uuid[:8], blank rec_src, qual_u < raw_u, and identity
+    prep1 = pt_mod._prepare_records(
+        [
+            {"source_dataset": "c", "a_id": "keep_a", "ext_id": "10", "id": "orig_id"},
+            {"source_dataset": "   ", "ext_id": None, "id": None},
+        ],
+        is_ms=True,
+        uid_cols=("a_id", "ext_id", "id"),
+        source_uid_map={"a": "a_id"},
+    )
+    assert (prep1[0]["a_id"], prep1[0]["ext_id"], prep1[0]["id"], prep1[0]["unique_id"]) == (
+        "keep_a",
+        "c:10",
+        "c:10",
+        "c:10",
+    )
+    assert prep1[1]["id"] is None
+    assert len(prep1[1]["unique_id"]) == 8
+
+    prep_blank_ss = pt_mod._prepare_records(
+        [{"source_dataset": "   ", "ext_id": None, "id": None}],
+        is_ms=False,
+        uid_cols=("ext_id",),
+        source_uid_map={"a": "a_id"},
+    )
+    assert prep_blank_ss[0]["id"] is None
+    assert len(prep_blank_ss[0]["unique_id"]) == 8
+
+    prep_lt = pt_mod._prepare_records(
+        [{"source_dataset": "a", "ext_id": "z", "id": "orig_id"}], is_ms=True, uid_cols=("ext_id", "id")
+    )
+    assert (prep_lt[0]["ext_id"], prep_lt[0]["id"]) == ("a:z", "a:z")
+
+    rec_id = {"unique_id": "a:1", "id": "keep"}
+    prep_same = pt_mod._prepare_records([rec_id], is_ms=False, source_canon_map={"a": "a"})
+    assert prep_same[0] is rec_id
+    assert prep_same[0]["id"] == "keep"
+
+
+def test_wave5_partition_links_and_adj_seams() -> None:
+    """Cover _link_cluster_id, _matched_cluster_weights_for_links, bridge/cl helpers, _build_batch_adj, and _merge_ml_links_into_qual."""
+    from fused_engine.cluster.incremental import partition as pt_mod
+
+    assert pt_mod._link_cluster_id({"target_uid": "SrcA:1"}, {}, {"srca:1": "c1"}, {}, is_ms=True) == "c1"
+    assert pt_mod._link_cluster_id({"target_uid": "SrcA:1"}, {}, {"srca:1": "c1"}, {}, is_ms=False) is None
+    assert (
+        pt_mod._link_cluster_id({"target_uid": "SalesA:1"}, {}, {"salesa:1": "c1"}, {"a": "SalesA"}, is_ms=False)
+        == "c1"
+    )
+
+    w_map = pt_mod._matched_cluster_weights_for_links(
+        [{"target_uid": "u1", "match_weight": None}, {"target_uid": "u2", "match_weight": 1.23456}],
+        {"u1": "c1", "u2": "c2"},
+        {},
+        {},
+        is_ms=False,
+    )
+    assert w_map == {"c1": 0.0, "c2": 1.2346}
+
+    assert (
+        pt_mod._is_bridge_target_link(lnk={"target_uid": None}, bridge_uids={"b1"}, src_canon_map={}, is_ms=True)
+        is False
+    )
+    assert (
+        pt_mod._is_bridge_target_link(
+            lnk={"target_uid": "SrcA:1"}, bridge_uids={"srca:1"}, src_canon_map={}, is_ms=True
+        )
+        is True
+    )
+    assert (
+        pt_mod._is_bridge_target_link(
+            lnk={"target_uid": "SalesA:1"}, bridge_uids={"salesa:1"}, src_canon_map={"a": "SalesA"}, is_ms=False
+        )
+        is True
+    )
+
+    b_item = pt_mod._build_bridge_item(
+        uid="a:1",
+        rec={},
+        qual=[{"target_uid": "t1", "match_weight": 1.23456}],
+        matched=["c1", "c2", "c3"],
+        src_canon_map={},
+        model_version="v1",
+        match_weights={"c1": 1.23456, "c2": 2.34567},
+    )
+    assert (b_item["src"], b_item["cluster_id_a"], b_item["cluster_id_b"]) == ("delta", "c1", "c2")
+    assert b_item["match_weights"] == {"c1": 1.2346, "c2": 2.3457}
+
+    assert pt_mod._pair_key_cmp(u="a", v="b", src_canon_map={}, is_ms=False) == ("a", "b")
+    assert (
+        pt_mod._is_cl_link(uid="a", lnk={"target_uid": None}, cl_keys={("a", "b")}, src_canon_map={}, is_ms=False)
+        is False
+    )
+
+    q_links = pt_mod._qualifying_record_links(
+        uid="u0",
+        cand_links=[{"target_uid": "cl1", "match_weight": 2.0}, {"target_uid": "u2", "match_weight": 1.0}],
+        src_canon_map={},
+        is_ms=False,
+        is_link_only=False,
+        threshold_weight=1.0,
+        cl_keys={("cl1", "u0")},
+    )
+    assert q_links == [{"target_uid": "u2", "match_weight": 1.0}]
+
+    adj_nc: list[set[int]] = [set(), set(), set()]
+    pt_mod._link_shared_new_cids(adj_nc, [{"c1"}, {"c1"}, {"c1"}])
+    assert (0 not in adj_nc[0], 0 in adj_nc[1], 0 in adj_nc[2]) == (True, True, True)
+
+    staged_ms: list[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]] = [
+        ({}, "SrcA:1", [{"target_uid": None}, {"target_uid": "srca:1"}, {"target_uid": "srca:2"}], {}),
+        ({}, "SrcA:2", [{"target_uid": "srca:1"}], {}),
+    ]
+    adj_ms = pt_mod._build_batch_adj(staged=staged_ms, src_canon_map={}, is_ms=True)
+    assert adj_ms == [{1}, {0}]
+    assert pt_mod._build_batch_adj(staged=staged_ms, src_canon_map={}, is_ms=False) == [set(), set()]
+    staged_260: list[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]] = [
+        ({}, f"u{i}", [], {}) for i in range(260)
+    ]
+    staged_260[257] = ({}, "u257", [{"target_uid": "u257"}, {"target_uid": "u258"}], {})
+    adj_260 = pt_mod._build_batch_adj(staged=staged_260, src_canon_map={}, is_ms=False)
+    assert (257 not in adj_260[257], 258 in adj_260[257]) == (True, True)
+
+    comp_staged: list[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]] = [
+        ({}, "u0", [{"target_uid": "u1"}], {"c1": 2.0}),
+        ({}, "u1", [{"target_uid": "u0"}], {}),
+        ({}, "u2", [], {"c1": 2.0, "c2": 3.0}),
+    ]
+    b_comps = pt_mod._find_batch_bridge_components(staged=comp_staged, src_canon_map={}, is_ms=False)
+    assert 2 in b_comps
+
+    merged = pt_mod._merge_ml_links_into_qual(
+        uid="u0",
+        qual=[{"target_uid": None}, {"target_uid": "u1"}],
+        ml_links=[
+            {"target_uid": "b1"},
+            {"target_uid": "cl1"},
+            {"target_uid": None},
+            {"target_uid": "u1"},
+            {"target_uid": "u2"},
+        ],
+        src_canon_map={},
+        is_ms=False,
+        bridge_uids={"b1"},
+        cl_keys={("cl1", "u0")},
+    )
+    assert [m["target_uid"] for m in merged] == [None, "u1", "u2"]
+    assert [
+        m["target_uid"]
+        for m in pt_mod._merge_ml_links_into_qual(
+            uid="u0",
+            qual=[],
+            ml_links=[{"target_uid": "u2"}],
+            src_canon_map={},
+            is_ms=False,
+            bridge_uids={"b1"},
+            cl_keys=set(),
+        )
+    ] == ["u2"]
+
+
+def test_wave5_partition_stage_targets_subthreshold_and_full() -> None:
+    """Cover _stage_partition_inputs, _collect_in_batch_targets, _subthreshold_record_links, and _partition_incremental_records."""
+    from fused_engine.cluster.incremental import partition as pt_mod
+
+    staged_ci, _ = pt_mod._stage_partition_inputs(
+        recs=[
+            {
+                "unique_id": "1",
+                "source_dataset": "SrcA",
+                "candidate_links": [{"target_uid": "srca:9", "match_weight": 2.0}],
+            }
+        ],
+        edges_by_uid={},
+        existing_cl={"SrcA:9": "c1"},
+        uid_cols=(),
+        src_uid_map={},
+        src_canon_map={},
+        is_ms=True,
+        is_link_only=False,
+        threshold_weight=0.0,
+        bridge_uids=set(),
+        in_job_new_cids=set(),
+        ml_links_by_uid=None,
+    )
+    assert staged_ci[0][3] == {"c1": 2.0}
+    staged_no_ci, _ = pt_mod._stage_partition_inputs(
+        recs=[{"unique_id": "u1", "candidate_links": [{"target_uid": "srca:9", "match_weight": 2.0}]}],
+        edges_by_uid={},
+        existing_cl={"SrcA:9": "c1"},
+        uid_cols=(),
+        src_uid_map={},
+        src_canon_map={},
+        is_ms=False,
+        is_link_only=False,
+        threshold_weight=0.0,
+        bridge_uids=set(),
+        in_job_new_cids=set(),
+    )
+    assert staged_no_ci[0][3] == {}
+
+    tgt_staged: list[tuple[dict[str, Any], str, list[dict[str, Any]], dict[str, float]]] = [
+        ({}, "u0", [{"target_uid": "b1"}, {"target_uid": "skip_t"}], {}),
+        ({}, "u1", [{"target_uid": None}, {"target_uid": "b1"}, {"target_uid": "t1"}], {}),
+    ]
+    assert pt_mod._collect_in_batch_targets(
+        staged=tgt_staged, bridge_comp_w={0: {"c1": 1.0}}, bridge_uids={"b1"}, src_canon_map={}, is_ms=False
+    ) == {"t1"}
+
+    sub = pt_mod._subthreshold_record_links(
+        recs=[
+            {"name": "no_uid"},
+            {
+                "unique_id": "a:1",
+                "source_dataset": "a",
+                "candidate_links": [
+                    {"target_uid": None, "match_weight": -1.0},
+                    {"target_uid": "a:2", "match_weight": -1.0},
+                    {"target_uid": "b:1", "match_weight": -1.0},
+                    {"target_uid": "b:2", "match_weight": 0.0},
+                    {"target_uid": "b:3", "match_weight": 2.0},
+                    {"target_uid": "b:br", "match_weight": -2.0},
+                ],
+            },
+        ],
+        edges_by_uid={},
+        uid_cols=(),
+        src_uid_map={},
+        src_canon_map={},
+        is_ms=True,
+        is_link_only=True,
+        threshold_weight=0.0,
+        bridge_uids={"b:br"},
+    )
+    assert sub == {"a:1": [{"target_uid": "b:1", "match_weight": -1.0}]}
+    sub_all = pt_mod._subthreshold_record_links(
+        recs=[
+            {
+                "unique_id": "a:1",
+                "source_dataset": "a",
+                "candidate_links": [{"target_uid": "a:2", "match_weight": -1.0}],
+            }
+        ],
+        edges_by_uid={},
+        uid_cols=(),
+        src_uid_map={},
+        src_canon_map={},
+        is_ms=True,
+        is_link_only=False,
+        threshold_weight=0.0,
+        bridge_uids=set(),
+    )
+    assert sub_all == {"a:1": [{"target_uid": "a:2", "match_weight": -1.0}]}
+
+    # Default is_link_only=False keeps same-source; bridge_comp_w adds bridge_uids; rescored_prior_uids keeps node in sg_records
+    ass_p, br_p, _, sg_p = pt_mod._partition_incremental_records(
+        [
+            {
+                "unique_id": "a:b0",
+                "source_dataset": "a",
+                "candidate_links": [
+                    {"target_uid": "a:10", "match_weight": 2.0},
+                    {"target_uid": "b:20", "match_weight": 2.0},
+                ],
+            },
+            {
+                "unique_id": "a:r1",
+                "source_dataset": "a",
+                "candidate_links": [{"target_uid": "a:b0", "match_weight": 2.0}],
+            },
+            {
+                "unique_id": "a:r2",
+                "source_dataset": "a",
+                "candidate_links": [{"target_uid": "a:10", "match_weight": 2.0}],
+            },
+            {"unique_id": "a:r_res", "source_dataset": "a"},
+            {"unique_id": "a:s_alone", "source_dataset": "a"},
+        ],
+        {},
+        {"a:10": "c1", "b:20": "c2"},
+        (),
+        {},
+        {},
+        is_ms=True,
+        threshold_weight=0.0,
+        model_version="v1",
+        rescored_prior_uids={"a:r_res"},
+    )
+    assert len(br_p) == 2
+    assert [a["unique_id"] for a in ass_p if a["status"] == "singleton"] == ["a:s_alone"]
+    assert {u for u, _ in sg_p} == {"a:r2", "a:r_res"}
+
+
+def test_wave5_coordinator_helpers_and_collisions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover coordinator helper keyword-only seams, collision checks, early ML/CL, and bridge refresh."""
+    from fused_engine.cluster.incremental import coordinator as co_mod
+    from fused_engine.storage.models import ModelVersion
+
+    assert co_mod._is_incremental_link_only(store=None, cfg=None, model_version="v1", is_ms=False) is False
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert (
+            co_mod._fetch_prior_clusters_for_uids(
+                con=con, clusters_table="missing_cl", rescored_pairs=[("u1", "u1")], is_ms=False, source_canon_map=None
+            )
+            == {}
+        )
+        con.execute(
+            "CREATE TABLE cl_c (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_c VALUES ('c1', 'SrcA:1'), ('c1__s2', 'other')"
+        )
+        assert co_mod._fetch_prior_clusters_for_uids(
+            con=con, clusters_table="cl_c", rescored_pairs=[("srca:1", "1")], is_ms=True, source_canon_map=None
+        ) == {"srca:1": "c1"}
+
+        assert co_mod._resolve_non_subgraph_cid_collisions(
+            con=con,
+            clusters_table="missing_cl",
+            assigned=[{"unique_id": "u1", "cluster_id": "c1", "status": "singleton"}],
+            touched_cids=set(),
+            is_ms=False,
+            source_canon_map=None,
+        ) == {"c1"}
+
+        non_intern_bp = "".join(["bridge", "_pending"])
+        items = [
+            {"unique_id": "srca:1", "cluster_id": "c1", "status": "singleton"},
+            {"unique_id": "u_s", "cluster_id": "c1", "status": "singleton"},
+            {"unique_id": "u_a", "cluster_id": "c1", "status": "active"},
+            {"unique_id": "u_o", "cluster_id": "c1", "status": "singleton"},
+            {"unique_id": "u_bp", "cluster_id": "c1", "status": non_intern_bp},
+        ]
+        # Item 0 alone keeps c1 when matched via use_cmp=True; item 1/2 alone with touched_cids={"c1"} keep c1
+        assert co_mod._resolve_non_subgraph_cid_collisions(
+            con, "cl_c", [dict(items[0])], set(), is_ms=True, source_canon_map=None
+        ) == {"c1"}
+        assert co_mod._resolve_non_subgraph_cid_collisions(
+            con, "missing_cl", [dict(items[1]), dict(items[2])], {"c1"}, is_ms=False, source_canon_map=None
+        ) == {"c1", "c1__s1"}
+        # Collide on c1 (used_cids), c1__s1 (touched_cids), c1__s2 (cid_owners), c1__s3 (all 3) -> c1__s4
+        con.execute("INSERT INTO cl_c VALUES ('c1__s3', 'z')")
+        ass_col = [
+            {"unique_id": "u0", "cluster_id": "c1", "status": "singleton"},
+            {"unique_id": "u1", "cluster_id": "c1", "status": non_intern_bp},
+        ]
+        used = co_mod._resolve_non_subgraph_cid_collisions(
+            con, "cl_c", ass_col, {"c1__s1", "c1__s3"}, is_ms=False, source_canon_map=None
+        )
+        assert used == {"c1__s4", "c1__s5"}
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "coord_mlcl") as st:
+        st.initialize_layout("CoordMlcl")
+        with st.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, settings_json={}))
+        co_mod._validate_explicit_incremental_model_version(st, "")
+        with st.uow() as sess:
+            sess.add(LabelSet(id="ls1", name="default", kind="manual"))
+            sess.flush()
+            sess.add_all(
+                [
+                    Label(
+                        label_set_id="ls1",
+                        uid_l="b",
+                        src_l="default",
+                        uid_r="a",
+                        src_r="default",
+                        clerical_match_score=0.0,
+                        reviewer="h",
+                        queue_source="manual",
+                    ),
+                    Label(
+                        label_set_id="ls1",
+                        uid_l="a",
+                        src_l="default",
+                        uid_r="a",
+                        src_r="default",
+                        clerical_match_score=1.0,
+                        reviewer="h",
+                        queue_source="manual",
+                    ),
+                    Label(
+                        label_set_id="ls1",
+                        uid_l="u1",
+                        src_l="default",
+                        uid_r="".join(["u", "1"]),
+                        src_r="default",
+                        clerical_match_score=1.0,
+                        reviewer="h",
+                        queue_source="manual",
+                    ),
+                    Label(
+                        label_set_id="ls1",
+                        uid_l="c",
+                        src_l="default",
+                        uid_r="d",
+                        src_r="default",
+                        clerical_match_score=1.0,
+                        reviewer="h",
+                        queue_source="manual",
+                    ),
+                    Label(
+                        label_set_id="ls1",
+                        uid_l="u1",
+                        src_l="default",
+                        uid_r="u2",
+                        src_r="default",
+                        clerical_match_score=1.0,
+                        reviewer="h",
+                        queue_source="manual",
+                    ),
+                ]
+            )
+        recs_ml = [{"unique_id": "u1"}]
+        _, cl_k, ml_by_u, _ = co_mod._load_early_mlcl_for_batch(
+            store=st,
+            recs=recs_ml,
+            uid_cols=(),
+            src_uid_map={},
+            src_canon_map={},
+            is_ms=False,
+            use_sbl=False,
+            threshold_weight=0.5,
+            cfg=None,
+        )
+        assert cl_k == {("a", "b")}
+        assert ml_by_u == {"u1": [{"target_uid": "u2", "match_weight": 100000.5}]}
+        _, _, ml_neg, _ = co_mod._load_early_mlcl_for_batch(
+            store=st,
+            recs=recs_ml,
+            uid_cols=(),
+            src_uid_map={},
+            src_canon_map={},
+            is_ms=False,
+            use_sbl=False,
+            threshold_weight=-2.0,
+            cfg=None,
+        )
+        assert ml_neg["u1"][0]["match_weight"] == 100000.0
+        monkeypatch.setattr(
+            "fused_engine.cluster.runner.resolve_store_mlcl_pairs",
+            lambda *a, **kw: ([("b", "a")], [("a", "a"), ("b", "a"), ("u1", "u2")]),
+        )
+        _, _, ml_ba, _ = co_mod._load_early_mlcl_for_batch(
+            store=st,
+            recs=[{"unique_id": "b"}, {"unique_id": "u1"}],
+            uid_cols=(),
+            src_uid_map={},
+            src_canon_map={},
+            is_ms=False,
+            use_sbl=False,
+            threshold_weight=0.0,
+            cfg=None,
+        )
+        assert ml_ba == {"u1": [{"target_uid": "u2", "match_weight": 100000.0}]}
+        monkeypatch.setattr("fused_engine.cluster.runner.resolve_store_mlcl_pairs", lambda *a, **kw: ([], [("b", "a")]))
+        _, _, ml_ba2, _ = co_mod._load_early_mlcl_for_batch(
+            store=st,
+            recs=[{"unique_id": "b"}],
+            uid_cols=(),
+            src_uid_map={},
+            src_canon_map={},
+            is_ms=False,
+            use_sbl=False,
+            threshold_weight=0.0,
+            cfg=None,
+        )
+        assert ml_ba2 == {"b": [{"target_uid": "a", "match_weight": 100000.0}]}
+
+    # _refresh_bridges_after_rescore: 3 clusters rounded to 4 decimals + collapsed non-bridge (mw is None) + len(mw)==1
+    bridges_ref: list[dict[str, Any]] = [
+        {
+            "uid": "b1",
+            "src": None,
+            "candidate_cluster_ids": ["c1", "c2"],
+            "match_weights": {},
+            "cluster_id_a": "c1",
+            "cluster_id_b": "c2",
+        },
+        {
+            "uid": "b2",
+            "src": None,
+            "candidate_cluster_ids": ["c1", "c2"],
+            "match_weights": {},
+            "cluster_id_a": "c1",
+            "cluster_id_b": "c2",
+        },
+    ]
+    co_mod._refresh_bridges_after_rescore(
+        bridges=bridges_ref,
+        recs=[
+            {
+                "unique_id": "b1",
+                "candidate_links": [
+                    {"target_uid": "x1", "match_weight": 1.12345},
+                    {"target_uid": "x2", "match_weight": 2.34567},
+                    {"target_uid": "x3", "match_weight": 3.0},
+                ],
+            },
+            {"unique_id": "b2", "candidate_links": [{"target_uid": "x1", "match_weight": 1.0}]},
+        ],
+        edges_by_uid={},
+        existing_cl={"x1": "c1", "x2": "c2", "x3": "c3"},
+        sg_ass=[],
+        uid_cols=(),
+        src_uid_map={},
+        src_canon_map={},
+        is_ms=False,
+        is_link_only=False,
+        threshold_weight=0.0,
+        pending_bridge_uids=set(),
+        in_job_new_cids=set(),
+    )
+    assert bridges_ref[0]["candidate_cluster_ids"] == ["c1", "c2", "c3"]
+    assert bridges_ref[0]["match_weights"]["c1"] == 1.1235
+    monkeypatch.setattr(co_mod, "_find_batch_bridge_components", lambda *a, **kw: {0: {"c1": 1.0}})
+    b_one = [
+        {
+            "uid": "b1",
+            "src": None,
+            "candidate_cluster_ids": ["c1", "c2"],
+            "match_weights": {"c1": 1.0, "c2": 2.0},
+            "cluster_id_a": "c1",
+            "cluster_id_b": "c2",
+        }
+    ]
+    co_mod._refresh_bridges_after_rescore(
+        bridges=b_one,
+        recs=[{"unique_id": "b1"}],
+        edges_by_uid={},
+        existing_cl={},
+        sg_ass=[],
+        uid_cols=(),
+        src_uid_map={},
+        src_canon_map={},
+        is_ms=False,
+        is_link_only=False,
+        threshold_weight=0.0,
+        pending_bridge_uids=set(),
+        in_job_new_cids=set(),
+    )
+    assert b_one[0]["candidate_cluster_ids"] == ["c1", "c2"]
+
+
+def test_wave5_coordinator_match_subgraph_seams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover match_incremental_subgraph defaults, method gates, rescored collisions, br_exclude, and empty persist."""
+    from fused_engine.cluster.incremental import coordinator as co_mod
+
+    with ProjectStore(tmp_path / "coord_sub") as st:
+        st.initialize_layout("CoordSub")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'x1'), ('c2', 'x2'), ('c_prior', 'u_res'), ('c_both', 'u_both'), ('c_t', 'x_t'); "
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('u_res', 'x1', 4.0, 0.94);"
+            )
+            # Default threshold_weight=0.0: 0.5 joins, -0.5 is singleton
+            r_def = co_mod.match_incremental_subgraph(
+                con=con, store=st, new_records=[_lnk("n_pos", ("x1", 0.5)), _lnk("n_neg", ("x1", -0.5))], persist=False
+            )
+            by_u = {a["unique_id"]: a for a in r_def["assigned"]}
+            assert by_u["n_pos"]["status"] == "joined"
+            assert by_u["n_neg"]["status"] == "singleton"
+
+            # method="connected_components" queues bridge; non-interned "single_best_links" skips bridge; neither triggers correlation
+            r_cc = co_mod.match_incremental_subgraph(
+                con=con,
+                store=st,
+                new_records=[_lnk("br_m", ("x1", 2.0), ("x2", 2.0))],
+                method="connected_components",
+                persist=False,
+            )
+            assert len(r_cc["bridges_queued"]) == 1
+            r_sbl = co_mod.match_incremental_subgraph(
+                con=con,
+                store=st,
+                new_records=[_lnk("br_sbl", ("x1", 2.0), ("x2", 2.0))],
+                method="".join(["single_best", "_links"]),
+                persist=False,
+            )
+            assert r_sbl["bridges_queued"] == []
+
+            # force_rescore rescored_prior_cids collision with touched_cids | rescored_prior_cids
+            r_col = co_mod.match_incremental_subgraph(
+                con=con,
+                store=st,
+                new_records=[
+                    {"unique_id": "u_res", "candidate_links": []},
+                    {"unique_id": "u_both", "candidate_links": []},
+                    _lnk("b_touch", ("x_t", 2.0), ("u_both", 2.0)),
+                    _lnk("c_prior", ("x1", 2.0), ("x2", 2.0)),
+                    _lnk("c_both", ("x1", 2.0), ("x2", 2.0)),
+                ],
+                force_rescore=True,
+                persist=False,
+            )
+            col_by_u = {a["unique_id"]: a["cluster_id"] for a in r_col["assigned"]}
+            assert col_by_u["c_prior"] != "c_prior"
+            assert col_by_u["c_both"] != "c_both"
+        finally:
+            con.close()
+
+    with ProjectStore(tmp_path / "coord_excl") as st_e:
+        st_e.initialize_layout("CoordExcl")
+        st_e.write_config(
+            {
+                **st_e.read_config(),
+                "link_mode": "link_and_dedupe",
+                "sources": [{"name": "SalesA", "alias": "a"}, {"name": "SalesB", "alias": "b"}],
+            }
+        )
+        con_e = st_e.get_duckdb_cursor()
+        try:
+            con_e.execute(
+                "CREATE TABLE src_SalesA (unique_id VARCHAR, name VARCHAR); "
+                "CREATE TABLE src_SalesB (unique_id VARCHAR, name VARCHAR); "
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('c1', 'SalesA:x1'), ('c2', 'SalesB:x2'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+            )
+            from fused_engine.cluster.incremental_subgraph import recluster as _recl_mod
+
+            seen_sg: list[tuple[set[str], dict[str, Any] | None]] = []
+            orig_recl = _recl_mod._recluster_induced_subgraph
+
+            def _spy_recl(*a: Any, **kw: Any) -> Any:
+                seen_sg.append((set(kw["exclude_nodes"]), kw["neg_links_by_uid"]))
+                return orig_recl(*a, **kw)
+
+            monkeypatch.setattr(co_mod, "_recluster_induced_subgraph", _spy_recl)
+            monkeypatch.setattr(co_mod, "_load_pending_bridge_uids", lambda *a, **kw: {"SalesA:pb1", "salesa:pb1"})
+            co_mod.match_incremental_subgraph(
+                con=con_e,
+                store=st_e,
+                new_records=[
+                    {"unique_id": "s1", "source_dataset": "a", "candidate_links": []},
+                    {
+                        "unique_id": "b1",
+                        "source_dataset": "a",
+                        "candidate_links": [
+                            {"target_uid": "SalesA:x1", "match_weight": 2.0},
+                            {"target_uid": "SalesB:x2", "match_weight": 2.0},
+                        ],
+                    },
+                    {
+                        "unique_id": "x_new",
+                        "source_dataset": "a",
+                        "candidate_links": [
+                            {"target_uid": "SalesA:x1", "match_weight": 2.0},
+                            {"target_uid": "SalesA:s1", "match_weight": -2.0},
+                            {"target_uid": "SalesA:b1", "match_weight": -2.0},
+                            {"target_uid": "SalesA:pb1", "match_weight": -2.0},
+                        ],
+                    },
+                ],
+                method="correlation_clustering",
+                persist=False,
+            )
+            excl, neg = seen_sg[0]
+            assert "SalesA:b1" in excl
+            assert "SalesA:s1" not in excl
+            assert neg is not None
+            neg_targets = {it["target_uid"] for it in neg["SalesA:x_new"]}
+            assert neg_targets == {"SalesA:s1"}
+
+            # Empty new_records with persist=True still persists clusters parquet (force_clusters_persist=True)
+            co_mod.match_incremental_subgraph(con=con_e, store=st_e, new_records=[], persist=True)
+            assert (st_e.project_dir / "cache" / "clusters_v0001.parquet").is_file()
+        finally:
+            con_e.close()
+
+
+def test_wave5_scoring_splink_score_tf_seams(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover splink_score TF lookup creation and column filtering seams."""
+    import importlib
+
+    from fused_engine.cluster.incremental_scoring import splink_score as ss_mod
+
+    _c = importlib.import_module("fused_engine.splink_layer._compat")
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('1', 'Alice')")
+        con.execute("CREATE TABLE nv (unique_id VARCHAR, name VARCHAR); INSERT INTO nv VALUES ('2', 'Bob')")
+        assert (
+            ss_mod._create_inc_tf_temp_table(
+                con=con, ex_views={}, col="name", tf_view="tf_name", tmp_tf="tmp_tf_name", extra_views=("nv",)
+            )
+            is True
+        )
+
+        class _FakeLinker:
+            def __init__(self, cols: list[str]) -> None:
+                self._cols = cols
+
+        monkeypatch.setattr(_c, "linker_tf_column_names", lambda _lnk: ["bad col!", "name"])
+        reg_cols: list[str] = []
+
+        def _reg_tf(_l: Any, _c2: Any, tbl: str, col: str) -> str:
+            reg_cols.append(col)
+            return tbl
+
+        monkeypatch.setattr(_c, "register_linker_tf_lookup", _reg_tf)
+        con.execute("DROP TABLE tmp_tf_name")
+        tmp_tf_list: list[str] = []
+        ss_mod._ensure_incremental_tf_lookups(
+            con=con, linker=_FakeLinker([]), ex_views={}, tf_sdfs=[], temp_tf_tbls=tmp_tf_list, new_view="nv"
+        )
+        assert reg_cols == ["name"]
+        assert tmp_tf_list == ["_fused_inc_tf_name"]
+        con.execute("DROP TABLE _fused_inc_tf_name")
+        ss_mod._ensure_incremental_tf_lookups(
+            con=con,
+            linker=_FakeLinker([]),
+            ex_views={"a": "src_a"},
+            tf_sdfs=[],
+            temp_tf_tbls=tmp_tf_list,
+            new_view=None,
+        )
+        assert reg_cols == ["name", "name"]
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_predict_calls_seams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _run_splink_predict_calls retain_intermediate=False and ex_arg len==1 vs len==2."""
+    import importlib
+
+    import splink.comparison_library as cl
+
+    from fused_engine.cluster.incremental_scoring import splink_score as ss_mod
+
+    _c = importlib.import_module("fused_engine.splink_layer._compat")
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE ex_a AS SELECT '1' AS unique_id, 'Alice' AS name")
+        con.execute("CREATE TABLE ex_b AS SELECT '2' AS unique_id, 'Alice' AS name")
+        con.execute("CREATE TABLE nv_p AS SELECT '3' AS unique_id, 'Alice' AS name")
+        cmp_obj: Any = cl.ExactMatch("name").get_comparison("duckdb")
+        s_cmp = cmp_obj.as_dict()
+        settings_p = {
+            "link_type": "link_and_dedupe",
+            "unique_id_column_name": "unique_id",
+            "comparisons": [s_cmp],
+            "blocking_rules_to_generate_predictions": ['l."name" = r."name"'],
+            "retain_matching_columns": True,
+            "retain_intermediate_calculation_columns": True,
+        }
+        lnk1 = create_splink_linker(con, {"a": "ex_a"}, settings_p, temp_dir=tmp_path, validate_settings=False)
+        lnk2 = create_splink_linker(
+            con, {"a": "ex_a", "b": "ex_b"}, settings_p, temp_dir=tmp_path, validate_settings=False
+        )
+        new_sdf1 = lnk1._db_api.register(con.table("nv_p"), table_name="__new_p1", dataset_display_name="delta")
+        new_sdf2 = lnk2._db_api.register(con.table("nv_p"), table_name="__new_p2", dataset_display_name="delta")
+        seen_ex_args: list[Any] = []
+        orig_clone = _c.clone_linker_with_settings
+
+        def _spy_clone(lnk: Any, **kw: Any) -> Any:
+            cloned = orig_clone(lnk, **kw)
+            orig_pb = cloned.inference.predict_between
+
+            def _pb(ex_a: Any, *args: Any, **kwa: Any) -> Any:
+                seen_ex_args.append(ex_a)
+                return orig_pb(ex_a, *args, **kwa)
+
+            monkeypatch.setattr(cloned.inference, "predict_between", _pb)
+            return cloned
+
+        monkeypatch.setattr(_c, "clone_linker_with_settings", _spy_clone)
+        w1, b1 = ss_mod._run_splink_predict_calls(lnk1, {"a": "ex_a"}, new_sdf1, 1, None)
+        assert w1 is None
+        assert b1 is not None
+        assert "gamma_name" not in sqlutil.describe_cols(con, b1.physical_name)
+        assert not isinstance(seen_ex_args[0], list)
+        _, b2 = ss_mod._run_splink_predict_calls(lnk2, {"a": "ex_a", "b": "ex_b"}, new_sdf2, 1, None)
+        assert b2 is not None
+        assert isinstance(seen_ex_args[1], list)
+        assert len(seen_ex_args[1]) == 2
+        _c.drop_sdfs(b1, b2, new_sdf1, new_sdf2, force=True)
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_splink_score_driver_and_find_missing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _score_unscored_with_splink bounds/defaults/cleanup and _find_missing_link_edges seams."""
+    import importlib
+
+    from fused_engine.cluster.incremental_scoring import splink_score as ss_mod
+
+    _c = importlib.import_module("fused_engine.splink_layer._compat")
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE src_a (cust_pk VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('1', 'Alice')")
+        cfg_c = {
+            "unique_id_column_name": "cust_pk",
+            "comparisons": [
+                {
+                    "output_column_name": "name",
+                    "comparison_levels": [
+                        {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+                        {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.99, "u_probability": 0.01},
+                        {"sql_condition": "ELSE", "m_probability": 0.01, "u_probability": 0.99},
+                    ],
+                }
+            ],
+            "blocking": ['l."name" = r."name"'],
+        }
+        assert (
+            ss_mod._score_unscored_with_splink(
+                con=con,
+                unscored=[],
+                ent_tbls=["src_a"],
+                edges_by_uid={},
+                store=None,
+                cfg=cfg_c,
+                threshold_weight=0.0,
+                model_version="v1",
+                is_ms=False,
+                uid_cols=("cust_pk",),
+                src_uid_map={},
+                src_canon_map={},
+            )
+            == []
+        )
+        assert (
+            ss_mod._score_unscored_with_splink(
+                con=con,
+                unscored=[{"cust_pk": "2", "name": "Bob"}],
+                ent_tbls=[],
+                edges_by_uid={},
+                store=None,
+                cfg=cfg_c,
+                threshold_weight=0.0,
+                model_version="v1",
+                is_ms=False,
+                uid_cols=("cust_pk",),
+                src_uid_map={},
+                src_canon_map={},
+            )
+            == []
+        )
+
+        # len(unscored)==2, ent_tbls=[], keep_subthreshold=False drops <-8.0; edge_idx populated; raw_new unregistered
+        my_idx: dict[str, dict[str, dict[str, Any]]] = {}
+        eb_2: dict[str, list[dict[str, Any]]] = {}
+        seen_linker_kw: list[tuple[bool, Path, str]] = []
+        from fused_engine.splink_layer.predict import create_splink_linker as orig_create
+
+        orig_drop = _c.drop_sdfs
+        seen_force: list[bool] = []
+
+        def _spy_create(c: Any, views: Any, settings: Any, *, temp_dir: Any, validate_settings: bool = True) -> Any:
+            seen_linker_kw.append((validate_settings, Path(temp_dir), next(iter(views.values()))))
+            return orig_create(c, views, settings, temp_dir=temp_dir, validate_settings=validate_settings)
+
+        def _spy_drop(*sdfs: Any, **kw: Any) -> Any:
+            seen_force.append(bool(kw.get("force")))
+            return orig_drop(*sdfs, **kw)
+
+        monkeypatch.setattr(ss_mod, "create_splink_linker", _spy_create)
+        monkeypatch.setattr(_c, "drop_sdfs", _spy_drop)
+
+        rows_2 = ss_mod._score_unscored_with_splink(
+            con=con,
+            unscored=[{"cust_pk": "2", "name": "Alice"}, {"cust_pk": "3", "name": "Bob"}],
+            ent_tbls=[],
+            edges_by_uid=eb_2,
+            store=None,
+            cfg=cfg_c,
+            threshold_weight=0.0,
+            model_version="v1",
+            is_ms=False,
+            uid_cols=("cust_pk",),
+            src_uid_map={},
+            src_canon_map={},
+            edge_idx=my_idx,
+        )
+        assert rows_2 == []
+        assert seen_linker_kw[0][0] is False
+        assert len(seen_linker_kw[0][2].removeprefix("_fused_inc_new_")) == 8
+        assert all(seen_force)
+        tok = seen_linker_kw[0][2].removeprefix("_fused_inc_new_")
+        with pytest.raises(duckdb.CatalogException):
+            con.execute(f'SELECT 1 FROM "_fused_inc_new_raw_{tok}"')
+
+        # Disk store temp_dir vs in-memory store temp_dir
+        with ProjectStore(tmp_path / "ss_disk") as st_d, ProjectStore(":memory:") as st_m:
+            st_d.initialize_layout("SsDisk")
+            st_m.initialize_layout("SsMem")
+            seen_linker_kw.clear()
+            ss_mod._score_unscored_with_splink(
+                con=con,
+                unscored=[{"cust_pk": "4", "name": "Alice"}],
+                ent_tbls=["src_a"],
+                edges_by_uid={},
+                store=st_d,
+                cfg=cfg_c,
+                threshold_weight=0.0,
+                model_version="v1",
+                is_ms=False,
+                uid_cols=("cust_pk",),
+                src_uid_map={},
+                src_canon_map={},
+                edge_idx=my_idx,
+            )
+            assert seen_linker_kw[-1][1] == st_d.temp_dir
+            assert "4" in my_idx
+            ss_mod._score_unscored_with_splink(
+                con=con,
+                unscored=[{"cust_pk": "5", "name": "Alice"}],
+                ent_tbls=["src_a"],
+                edges_by_uid={},
+                store=st_m,
+                cfg=cfg_c,
+                threshold_weight=0.0,
+                model_version="v1",
+                is_ms=False,
+                uid_cols=("cust_pk",),
+                src_uid_map={},
+                src_canon_map={},
+            )
+            assert seen_linker_kw[-1][1] != getattr(st_m, "temp_dir", None)
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_find_missing_link_edges_seams() -> None:
+    """Cover _find_missing_link_edges defaults, object() store, rescored_uids_out rules, and missing_cmp."""
+    from fused_engine.cluster.incremental_scoring import splink_score as ss_mod
+
+    cfg_c = {
+        "unique_id_column_name": "cust_pk",
+        "comparisons": [
+            {
+                "output_column_name": "name",
+                "comparison_levels": [
+                    {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+                    {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.99, "u_probability": 0.01},
+                    {"sql_condition": "ELSE", "m_probability": 0.01, "u_probability": 0.99},
+                ],
+            }
+        ],
+        "blocking": ['l."name" = r."name"'],
+    }
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE src_a (cust_pk VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('1', 'Alice')")
+        con.execute(
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('u_ev', '99', 4.0)"
+        )
+        res_obj_store = ss_mod._find_missing_link_edges(
+            con=con,
+            existing_edges_table="scored_pairs",
+            new_records=[{"unique_id": "u1"}],
+            store=object(),  # type: ignore[arg-type]
+            cfg=None,
+            uid_cols=("unique_id",),
+        )
+        assert res_obj_store == {}
+        ro_false: list[tuple[str, str]] = []
+        ss_mod._find_missing_link_edges(
+            con=con,
+            existing_edges_table="scored_pairs",
+            new_records=[{"cust_pk": "6", "name": "Alice"}],
+            cfg=cfg_c,
+            rescored_uids_out=ro_false,
+        )
+        assert ro_false == []
+        ss_mod._find_missing_link_edges(
+            con=con,
+            existing_edges_table="scored_pairs",
+            new_records=[{"cust_pk": "u_ev", "name": "Zed"}],
+            cfg=cfg_c,
+            force_rescore=True,
+            rescored_uids_out=None,
+        )
+        ro_ss_colon: list[tuple[str, str]] = []
+        eb_ev = ss_mod._find_missing_link_edges(
+            con=con,
+            existing_edges_table="scored_pairs",
+            new_records=[{"cust_pk": "src:1", "name": "Alice"}, {"cust_pk": "u_ev", "name": "Zed"}],
+            cfg=cfg_c,
+            is_ms=False,
+            force_rescore=True,
+            rescored_uids_out=ro_ss_colon,
+        )
+        assert ("src:1", "src:1") in ro_ss_colon
+        assert "u_ev" not in eb_ev
+
+        ro_ms_colon: list[tuple[str, str]] = []
+        ss_mod._find_missing_link_edges(
+            con=con,
+            existing_edges_table="scored_pairs",
+            new_records=[
+                {"cust_pk": "1:2", "source_dataset": "a", "name": "Alice"},
+                {"cust_pk": "a:3", "source_dataset": "a", "name": "Alice"},
+            ],
+            cfg=cfg_c,
+            is_ms=True,
+            force_rescore=True,
+            rescored_uids_out=ro_ms_colon,
+        )
+        assert ro_ms_colon == [("a:1:2", "1:2"), ("a:3", "3")]
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_views_seams(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover incremental_scoring.views CI/coerce/link_type/macro selection seams."""
+    from fused_engine.cluster.incremental_scoring import views as vw_mod
+
+    assert vw_mod._ci_record_val({"z_col": "wrong", "b_col": "right"}, "B_COL") == "right"
+    assert vw_mod._coerce_pyarrow_col([True, False], "") == [True, False]
+    assert vw_mod._coerce_pyarrow_col([1, 2.5, "x"], "") == ["1", "2.5", "x"]
+
+    seen_nt: list[int] = []
+    orig_rlt = sqlutil.resolve_link_type
+
+    def _spy_rlt(c: Any, n: int) -> str:
+        seen_nt.append(n)
+        return orig_rlt(c, n)
+
+    monkeypatch.setattr(sqlutil, "resolve_link_type", _spy_rlt)
+    assert (
+        vw_mod._resolve_incremental_link_type(settings=None, cfg={"link_mode": "link_only"}, is_ms=False, n_tables=0)
+        == "dedupe_only"
+    )
+    assert vw_mod._resolve_incremental_link_type(settings=None, cfg=None, is_ms=True, n_tables=2) == "dedupe_only"
+    assert seen_nt == [2]
+    assert "TRY_CAST" in vw_mod._src_col_fallback_expr("city", "BIGINT", {"city": ("city", "VARCHAR")}, "n")
+
+    m_miss = {
+        "id": "m0",
+        "name": "m0",
+        "input_column": "missing",
+        "output_column": "name__clean",
+        "steps": [{"type": "lower"}],
+    }
+    m_hit = {
+        "id": "m1",
+        "name": "m1",
+        "input_column": "city",
+        "output_column": "city__clean",
+        "steps": [{"type": "lower"}],
+    }
+    m_pop = {
+        "id": "m2",
+        "name": "m2",
+        "input_column": "name",
+        "output_column": "name__clean",
+        "steps": [{"type": "lower"}],
+    }
+    assert vw_mod._select_applicable_macros({"macros": (m_hit,)}, ["city"], []) == []
+    assert [
+        m.id for m in vw_mod._select_applicable_macros({"macros": [m_miss, m_hit]}, ["city"], [{"name__clean": "a"}])
+    ] == ["m1"]
+    assert [m.id for m in vw_mod._select_applicable_macros({"macros": [m_pop]}, ["name"], [{"name__clean": "a"}])] == [
+        "m2"
+    ]
+
+    con = duckdb.connect(":memory:")
+    try:
+        # Lookup macro with store=object() (no project_dir) keeps syn=None
+        con.execute("CREATE TABLE src_lk (unique_id VARCHAR, name VARCHAR); INSERT INTO src_lk VALUES ('1', 'Bob')")
+        m_lk = {
+            "id": "ml",
+            "name": "ml",
+            "input_column": "name",
+            "output_column": "name__lk",
+            "steps": [{"type": "synonym_replace", "params": {"category": "person_names"}}],
+        }
+        bad_store: Any = object()
+        assert (
+            vw_mod._compile_src_stem_macros(con, bad_store, {"macros": [m_lk]}, "lk", ["unique_id", "name"], "norm_lk")
+            is True
+        )
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_views_build_and_unshadowed_seams(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover views existing/new view building, unshadowed SQL, uppercase cols, and TIMESTAMP types."""
+    import datetime as dt
+
+    from fused_engine.cluster.incremental_scoring import views as vw_mod
+
+    m_pop = {
+        "id": "m2",
+        "name": "m2",
+        "input_column": "NAME",
+        "output_column": "NAME__clean",
+        "steps": [{"type": "lower"}],
+    }
+    con = duckdb.connect(":memory:")
+    try:
+        # Uppercase column NAME (< '__row') + matching types -> no TRY_CAST in extra_sql; custom tbl_src_map; dynamic tbl_uid
+        con.execute(
+            'CREATE TABLE src_up (unique_id VARCHAR, __row BIGINT, "NAME" VARCHAR, age BIGINT); '
+            "INSERT INTO src_up VALUES ('1', 0, 'Alice', 30), ('2', 1, 'Bob', 40); "
+            'CREATE TABLE norm_up (unique_id VARCHAR, "NAME" VARCHAR, age BIGINT); '
+            "INSERT INTO norm_up VALUES ('1', 'Alice', 30)"
+        )
+        m_row = {
+            "id": "mr",
+            "name": "mr",
+            "input_column": "__row",
+            "output_column": "__row__clean",
+            "steps": [{"type": "lower"}],
+        }
+        cr_tmp: list[str] = []
+        norm_up = vw_mod._maybe_normalize_existing_src_tbl(
+            con, None, {"macros": [m_pop, m_row]}, "src_up", 0, "t", cr_tmp
+        )
+        assert norm_up == "_fused_inc_exn_0_t"
+        assert "NAME__clean" in sqlutil.describe_cols(con, norm_up)
+        assert "__row__clean" not in sqlutil.describe_cols(con, norm_up)
+
+        monkeypatch.setattr(sqlutil, "resolve_input_tables", lambda c, cfg_in: {"SalesA": "norm_up"})
+        views_ex, ucols_ex, cr_v, cr_t = vw_mod._build_existing_splink_views(
+            con=con,
+            store=None,
+            ent_tbls=["norm_up"],
+            cfg={"sources": [{"name": "SalesA", "table": "norm_up"}]},
+            src_canon_map={},
+            is_ms=False,
+            uid_col="unique_id",
+            tok="v5",
+        )
+        assert list(views_ex) == ["SalesA"]
+        monkeypatch.undo()
+        extra_sql = vw_mod._unshadowed_src_select_sql(
+            con=con,
+            store=None,
+            norm_tbl="norm_up",
+            norm_uid="unique_id",
+            canon_src="SalesA",
+            union_cols=ucols_ex,
+            cfg=None,
+            src_canon_map={},
+            is_ms=False,
+            uid_col="unique_id",
+            tok="v5u",
+            idx=0,
+            created_tbls=cr_t,
+        )
+        assert extra_sql is not None
+        assert "TRY_CAST" not in extra_sql
+
+        # _materialize_new_base_table + _build_new_splink_view with TIMESTAMP (> 'SQLNULL') and eff_uid_cols=("unique_id",)
+        base_t, raw_a, cr_n = vw_mod._materialize_new_base_table(
+            con=con,
+            store=None,
+            cfg=None,
+            unscored=[{"unique_id": "1", "ts": dt.datetime(2025, 1, 1, 12, 0, tzinfo=dt.UTC)}],
+            uid_col="unique_id",
+            qual_u_list=["1"],
+            src_list=["delta"],
+            tok="mn1",
+        )
+        assert base_t == "src__fused_inc_d_mn1"
+        con.unregister(raw_a)
+        for t in [*cr_tmp, *cr_t, *cr_n]:
+            sqlutil.drop_rel(con, t)
+        for v in cr_v:
+            con.execute(f'DROP VIEW IF EXISTS "{v}"')
+
+        vn_ts, raw_ts, _, eff_ts, cr_ts = vw_mod._build_new_splink_view(
+            con,
+            [{"unique_id": "1", "ts": dt.datetime(2025, 1, 1, 12, 0, tzinfo=dt.UTC)}],
+            {},
+            uid_col="unique_id",
+            eff_uid_cols=("unique_id",),
+            src_uid_map={},
+            src_canon_map={},
+            is_ms=False,
+            tok="ts1",
+        )
+        assert "unique_id" not in eff_ts
+        assert eff_ts["ts"][1] == "TIMESTAMP WITH TIME ZONE"
+        con.execute(f'DROP VIEW IF EXISTS "{vn_ts}"')
+        con.unregister(raw_ts)
+        for t in cr_ts:
+            sqlutil.drop_rel(con, t)
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_edge_index_seams() -> None:
+    """Cover edge_index keyword-only seams, bounds, and SQL UID normalization."""
+    from fused_engine.cluster.incremental_scoring import edge_index as ei_mod
+
+    eb: dict[str, list[dict[str, Any]]] = {}
+    idx_e: dict[str, dict[str, dict[str, Any]]] = {}
+    ei_mod._owner_edge_index(
+        edges_by_uid=eb, owner_uid="u1", src_canon_map={}, use_cmp=False, is_ms=False, edge_idx=idx_e
+    )
+    ei_mod._upsert_edge_link(
+        edges_by_uid=eb, owner_uid="u1", target_uid="u2", mw_f=1.0, src_canon_map={}, is_ms=False, edge_idx=idx_e
+    )
+    ei_mod._record_pair_in_edges_by_uid(
+        edges_by_uid=eb,
+        q_to_raw={"u1": "u1"},
+        ul="u1",
+        ul_cmp="u1",
+        ur="u3",
+        ur_cmp="u3",
+        mw_f=2.0,
+        src_canon_map={},
+        is_ms=False,
+        within=False,
+        edge_idx=idx_e,
+    )
+    assert len(eb["u1"]) == 2
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE _sdf_ei AS SELECT 'a:1' AS unique_id_l, 'salesa:1' AS unique_id_r, 'SrcA' AS source_dataset_l, 'srca' AS source_dataset_r, 3.0::DOUBLE AS match_weight, 0.9::DOUBLE AS match_probability"
+        )
+        fake_sdf = type("_Sdf", (), {"physical_name": "_sdf_ei"})()
+        eb_ss: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._record_scored_sdf_edges(
+            con,
+            fake_sdf,
+            uid_col="unique_id",
+            is_ms=False,
+            src_canon_map={"a": "SalesA"},
+            q_to_raw={"a:1": "a:1"},
+            edges_by_uid=eb_ss,
+            within=False,
+            persisted_rows=[],
+        )
+        assert "a:1" in eb_ss
+        eb_ms: dict[str, list[dict[str, Any]]] = {}
+        con.execute("UPDATE _sdf_ei SET unique_id_l = '1', unique_id_r = '1'")
+        ei_mod._record_scored_sdf_edges(
+            con,
+            fake_sdf,
+            uid_col="unique_id",
+            is_ms=True,
+            src_canon_map={},
+            q_to_raw={"SrcA:1": "1"},
+            edges_by_uid=eb_ms,
+            within=False,
+            persisted_rows=[],
+        )
+        assert eb_ms == {}
+
+        con.execute(
+            "CREATE TABLE _fused_inc_edges_overlay (qual_uid_l VARCHAR, unique_id_l VARCHAR, qual_uid_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO _fused_inc_edges_overlay VALUES ('a:1', '1', 'b:2', '2', 4.0)"
+        )
+        ov_ms: dict[str, list[dict[str, Any]]] = {}
+        idx_ov: dict[str, dict[str, dict[str, Any]]] = {}
+        ei_mod._lookup_staged_overlay_edges(
+            con=con,
+            query_cmp=["a:1"],
+            cmp_to_raw={"a:1": "1"},
+            src_canon_map={},
+            is_ms=True,
+            edges_by_uid=ov_ms,
+            edge_idx=idx_ov,
+        )
+        assert ov_ms == {"1": [{"target_uid": "b:2", "match_weight": 4.0}]}
+        assert "1" in idx_ov
+        ov_ss: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_staged_overlay_edges(
+            con=con, query_cmp=["1"], cmp_to_raw={"1": "1"}, src_canon_map={}, is_ms=False, edges_by_uid=ov_ss
+        )
+        assert ov_ss == {"1": [{"target_uid": "2", "match_weight": 4.0}]}
+
+        con.execute(
+            "CREATE TABLE _fused_inc_rescored_uids (qual_uid VARCHAR, bare_uid VARCHAR); INSERT INTO _fused_inc_rescored_uids VALUES ('a:9', '9')"
+        )
+        assert ei_mod._load_staged_rescored_cmp(con=con, src_canon_map={}, is_ms=False) == {"9"}
+        u_ex = ei_mod._scored_edge_uid_exprs(
+            edge_cols={"source_dataset_l", "source_dataset_r"},
+            q_el='"unique_id_l"',
+            q_er='"unique_id_r"',
+            src_canon_map={"a": "SalesA", "b": "SalesB"},
+            is_ms=True,
+        )
+        u_no_sd = ei_mod._scored_edge_uid_exprs(
+            edge_cols={"unique_id_l", "unique_id_r"},
+            q_el='"unique_id_l"',
+            q_er='"unique_id_r"',
+            src_canon_map={"a": "SalesA", "b": "SalesB"},
+            is_ms=True,
+        )
+        assert con.execute(
+            f"SELECT {u_ex[2]}, {u_ex[3]} FROM (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 'a' AS source_dataset_l, 'b' AS source_dataset_r)"
+        ).fetchone() == ("salesa:1", "salesb:2")
+        assert con.execute(f"SELECT {u_no_sd[3]} FROM (SELECT 'b:2' AS unique_id_r)").fetchone() == ("salesb:2",)
+
+        con.execute(
+            "CREATE TABLE sp_ei (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO sp_ei VALUES ('1', '2', 3.0)"
+        )
+        ex_idx: dict[str, dict[str, dict[str, Any]]] = {}
+        eb_ex: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_existing_scored_edges(
+            con=con,
+            existing_edges_table="sp_ei",
+            query_cmp=["1"],
+            cmp_to_raw={"1": "1"},
+            eff_uid_cols=(),
+            src_canon_map={},
+            is_ms=False,
+            edges_by_uid=eb_ex,
+            edge_idx=ex_idx,
+        )
+        assert "1" in ex_idx
+        ei_mod._collect_explicit_rescored_links(
+            new_records=[{"unique_id": "1", "candidate_links": [{"target_uid": "2", "match_weight": 3.0}]}],
+            eff_uid_cols=(),
+            src_uid_map={},
+            src_canon_map={},
+            is_ms=False,
+            scored_rows_out=[],
+            rescored_uids_out=[],
+        )
+        assert (
+            ei_mod._record_needs_splink_scoring(
+                rec={"unique_id": "1", "name": "Alice"},
+                eff_uid_cols=(),
+                src_uid_map={},
+                src_canon_map={},
+                edges_by_uid={},
+                skip_cols={"unique_id"},
+                force_rescore=False,
+            )
+            is True
+        )
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_prior_settings_and_keyed_seams() -> None:
+    """Cover prior_and_settings fallback settings, prepare_linker_settings, and keyed prior table."""
+    from fused_engine.cluster.incremental_scoring import prior_and_settings as ps_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        fb = ps_mod._build_fallback_splink_settings(
+            union_cols={"name": ("name", "VARCHAR")},
+            unscored=[{"unique_id": "1", "name": "Alice"}],
+            link_type="dedupe_only",
+            uid_col="unique_id",
+        )
+        assert len(fb["comparisons"]) == 1
+        assert (
+            ps_mod._prepare_linker_settings(
+                loaded=None,
+                union_cols={"name": ("name", "VARCHAR")},
+                unscored=[{"unique_id": "1", "name": "Alice"}],
+                cfg=None,
+                is_ms=False,
+                n_ex=0,
+                uid_col="unique_id",
+            )
+            is not None
+        )
+
+        con.execute(
+            "CREATE TABLE pk_src (__fuse_prior_uid VARCHAR, \"NAME\" VARCHAR); INSERT INTO pk_src VALUES ('old', 'Alice')"
+        )
+        kt = ps_mod._materialize_keyed_prior_table(con, "pk_src", "t1", "x")
+        assert "NAME" in sqlutil.describe_cols(con, kt)
+        sqlutil.drop_rel(con, kt)
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_prior_only_predict_seams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _block_and_score_prior_inc and _run_prior_only_incremental_predict seams."""
+    import importlib
+
+    import splink.blocking_rule_library as brl
+
+    from fused_engine.cluster.incremental_scoring import prior_and_settings as ps_mod
+    from fused_engine.splink_layer.predict import create_splink_linker
+    from fused_engine.splink_layer.slt_scoring import drop_temp_views as orig_drop_tv
+
+    _c = importlib.import_module("fused_engine.splink_layer._compat")
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE pr_n (unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR); INSERT INTO pr_n VALUES ('1', 'a', 'Alice'), ('2', 'a', 'Alice')"
+        )
+        con.execute(
+            "CREATE TABLE pr_e (unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR); INSERT INTO pr_e VALUES ('0', 'b', 'Alice')"
+        )
+        pr_settings = {
+            "link_type": "link_and_dedupe",
+            "unique_id_column_name": "unique_id",
+            "probability_two_random_records_match": 0.5,
+            "comparisons": [],
+            "blocking_rules_to_generate_predictions": [brl.block_on("name")],
+        }
+        lnk_pr = create_splink_linker(con, {"b": "pr_e"}, pr_settings, temp_dir=tmp_path, validate_settings=False)
+        new_pr_sdf = lnk_pr._db_api.register(con.table("pr_n"), table_name="__new_pr", dataset_display_name="delta")
+        ex_pr_sdfs = list(lnk_pr._input_tables_dict.values())
+
+        seen_ps: list[tuple[bool, bool]] = []
+        orig_ps_cr = create_splink_linker
+        orig_ps_ds = _c.drop_sdfs
+        orig_drop_rel = sqlutil.drop_rel
+        dropped_rels: list[str] = []
+        dropped_tvs: list[str] = []
+
+        def _spy_ps_cr(*a: Any, **kw: Any) -> Any:
+            seen_ps.append((bool(kw.get("validate_settings")), False))
+            return orig_ps_cr(*a, **kw)
+
+        def _spy_ps_ds(*a: Any, **kw: Any) -> Any:
+            seen_ps.append((False, bool(kw.get("force"))))
+            return orig_ps_ds(*a, **kw)
+
+        def _spy_drop_rel(c: Any, n: str) -> None:
+            dropped_rels.append(n)
+            orig_drop_rel(c, n)
+
+        def _spy_drop_tv(c: Any, vs: list[str]) -> None:
+            dropped_tvs.extend(vs)
+            orig_drop_tv(c, vs)
+
+        monkeypatch.setattr(ps_mod, "create_splink_linker", _spy_ps_cr)
+        monkeypatch.setattr(_c, "drop_sdfs", _spy_ps_ds)
+        monkeypatch.setattr(sqlutil, "drop_rel", _spy_drop_rel)
+        monkeypatch.setattr(ps_mod, "drop_temp_views", _spy_drop_tv)
+
+        w_sdf = ps_mod._block_and_score_prior_inc(
+            con=con,
+            eff_lnk=lnk_pr,
+            inputs={"delta": "pr_n"},
+            sdict=pr_settings,
+            l_tbl="pr_n",
+            r_tbl="pr_n",
+            uc="unique_id",
+            mw=0.0,
+            mp=0.5,
+            between=False,
+            link_only=False,
+        )
+        assert len(w_sdf.physical_name.removeprefix("__splink__inc_pr_")) == 8
+        row_cnt = con.execute(f'SELECT COUNT(*) FROM "{w_sdf.physical_name}"').fetchone()
+        assert row_cnt is not None
+        assert row_cnt[0] == 1
+        assert seen_ps[0][0] is False
+        assert seen_ps[1][1] is True
+        assert len(dropped_rels) == 1
+        _c.drop_sdfs(w_sdf, new_pr_sdf, *ex_pr_sdfs, force=True)
+    finally:
+        con.close()
+
+
+def test_wave5_scoring_run_prior_only_predict_seams(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _run_prior_only_incremental_predict mw > threshold, non-interned link_only, and ex_tmp len."""
+    import importlib
+
+    import splink.blocking_rule_library as brl
+
+    from fused_engine.cluster.incremental_scoring import prior_and_settings as ps_mod
+    from fused_engine.splink_layer.predict import create_splink_linker
+    from fused_engine.splink_layer.slt_scoring import drop_temp_views as orig_drop_tv
+
+    _c = importlib.import_module("fused_engine.splink_layer._compat")
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE pr_n (unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR); INSERT INTO pr_n VALUES ('1', 'a', 'Alice'), ('2', 'a', 'Alice')"
+        )
+        con.execute(
+            "CREATE TABLE pr_e (unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR); INSERT INTO pr_e VALUES ('0', 'b', 'Alice')"
+        )
+        pr_settings = {
+            "link_type": "".join(["link", "_only"]),
+            "unique_id_column_name": "unique_id",
+            "probability_two_random_records_match": 0.5,
+            "comparisons": [],
+            "blocking_rules_to_generate_predictions": [brl.block_on("name")],
+        }
+        dropped_tvs: list[str] = []
+
+        def _spy_drop_tv(c: Any, vs: list[str]) -> None:
+            dropped_tvs.extend(vs)
+            orig_drop_tv(c, vs)
+
+        monkeypatch.setattr(ps_mod, "drop_temp_views", _spy_drop_tv)
+        lnk_lo = create_splink_linker(con, {"b": "pr_e"}, pr_settings, temp_dir=tmp_path, validate_settings=False)
+        new_pr_sdf = lnk_lo._db_api.register(con.table("pr_n"), table_name="__new_pr", dataset_display_name="delta")
+        ex_pr_sdfs = list(lnk_lo._input_tables_dict.values())
+
+        w_lo, b_lo = ps_mod._run_prior_only_incremental_predict(lnk_lo, ex_pr_sdfs, new_pr_sdf, 2, -1.0)
+        assert w_lo is not None
+        assert b_lo is not None
+        w_cnt = con.execute(f'SELECT COUNT(*) FROM "{w_lo.physical_name}"').fetchone()
+        b_cnt = con.execute(f'SELECT COUNT(*) FROM "{b_lo.physical_name}"').fetchone()
+        assert w_cnt is not None
+        assert w_cnt[0] == 0
+        assert b_cnt is not None
+        assert b_cnt[0] == 2
+        assert any(len(v.removeprefix("_fused_inc_expr_")) == 8 for v in dropped_tvs)
+        _c.drop_sdfs(w_lo, b_lo, new_pr_sdf, *ex_pr_sdfs, force=True)
+    finally:
+        con.close()
