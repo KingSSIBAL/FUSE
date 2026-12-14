@@ -3131,3 +3131,396 @@ def test_review_common_split_pair_id_mutation_boundaries() -> None:
     assert split_pair_id("1:2:c", known_uids={"1:2", "c"}) == (None, "1:2", None, "c")
     assert split_pair_id("a:b:1:a:b:2", known_sources={"a", "a:b"}) == ("a:b", "1", "a:b", "2")
     assert split_pair_id("a:1:a:2:a:3", known_sources={"a"}) == ("a", "1", "a", "2:a:3")
+
+
+@pytest.mark.asyncio
+async def test_export_worksheet_csv_hydration_truth_exclusion_and_errors(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify worksheet CSV export hydrates features, excludes truth/internal cols, sanitizes formulas, and enforces 404/422."""
+    from fused_engine.storage.models import Meta
+
+    assert (await client.post("/api/v1/review/rounds/missing_ws/export-worksheet")).json()["code"] == "ROUND_NOT_FOUND"
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_alpha (unique_id VARCHAR, first_name VARCHAR, tf_fn DOUBLE, gamma_fn INT, secret_meta VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_alpha VALUES ('1', '=SUM(A1)', 0.5, 2, 'hide1', 'c1'), ('2', 'Bob', 0.2, 1, 'hide2', 'c1'); "
+        "CREATE TABLE src_beta (unique_id VARCHAR, first_name VARCHAR, city VARCHAR, custom_truth VARCHAR); "
+        "INSERT INTO src_beta VALUES ('10', 'AdaB', NULL, 't1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_and_dedupe",
+            "truth_col": "secret_meta",
+            "sources": [
+                {"name": "alpha", "unique_id_col": "unique_id", "truth_col": "__none__"},
+                {"name": "beta", "unique_id_col": "unique_id", "truth_col": "custom_truth"},
+            ],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        meta.draft_config_json = {"truth_col": "cluster"}
+        s.add(meta)
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add_all(
+            [LabelSet(id="ls_ws_h", name="WsH", kind="human"), LabelSet(id="ls_ws_o", name="WsO", kind="holdout")]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ws_h",
+                    label_set_id="ls_ws_h",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["unparseable", "alpha:1:alpha:2", "alpha:2:beta:10"],
+                ),
+                ReviewRound(
+                    id="rr_ws_o",
+                    label_set_id="ls_ws_o",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["alpha:::1:::alpha:::2"],
+                    metrics_delta_json={"kind": "holdout_4band"},
+                ),
+            ]
+        )
+        s.flush()
+        # Swapped endpoints (alpha:2, alpha:1) + unsure (None score) on second pair
+        s.add_all(
+            [
+                Label(
+                    id="l_ws1",
+                    label_set_id="ls_ws_h",
+                    round_id="rr_ws_h",
+                    uid_l="2",
+                    src_l="src_alpha",
+                    uid_r="1",
+                    src_r="src_alpha",
+                    clerical_match_score=1.0,
+                    note="verified",
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="l_ws2",
+                    label_set_id="ls_ws_h",
+                    round_id="rr_ws_h",
+                    uid_l="10",
+                    src_l="beta",
+                    uid_r="2",
+                    src_r="alpha",
+                    clerical_match_score=None,
+                    note=None,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="l_wso",
+                    label_set_id="ls_ws_o",
+                    round_id="rr_ws_o",
+                    uid_l="1",
+                    src_l="alpha",
+                    uid_r="2",
+                    src_r="alpha",
+                    clerical_match_score=0.0,
+                    note="ho_note",
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+            ]
+        )
+        s.commit()
+
+    csv_dest = tmp_path / "ws_out.csv"
+    r_csv = await client.post(
+        "/api/v1/review/rounds/rr_ws_h/export-worksheet", json={"destination_path": str(csv_dest)}
+    )
+    assert r_csv.status_code == 200
+    body = r_csv.json()
+    assert (body["status"], body["round_id"], body["format"], body["row_count"]) == ("exported", "rr_ws_h", "csv", 2)
+    assert body["columns"] == [
+        "source_dataset_l",
+        "unique_id_l",
+        "source_dataset_r",
+        "unique_id_r",
+        "first_name_l",
+        "first_name_r",
+        "city_l",
+        "city_r",
+        "clerical_match_score",
+        "note",
+    ]
+    csv_txt = csv_dest.read_text(encoding="utf-8")
+    assert "'=SUM(A1)" in csv_txt
+    assert "verified" in csv_txt
+    assert "secret_meta" not in csv_txt
+    assert "custom_truth" not in csv_txt
+    assert "tf_fn" not in csv_txt
+
+    r_ho_csv = await client.post(
+        "/api/v1/review/rounds/rr_ws_o/export-worksheet",
+        json={"destination_path": str(tmp_path / "ho_ws.csv"), "format": "csv"},
+    )
+    assert r_ho_csv.status_code == 200
+    assert "ho_note" in (tmp_path / "ho_ws.csv").read_text(encoding="utf-8")
+
+    with patch("fused_engine.api.routers.review_oracle.worksheet.export_to_csv", side_effect=ValueError("bad write")):
+        r_err = await client.post(
+            "/api/v1/review/rounds/rr_ws_h/export-worksheet", json={"destination_path": str(csv_dest), "format": "csv"}
+        )
+    assert (r_err.status_code, r_err.json()["code"]) == (422, "INVALID_WORKSHEET_EXPORT")
+    assert r_err.json()["remediation"]
+
+
+@pytest.mark.asyncio
+async def test_export_worksheet_default_xlsx_and_empty_round(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify worksheet export defaults to .xlsx when req is omitted and handles 0-row rounds cleanly."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_a VALUES ('1', 'Ada'), ('2', 'Ada')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}], "link_mode": "dedupe_only"}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add(LabelSet(id="ls_xlsx", name="XlsxSet", kind="human"))
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr/xlsx:1",
+                    label_set_id="ls_xlsx",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["1:2"],
+                ),
+                ReviewRound(
+                    id="rr_empty_ws",
+                    label_set_id="ls_xlsx",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=[],
+                ),
+            ]
+        )
+        s.commit()
+
+    r_xlsx = await client.post("/api/v1/review/rounds/rr_empty_ws/export-worksheet")
+    assert r_xlsx.status_code == 200
+    bx = r_xlsx.json()
+    assert (bx["format"], bx["row_count"]) == ("xlsx", 0)
+    assert bx["path"].endswith("holdout_worksheet_rr_empty_ws.xlsx")
+
+    from pathlib import Path as RuntimePath
+
+    assert RuntimePath(bx["path"]).is_file()
+    assert RuntimePath(bx["path"]).stat().st_size > 0
+
+    r_empty_csv = await client.post(
+        "/api/v1/review/rounds/rr_empty_ws/export-worksheet",
+        json={"destination_path": str(tmp_path / "empty.csv"), "format": "csv"},
+    )
+    assert (r_empty_csv.status_code, r_empty_csv.json()["row_count"]) == (200, 0)
+
+
+@pytest.mark.asyncio
+async def test_auto_label_oracle_errors_candidate_parquet_and_unlabeled_truth(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify auto-label 404/400/422 guards, candidate parquet known_pairs lookup, meta truth_col fallback, and empty-anchor skips."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.storage.models import Meta
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ent (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_ent VALUES ('2', 'Ada', 'c1'), ('10', 'Ada2', 'c1'), ('20', 'Bob', 'c2')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR); "
+        "INSERT INTO scored_pairs VALUES ('2', '20')"
+    )
+    # Configured source name with 'src_' prefix triggers cs != src_name in truth lookup; link_mode omitted (eff_lt=None)
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "src_ent"}]})
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["10"], "unique_id_r": ["2"]}), rdir / "round_rr_ora_ok_candidates.parquet")
+
+    with temp_project_store.get_sqlite_session() as s:
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        meta.draft_config_json = {"truth_col": "nonexistent_truth_col"}
+        s.add(meta)
+        s.add_all(
+            [
+                LabelSet(id="ls_ora_e", name="OraE", kind="simulation"),
+                ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ora_ok",
+                    label_set_id="ls_ora_e",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["", "10:2", "2:10", "2:2", "999:10", "20", "20"],
+                ),
+                ReviewRound(
+                    id="rr_ora_nomatch",
+                    label_set_id="ls_ora_e",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["999:888"],
+                ),
+                ReviewRound(
+                    id="rr_ora_aborted",
+                    label_set_id="ls_ora_e",
+                    model_in_version="v1",
+                    status="aborted",
+                    record_ids_json=["10:2"],
+                ),
+            ]
+        )
+        s.flush()
+        # Pre-existing label for (2, 10) ensures seen_pairs deduplicates and canon_pair_key swaps ('10' vs '2')
+        s.add(
+            Label(
+                id="l_seen_ora",
+                label_set_id="ls_ora_e",
+                round_id="rr_ora_ok",
+                uid_l="10",
+                src_l="default",
+                uid_r="2",
+                src_r="default",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="manual",
+            )
+        )
+        s.commit()
+
+    assert (await client.post("/api/v1/review/rounds/missing_ora/auto-label")).json()["code"] == "ROUND_NOT_FOUND"
+    assert (await client.post("/api/v1/review/rounds/rr_ora_aborted/auto-label")).json()[
+        "code"
+    ] == "INVALID_ROUND_STATE"
+    assert (await client.post("/api/v1/review/rounds/rr_ora_nomatch/auto-label")).json()[
+        "code"
+    ] == "NO_TRUTH_LABELS_MATCHED"
+
+    with patch(
+        "fused_engine.api.routers.review.verify_truth_cluster_cardinality",
+        side_effect=ValueError("TRUTH_CLUSTER_EXPLOSION too big"),
+    ):
+        r_exp = await client.post("/api/v1/review/rounds/rr_ora_ok/auto-label")
+        assert (r_exp.status_code, r_exp.json()["code"]) == (422, "TRUTH_CLUSTER_EXPLOSION")
+
+    with patch("fused_engine.api.routers.review.verify_truth_cluster_cardinality", side_effect=ValueError("bad truth")):
+        r_inv = await client.post("/api/v1/review/rounds/rr_ora_ok/auto-label")
+        assert (r_inv.status_code, r_inv.json()["code"]) == (400, "INVALID_ORACLE")
+
+    r_ok = await client.post("/api/v1/review/rounds/rr_ora_ok/auto-label")
+    assert r_ok.status_code == 200
+    assert (r_ok.json()["status"], r_ok.json()["labeled_count"]) == ("ready_to_retrain", 2)
+
+    with temp_project_store.get_sqlite_session() as s:
+        lbls = list(s.query(Label).filter(Label.round_id == "rr_ora_ok").all())
+        assert len(lbls) == 2
+        added = next(lbl for lbl in lbls if lbl.id != "l_seen_ora")
+        assert (added.uid_l, added.uid_r, added.clerical_match_score, added.reviewer) == (
+            "2",
+            "20",
+            0.0,
+            "simulation_oracle",
+        )
+
+
+@pytest.mark.asyncio
+async def test_auto_label_without_scored_pairs_and_missing_truth_column(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify auto-label handles absent scored_pairs and raises MISSING_TRUTH_COLUMN when truth_col is __none__."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ent (unique_id VARCHAR, fn VARCHAR, cluster VARCHAR); INSERT INTO src_ent VALUES ('1', 'Ada', 'c1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "ent", "unique_id_col": "unique_id", "truth_col": "cluster"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_nosp", name="NoSP", kind="simulation"))
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_nosp", label_set_id="ls_nosp", model_in_version="v1", status="in_progress", record_ids_json=["1"]
+            )
+        )
+        s.commit()
+
+    r_nosp = await client.post("/api/v1/review/rounds/rr_nosp/auto-label")
+    assert r_nosp.status_code == 200
+    assert (r_nosp.json()["status"], r_nosp.json()["labeled_count"]) == ("ready_to_retrain", 0)
+
+    temp_project_store.update_config(
+        lambda cfg: cfg.update({"sources": [{"name": "ent", "unique_id_col": "unique_id", "truth_col": "__none__"}]})
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        rr = s.get(ReviewRound, "rr_nosp")
+        assert rr is not None
+        rr.status = "in_progress"
+        s.commit()
+    r_miss = await client.post("/api/v1/review/rounds/rr_nosp/auto-label")
+    assert (r_miss.status_code, r_miss.json()["code"]) == (400, "MISSING_TRUTH_COLUMN")
+    assert r_miss.json()["remediation"]
+
+    # Empty-anchor-only round and single-source 'default' fallback lookup_truth
+    con.execute(
+        "DROP TABLE src_ent; CREATE TABLE src_default (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_default VALUES ('1', 'c1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "default", "unique_id_col": "unique_id", "truth_col": "cluster"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ReviewRound(
+                id="rr_empty_anc",
+                label_set_id="ls_nosp",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=[""],
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_def_fb",
+                label_set_id="ls_nosp",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=["default:1:default:999"],
+            )
+        )
+        s.commit()
+    r_ea = await client.post("/api/v1/review/rounds/rr_empty_anc/auto-label")
+    assert (r_ea.status_code, r_ea.json()["code"]) == (422, "NO_TRUTH_LABELS_MATCHED")
+    r_df = await client.post("/api/v1/review/rounds/rr_def_fb/auto-label")
+    assert (r_df.status_code, r_df.json()["status"], r_df.json()["labeled_count"]) == (200, "ready_to_retrain", 0)
