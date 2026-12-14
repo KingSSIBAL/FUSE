@@ -4,17 +4,15 @@ import { exportSupportBundle, scrubDiagnosticText } from './diagnosticsBundle';
 
 const tauriDialogMocks = vi.hoisted(() => ({
   isTauri: vi.fn<() => boolean>(() => false),
-  save: vi.fn<() => Promise<string | null>>(async () => null),
-  exportDiagnosticsBundle: vi.fn<(p: string) => Promise<{ status: 'ok'; data: string } | { status: 'error'; error: string }>>(
-    async (p) => ({ status: 'ok', data: p }),
-  ),
+  exportDiagnosticsBundle: vi.fn<
+    (p: string | null) => Promise<{ status: 'ok'; data: string | null } | { status: 'error'; error: string }>
+  >(async (p) => ({ status: 'ok', data: p })),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({ isTauri: () => tauriDialogMocks.isTauri() }));
-vi.mock('@tauri-apps/plugin-dialog', () => ({ save: () => tauriDialogMocks.save() }));
 vi.mock('../bindings', () => ({
   commands: {
-    exportDiagnosticsBundle: (p: string) => tauriDialogMocks.exportDiagnosticsBundle(p),
+    exportDiagnosticsBundle: (p: string | null) => tauriDialogMocks.exportDiagnosticsBundle(p),
   },
 }));
 
@@ -130,7 +128,6 @@ describe('exportSupportBundle shell and error branches', () => {
   afterEach(() => {
     vi.restoreAllMocks();
     tauriDialogMocks.isTauri.mockReset().mockReturnValue(false);
-    tauriDialogMocks.save.mockReset().mockResolvedValue(null);
     tauriDialogMocks.exportDiagnosticsBundle.mockReset().mockImplementation(async (p) => ({ status: 'ok', data: p }));
   });
 
@@ -143,14 +140,14 @@ describe('exportSupportBundle shell and error branches', () => {
     expect(infoSpy).toHaveBeenCalledWith(expect.stringContaining('FUSE Desktop shell'));
 
     tauriDialogMocks.isTauri.mockReturnValue(true);
-    tauriDialogMocks.save.mockResolvedValueOnce(null);
+    tauriDialogMocks.exportDiagnosticsBundle.mockResolvedValueOnce({ status: 'ok', data: null });
     expect(await exportSupportBundle()).toBeNull();
+    expect(tauriDialogMocks.exportDiagnosticsBundle).toHaveBeenCalledWith(null);
 
-    tauriDialogMocks.save.mockResolvedValueOnce('C:/tmp/bundle.zip');
+    tauriDialogMocks.exportDiagnosticsBundle.mockResolvedValueOnce({ status: 'ok', data: 'C:/tmp/bundle.zip' });
     expect(await exportSupportBundle()).toBe('C:/tmp/bundle.zip');
     expect(okSpy).toHaveBeenCalledWith('Exported PII-redacted support bundle to C:/tmp/bundle.zip');
 
-    tauriDialogMocks.save.mockResolvedValueOnce('C:/tmp/fail.zip');
     tauriDialogMocks.exportDiagnosticsBundle.mockResolvedValueOnce({ status: 'error', error: 'disk full' });
     expect(await exportSupportBundle()).toBeNull();
     expect(errSpy).toHaveBeenCalledWith('Failed to export support bundle: disk full');

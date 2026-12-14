@@ -318,7 +318,7 @@ fn ensure_webview2_available_respects_simulation_env_and_drop_in_env() -> TestRe
         fs::write(drop_in.join("msedgewebview2.exe"), b"MZ")?;
 
         let _log_guard = EnvVarGuard::set("FUSE_LOG_DIR", &logs);
-        let _ci_guard = EnvVarGuard::set("CI", "true");
+        let _ni_guard = EnvVarGuard::set("FUSE_NONINTERACTIVE", "1");
         let _wv2_guard = EnvVarGuard::set("FUSE_WEBVIEW2_DIR", &drop_in);
 
         {

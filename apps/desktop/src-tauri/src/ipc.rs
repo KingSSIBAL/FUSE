@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 #![deny(clippy::unwrap_used)]
 
-use crate::diagnostics::build_diagnostics_bundle;
-use crate::paths::resolve_logs_dir;
+use crate::boot_log::format_utc_now;
+use crate::diagnostics::{build_diagnostics_bundle, resolve_confined_diagnostics_output_path};
+use crate::paths::{is_noninteractive, resolve_diagnostics_export_dir, resolve_logs_dir};
 use crate::supervisor::{
     AppState, EngineEndpoint, EngineRestarted, EngineWatchdogTripped, SupervisorError,
 };
@@ -60,22 +61,59 @@ pub async fn restart_engine<R: tauri::Runtime>(
 
 /// Tauri IPC command to export a PII-redacted `.zip` diagnostic bundle.
 ///
+/// In interactive desktop sessions, the destination `.zip` path is always chosen through a native
+/// Rust Save File dialog (`output_path` must be `None`; returns `Ok(None)` if cancelled).
+/// In explicit headless test mode (`FUSE_NONINTERACTIVE=1`), `output_path` is required and must
+/// resolve strictly inside the approved diagnostics export directory (`FUSE_DIAGNOSTICS_EXPORT_DIR`
+/// or the parent of `FUSE_LOG_DIR`) with no symlink/reparse traversal.
+///
 /// # Errors
-/// Returns an error string if the state lock is poisoned or writing the `.zip` archive fails.
+/// Returns an error string if the state lock is poisoned, the requested path is unapproved,
+/// or writing the `.zip` archive fails.
 #[tauri::command]
 #[specta::specta]
-pub async fn export_diagnostics_bundle(
-    output_path: String,
+pub async fn export_diagnostics_bundle<R: tauri::Runtime>(
+    app: tauri::AppHandle<R>,
+    output_path: Option<String>,
     state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
+) -> Result<Option<String>, String> {
     let ep = state
         .endpoint
         .read()
         .map_err(|_| SupervisorError::LockPoisoned.to_string())?
         .clone();
+    let noninteractive = is_noninteractive();
     tauri::async_runtime::spawn_blocking(move || {
-        build_diagnostics_bundle(Path::new(&output_path), &resolve_logs_dir(), ep.as_ref())
-            .map(|p| p.to_string_lossy().into_owned())
+        let target = if noninteractive {
+            let raw = output_path.ok_or_else(|| {
+                "outputPath is required in FUSE_NONINTERACTIVE=1 mode".to_string()
+            })?;
+            let allowed_root = resolve_diagnostics_export_dir();
+            resolve_confined_diagnostics_output_path(Path::new(&raw), &allowed_root)
+                .map_err(|e| e.to_string())?
+        } else {
+            if output_path.is_some() {
+                return Err(
+                    "Explicit outputPath is only permitted in FUSE_NONINTERACTIVE=1 mode"
+                        .to_string(),
+                );
+            }
+            let (_, timestamp_utc) = format_utc_now();
+            let date_prefix = timestamp_utc.get(..10).unwrap_or("bundle");
+            let default_name = format!("fuse-diagnostics-{date_prefix}.zip");
+            let Some(picked) = tauri_plugin_dialog::DialogExt::dialog(&app)
+                .file()
+                .set_title("Export PII-Redacted Support Bundle")
+                .set_file_name(&default_name)
+                .add_filter("ZIP Archive", &["zip"])
+                .blocking_save_file()
+            else {
+                return Ok(None);
+            };
+            picked.into_path().map_err(|e| e.to_string())?
+        };
+        build_diagnostics_bundle(&target, &resolve_logs_dir(), ep.as_ref())
+            .map(|p| Some(p.to_string_lossy().into_owned()))
             .map_err(|e| e.to_string())
     })
     .await
@@ -89,7 +127,7 @@ pub fn specta_builder<R: tauri::Runtime>() -> tauri_specta::Builder<R> {
         .commands(tauri_specta::collect_commands![
             get_engine_endpoint,
             restart_engine::<tauri::Wry>,
-            export_diagnostics_bundle,
+            export_diagnostics_bundle::<tauri::Wry>,
         ])
         .events(tauri_specta::collect_events![
             EngineRestarted,

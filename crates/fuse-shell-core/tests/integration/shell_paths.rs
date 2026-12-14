@@ -5,8 +5,9 @@ use crate::common::{unique_temp_dir, EnvVarGuard, TestResult, ENV_LOCK};
 use fuse_shell_core::diagnostics::scrub_sensitive_text;
 use fuse_shell_core::{
     configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, format_epoch_utc,
-    install_panic_hook, resolve_data_dir, resolve_logs_dir, resolve_portable_data_dir,
-    resolve_portable_temp_dir, PORTABLE_FLAG_FILE,
+    install_panic_hook, is_noninteractive, resolve_data_dir, resolve_diagnostics_export_dir,
+    resolve_logs_dir, resolve_portable_data_dir, resolve_portable_temp_dir,
+    DIAGNOSTICS_EXPORT_DIR_ENV, NONINTERACTIVE_ENV, PORTABLE_FLAG_FILE,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -230,6 +231,53 @@ fn test_portable_mode_redirects_data_logs_and_webview2_inside_data_dir() -> Test
         let _ = fs::remove_dir_all(&fresh_portable);
         Ok(())
     })();
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn test_noninteractive_ignores_ambient_ci_and_resolves_diagnostics_export_dir() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("noninteractive_env")?;
+    let logs = dir.join("logs");
+    let custom_export = dir.join("exports");
+    fs::create_dir_all(&logs)?;
+    fs::create_dir_all(&custom_export)?;
+
+    let res: TestResult = {
+        {
+            let _ni = EnvVarGuard::remove(NONINTERACTIVE_ENV);
+            let _ci = EnvVarGuard::set("CI", "1");
+            assert!(
+                !is_noninteractive(),
+                "Ambient CI=1 must never suppress dialogs without FUSE_NONINTERACTIVE"
+            );
+        }
+        {
+            let _ni = EnvVarGuard::set(NONINTERACTIVE_ENV, "1");
+            assert!(is_noninteractive());
+        }
+        {
+            let _ni = EnvVarGuard::set(NONINTERACTIVE_ENV, "true");
+            assert!(is_noninteractive());
+        }
+        {
+            let _ni = EnvVarGuard::set(NONINTERACTIVE_ENV, "0");
+            assert!(!is_noninteractive());
+        }
+        {
+            let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs);
+            let _exp_unset = EnvVarGuard::remove(DIAGNOSTICS_EXPORT_DIR_ENV);
+            assert_eq!(resolve_diagnostics_export_dir(), dir);
+            let _exp_blank = EnvVarGuard::set(DIAGNOSTICS_EXPORT_DIR_ENV, "   ");
+            assert_eq!(resolve_diagnostics_export_dir(), dir);
+            let _exp_set = EnvVarGuard::set(DIAGNOSTICS_EXPORT_DIR_ENV, &custom_export);
+            assert_eq!(resolve_diagnostics_export_dir(), custom_export);
+        }
+        Ok(())
+    };
     let _ = fs::remove_dir_all(&dir);
     res
 }

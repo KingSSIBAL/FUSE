@@ -4,7 +4,7 @@
 #![deny(clippy::unwrap_used)]
 
 use crate::boot_log::record_startup_error;
-use crate::paths::{find_drop_in_webview2_dir, resolve_logs_dir};
+use crate::paths::{find_drop_in_webview2_dir, is_noninteractive, resolve_logs_dir};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -286,7 +286,7 @@ pub fn show_missing_webview2_dialog(title: &str, message: &str) {
 pub fn ensure_webview2_available_with<FDetect, FDialog>(
     exe_dir: Option<&Path>,
     logs_dir: &Path,
-    is_ci: bool,
+    noninteractive: bool,
     detect: FDetect,
     show_dialog: FDialog,
 ) -> Result<WebView2Runtime, String>
@@ -303,7 +303,7 @@ where
         "Microsoft Edge WebView2 Runtime not found",
         &message,
     );
-    if !is_ci {
+    if !noninteractive {
         show_dialog(WEBVIEW2_MISSING_TITLE, &message);
     }
     Err(message)
@@ -312,7 +312,7 @@ where
 /// Verify that a drop-in or Evergreen `WebView2` runtime is available before initializing Tauri.
 ///
 /// Respects `FUSE_SIMULATE_MISSING_WEBVIEW2=1` as a deterministic test seam and suppresses the
-/// blocking Win32 dialog when `CI` is set.
+/// blocking Win32 dialog only when `FUSE_NONINTERACTIVE` is explicitly set (`"1"` or `"true"`).
 ///
 /// # Errors
 ///
@@ -326,12 +326,12 @@ pub fn ensure_webview2_available() -> Result<WebView2Runtime, String> {
     let drop_in = find_drop_in_webview2_dir(current_exe.as_deref());
     let evergreen_dirs = default_evergreen_install_dirs();
     let logs_dir = resolve_logs_dir();
-    let is_ci = std::env::var_os("CI").is_some();
+    let noninteractive = is_noninteractive();
 
     ensure_webview2_available_with(
         exe_dir,
         &logs_dir,
-        is_ci,
+        noninteractive,
         || {
             detect_webview2_runtime_with(
                 simulate_missing,

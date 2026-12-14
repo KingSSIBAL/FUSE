@@ -31,6 +31,8 @@ pub enum SupervisorError {
         #[source]
         source: serde_json::Error,
     },
+    #[error("Invalid FUSED_READY handshake: {0}")]
+    InvalidHandshake(String),
     #[error("Python sidecar exited prematurely with status {status}. Stderr: {stderr}")]
     PrematureExit { status: ExitStatus, stderr: String },
     #[error("Python sidecar closed stdout pipe unexpectedly. Stderr: {0}")]

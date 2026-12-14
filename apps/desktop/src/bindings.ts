@@ -24,10 +24,17 @@ export const commands = {
 	/**
 	 *  Tauri IPC command to export a PII-redacted `.zip` diagnostic bundle.
 	 * 
+	 *  In interactive desktop sessions, the destination `.zip` path is always chosen through a native
+	 *  Rust Save File dialog (`output_path` must be `None`; returns `Ok(None)` if cancelled).
+	 *  In explicit headless test mode (`FUSE_NONINTERACTIVE=1`), `output_path` is required and must
+	 *  resolve strictly inside the approved diagnostics export directory (`FUSE_DIAGNOSTICS_EXPORT_DIR`
+	 *  or the parent of `FUSE_LOG_DIR`) with no symlink/reparse traversal.
+	 * 
 	 *  # Errors
-	 *  Returns an error string if the state lock is poisoned or writing the `.zip` archive fails.
+	 *  Returns an error string if the state lock is poisoned, the requested path is unapproved,
+	 *  or writing the `.zip` archive fails.
 	 */
-	exportDiagnosticsBundle: (outputPath: string) => typedError<string, string>(__TAURI_INVOKE("export_diagnostics_bundle", { outputPath })),
+	exportDiagnosticsBundle: (outputPath: string | null) => typedError<string | null, string>(__TAURI_INVOKE("export_diagnostics_bundle", { outputPath })),
 };
 
 /** Events */

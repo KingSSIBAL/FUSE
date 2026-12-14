@@ -10,6 +10,52 @@ use std::path::{Path, PathBuf};
 /// Marker file beside `FUSE.exe` that activates self-contained portable mode.
 pub const PORTABLE_FLAG_FILE: &str = "portable.flag";
 
+/// Explicit opt-in environment variable suppressing blocking native dialogs in headless/CI runs.
+pub const NONINTERACTIVE_ENV: &str = "FUSE_NONINTERACTIVE";
+
+/// Optional override root directory for headless diagnostics bundle exports under `FUSE_NONINTERACTIVE=1`.
+pub const DIAGNOSTICS_EXPORT_DIR_ENV: &str = "FUSE_DIAGNOSTICS_EXPORT_DIR";
+
+/// Return `true` when `raw` enables a boolean env flag (`"1"` or `"true"`, ASCII case-insensitive).
+#[must_use]
+pub fn parse_env_flag(raw: Option<&str>) -> bool {
+    raw.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
+    })
+}
+
+/// Return `true` when `FUSE_NONINTERACTIVE` is explicitly set to `"1"` or `"true"`.
+///
+/// Unlike ambient `CI` env vars (which real users may have set in developer shells),
+/// this requires explicit opt-in before suppressing startup/close dialogs or allowing
+/// headless diagnostics export paths.
+#[must_use]
+pub fn is_noninteractive() -> bool {
+    let val = std::env::var(NONINTERACTIVE_ENV).ok();
+    parse_env_flag(val.as_deref())
+}
+
+/// Resolve the approved root directory for non-interactive diagnostics bundle exports.
+///
+/// Uses `FUSE_DIAGNOSTICS_EXPORT_DIR` when set and non-empty, otherwise the parent of
+/// `resolve_logs_dir()` (falling back to `resolve_logs_dir()` itself if it has no parent).
+#[must_use]
+pub fn resolve_diagnostics_export_dir() -> PathBuf {
+    if let Some(dir) = std::env::var(DIAGNOSTICS_EXPORT_DIR_ENV)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .map(PathBuf::from)
+    {
+        return dir;
+    }
+    let logs = resolve_logs_dir();
+    logs.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or(logs)
+}
+
 /// Detect portable mode from an executable path by checking for a sibling `portable.flag` file.
 /// Returns `Some(<exe_dir>)` when `portable.flag` exists as a regular file beside `exe_path`.
 #[must_use]
@@ -320,5 +366,23 @@ mod tests {
         std::env::remove_var(missing);
         let resolved = resolve_env_or_config_dir(missing, &["FUSE", "sub"]);
         assert!(resolved.ends_with(Path::new("FUSE").join("sub")));
+    }
+
+    #[test]
+    fn parse_env_flag_accepts_only_explicit_truthy_values() {
+        for truthy in ["1", " 1 ", "true", "TRUE", "True", "  true\t"] {
+            assert!(parse_env_flag(Some(truthy)), "expected true for {truthy:?}");
+        }
+        for falsy in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("false"),
+            Some("yes"),
+            Some("2"),
+        ] {
+            assert!(!parse_env_flag(falsy), "expected false for {falsy:?}");
+        }
     }
 }
