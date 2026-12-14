@@ -182,19 +182,11 @@ fn should_reject_cross_newline_close(
     if remaining_on_line % 2 == 1 {
         return true;
     }
-    if remaining_on_line == 0 {
-        if is_word_byte(bytes.get(after_close).copied())
-            && !is_adjacent_sql_keyword(bytes, after_close)
-        {
-            return true;
-        }
-        if is_opening_position(bytes, close_pos)
-            && !is_valid_sql_closing_follower(bytes, after_close)
-        {
-            return true;
-        }
+    if is_word_byte(bytes.get(after_close).copied()) && !is_adjacent_sql_keyword(bytes, after_close)
+    {
+        return true;
     }
-    false
+    is_opening_position(bytes, close_pos) && !is_valid_sql_closing_follower(bytes, after_close)
 }
 
 fn count_remaining_single_quotes_on_line(bytes: &[u8], close_pos: usize, line_end: usize) -> usize {
@@ -481,6 +473,27 @@ mod tests {
             ("a 'unclosed\nb E'O\\'Brien'", "a '?'\nb '?'"),
             ("a 'unclosed\nb 'secret'AS alias", "a '?'\nb '?'AS alias"),
             ("a 'unclosed\n' secret pii", "a '?'\n'?'"),
+            // Even remaining_on_line (>= 2) must still enforce word-follower & opening-position guards
+            (
+                "a 'unclosed\nb 'secret PII' c 'unclosed2",
+                "a '?'\nb '?' c '?'",
+            ),
+            (
+                "a 'unclosed\nb ' secret PII' c 'unclosed2",
+                "a '?'\nb '?' c '?'",
+            ),
+            (
+                "a $$unclosed\nb $$secret PII$$ c $$unclosed2",
+                "a '?'\nb '?' c '?'",
+            ),
+            (
+                "a 'unclosed\nINFO: 'secret PII' and users' data",
+                "a '?'\nINFO: '?' and users' data",
+            ),
+            (
+                "a 'unclosed\nINFO: don't touch 'secret'",
+                "a '?'\nINFO: don't touch '?'",
+            ),
             // Dollar-quote parity inversion cases
             ("a $$unclosed\nb $$closed$$ c", "a '?'\nb '?' c"),
             ("a $$unclosed\nb $$$$ c", "a '?'\nb '?' c"),
@@ -493,6 +506,10 @@ mod tests {
             ),
             // Legitimate multi-line literals still collapse cleanly
             ("WHERE a = 'line1\n' AND x = 1", "WHERE a = '?' AND x = 1"),
+            (
+                "WHERE a = 'line1\n' AND b = 'ok'",
+                "WHERE a = '?' AND b = '?'",
+            ),
             (
                 "WHERE a = 'line1\nline2' AND E'foo\\' bar'",
                 "WHERE a = '?' AND '?'",
