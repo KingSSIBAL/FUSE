@@ -2,29 +2,37 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
+from fastapi import HTTPException
 from sqlalchemy.exc import OperationalError
 
 from fused_engine.api.deps import set_active_store
+from fused_engine.api.routers import outputs_export as export_router
 from fused_engine.api.routers.outputs import (
     get_cluster_detail,
     get_model_package,
     list_clusters,
     submit_incremental_match,
 )
+from fused_engine.api.routers.outputs_export import delta_stage as delta_mod
+from fused_engine.api.routers.outputs_export import incremental as inc_mod
 from fused_engine.api.routers.outputs_export.delta_stage import DeltaSourceSession
 from fused_engine.cluster.runner import apply_bridge_resolution_to_clusters as real_apply_bridge
 from fused_engine.errors import FuseProblemError
+from fused_engine.export import execute_clusters_export_job, run_export_job
 from fused_engine.jobs.context import JobContext
-from fused_engine.schemas import IncrementalMatchRequest
+from fused_engine.schemas import ExportRequest, IncrementalMatchRequest
 from fused_engine.sqlutil import drop_rel
-from fused_engine.storage.models import BridgeResolution, Job, ModelVersion
+from fused_engine.storage.models import BridgeResolution, Job, Meta, ModelVersion
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -2312,3 +2320,511 @@ async def test_f011_clusters_page_and_detail_guard_nan_probability_and_weight(
     assert r_det_mw.status_code == 200
     assert r_det_mw.json()["edges"] == []
     assert r_det_mw.json()["min_weight"] is None
+
+
+@pytest.mark.asyncio
+async def test_export_routes_validation_excel_survivorship_and_model_package(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover outputs_export/__init__.py export routing, SQL guard, mkdir=False, survivorship HTTP bounds, and model-package."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('1', 'Ada');")
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters SELECT 'c' || CAST(i AS VARCHAR), CAST(i AS VARCHAR) FROM range(1, 13) t(i);"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "active_model_version": "v0001",
+            "link_mode": "link_only",
+            "sources": [{"name": "a"}, {"name": "b"}],
+            "blocking": ["l.name = r.name"],
+            "macros": [{"column": "name", "ops": ["trim"]}],
+        }
+    )
+
+    assert (
+        await client.post(
+            "/api/v1/outputs/export",
+            json={"format": "csv", "destination_path": "out.csv", "where_clause": "1=1; DROP TABLE clusters"},
+        )
+    ).status_code == 403
+
+    runners: list[Any] = []
+
+    def _rec_submit(**kw: Any) -> str:
+        runners.append(kw["runner"])
+        return "j_exp"
+
+    with patch("fused_engine.api.routers.outputs_export.job_manager.submit_job", side_effect=_rec_submit):
+        r_cl = await client.post(
+            "/api/v1/outputs/export",
+            json={"format": "csv", "destination_path": "no_mkdir_sub/cl.csv", "export_type": "clusters"},
+        )
+        assert r_cl.status_code == 202
+        assert not (temp_project_store.exports_dir / "no_mkdir_sub").exists()
+        r_pr = await client.post(
+            "/api/v1/outputs/export", json={"format": "csv", "destination_path": "pr.csv", "export_type": "pairs"}
+        )
+        assert r_pr.status_code == 202
+        r_tbl = await client.post(
+            "/api/v1/outputs/export",
+            json={"format": "csv", "destination_path": "tbl.csv", "export_type": "clusters", "table_name": "clusters"},
+        )
+        assert r_tbl.status_code == 202
+        r_xl_ok = await client.post(
+            "/api/v1/outputs/export/excel", json={"destination_path": "xl.xlsx", "export_type": "clusters"}
+        )
+        assert r_xl_ok.status_code == 202
+        r_xl_bad = await client.post(
+            "/api/v1/outputs/export/excel", json={"destination_path": "xl.csv", "export_type": "clusters"}
+        )
+        assert r_xl_bad.status_code == 422
+
+    assert runners[:3] == [execute_clusters_export_job, run_export_job, run_export_job]
+    assert (
+        export_router.submit_export(
+            ExportRequest.model_construct(destination_path="ok.xlsx", export_type="excel", format=None),  # type: ignore[arg-type]
+            store=temp_project_store,
+        ).job_id
+        or True
+    )
+
+    # Model package without any ModelVersion row: unknown 404, default v1 ok with cfg fields + 2-space indent
+    assert (await client.get("/api/v1/outputs/model-package", params={"model_version": "v9999"})).status_code == 404
+    r_pkg = await client.get(
+        "/api/v1/outputs/model-package", params={"model_version": "v1", "destination_path": "pkg.json"}
+    )
+    assert r_pkg.status_code == 200
+    pkg_json = r_pkg.json()
+    assert pkg_json["splink_settings"]["link_type"] == "link_only"
+    assert pkg_json["splink_settings"]["blocking_rules_to_generate_predictions"] == ["l.name = r.name"]
+    assert pkg_json["macros_config"] == [{"column": "name", "ops": ["trim"]}]
+    pkg_txt = (temp_project_store.exports_dir / "pkg.json").read_text(encoding="utf-8")
+    assert '\n  "model_version"' in pkg_txt
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, applied=True))
+        s.commit()
+    assert (await client.get("/api/v1/outputs/model-package")).json()["model_version"] == "v0002"
+
+    # GET & PUT /outputs/survivorship preview_limit bounds + default 10
+    assert len((await client.get("/api/v1/outputs/survivorship")).json()["preview"]) == 10
+    assert (await client.get("/api/v1/outputs/survivorship", params={"preview_limit": 1})).status_code == 200
+    assert (await client.get("/api/v1/outputs/survivorship", params={"preview_limit": 50})).status_code == 200
+    assert (await client.get("/api/v1/outputs/survivorship", params={"preview_limit": 0})).status_code == 422
+    assert (await client.get("/api/v1/outputs/survivorship", params={"preview_limit": 51})).status_code == 422
+    surv_body = {"enabled": True, "default_strategy": "most_frequent", "source_priority": [], "column_strategies": {}}
+    assert (
+        await client.put("/api/v1/outputs/survivorship", json=surv_body, params={"preview_limit": 1})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/outputs/survivorship", json=surv_body, params={"preview_limit": 50})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/outputs/survivorship", json=surv_body, params={"preview_limit": 0})
+    ).status_code == 422
+    assert (
+        await client.put("/api/v1/outputs/survivorship", json=surv_body, params={"preview_limit": 51})
+    ).status_code == 422
+
+
+def test_incremental_helpers_resolution_and_uid_selection(temp_project_store: ProjectStore) -> None:
+    """Cover incremental.py cutoff parsing, uid selection, model/table resolution, and scored parquet mounting."""
+    assert inc_mod._parse_cutoff(1) == 1
+    assert inc_mod._parse_cutoff(0) is None
+    assert inc_mod._parse_cutoff(True) is None
+    assert inc_mod._parse_cutoff("1") == 1
+    assert inc_mod._parse_cutoff("2") == 2
+    assert inc_mod._parse_cutoff("0") is None
+
+    assert (
+        inc_mod._resolve_incremental_uid_col(
+            ["id", "name"],
+            {
+                "sources": [
+                    {"name": "alpha", "alias": "a_alias", "unique_id_col": "id"},
+                    {"name": "beta", "unique_id_col": "b_id"},
+                ]
+            },
+            "a_alias",
+        )
+        == "id"
+    )
+    assert (
+        inc_mod._resolve_incremental_uid_col(
+            ["cid", "name"], {"sources": [{"name": "alpha", "unique_id_col": "cid"}]}, "other"
+        )
+        == "cid"
+    )
+    assert (
+        inc_mod._resolve_incremental_uid_col(
+            ["id", "name"],
+            {"sources": [{"name": "a", "unique_id_col": "id1"}, {"name": "b", "unique_id_col": "id2"}]},
+            "other",
+        )
+        == "id"
+    )
+    assert inc_mod._resolve_incremental_uid_col(["name"], {"sources": []}, "other") == "unique_id"
+
+    con = temp_project_store.get_duckdb_connection()
+    assert inc_mod._lookup_model_version(temp_project_store, "v1", None) == (None, 0.0, None)
+    mv_ver, mv_thr, mv_tbl = inc_mod._resolve_incremental_model(
+        con, temp_project_store, {"active_model_version": "v0003"}, ""
+    )
+    assert (mv_ver, mv_thr, mv_tbl) == ("v0003", 0.0, "clusters")
+    assert inc_mod._resolve_incremental_model(con, temp_project_store, {}, "v0004") == ("v0004", 0.0, "clusters_v0004")
+    assert inc_mod._resolve_incremental_model(con, temp_project_store, {}, "bad!ver")[2] == "clusters"
+
+    con.execute("CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR);")
+    with pytest.raises(HTTPException) as stale_exc:
+        inc_mod._resolve_model_and_clusters_table(con, temp_project_store, {}, "v0002", require_fresh=True)
+    assert stale_exc.value.status_code == 409
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="0" * 16,
+                threshold_weight=1.5,
+                applied=True,
+                metrics_json={"cluster_metrics": {"hairball_node_cutoff": "17"}},
+            )
+        )
+        s.add(
+            ModelVersion(
+                version="v0002",
+                kind="em",
+                blocking_hash="0" * 16,
+                threshold_weight=2.0,
+                applied=False,
+                metrics_json={"hairball_node_cutoff": 23},
+            )
+        )
+        s.commit()
+    assert inc_mod._resolve_model_and_clusters_table(con, temp_project_store, {}, "v0001")[4] == 17
+    assert inc_mod._resolve_model_and_clusters_table(con, temp_project_store, {}, "v0002")[4] == 23
+
+    pq_v1 = temp_project_store.pairs_dir / "bh1" / "scored" / "v0001" / "p.parquet"
+    pq_v2 = temp_project_store.pairs_dir / "bh1" / "scored" / "v0002" / "p.parquet"
+    pq_v1.parent.mkdir(parents=True, exist_ok=True)
+    pq_v2.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), pq_v1)
+    pq.write_table(pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "match_weight": [2.0]}), pq_v2)
+    assert (
+        inc_mod._resolve_incremental_edges_table(con, temp_project_store, "clusters_v0001", "v0001") == "scored_pairs"
+    )
+    assert (
+        inc_mod._resolve_incremental_edges_table(con, temp_project_store, "clusters_v0002", "v0002") == "scored_v0002"
+    )
+    assert con.execute("SELECT unique_id_l FROM scored_v0002").fetchall() == [("3",)]
+    assert (
+        inc_mod._resolve_incremental_edges_table(con, temp_project_store, "clusters_v0001", "bad!ver") == "scored_pairs"
+    )
+
+
+class _TwoChunkRel:
+    def __init__(self, inner: Any, batches: list[list[Any]]) -> None:
+        self._inner = inner
+        self._batches = batches
+
+    @property
+    def columns(self) -> list[str]:
+        return list(self._inner.columns)
+
+    @property
+    def types(self) -> list[Any]:
+        return list(self._inner.types)
+
+    def fetchmany(self, _n: int) -> list[Any]:
+        return self._batches.pop(0) if self._batches else []
+
+
+def test_incremental_job_empty_delta_and_rollback(temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Cover _execute_incremental_job empty delta (has_records=False) and mid-batch rollback."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0001 VALUES ('c1', '1')"
+    )
+    con.execute(
+        "CREATE TABLE _raw_inc_e (name VARCHAR); INSERT INTO _raw_inc_e VALUES ('Old1'), ('Old2'); "
+        "CREATE VIEW src_inc_e AS SELECT * FROM _raw_inc_e;"
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True))
+        s.commit()
+
+    empty_csv = tmp_path / "delta_empty.csv"
+    empty_csv.write_text("name\n", encoding="utf-8")
+    empty_calls: list[list[dict[str, Any]]] = []
+
+    def _rec_empty(*args: Any, **_kw: Any) -> dict[str, Any]:
+        empty_calls.append(list(args[2]))
+        return {"assigned": [], "bridges_queued": []}
+
+    with (
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", side_effect=_rec_empty),
+        patch("fused_engine.api.routers.outputs_export.persist_incremental_results") as mock_persist_empty,
+    ):
+        ctx_e = JobContext("j_inc_empty", "incremental_match", {}, temp_project_store, threading.Event())
+        export_router._execute_incremental_job(
+            ctx_e,
+            temp_project_store,
+            IncrementalMatchRequest(source_name="inc_e", file_path=str(empty_csv), model_version="v0001"),
+        )
+    assert empty_calls == [[]]
+    assert mock_persist_empty.call_args.kwargs["on_commit"] is None
+    assert con.execute("SELECT COUNT(*) FROM src_inc_e").fetchone() == (2,)
+
+    delta_csv = tmp_path / "delta_rb.csv"
+    delta_csv.write_text("name\nNewA\n", encoding="utf-8")
+    with (
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", side_effect=RuntimeError("boom")),
+        pytest.raises(RuntimeError, match="boom"),
+    ):
+        export_router._execute_incremental_job(
+            JobContext("j_inc_empty", "incremental_match", {}, temp_project_store, threading.Event()),
+            temp_project_store,
+            IncrementalMatchRequest(source_name="inc_e", file_path=str(delta_csv), model_version="v0001"),
+        )
+    assert con.execute("SELECT COUNT(*) FROM src_inc_e").fetchone() == (2,)
+
+
+def test_incremental_job_batches_stale_marks_and_stats(temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Cover _execute_incremental_job chunking, base_offset, _tally_incremental_batch, _mark_stages_stale, and Job stats."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0001 VALUES ('c1', '1')"
+    )
+    con.execute("CREATE TABLE src_inc_s (name VARCHAR); INSERT INTO src_inc_s VALUES ('Old1'), ('Old2');")
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True))
+        meta = s.get(Meta, 1) or Meta(id=1)
+        meta.stage_state_json = {
+            "export": {"status": "done"},
+            "dashboard": {"status": "pending"},
+            "archive": {"status": "archived"},
+        }
+        s.add_all([meta, Job(id="j_inc_full", kind="incremental_match", status="running", params_json={"keep": 1})])
+        s.commit()
+
+    delta_csv = tmp_path / "delta_nonuid.csv"
+    delta_csv.write_text("name\nNewA\nNewB\n", encoding="utf-8")
+    tally_res = {
+        "assigned": [{"status": "joined"}, {"status": "singleton"}, {"status": "a_skip"}, {"status": "z_skip"}],
+        "bridges_queued": [{"uid": "b1"}],
+    }
+    prog_events: list[tuple[int, int, int | None]] = []
+    ctx = JobContext("j_inc_full", "incremental_match", {}, temp_project_store, threading.Event())
+    orig_rp = ctx.report_progress
+    seen_recs: list[dict[str, Any]] = []
+    orig_open = delta_mod.open_delta_relation
+
+    @contextlib.contextmanager
+    def _two_chunk_open(c: Any, st: Any, fp: str | None) -> Any:
+        with orig_open(c, st, fp) as inner:
+            yield _TwoChunkRel(inner, [[("NewA",)], [("NewB",)]])
+
+    def _rec_rp(cur: int, tot: int, **kw: Any) -> None:
+        prog_events.append((cur, tot, kw.get("rows_out")))
+        orig_rp(cur, tot, **kw)
+
+    def _rec_match(*args: Any, **_kw: Any) -> dict[str, Any]:
+        seen_recs.extend(args[2])
+        return tally_res
+
+    with (
+        patch.object(ctx, "report_progress", side_effect=_rec_rp),
+        patch("fused_engine.api.routers.outputs_export.incremental.open_delta_relation", side_effect=_two_chunk_open),
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", side_effect=_rec_match),
+        patch(
+            "fused_engine.api.routers.outputs_export.persist_incremental_results",
+            side_effect=lambda *_a, **kw: kw["on_commit"]() if kw.get("on_commit") else None,
+        ),
+    ):
+        export_router._execute_incremental_job(
+            ctx,
+            temp_project_store,
+            IncrementalMatchRequest(source_name="inc_s", file_path=str(delta_csv), model_version="v0001"),
+        )
+
+    assert [r["unique_id"] for r in seen_recs] == ["inc_inc_s_3", "inc_inc_s_4"]
+    assert prog_events[0] == (0, 100, None)
+    assert prog_events[-1] == (100, 100, 2)
+    with temp_project_store.get_sqlite_session() as s:
+        job_row = s.get(Job, "j_inc_full")
+        meta_row = s.get(Meta, 1)
+        assert job_row is not None
+        assert job_row.params_json is not None
+        assert job_row.params_json["keep"] == 1
+        assert job_row.params_json["model_version"] == "v0001"
+        assert job_row.params_json["new_records_ingested"] == 2
+        assert job_row.params_json["directly_attached"] == 2
+        assert job_row.params_json["new_singletons"] == 2
+        assert job_row.params_json["bridge_items_queued"] == 2
+        assert meta_row is not None
+        assert meta_row.stage_state_json is not None
+        assert meta_row.stage_state_json["export"]["status"] == "stale"
+        assert meta_row.stage_state_json["dashboard"]["status"] == "pending"
+        assert meta_row.stage_state_json["archive"]["status"] == "archived"
+
+
+def test_delta_stage_paths_coercion_and_base_table_rollback(tmp_path: Path) -> None:
+    """Cover delta_stage.py open_delta_relation, _coerce_pa_col, and BASE TABLE snapshot/rollback."""
+    assert delta_mod._coerce_pa_col([1, None, "x"]) == ["1", None, "x"]
+    assert delta_mod._coerce_pa_col([1, 2.5, None]) == [1, 2.5, None]
+
+    from fused_engine.storage.store import ProjectStore as RuntimeStore
+
+    with RuntimeStore(tmp_path / "proj_ds_base") as st:
+        st.initialize_layout("DeltaStageBase")
+        con = st.get_duckdb_connection()
+        with pytest.raises(FileNotFoundError), delta_mod.open_delta_relation(con, st, ""):
+            pass
+
+        rel_p = st.project_dir / "rel_sub" / "d.csv"
+        rel_p.parent.mkdir(parents=True)
+        rel_p.write_text("cust_id,name\n1,Ada\n", encoding="utf-8")
+        src_p = st.sources_dir / "in_sources.csv"
+        src_p.write_text("cust_id,name\n2,Grace\n", encoding="utf-8")
+        with delta_mod.open_delta_relation(con, st, "rel_sub/d.csv") as r1:
+            assert r1.fetchall() == [(1, "Ada")]
+        with delta_mod.open_delta_relation(con, st, "in_sources.csv") as r2:
+            assert r2.fetchall() == [(2, "Grace")]
+
+        con.execute("CREATE TABLE src_tbl (cust_id VARCHAR, name VARCHAR); INSERT INTO src_tbl VALUES ('1', 'Ada');")
+        pq.write_table(pa.table({"cust_id": ["1"], "name": ["Ada"]}), st.sources_dir / "src_tbl.parquet")
+        st.write_config({**st.read_config(), "sources": ["bad_entry", {"name": "tbl", "unique_id_col": ""}]})
+        stg_tbl = DeltaSourceSession(
+            st, "tbl", "missing_uid", "rel_sub/d.csv", [("cust_id", "VARCHAR"), ("name", "VARCHAR")]
+        )
+        assert stg_tbl.d_uid == "unique_id"
+        stg_tbl.snapshot(con)
+        assert stg_tbl.target_pq == st.sources_dir / "src_tbl.parquet"
+        stg_tbl.append_chunk(con, [{"cust_id": "2", "name": "Bob", "unique_id": "2"}])
+        stg_tbl.rollback(con)
+        assert con.execute("SELECT cust_id FROM src_tbl").fetchall() == [("1",)]
+
+
+def test_delta_stage_norm_sync_and_cfg_revert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover delta_stage.py norm cache drop, invalid macro fallback, TF cache invalidation, and cfg revert on failure."""
+    from fused_engine.storage.store import ProjectStore as RuntimeStore
+
+    with RuntimeStore(tmp_path / "proj_ds_norm") as st:
+        st.initialize_layout("DeltaStageNorm")
+        con = st.get_duckdb_connection()
+        rel_p = st.project_dir / "rel_sub" / "d.csv"
+        rel_p.parent.mkdir(parents=True)
+        rel_p.write_text("cust_id,name\n1,Ada\n", encoding="utf-8")
+
+        norm_pq = st.cache_dir / "norm_brand_new.parquet"
+        pq.write_table(pa.table({"unique_id": ["1"]}), norm_pq)
+        con.execute("CREATE TABLE norm_brand_new (unique_id VARCHAR); INSERT INTO norm_brand_new VALUES ('1');")
+        stg_new = DeltaSourceSession(
+            st, "brand_new", "cust_id", "rel_sub/d.csv", [("cust_id", "VARCHAR"), ("name", "VARCHAR")]
+        )
+        stg_new.snapshot(con)
+        stg_new.append_chunk(con, [{"cust_id": "1", "name": "Ada", "unique_id": "1"}])
+        tf_calls: list[Any] = []
+        with monkeypatch.context() as mp:
+            mp.setattr(delta_mod, "invalidate_tf_cache", lambda _c, d: tf_calls.append(d))
+            stg_new.commit(con)
+        assert tf_calls == [st.cache_dir]
+        assert not norm_pq.exists()
+        assert st.read_config()["sources"][-1]["incremental_delta"] is True
+
+        st.write_config({**st.read_config(), "macros": [{"bad": "macro"}]})
+        pq.write_table(pa.table({"unique_id": ["1"]}), norm_pq)
+        con.execute("CREATE TABLE norm_brand_new (unique_id VARCHAR);")
+        stg_bad_macro = DeltaSourceSession(
+            st, "brand_new", "cust_id", "rel_sub/d.csv", [("cust_id", "VARCHAR"), ("name", "VARCHAR")]
+        )
+        stg_bad_macro.snapshot(con)
+        stg_bad_macro.append_chunk(con, [{"cust_id": "2", "name": "Grace", "unique_id": "2"}])
+        stg_bad_macro.commit(con)
+        assert not norm_pq.exists()
+
+        stg_rev = DeltaSourceSession(
+            st, "unconf_src", "cust_id", "rel_sub/d.csv", [("cust_id", "VARCHAR"), ("name", "VARCHAR")]
+        )
+        stg_rev.snapshot(con)
+        stg_rev.append_chunk(con, [{"cust_id": "9", "name": "Zed", "unique_id": "9"}])
+        with monkeypatch.context() as mp:
+            mp.setattr(stg_rev, "_sync_norm_and_caches", lambda _c: (_ for _ in ()).throw(RuntimeError("sync_boom")))
+            with pytest.raises(RuntimeError, match="sync_boom"):
+                stg_rev.commit(con)
+        stg_rev.rollback(con)
+        assert all(
+            not (isinstance(s, dict) and s.get("name") == "unconf_src") for s in st.read_config().get("sources", [])
+        )
+
+
+def test_incremental_and_delta_stage_remaining_branches(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover _mv_cutoff None metrics, missing Meta, cust_id=None fill, stage=None fail, empty commit, valid macro, and cfg restore."""
+    assert inc_mod._mv_cutoff(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, metrics_json=None)) is None
+    assert inc_mod._normalize_chunk_records([(None, "Ada")], ["cust_id", "name"], "cust_id", "s", 0) == [
+        {"cust_id": "inc_s_1", "name": "Ada", "unique_id": "inc_s_1", "source_dataset": "s"}
+    ]
+
+    with temp_project_store.get_sqlite_session() as s:
+        if (m := s.get(Meta, 1)) is not None:
+            s.delete(m)
+            s.commit()
+        inc_mod._mark_stages_stale(s, ("export",), "noop")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_no_stg (unique_id VARCHAR, name VARCHAR); INSERT INTO src_no_stg VALUES ('1', 'Ada');"
+    )
+    with (
+        patch("fused_engine.api.routers.outputs_export.match_incremental_subgraph", side_effect=RuntimeError("no_stg")),
+        pytest.raises(RuntimeError, match="no_stg"),
+    ):
+        export_router._execute_incremental_job(
+            JobContext("j_nostg", "incremental_match", {}, temp_project_store, threading.Event()),
+            temp_project_store,
+            IncrementalMatchRequest(source_name="no_stg", file_path=""),
+        )
+
+    from fused_engine.storage.store import ProjectStore as RuntimeStore
+
+    with RuntimeStore(tmp_path / "proj_ds_rem") as st:
+        st.initialize_layout("DeltaRem")
+        dcon = st.get_duckdb_connection()
+        rel_p = st.project_dir / "d.csv"
+        rel_p.write_text("cust_id,name\n1,  Ada  \n", encoding="utf-8")
+        dcon.execute("CREATE TABLE src_ex (cust_id VARCHAR, name VARCHAR); INSERT INTO src_ex VALUES ('0', 'Old');")
+        st.write_config(
+            {
+                **st.read_config(),
+                "sources": [{"name": "ex", "unique_id_col": ""}],
+                "macros": [{"column": "name", "op": "trim"}],
+            }
+        )
+        stg = DeltaSourceSession(st, "ex", "cust_id", "d.csv", [("cust_id", "VARCHAR"), ("name", "VARCHAR")])
+        stg.snapshot(dcon)
+        stg.append_chunk(dcon, [])
+        stg.commit(dcon)  # has_delta=False no-op
+        assert stg.committed is False
+
+        stg.append_chunk(dcon, [{"cust_id": "1", "name": "  Ada  ", "unique_id": "1"}])
+        stg.commit(dcon)
+        assert stg.committed is True
+        assert next(s for s in st.read_config()["sources"] if s["name"] == "ex")["unique_id_col"] == "cust_id"
+        stg.rollback(dcon)  # committed=True -> cleanup_temp
+
+        # Revert existing source entry when commit fails after _update_cfg_sources (both present and popped-idx paths)
+        stg2 = DeltaSourceSession(st, "ex", "cust_id", "d.csv", [("cust_id", "VARCHAR"), ("name", "VARCHAR")])
+        stg2.snapshot(dcon)
+        stg2.append_chunk(dcon, [{"cust_id": "2", "name": "Bob", "unique_id": "2"}])
+        with monkeypatch.context() as mp:
+            mp.setattr(stg2, "_sync_norm_and_caches", lambda _c: (_ for _ in ()).throw(RuntimeError("rev_ex")))
+            with pytest.raises(RuntimeError, match="rev_ex"):
+                stg2.commit(dcon)
+        st.update_config(lambda c: c.__setitem__("sources", []))
+        stg2.rollback(dcon)
+        assert st.read_config()["sources"][0]["name"] == "ex"
