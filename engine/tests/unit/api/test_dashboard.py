@@ -4965,3 +4965,252 @@ def test_dashboard_holdout_errors_source_dataset_and_empty_fallbacks(temp_projec
         assert collect_dashboard_errors(
             con, temp_project_store, sess, None, None, 0.0, "training", None, cfg=cfg_ded
         ) == ([], 0)
+
+
+def test_dashboard_kpis_oasis_and_metric_defaults_fbeta_and_cols(temp_project_store: ProjectStore) -> None:
+    """Verify KPI defaults, OASIS fallback zeros, fbeta fallback, __none__ truth_col, and __a column filter."""
+    from fused_engine.api.routers.dashboard import fbeta
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_people (unique_id VARCHAR, __a VARCHAR, __row INT); INSERT INTO src_people VALUES ('1', 'x', 0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "people", "unique_id_col": "unique_id", "truth_col": "__none__"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={},
+                metrics_json={"precision": 0.9, "oasis_f1": 0.0},
+                applied=True,
+            )
+        )
+        sess.commit()
+
+    k_none_truth = get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto")
+    assert k_none_truth.source_columns == ["unique_id", "__a"]
+    assert k_none_truth.evaluation_source == "none"
+    assert k_none_truth.precision == 0.0
+    assert k_none_truth.recall == 0.0
+    assert k_none_truth.f1 == 0.0
+    assert k_none_truth.f0_5 == 0.0
+    assert k_none_truth.f2 == 0.0
+    assert k_none_truth.mcc == 0.0
+    assert k_none_truth.pr_auc == 0.0
+    assert k_none_truth.b3_precision == 0.0
+    assert k_none_truth.b3_recall == 0.0
+    assert k_none_truth.b3_f1 == 0.0
+    assert k_none_truth.optimal_threshold_weight == 0.0
+    assert k_none_truth.oasis_metrics is None
+
+    con.execute("DROP TABLE src_people")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people"}]})
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.metrics_json = {"precision": 0.8, "recall": 0.2, "oasis_f1": 0.0}
+        sess.commit()
+
+    k_mod = get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto")
+    assert k_mod.evaluation_source == "model_metrics"
+    assert k_mod.total_records == 0
+    assert k_mod.clusters_count == 0
+    assert k_mod.estimated_duplicate_rate == 0.0
+    assert k_mod.f1 == 0.0
+    assert k_mod.f0_5 == pytest.approx(fbeta(0.8, 0.2, 0.5))
+    assert k_mod.f2 == pytest.approx(fbeta(0.8, 0.2, 2.0))
+    assert k_mod.oasis_metrics is not None
+    assert k_mod.oasis_metrics.precision == 0.0
+    assert k_mod.oasis_metrics.recall == 0.0
+    assert k_mod.oasis_metrics.f1 == 0.0
+    assert k_mod.oasis_metrics.tp == 0.0
+    assert k_mod.oasis_metrics.fp == 0.0
+    assert k_mod.oasis_metrics.fn == 0.0
+    assert k_mod.oasis_metrics.total_matches == 0.0
+    assert k_mod.oasis_metrics.sample_size == 0
+    assert k_mod.oasis_metrics.population_size == 0
+
+
+def test_dashboard_kpis_training_clears_metrics_and_con_none_fallbacks(temp_project_store: ProjectStore) -> None:
+    """Verify training mode clears model metrics, ground truth saved threshold_w, and DuckDB-down label count fallbacks."""
+    from unittest.mock import patch
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={},
+                metrics_json={"precision": 0.9, "f1": 0.9},
+                applied=True,
+            )
+        )
+        sess.add(LabelSet(id="ls_fb", name="FB", kind="human"))
+        sess.flush()
+        _add_lbl(sess, "ls_fb", "1", "people", "2", "people", 1.0)
+        sess.commit()
+
+    k_tr = get_dashboard_kpis(store=temp_project_store, evaluation_mode="training")
+    assert k_tr.evaluation_source == "none"
+    assert k_tr.f1 == 0.0
+
+    k_ho_empty = get_dashboard_kpis(store=temp_project_store, evaluation_mode="holdout")
+    assert k_ho_empty.labels_count == 0
+    assert k_ho_empty.evaluation_source == "none"
+
+    with patch.object(temp_project_store, "get_duckdb_cursor", side_effect=RuntimeError("duck down")):
+        k_down_tr = get_dashboard_kpis(store=temp_project_store, evaluation_mode="training")
+        assert k_down_tr.labels_count == 1
+        assert k_down_tr.total_records == 0
+        assert k_down_tr.clusters_count == 0
+        assert k_down_tr.estimated_duplicate_rate == 0.0
+        assert k_down_tr.evaluation_source == "model_metrics"
+
+        k_down_ho = get_dashboard_kpis(store=temp_project_store, evaluation_mode="holdout")
+        assert k_down_ho.labels_count == 0
+
+
+def test_dashboard_kpis_saved_threshold_and_holdout_meta_modes(temp_project_store: ProjectStore) -> None:
+    """Verify saved threshold_weight vs None on ground-truth KPIs and holdout meta clearing outside holdout."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_people (unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_people VALUES ('1', 'c1'), ('2', 'c1'), ('3', 'c2'); "
+        "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_v1 VALUES ('g1', '1'), ('g1', '2'), ('g2', '3'); "
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1', '2', 1.0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "people", "unique_id_col": "unique_id", "truth_col": "cluster"}],
+        }
+    )
+    k_unsaved = get_dashboard_kpis(store=temp_project_store, evaluation_mode="auto")
+    assert k_unsaved.evaluation_source == "ground_truth"
+    assert k_unsaved.recall == pytest.approx(1.0)
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(
+            ModelVersion(
+                version="v1", kind="em", blocking_hash="0" * 16, settings_json={}, threshold_weight=5.0, applied=True
+            )
+        )
+        sess.add(LabelSet(id="ls_ho_m", name="HO", kind="holdout"))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id="rr_ho_m",
+                label_set_id="ls_ho_m",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=["people:::1:::people:::2", "people:::2:::people:::3"],
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "N_h": [10, 0, 0, 0],
+                    "pair_band": {"people:::1:::people:::2": 0},
+                },
+            )
+        )
+        sess.flush()
+        _add_lbl(sess, "ls_ho_m", "1", "people", "2", "people", 1.0, rid="rr_ho_m")
+        sess.commit()
+
+    k_saved = get_dashboard_kpis(model_version="v1", store=temp_project_store, evaluation_mode="auto")
+    assert k_saved.evaluation_source == "ground_truth"
+    assert k_saved.recall == 0.0
+    assert k_saved.response_rate is None
+    assert k_saved.n_unsure == 0
+
+
+def test_dashboard_stale_holdout_auto_skip_default_threshold_and_error_fallbacks(
+    temp_project_store: ProjectStore,
+) -> None:
+    """Verify auto mode skips stale holdout in curves/errors, default threshold=0.0, and safe error/report fallbacks."""
+    from unittest.mock import patch
+
+    from fused_engine.api.routers.dashboard import get_evaluation_report
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_a VALUES ('1', 'c1'), ('2', 'c1'), ('3', 'c2'); "
+        "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('1'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_a', '1', 'src_a', '2', -0.5), ('src_a', '1', 'src_a', '3', 0.5)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_only",
+            "sources": [{"name": "a", "truth_col": "cluster"}, {"name": "b"}],
+        }
+    )
+    errs_no_mv = get_dashboard_errors(store=temp_project_store, evaluation_mode="auto")
+    assert errs_no_mv.total_errors == 2
+    assert {e.error_type for e in errs_no_mv.errors} == {"false_positive", "false_negative"}
+
+    rep_no_mv = get_evaluation_report(store=temp_project_store, evaluation_mode="auto")
+    assert rep_no_mv.total_errors == 2
+    assert rep_no_mv.link_mode == "link_only"
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(
+            ModelVersion(
+                version="v1", kind="em", blocking_hash="0" * 16, settings_json={}, threshold_weight=0.0, applied=True
+            )
+        )
+        sess.add(LabelSet(id="ls_st", name="StaleHO", kind="holdout"))
+        sess.flush()
+        sess.add(
+            ReviewRound(
+                id="rr_st",
+                label_set_id="ls_st",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=["a:::1:::a:::2"],
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "N_h": [10, 0, 0, 0],
+                    "source_row_counts": {"a": 999},
+                    "pair_band": {"a:::1:::a:::2": 0},
+                },
+            )
+        )
+        sess.flush()
+        _add_lbl(sess, "ls_st", "1", "a", "2", "a", 1.0, rid="rr_st")
+        sess.commit()
+
+    errs = get_dashboard_errors(store=temp_project_store, evaluation_mode="auto")
+    assert errs.total_errors == 2
+
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "a", "truth_col": "cluster"}],
+        }
+    )
+    curves = get_dashboard_curves(store=temp_project_store, evaluation_mode="auto")
+    assert len(curves.precision_recall) >= 1
+
+    with patch("fused_engine.api.routers.dashboard.collect_dashboard_errors", side_effect=RuntimeError("err boom")):
+        err_safe = get_dashboard_errors(store=temp_project_store, evaluation_mode="auto")
+        assert (err_safe.total_errors, err_safe.errors) == (0, [])
+        rep_safe = get_evaluation_report(store=temp_project_store, evaluation_mode="auto")
+        assert (rep_safe.total_errors, rep_safe.error_pairs) == (0, [])
+
+    with patch.object(temp_project_store, "get_duckdb_cursor", side_effect=RuntimeError("no duck")):
+        rep_noduck = get_evaluation_report(store=temp_project_store, evaluation_mode="auto")
+        assert (rep_noduck.total_errors, rep_noduck.error_pairs) == (0, [])

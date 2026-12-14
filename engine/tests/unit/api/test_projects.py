@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
@@ -14,8 +15,6 @@ from fused_engine.storage.models import Job
 from fused_engine.storage.store import ProjectLockError, ProjectStore
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from httpx import AsyncClient
 
 
@@ -1501,3 +1500,262 @@ async def test_projects_summary_preset_dir_blocking_hash_and_null_updated_at(
     projs = (await client.get("/api/v1/projects")).json()
     null_entry = next(p for p in projs if p["name"] == "null_upd_proj")
     assert null_entry["updated_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_projects_path_boundaries_and_reopen(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify path length 4096/4097, relative 'projects/' vs 'other/'/'zebra/', and reopen same dir."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path))
+    other_r = await client.post("/api/v1/projects/create", json={"name": "Other", "path": "other/p1"})
+    assert other_r.status_code == 200
+    assert Path(other_r.json()["path"]).resolve() == (tmp_path / "projects" / "other" / "p1").resolve()
+
+    zebra_r = await client.post("/api/v1/projects/create", json={"name": "Zebra", "path": "zebra/p2"})
+    assert zebra_r.status_code == 200
+    assert Path(zebra_r.json()["path"]).resolve() == (tmp_path / "projects" / "zebra" / "p2").resolve()
+
+    pref_r = await client.post("/api/v1/projects/create", json={"name": "Pref", "path": "projects/p3"})
+    assert pref_r.status_code == 200
+    assert Path(pref_r.json()["path"]).resolve() == (tmp_path / "projects" / "p3").resolve()
+
+    base_s = str(tmp_path / "p_")
+    exact_4096 = base_s + "a" * (4096 - len(base_s))
+    over_4097 = base_s + "b" * (4097 - len(base_s))
+    r_4097 = await client.post("/api/v1/projects/open", json={"path": over_4097})
+    assert r_4097.status_code == 400
+    assert r_4097.json()["code"] == "INVALID_PROJECT_PATH"
+
+    r_4096 = await client.post("/api/v1/projects/open", json={"path": exact_4096})
+    assert r_4096.status_code in (400, 404)
+    if r_4096.status_code == 400:
+        assert (
+            r_4096.json()["code"] != "INVALID_PROJECT_PATH" or "exceeds maximum length" not in r_4096.json()["detail"]
+        )
+
+    active_dir = Path(pref_r.json()["path"])
+    pq.write_table(pa.table({"col": ["x"]}), active_dir / "cache" / "profile_hyd.parquet")
+    r_reopen = await client.post("/api/v1/projects/open", json={"path": str(active_dir)})
+    assert r_reopen.status_code == 200
+    reopened = get_optional_store()
+    assert reopened is not None
+    assert "profile_hyd" in reopened.hydrated_views
+
+
+@pytest.mark.asyncio
+async def test_projects_status_zeros_jobs_stages_and_in_memory(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify status zero counts, active/total job counts, stage staleness, and in-memory status."""
+    st_zero = (await client.get("/api/v1/projects/status")).json()
+    assert (st_zero["sources_count"], st_zero["active_jobs_count"], st_zero["total_jobs_count"]) == (0, 0, 0)
+    assert (st_zero["duckdb_size_bytes"], st_zero["sources_size_bytes"]) == (0, 0)
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add_all(
+            [Job(id="j_run", kind="profile", status="running"), Job(id="j_done", kind="profile", status="done")]
+        )
+        sess.commit()
+    st_jobs = (await client.get("/api/v1/projects/status")).json()
+    assert (st_jobs["active_jobs_count"], st_jobs["total_jobs_count"]) == (1, 2)
+
+    stages = (await client.get("/api/v1/projects/stages")).json()["stages"]
+    assert stages["ingest"]["stale"] is False
+    assert stages["training"]["stale"] is False
+
+    mem = ProjectStore(":memory:", in_memory=True)
+    mem.initialize_layout("MemStatus")
+    set_active_store(mem)
+    try:
+        st_mem = (await client.get("/api/v1/projects/status")).json()
+        assert (st_mem["sqlite_size_bytes"], st_mem["duckdb_size_bytes"], st_mem["sources_size_bytes"]) == (0, 0, 0)
+        assert (st_mem["disk_free_bytes"], st_mem["disk_total_bytes"]) == (0, 0)
+    finally:
+        set_active_store(None)
+        mem.close()
+
+
+@pytest.mark.asyncio
+async def test_projects_settings_boundaries_scalar_directions_and_opt_int(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify settings upper bounds, scalar fields, seed/link_mode decrease, cache preservation, and _opt_int."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.projects_crud as pcrud_mod
+    from fused_engine.errors import FuseProblemError
+
+    for bad_payload, code, http_code in (
+        ({"seed": 2_147_483_648}, "INVALID_SEED", 422),
+        ({"governor_memory_limit_mb": 1_048_577}, "INVALID_GOVERNOR_LIMIT", 400),
+        ({"governor_threads": 257}, "INVALID_GOVERNOR_THREADS", 400),
+    ):
+        r_bad = await client.put("/api/v1/projects/settings", json=bad_payload)
+        assert r_bad.status_code == http_code
+        ps_bad = ProjectSettings()
+        for k, v in bad_payload.items():
+            object.__setattr__(ps_bad, k, v)
+        with pytest.raises(FuseProblemError) as exc_info:
+            pcrud_mod._validate_settings_update(ps_bad, set(bad_payload.keys()))
+        assert exc_info.value.code == code
+
+    r_max = await client.put(
+        "/api/v1/projects/settings",
+        json={
+            "name": "AlphaName",
+            "description": "DescText",
+            "default_reviewer": "alice",
+            "link_mode": "link_only",
+            "seed": 2_147_483_647,
+            "governor_memory_limit_mb": 1_048_576,
+            "governor_threads": 256,
+        },
+    )
+    assert r_max.status_code == 200
+    body = r_max.json()
+    assert (body["name"], body["description"], body["default_reviewer"]) == ("AlphaName", "DescText", "alice")
+    assert (body["seed"], body["governor_memory_limit_mb"], body["governor_threads"]) == (2_147_483_647, 1_048_576, 256)
+
+    prof_pq = temp_project_store.cache_dir / "profile_keep.parquet"
+    pq.write_table(pa.table({"col": ["a"]}), prof_pq)
+    temp_project_store.mark_stage_done("normalize")
+    temp_project_store.mark_stage_done("ingest")
+
+    r_dec = await client.put("/api/v1/projects/settings", json={"link_mode": "dedupe_only", "seed": 7})
+    assert r_dec.status_code == 200
+    assert prof_pq.is_file()
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "stale"
+
+    temp_project_store.mark_stage_done("normalize")
+    assert (await client.put("/api/v1/projects/settings", json={"name": "SameLink", "seed": 7})).status_code == 200
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "done"
+
+    temp_project_store.update_config(lambda c: c.update({"governor_memory_limit_mb": True, "governor_threads": "8"}))
+    cfg_resp = get_project_config(store=temp_project_store)
+    assert cfg_resp.governor_memory_limit_mb is None
+    assert cfg_resp.governor_threads == 8
+
+    temp_project_store.update_config(lambda c: c.update({"governor_threads": ["bad"]}))
+    assert get_project_config(store=temp_project_store).governor_threads is None
+
+
+def test_projects_summary_recent_registry_and_scalars(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _fuse_data_dir, recent registry caps/cleanup, _fmt_iso, _parse_json_dict, and _sum_source_rows."""
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    import fused_engine.api.routers.projects_crud.summary as sum_mod
+
+    monkeypatch.delenv("FUSED_DATA_DIR", raising=False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/a.py::test_fn (setup)")
+    d1 = sum_mod._fuse_data_dir()
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "tests/a.py::test_fn (call)")
+    assert sum_mod._fuse_data_dir() == d1
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    appd = tmp_path / "appdata_dir"
+    monkeypatch.setenv("APPDATA", str(appd))
+    assert sum_mod._fuse_data_dir() == appd / "FUSE"
+
+    reg = tmp_path / "nested" / "sub" / "recent_projects.json"
+    sum_mod._write_recent_paths(reg, [str(tmp_path / "p")])
+    assert "\n  " in reg.read_text(encoding="utf-8")
+    assert list(reg.parent.glob("*.tmp")) == []
+
+    monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path / "fdata"))
+    assert sum_mod._read_recent_paths() == []
+    reg2 = sum_mod._fuse_data_dir() / "recent_projects.json"
+    reg2.parent.mkdir(parents=True, exist_ok=True)
+    reg2.write_text('{"not": "a_list"}', encoding="utf-8")
+    assert sum_mod._read_recent_paths() == []
+
+    no_sqlite_dir = tmp_path / "dir_without_sqlite"
+    no_sqlite_dir.mkdir()
+    proj_pool: list[Path] = []
+    for idx in range(52):
+        pd = tmp_path / f"rp_{idx:02d}"
+        with ProjectStore.open_project(pd, project_name=f"RP{idx}"):
+            pass
+        proj_pool.append(pd)
+    reg2.write_text(json.dumps([str(no_sqlite_dir), *(str(p) for p in proj_pool)]), encoding="utf-8")
+    assert len(sum_mod._read_recent_paths()) == 52
+    assert str(no_sqlite_dir) not in reg2.read_text(encoding="utf-8")
+
+    sum_mod._record_recent_project(temp_project_store)
+    recorded = json.loads(reg2.read_text(encoding="utf-8"))
+    assert len(recorded) == 50
+    assert Path(recorded[0]).resolve() == temp_project_store.project_dir.resolve()
+
+    naive_dt = datetime.fromisoformat("2026-05-01T12:00:00")
+    plus2_dt = datetime(2026, 5, 1, 14, 0, tzinfo=timezone(timedelta(hours=2)))
+    assert sum_mod._fmt_iso(naive_dt) == "2026-05-01T12:00:00+00:00"
+    assert sum_mod._fmt_iso(plus2_dt) == "2026-05-01T12:00:00+00:00"
+    assert sum_mod._fmt_iso("   ") is None
+    assert sum_mod._parse_json_dict("   ") == {}
+    assert sum_mod._sum_source_rows([{"name": "s", "row_count": -1}], {}, None) == 0
+    assert sum_mod._sum_source_rows([], {"a": 5}, None) == 0
+    assert sum_mod._safe_stat_size(tmp_path / "nonexistent.bin") == 0
+
+
+def test_projects_summary_artifacts_and_libraries(temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Verify _load_project_library_entries, pool/clusters.parquet flags, norm mismatch, and unapplied model summary."""
+    from datetime import UTC, datetime
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.projects_crud.summary as sum_mod
+    from fused_engine.libraries import SynonymStore
+    from fused_engine.storage.models import ModelVersion
+
+    SynonymStore(temp_project_store).create_synonym(
+        category="name", term="bob", canonical="robert", variants=["rob"], scope="project"
+    )
+    libs = sum_mod._load_project_library_entries(temp_project_store, {})
+    assert len(libs) == 1
+    assert libs[0].variants == ["rob"]
+
+    p_art = tmp_path / "art_proj"
+    with ProjectStore.open_project(p_art, project_name="ArtProj") as st:
+        pool_d = st.pairs_dir / "h1" / "pool"
+        pool_d.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"]}), pool_d / "review_pool_v1.parquet")
+        pq.write_table(pa.table({"cluster_id": ["c1"], "unique_id": ["1"]}), st.cache_dir / "clusters.parquet")
+        pq.write_table(pa.table({"unique_id": ["1"]}), st.sources_dir / "a.parquet")
+        st.update_config(lambda c: c.update({"sources": [{"name": "a"}]}))
+        st.mark_stage_done("normalize")
+        with st.get_sqlite_session() as sess:
+            sess.add_all(
+                [
+                    ModelVersion(
+                        version="v2",
+                        kind="em",
+                        blocking_hash="h1",
+                        applied=False,
+                        settings_json={},
+                        created_at=datetime(2026, 1, 2, tzinfo=UTC),
+                    ),
+                    ModelVersion(
+                        version="v1",
+                        kind="em",
+                        blocking_hash="h1",
+                        applied=False,
+                        settings_json={},
+                        created_at=datetime(2026, 1, 1, tzinfo=UTC),
+                    ),
+                ]
+            )
+            sess.commit()
+        open_sum = sum_mod._project_summary(st)
+        assert (open_sum.has_predictions, open_sum.has_clusters, open_sum.is_normalized) == (True, True, False)
+        assert (open_sum.has_model, open_sum.active_model_version, open_sum.is_model_applied) == (True, "v2", False)
+    closed_sum = sum_mod._closed_project_summary(p_art)
+    assert closed_sum is not None
+    assert (closed_sum.has_predictions, closed_sum.has_clusters, closed_sum.is_normalized) == (True, True, False)
+    assert (closed_sum.has_model, closed_sum.active_model_version, closed_sum.is_model_applied) == (True, "v2", False)

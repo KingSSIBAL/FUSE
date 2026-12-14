@@ -1171,3 +1171,293 @@ def test_ht_ci95_non_divisible_and_incomplete_df_boundaries() -> None:
     assert compute_ht_precision_recall_ci95(
         _ht_band_rows(0, 5, 5, 0, 0) + _ht_band_rows(1, 3, 2, 0, 0), [5.0, 200.0], 0.0
     )[0] == (0.055, 0.9863, 0.4656)
+
+
+def test_dashboard_curves_cluster_cache_and_suspicious(temp_project_store: ProjectStore) -> None:
+    """Verify ClusterModelSnapshot frozen/slots, cache key invalidation, and suspicious cluster sync."""
+    from dataclasses import FrozenInstanceError
+    from unittest.mock import patch
+
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+
+    snap = dc_mod.ClusterModelSnapshot(version="v1", threshold_weight=0.0, metrics_json={})
+    assert not hasattr(snap, "__dict__")
+    with pytest.raises(FrozenInstanceError):
+        snap.version = "v2"  # type: ignore[misc]
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_base (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_base VALUES ('c1', '1'), ('c1', '2'), ('c2', '3')"
+    )
+    con.execute("CREATE VIEW clusters_v1 AS SELECT * FROM clusters_base")
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                threshold_weight=0.0,
+                settings_json={},
+                metrics_json={
+                    "f1": 0.85,
+                    "cluster_metrics": {
+                        "suspicious_clusters": [
+                            {"cluster_id": "c1", "size": 99},
+                            {"cluster_id": "c2", "size": 5},
+                            {"cluster_id": None},
+                            "bad_entry",
+                        ]
+                    },
+                },
+                applied=True,
+            )
+        )
+        sess.commit()
+
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        mv_snap = dc_mod.snapshot_model_for_cluster_cache(mv)
+
+    res2 = dc_mod.resolve_cached_cluster_metrics(temp_project_store, con, "clusters_v1", mv_snap)
+    assert res2["_cache"]["artifact"]["kind"] == "table"
+    assert res2["_cache"]["artifact"]["rows"] == 3
+    assert res2["suspicious_clusters"] == [{"cluster_id": "c1", "size": 2}]
+    with temp_project_store.get_sqlite_session() as sess:
+        mv_ref = sess.get(ModelVersion, "v1")
+        assert mv_ref is not None
+        assert mv_ref.metrics_json["f1"] == 0.85
+        mv_snap_cached = dc_mod.snapshot_model_for_cluster_cache(mv_ref)
+
+    with patch.object(
+        dc_mod, "summarize_cluster_sizes", side_effect=AssertionError("should use cached cluster_metrics")
+    ):
+        cached_hit = dc_mod.resolve_cached_cluster_metrics(temp_project_store, con, "clusters_v1", mv_snap_cached)
+        assert cached_hit["total_clusters"] == 2
+        assert dc_mod.collect_cluster_kpis(con, {}, "v1", mv_snap_cached)[1] == 2
+
+
+def test_dashboard_curves_view_chain_and_parquet_sigs(temp_project_store: ProjectStore, tmp_path: Any) -> None:
+    """Verify _cluster_artifact_signature depth-3/4 view chains, read_parquet views, and empty table sig."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_base (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_base VALUES ('c1', '1')"
+    )
+    con.execute("CREATE VIEW v_mid1 AS SELECT * FROM clusters_base")
+    con.execute("CREATE VIEW v_mid2 AS SELECT * FROM v_mid1")
+    con.execute("CREATE VIEW clusters_v1 AS SELECT * FROM v_mid2")
+    sig_3 = dc_mod._cluster_artifact_signature(con, "clusters_v1")
+    assert sig_3 is not None
+    assert sig_3["kind"] == "table"
+    assert sig_3["rows"] == 1
+
+    con.execute(
+        "CREATE VIEW v_mid3 AS SELECT * FROM v_mid2; CREATE OR REPLACE VIEW clusters_v1 AS SELECT * FROM v_mid3"
+    )
+    assert dc_mod._cluster_artifact_signature(con, "clusters_v1") is None
+
+    pq_file = tmp_path / "clust.parquet"
+    pq.write_table(pa.table({"cluster_id": ["c1"], "unique_id": ["1"]}), pq_file)
+    con.execute(f"CREATE OR REPLACE VIEW clusters_v1 AS SELECT * FROM read_parquet('{pq_file.as_posix()}')")
+    pq_sig = dc_mod._cluster_artifact_signature(con, "clusters_v1")
+    assert pq_sig is not None
+    assert pq_sig["kind"] == "parquet"
+    assert pq_sig["rows"] == 1
+
+    con.execute("CREATE OR REPLACE VIEW clusters_v1 AS SELECT 'c1' AS cluster_id, '1' AS unique_id")
+    assert dc_mod._cluster_artifact_signature(con, "clusters_v1") is None
+    con.execute("CREATE TABLE empty_tbl (cluster_id VARCHAR, unique_id VARCHAR)")
+    empty_sig = dc_mod._table_artifact_sig(con, "empty_tbl")
+    assert empty_sig is not None
+    assert empty_sig["rows"] == 0
+
+
+def test_dashboard_curves_kpis_histogram_dup_rate_and_fallbacks(temp_project_store: ProjectStore) -> None:
+    """Verify cluster KPI defaults, histogram cap at 10, dup_rate XOR vs subtraction, and input row count fallbacks."""
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+
+    empty_resp = dc_mod.build_cluster_metrics_response({})
+    assert (
+        empty_resp.total_clusters,
+        empty_resp.singletons,
+        empty_resp.multi_record_clusters,
+        empty_resp.max_cluster_size,
+    ) == (0, 0, 0, 0)
+    assert empty_resp.min_maxst_confidence is None
+    assert (
+        empty_resp.density_summary.mean_density,
+        empty_resp.density_summary.min_density,
+        empty_resp.density_summary.max_density,
+    ) == (1.0, 1.0, 1.0)
+
+    bad_conf = dc_mod.build_cluster_metrics_response(
+        {
+            "min_maxst_confidence": "not-a-float",
+            "density_summary": {"mean_density": "bad", "min_density": "bad", "max_density": "bad"},
+        }
+    )
+    assert bad_conf.min_maxst_confidence == 0.0
+    assert (
+        bad_conf.density_summary.mean_density,
+        bad_conf.density_summary.min_density,
+        bad_conf.density_summary.max_density,
+    ) == (1.0, 1.0, 1.0)
+
+    con = temp_project_store.get_duckdb_connection()
+    assert dc_mod.collect_cluster_kpis(con, {}) == (0, 0, 0.0, {})
+
+    big_hist = {str(i): 1 for i in range(1, 13)}
+    tot_r, cl_c, dup_r, dist = dc_mod.collect_cluster_kpis(
+        con, {}, precomputed_cm={"total_clusters": 0, "size_histogram": big_hist}
+    )
+    assert (tot_r, cl_c, len(dist), dup_r) == (78, 0, 10, 1.0)
+
+    con.execute(
+        "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_v1 VALUES ('a', '1'), ('a', '2'), ('b', '3'), ('b', '4'); "
+        "CREATE TABLE src_one (unique_id VARCHAR); INSERT INTO src_one VALUES ('1'), ('2'), ('3'); "
+        "CREATE TABLE src_two (unique_id VARCHAR); INSERT INTO src_two VALUES ('4'), ('5')"
+    )
+    assert dc_mod.collect_cluster_kpis(con, {"one": "src_one"}, "v1")[2] == pytest.approx(0.5)
+
+    values_12 = ", ".join(f"('c{sz}', '{sz}_{k}')" for sz in range(1, 13) for k in range(sz))
+    con.execute(
+        f"DROP TABLE clusters_v1; CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v1 VALUES {values_12}"
+    )
+    assert len(dc_mod.collect_cluster_kpis(con, {}, "v1")[3]) == 10
+
+    con.execute(
+        "DROP TABLE clusters_v1; CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v1 VALUES ('s1', '1')"
+    )
+    assert dc_mod.collect_cluster_kpis(con, {"one": "src_one"}, "v1")[:3] == (1, 1, 0.0)
+
+    con.execute("DROP TABLE clusters_v1")
+    assert dc_mod.collect_cluster_kpis(con, {"missing": "no_tbl", "one": "src_one", "two": "src_two"}) == (
+        5,
+        0,
+        0.0,
+        {},
+    )
+
+    con.execute("CREATE TABLE src_empty (unique_id VARCHAR)")
+    assert dc_mod.collect_cluster_kpis(con, {"empty": "src_empty"}) == (0, 0, 0.0, {})
+
+
+def test_dashboard_curves_nan_skip_holdout_vs_truth_and_pool_fallback(temp_project_store: ProjectStore) -> None:
+    """Verify curves_from_truth_space_records NaN skip, holdout_curves vs truth deferral, explosion 422, and pool fallback."""
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+    from fused_engine.api.routers.dashboard_holdout_context import HoldoutEvalContext
+
+    nan_curves = dc_mod.curves_from_truth_space_records(
+        [
+            {
+                "truth_threshold": float("nan"),
+                "recall": 0.1,
+                "precision": 0.1,
+                "fp_rate": 0.1,
+                "tp_rate": 0.1,
+                "f1": 0.1,
+            },
+            {"truth_threshold": None, "recall": 0.2, "precision": 0.2, "fp_rate": 0.2, "tp_rate": 0.2, "f1": 0.2},
+            {"truth_threshold": 1.5, "recall": 0.8, "precision": 0.9, "fp_rate": 0.05, "tp_rate": 0.8, "f1": 0.85},
+        ]
+    )
+    assert len(nan_curves.precision_recall) == 1
+    assert nan_curves.precision_recall[0].threshold == pytest.approx(1.5)
+
+    assert dc_mod.holdout_curves(temp_project_store, None, None, "auto") is None
+    empty_ho = dc_mod.holdout_curves(temp_project_store, None, None, "holdout")
+    assert empty_ho is not None
+    assert empty_ho.precision_recall == []
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_p (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_p VALUES ('1', 'c1'), ('2', 'c1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "p", "unique_id_col": "unique_id", "truth_col": "cluster"}],
+        }
+    )
+    pool_dir = temp_project_store.pairs_dir / "h_pool" / "pool"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id_l": ["1"],
+                "unique_id_r": ["2"],
+                "source_dataset_l": ["src_p"],
+                "source_dataset_r": ["src_p"],
+                "match_weight": [3.0],
+            }
+        ),
+        pool_dir / "review_pool_v1.parquet",
+    )
+
+    ho_ctx = HoldoutEvalContext(
+        round_id="rr_1",
+        label_set_id="ls_1",
+        rows=[("1", "2", 1.0, "p", "p")],
+        unsure_rows=[],
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[10, 0, 0, 0],
+        pair_band_ci={"p:::1:::p:::2": 0},
+        response_rate=1.0,
+        n_unsure=0,
+        stale=False,
+        stale_reason=None,
+    )
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(LabelSet(id="ls_pool", name="Pool", kind="human"))
+        sess.flush()
+        sess.add(
+            Label(
+                label_set_id="ls_pool",
+                uid_l="1",
+                src_l="src_p",
+                uid_r="2",
+                src_r="src_p",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="random",
+            )
+        )
+        sess.commit()
+
+        with patch("fused_engine.api.routers.dashboard_curves.score_clerical_labels_unfloored", return_value=None):
+            pool_curves = dc_mod.training_label_curves(temp_project_store, sess, None, None, "ls_pool")
+        assert pool_curves is not None
+        assert len(pool_curves.precision_recall) >= 1
+
+    scored_dir = temp_project_store.pairs_dir / "h_pool" / "scored" / "v1"
+    scored_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), scored_dir / "s.parquet"
+    )
+    assert dc_mod.holdout_curves(temp_project_store, None, ho_ctx, "auto") is None
+
+    with patch(
+        "fused_engine.api.routers.dashboard_curves.compute_pairwise_truth_space",
+        side_effect=ValueError("TRUTH_CLUSTER_EXPLOSION too big"),
+    ):
+        with pytest.raises(FuseProblemError) as exc_exp:
+            dc_mod.truth_curves_fallback(temp_project_store, None)
+        assert exc_exp.value.code == "TRUTH_CLUSTER_EXPLOSION"
+
+    with patch(
+        "fused_engine.api.routers.dashboard_curves.compute_pairwise_truth_space", side_effect=RuntimeError("unexpected")
+    ):
+        assert dc_mod.truth_curves_fallback(temp_project_store, None) is None
