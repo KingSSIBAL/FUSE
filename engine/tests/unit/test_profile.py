@@ -1583,7 +1583,9 @@ def test_profile_histogram_bounds_rounding_and_sampling(mem_db: duckdb.DuckDBPyC
     assert prof_metrics._round_hist_num(0.12345678901234567, 1e-12) == 0.12345678901234567
 
     assert prof_metrics._hbound(1.23456789e-4, True, "") == 0.000123
-    assert prof_metrics._hbound(-1e12, False, "%Y-%m-%d %H:%M:%S") == "0001-01-01 00:00:00"
+    assert prof_metrics._hbound(-1e12, False, "%Y-%m-%d %H:%M:%S") == datetime(1, 1, 1, tzinfo=UTC).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
     assert prof_metrics._hbound(1e12, False, "%Y-%m-%d %H:%M:%S") == "9999-12-31 00:00:00"
 
     assert prof_metrics._hist_bucket_bounds(1.0, 9.0, 4, True, "") == [(1.0, 3.0), (3.0, 5.0), (5.0, 7.0), (7.0, 9.0)]

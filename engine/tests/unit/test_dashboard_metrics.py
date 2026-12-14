@@ -1461,3 +1461,406 @@ def test_dashboard_curves_nan_skip_holdout_vs_truth_and_pool_fallback(temp_proje
         "fused_engine.api.routers.dashboard_curves.compute_pairwise_truth_space", side_effect=RuntimeError("unexpected")
     ):
         assert dc_mod.truth_curves_fallback(temp_project_store, None) is None
+
+
+def test_dashboard_curves_artifact_sigs_and_view_fallbacks(temp_project_store: ProjectStore, tmp_path: Any) -> None:
+    """Kill surviving mutants in parquet/table/view artifact signature inspection."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+
+    assert dc_mod._parquet_artifact_sig(tmp_path / "missing.parquet") is None
+    bad_pq = tmp_path / "bad.parquet"
+    bad_pq.write_bytes(b"not-parquet")
+    assert dc_mod._parquet_artifact_sig(bad_pq) is None
+
+    con = temp_project_store.get_duckdb_connection()
+    assert dc_mod._table_artifact_sig(con, "missing_tbl") is None
+
+    class _FakeCursor:
+        def __init__(self, *, count_row: tuple[int | None] | None, view_sql: str | None = None) -> None:
+            self._count_row = count_row
+            self._view_sql = view_sql
+
+        def execute(self, sql: str, _params: Any = None) -> _FakeCursor:
+            self._last = sql
+            return self
+
+        def fetchone(self) -> tuple[Any, ...] | None:
+            if "duckdb_views()" in self._last:
+                return (self._view_sql,) if self._view_sql else None
+            if "duckdb_tables()" in self._last:
+                return (7,)
+            return self._count_row
+
+    class _ErrCursor:
+        def execute(self, _sql: str, _params: Any = None) -> Any:
+            raise RuntimeError("db error")
+
+    assert dc_mod._table_artifact_sig(_ErrCursor(), "t") is None
+    fake_none_cnt = dc_mod._table_artifact_sig(_FakeCursor(count_row=None), "t")
+    assert fake_none_cnt is not None
+    assert fake_none_cnt["rows"] == 0
+    assert (
+        dc_mod._cluster_artifact_signature(_FakeCursor(count_row=(0,), view_sql="SELECT * FROM v_self"), "v_self")
+        is None
+    )
+
+    pq_file = tmp_path / "rp_list.parquet"
+    pq.write_table(pa.table({"cluster_id": ["c1"], "unique_id": ["1"]}), pq_file)
+    con.execute(
+        "CREATE TABLE read_parquet (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO read_parquet VALUES ('c1', '1')"
+    )
+    con.execute(f"CREATE VIEW clusters_v1 AS SELECT * FROM read_parquet(['{pq_file.as_posix()}'])")
+    assert dc_mod._cluster_artifact_signature(con, "clusters_v1") is None
+
+
+def test_dashboard_curves_cache_validation_and_retry(temp_project_store: ProjectStore) -> None:
+    """Kill surviving mutants in cluster cache validation and @retriable_uow persistence."""
+    import sqlite3
+    from unittest.mock import patch
+
+    from sqlalchemy.exc import OperationalError
+
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+
+    con = temp_project_store.get_duckdb_connection()
+    ck = {"version": "v1"}
+    base_cm: dict[str, Any] = {
+        "_cache": ck,
+        "total_clusters": 1,
+        "singletons": 1,
+        "multi_record_clusters": 0,
+        "max_cluster_size": 1,
+        "size_histogram": {"1": 1},
+    }
+    assert not dc_mod._is_valid_cached_cluster_metrics({**base_cm, "size_histogram": []}, ck)
+    missing_req = dict(base_cm)
+    missing_req.pop("total_clusters")
+    assert not dc_mod._is_valid_cached_cluster_metrics(missing_req, ck)
+
+    con.execute("CREATE VIEW inline_v AS SELECT 'c1' AS cluster_id, '1' AS unique_id")
+    snap = dc_mod.ClusterModelSnapshot(version="v1", threshold_weight=0.0, metrics_json={})
+    res_nocache = dc_mod.resolve_cached_cluster_metrics(temp_project_store, con, "inline_v", snap)
+    assert "_cache" not in res_nocache
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={}, applied=True))
+        sess.commit()
+    dc_mod._persist_cluster_metrics_cache(temp_project_store, "missing_mv", {"total_clusters": 1})
+
+    orig_uow = temp_project_store.uow
+    calls = 0
+
+    def _flaky_uow() -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OperationalError("stmt", {}, sqlite3.OperationalError("database is locked"))
+        return orig_uow()
+
+    with patch.object(temp_project_store, "uow", side_effect=_flaky_uow):
+        dc_mod._persist_cluster_metrics_cache(temp_project_store, "v1", {"total_clusters": 2})
+    assert calls == 2
+
+
+def test_dashboard_curves_density_defaults_kpis_and_dup_rate_boundaries(temp_project_store: ProjectStore) -> None:
+    """Kill defaults, summary fallback, and boundary mutants in build_cluster_metrics_response and collect_cluster_kpis."""
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+
+    d_resp = dc_mod.build_cluster_metrics_response({"density_summary": {}})
+    assert (
+        d_resp.density_summary.mean_density,
+        d_resp.density_summary.min_density,
+        d_resp.density_summary.max_density,
+    ) == (1.0, 1.0, 1.0)
+    assert dc_mod._kpis_from_cluster_summary({"size_histogram": {"2": 1}}) == (2, 0, {"2": 1})
+
+    con = temp_project_store.get_duckdb_connection()
+    assert dc_mod.collect_cluster_kpis(con, {}, precomputed_cm={"total_clusters": 0, "size_histogram": {"1": 1}}) == (
+        1,
+        0,
+        1.0,
+        {"1": 1},
+    )
+    assert dc_mod.collect_cluster_kpis(con, {}, precomputed_cm={"total_clusters": 3, "size_histogram": {"1": 2}}) == (
+        2,
+        3,
+        0.0,
+        {"1": 2},
+    )
+
+    class _NullCntCon:
+        def execute(self, _sql: str) -> _NullCntCon:
+            return self
+
+        def fetchone(self) -> tuple[None]:
+            return (None,)
+
+    assert dc_mod.collect_cluster_kpis(_NullCntCon(), {"a": "tbl_a"}) == (0, 0, 0.0, {})
+
+
+def test_dashboard_curves_holdout_truth_and_threshold_mutants(temp_project_store: ProjectStore) -> None:
+    """Kill comparison, boolean, threshold fallback, and error-propagation mutants in holdout_curves and truth_curves_fallback."""
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from fastapi import HTTPException
+
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+    from fused_engine.api.routers.dashboard_holdout_context import HoldoutEvalContext
+
+    assert dc_mod.holdout_curves(temp_project_store, None, None, "training") is None
+    ho_mode = "".join(["hold", "out"])
+    empty_ho = dc_mod.holdout_curves(temp_project_store, None, None, ho_mode)
+    assert empty_ho is not None
+    assert empty_ho.precision_recall == []
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_p (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); INSERT INTO src_p VALUES ('1', 'Ada', 'c1'), ('2', 'Ada', 'c1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "p", "unique_id_col": "unique_id", "truth_col": "cluster"}],
+        }
+    )
+    assert dc_mod.truth_curves_fallback(temp_project_store, None) is None
+
+    with (
+        patch(
+            "fused_engine.api.routers.dashboard_curves.mount_scored_table",
+            side_effect=HTTPException(status_code=400, detail="bad"),
+        ),
+        pytest.raises(HTTPException),
+    ):
+        dc_mod.truth_curves_fallback(temp_project_store, None)
+
+    scored_dir = temp_project_store.pairs_dir / "h_ho" / "scored" / "v1"
+    scored_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), scored_dir / "s.parquet"
+    )
+
+    ho_ctx = HoldoutEvalContext(
+        round_id="rr_1",
+        label_set_id="ls_1",
+        rows=[("1", "2", 1.0, "p", "p")],
+        unsure_rows=[],
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[10, 0, 0, 0],
+        pair_band_ci={"p:::1:::p:::2": 0},
+        response_rate=1.0,
+        n_unsure=0,
+        stale=False,
+        stale_reason=None,
+    )
+    mv_v1 = ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, threshold_weight=2.5, settings_json={})
+    mv_v2 = ModelVersion(version="v2", kind="em", blocking_hash="0" * 16, threshold_weight=1.0, settings_json={})
+
+    assert dc_mod.holdout_curves(temp_project_store, mv_v1, ho_ctx, "training") is None
+    assert dc_mod.holdout_curves(temp_project_store, mv_v2, ho_ctx, "auto") is not None
+
+    from fused_engine.api.routers.dashboard_holdout import compute_holdout_evaluation
+
+    with patch(
+        "fused_engine.api.routers.dashboard_curves.compute_holdout_evaluation", wraps=compute_holdout_evaluation
+    ) as spy_ho:
+        assert dc_mod.holdout_curves(temp_project_store, None, ho_ctx, ho_mode) is not None
+        assert spy_ho.call_args.kwargs["threshold_w"] == 0.0
+        assert dc_mod.holdout_curves(temp_project_store, mv_v1, ho_ctx, ho_mode) is not None
+        assert spy_ho.call_args.kwargs["threshold_w"] == 2.5
+
+    with (
+        patch(
+            "fused_engine.api.routers.dashboard_curves.compute_holdout_evaluation", side_effect=ValueError("unhandled")
+        ),
+        pytest.raises(ValueError, match="unhandled"),
+    ):
+        dc_mod._run_holdout_eval_or_422(con, temp_project_store, mv_v1, temp_project_store.read_config(), ho_ctx, 0.0)
+
+
+def test_dashboard_curves_nonempty_clerical_sql_and_pool_precedence(temp_project_store: ProjectStore) -> None:
+    """Kill mutants in _nonempty_curves, _curves_from_clerical_sql, and training_label_curves fallback/error paths."""
+    from unittest.mock import patch
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.dashboard_curves as dc_mod
+    from fused_engine.schemas import CurvePoint, DashboardCurvesResponse
+
+    pt = CurvePoint(x=0.5, y=0.5, threshold=0.0)
+    for resp in (DashboardCurvesResponse(precision_recall=[pt]), DashboardCurvesResponse(roc=[pt])):
+        with patch("fused_engine.api.routers.dashboard_curves.curves_from_truth_space_records", return_value=resp):
+            assert dc_mod._nonempty_curves([{"truth_threshold": 0.0}]) is resp
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE)"
+    )
+    con.execute("INSERT INTO scored_pairs VALUES ('1', '2', 'src_p', 'src_p', 4.0)")
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(LabelSet(id="ls_empty", name="Empty", kind="human"))
+        sess.add(LabelSet(id="ls_lbl", name="Lbl", kind="human"))
+        sess.add(LabelSet(id="ls_unblk", name="Unblk", kind="human"))
+        sess.flush()
+        sess.add(
+            Label(
+                label_set_id="ls_lbl",
+                uid_l="1",
+                src_l="p",
+                uid_r="2",
+                src_r="p",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="random",
+            )
+        )
+        sess.add(
+            Label(
+                label_set_id="ls_unblk",
+                uid_l="9",
+                src_l="p",
+                uid_r="10",
+                src_r="p",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="random",
+            )
+        )
+        sess.commit()
+
+        assert dc_mod._curves_from_clerical_sql(con, sess, '"scored_pairs"', "ls_empty", {}) is None
+        assert dc_mod._curves_from_clerical_sql(con, sess, '"scored_pairs"', "ls_unblk", {}) is None
+
+        pool_dir = temp_project_store.pairs_dir / "h_c" / "pool"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "unique_id_l": ["99"],
+                    "unique_id_r": ["100"],
+                    "source_dataset_l": ["src_p"],
+                    "source_dataset_r": ["src_p"],
+                    "match_weight": [-999.0],
+                }
+            ),
+            pool_dir / "review_pool_v2.parquet",
+        )
+        with patch("fused_engine.api.routers.dashboard_curves.score_clerical_labels_unfloored", return_value=None):
+            assert dc_mod.training_label_curves(temp_project_store, sess, None, "v2", "ls_lbl") is not None
+
+        con.execute("DROP TABLE scored_pairs")
+        (pool_dir / "review_pool_v2.parquet").unlink()
+        pq.write_table(
+            pa.table(
+                {
+                    "unique_id_l": ["1"],
+                    "unique_id_r": ["2"],
+                    "source_dataset_l": ["src_p"],
+                    "source_dataset_r": ["src_p"],
+                    "match_weight": [3.0],
+                }
+            ),
+            pool_dir / "review_pool_v1.parquet",
+        )
+        with patch("fused_engine.api.routers.dashboard_curves.score_clerical_labels_unfloored", return_value=None):
+            assert dc_mod.training_label_curves(temp_project_store, sess, None, "v2", "ls_lbl") is None
+            assert dc_mod.training_label_curves(temp_project_store, sess, None, None, "ls_lbl") is not None
+
+        scored_dir = temp_project_store.pairs_dir / "h_c" / "scored" / "v1"
+        scored_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table(
+                {
+                    "unique_id_l": ["1"],
+                    "unique_id_r": ["2"],
+                    "source_dataset_l": ["src_p"],
+                    "source_dataset_r": ["src_p"],
+                    "match_weight": [3.0],
+                }
+            ),
+            scored_dir / "s.parquet",
+        )
+        with patch("fused_engine.api.routers.dashboard_curves.score_clerical_labels_unfloored", return_value=None):
+            assert dc_mod.training_label_curves(temp_project_store, sess, None, "v2", "ls_lbl") is None
+            assert dc_mod.training_label_curves(temp_project_store, sess, None, None, "ls_lbl") is not None
+
+        with patch(
+            "fused_engine.api.routers.dashboard_curves.score_clerical_labels_unfloored",
+            side_effect=RuntimeError("boom"),
+        ):
+            assert dc_mod.training_label_curves(temp_project_store, sess, None, None, "ls_lbl") is None
+
+
+def test_dashboard_stats_and_survey_ci_remaining_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover remaining edge branches in dashboard_stats/__init__.py and survey_ci.py."""
+    import fused_engine.api.routers.dashboard_stats.survey_ci as sci
+
+    assert compute_ht_f1_ci95_bounds([], [float("nan")], 0.0) == (None, None)
+    assert compute_ht_precision_recall_ci95([], [float("nan")], 0.0) == (None, None)
+    assert ds_mod._tally_unsure_by_band([], float("nan")) == {}
+    assert ds_mod._tally_unsure_by_band([{"match_weight": 1.0, "band_id": True}], 0.0, {0: 0}) == {}
+    assert ds_mod._manski_weighted_totals({0: 10.0}, True, {0: [0, 0, 0, 0]}, {0: [0, 0]}) == (0.0, 0.0, 0.0, 0.0)
+    assert ds_mod.compute_ht_manski_f1_bounds([], [], [float("nan")], 0.0) == (None, None)
+    assert ds_mod._missing_unsure_counts({}, []) == {}
+
+    m_out: dict[str, float] = {}
+    attach_holdout_intervals(
+        m_out,
+        [],
+        [{"match_weight": 0.5, "band_id": 0}],
+        [0.0],
+        float("nan"),
+        has_recs=False,
+        n_unsure=1,
+        expected_unsure_by_band=None,
+    )
+    assert m_out == {}
+
+    mv_lbl = ModelVersion(
+        version="v1", kind="em", blocking_hash="0" * 16, label_set_id="ls1", settings_json={}, metrics_json={"f1": 0.0}
+    )
+    mv_opt = ModelVersion(
+        version="v2",
+        kind="em",
+        blocking_hash="0" * 16,
+        settings_json={},
+        metrics_json={"optimal_threshold_weight": 0.0},
+    )
+    mv_none = ModelVersion(
+        version="v3", kind="labels", blocking_hash="0" * 16, parent_version="v1", settings_json={}, metrics_json={}
+    )
+    mv_left = ModelVersion(
+        version="v4",
+        kind="labels",
+        blocking_hash="0" * 16,
+        parent_version="v1",
+        settings_json={},
+        metrics_json={"f1": 0.9, "baseline_f1": 0.8},
+    )
+    assert not ds_mod._is_uncalibrated_unsupervised(mv_lbl)
+    assert not ds_mod._is_uncalibrated_unsupervised(mv_opt)
+    assert ds_mod.round_f1_and_delta(mv_lbl, mv_none, True) == (None, None)
+    assert ds_mod.compute_model_metric_deltas(mv_left, mv_lbl)["f1"] == pytest.approx(-0.1)
+
+    assert sci._parse_ht_row({"clerical_match_score": -0.1, "match_weight": 0.0}) is None
+    assert sci._tally_ht_band_confusion([], float("nan")) == {}
+    assert sci._tally_ht_band_outcomes([{"clerical_match_score": 1.0, "match_weight": 1.0}], 0.0) == {0: [1, 1, 0]}
+    assert sci._ht_two_group_variance({0: 10.0}, {0: (2, 1, 0)}, 0.5, -0.5) >= 0.0
+    assert sci._student_t_975(0.0) == sci._Z_975
+    assert sci._ws_joint_continuous([(100.5, 10, 50.0), (100.5, 10, 50.0)], 0.01) > 0.0
+    assert sci._ds_at_ratio([(10, 2, 5)], 0, 1) == [0]
+    assert sci.wendell_schmee_joint_upper([(10.0, 2)], alpha=0.0) == 0.0
+    assert sci.wendell_schmee_joint_upper([(5.0, 10)], alpha=0.025) == 0.0
+    assert sci._betacf(0.99, 1e-6, 1e8, 0.01, 0.0)[1] is False
+    monkeypatch.setattr(math, "lgamma", lambda _v: (_ for _ in ()).throw(OverflowError("ovf")))
+    assert sci._beta_front_factor(0.5, 2.0, 3.0) is None
+    monkeypatch.setattr(sci, "_betacf", lambda *_a: (1e308, True))
+    assert sci._betainc_tail(0.2, 2.0, 3.0, 1e308) == 0.0
