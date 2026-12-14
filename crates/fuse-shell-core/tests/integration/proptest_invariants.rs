@@ -498,6 +498,36 @@ proptest! {
             }
         }
     }
+
+    #[test]
+    fn prop_redaction_blocks_bearer_token_prefix_json_fused_token_and_sql_parity_leaks(
+        punct in prop::sample::select(vec!['.', '-', '_', '+', '/', '=', '~']),
+        secret in "[A-Za-z0-9]{8,24}",
+        tag in "[a-zA-Z_][a-zA-Z0-9_]{0,6}",
+        lead_space in any::<bool>(),
+    ) {
+        let bearer_line = format!("Authorization: Bearer token{punct}{secret}");
+        let scrubbed_bearer = scrub_sensitive_text(&bearer_line, None);
+        prop_assert!(!scrubbed_bearer.contains(&secret), "leaked bearer secret in {scrubbed_bearer:?}");
+        prop_assert_eq!(scrubbed_bearer, "Authorization: Bearer [REDACTED_TOKEN]");
+
+        let json_raw = format!(r#"{{"FUSED_TOKEN": "{secret}", "ok": true}}"#);
+        let scrubbed_json = scrub_sensitive_text(&json_raw, None);
+        prop_assert!(!scrubbed_json.contains(&secret), "leaked json FUSED_TOKEN in {scrubbed_json:?}");
+
+        let json_esc = format!(r#"{{\"FUSED_TOKEN\": \"{secret}\", \"ok\": true}}"#);
+        let scrubbed_esc = scrub_sensitive_text(&json_esc, None);
+        prop_assert!(!scrubbed_esc.contains(&secret), "leaked escaped FUSED_TOKEN in {scrubbed_esc:?}");
+
+        let pad = if lead_space { " " } else { "" };
+        let sq_parity = format!("SELECT 'unclosed\nSELECT '{pad}{secret}'");
+        let scrubbed_sq = scrub_sensitive_text(&sq_parity, None);
+        prop_assert!(!scrubbed_sq.contains(&secret), "leaked SQL single-quote PII in {scrubbed_sq:?}");
+
+        let dq_parity = format!("SELECT ${tag}$unclosed\nSELECT ${tag}${pad}{secret}${tag}$");
+        let scrubbed_dq = scrub_sensitive_text(&dq_parity, None);
+        prop_assert!(!scrubbed_dq.contains(&secret), "leaked SQL dollar-quote PII in {scrubbed_dq:?}");
+    }
 }
 
 #[test]

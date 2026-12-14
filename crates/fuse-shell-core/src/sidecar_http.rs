@@ -88,6 +88,33 @@ fn fetch_jobs_by_status(
     }
 }
 
+fn fetch_active_jobs_pair(
+    endpoint: &EngineEndpoint,
+    timeout: Duration,
+) -> (Option<Vec<ActiveJobSummary>>, Option<Vec<ActiveJobSummary>>) {
+    std::thread::scope(|s| {
+        let running_h = s.spawn(|| fetch_jobs_by_status(endpoint, "running", timeout));
+        let queued_h = s.spawn(|| fetch_jobs_by_status(endpoint, "queued", timeout));
+        (
+            running_h.join().ok().flatten(),
+            queued_h.join().ok().flatten(),
+        )
+    })
+}
+
+fn merge_active_jobs(
+    running: Vec<ActiveJobSummary>,
+    queued: Vec<ActiveJobSummary>,
+) -> Vec<ActiveJobSummary> {
+    let mut jobs = running;
+    for job in queued {
+        if !jobs.iter().any(|existing| existing.id == job.id) {
+            jobs.push(job);
+        }
+    }
+    jobs
+}
+
 /// Try querying active (`running` and `queued`) jobs concurrently from the local Python sidecar.
 /// Returns `None` if either status query fails or times out.
 #[must_use]
@@ -95,28 +122,17 @@ pub fn try_fetch_active_jobs(
     endpoint: &EngineEndpoint,
     timeout: Duration,
 ) -> Option<Vec<ActiveJobSummary>> {
-    let (running, queued) = std::thread::scope(|s| {
-        let running_h = s.spawn(|| fetch_jobs_by_status(endpoint, "running", timeout));
-        let queued_h = s.spawn(|| fetch_jobs_by_status(endpoint, "queued", timeout));
-        (
-            running_h.join().ok().flatten(),
-            queued_h.join().ok().flatten(),
-        )
-    });
-    let mut jobs = running?;
-    for job in queued? {
-        if !jobs.iter().any(|existing| existing.id == job.id) {
-            jobs.push(job);
-        }
-    }
-    Some(jobs)
+    let (running, queued) = fetch_active_jobs_pair(endpoint, timeout);
+    Some(merge_active_jobs(running?, queued?))
 }
 
 /// Query active (`running` and `queued`) jobs from the local Python sidecar.
-/// Returns an empty list if no project is open or the sidecar is unreachable.
+/// Preserves confirmed active jobs if one status query succeeds while the other fails;
+/// returns an empty list only when both queries fail or report zero active jobs.
 #[must_use]
 pub fn fetch_active_jobs(endpoint: &EngineEndpoint, timeout: Duration) -> Vec<ActiveJobSummary> {
-    try_fetch_active_jobs(endpoint, timeout).unwrap_or_default()
+    let (running, queued) = fetch_active_jobs_pair(endpoint, timeout);
+    merge_active_jobs(running.unwrap_or_default(), queued.unwrap_or_default())
 }
 
 /// Request cancellation for all `jobs` and wait up to `drain_timeout` for them to finish cleanly.
@@ -243,5 +259,50 @@ mod tests {
         assert_eq!(short_rows.as_ref().map(Vec::len), Some(1));
         assert_eq!(hits_short.load(Ordering::SeqCst), 1);
         let _ = h_short.join();
+    }
+
+    #[test]
+    fn f004_fetch_active_jobs_preserves_confirmed_jobs_on_partial_query_failure() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().expect("local addr").port();
+        let handle = std::thread::spawn(move || {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept() else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let (status, body) = if req.contains("status=running") {
+                    (
+                        200,
+                        r#"{"rows":[{"id":"j_run","kind":"predict","status":"running"}],"total":1}"#,
+                    )
+                } else {
+                    (503, r#"{"title":"queued query failed"}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        let ep = EngineEndpoint {
+            port,
+            token: "tok".to_string(),
+            base_url: format!("http://127.0.0.1:{port}/api/v1"),
+            pid: 0,
+            version: "0.8.0".to_string(),
+        };
+        let preserved = fetch_active_jobs(&ep, Duration::from_secs(2));
+        assert_eq!(preserved.len(), 1);
+        assert_eq!(preserved[0].id, "j_run");
+        assert!(
+            try_fetch_active_jobs(&ep, Duration::from_secs(2)).is_none(),
+            "try_fetch_active_jobs must stay None on partial failure so drain polling continues"
+        );
+        let _ = handle.join();
     }
 }

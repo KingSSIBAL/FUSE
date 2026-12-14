@@ -383,3 +383,66 @@ fn test_sidecar_http_edge_cases_pagination_zero_timeout_empty_cancel_and_none_re
     assert_eq!(outcome, CloseGuardOutcome::AllowClose);
     Ok(())
 }
+
+#[test]
+fn test_f004_close_guard_preserves_confirmed_active_jobs_when_peer_status_query_fails() -> TestResult
+{
+    // Case 1: running query fails with 503, queued query succeeds with 1 active job.
+    let srv_queued_ok = MockHttpServer::spawn(|req| {
+        if req.contains("status=queued") {
+            Some(MockHttpResponse::ok_json(
+                r#"{"rows":[{"id":"j_queued_only","kind":"train_em","status":"queued"}],"total":1}"#,
+            ))
+        } else {
+            Some(MockHttpResponse::json(
+                "HTTP/1.1 503 Service Unavailable",
+                r#"{"title":"running query failed"}"#,
+            ))
+        }
+    })?;
+    let ep_q = srv_queued_ok.endpoint("f004_tok_q", 101);
+    let prompted_q = Arc::new(AtomicBool::new(false));
+    let p_q = Arc::clone(&prompted_q);
+    let outcome_q = evaluate_close_guard(
+        Some(&ep_q),
+        move |jobs| {
+            p_q.store(true, Ordering::Release);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, "j_queued_only");
+            false
+        },
+        Duration::from_millis(200),
+    );
+    assert!(prompted_q.load(Ordering::Acquire));
+    assert_eq!(outcome_q, CloseGuardOutcome::KeepOpen);
+
+    // Case 2: queued query fails with 503, running query succeeds with 1 active job.
+    let srv_running_ok = MockHttpServer::spawn(|req| {
+        if req.contains("status=running") {
+            Some(MockHttpResponse::ok_json(
+                r#"{"rows":[{"id":"j_running_only","kind":"predict","status":"running"}],"total":1}"#,
+            ))
+        } else {
+            Some(MockHttpResponse::json(
+                "HTTP/1.1 503 Service Unavailable",
+                r#"{"title":"queued query failed"}"#,
+            ))
+        }
+    })?;
+    let ep_r = srv_running_ok.endpoint("f004_tok_r", 102);
+    let prompted_r = Arc::new(AtomicBool::new(false));
+    let p_r = Arc::clone(&prompted_r);
+    let outcome_r = evaluate_close_guard(
+        Some(&ep_r),
+        move |jobs| {
+            p_r.store(true, Ordering::Release);
+            assert_eq!(jobs.len(), 1);
+            assert_eq!(jobs[0].id, "j_running_only");
+            false
+        },
+        Duration::from_millis(200),
+    );
+    assert!(prompted_r.load(Ordering::Acquire));
+    assert_eq!(outcome_r, CloseGuardOutcome::KeepOpen);
+    Ok(())
+}
