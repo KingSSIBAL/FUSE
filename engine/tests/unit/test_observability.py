@@ -847,3 +847,172 @@ def test_f007_and_f027_token_redaction_and_linear_sql_scanner(monkeypatch: pytes
     assert elapsed < 2.0
     assert "secret_0" not in redacted_many
     assert "secret_4999" not in redacted_many
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected_sql"),
+    [
+        ("{'secret'}", "{'?'}"),
+        ("|'secret'", "|'?'"),
+        ("--\ny\r'secret'", "y\r'?'"),
+        ("'\ny\rkeep", "'?'\ny\rkeep"),
+        ("--\r\n'secret'", "'?'"),
+        ("SELECT $ 'secret'", "SELECT $ '?'"),
+        ("SELECT $a 'secret'", "SELECT $a '?'"),
+        ("SELECT $a~ 'secret'", "SELECT $a~ '?'"),
+        ("SELECT $_$secret$_$", "SELECT '?'"),
+        ("SELECT $1$'secret'$1$", "SELECT $?$'?'$?$"),
+        ("SELECT $~$'secret'$~$", "SELECT $~$'?'$~$"),
+        ("SELECT $ä$ 'secret'", "SELECT $ä$ '?'"),
+        ("a 'unclosed\nv ' FROM x", "a '?' FROM x"),
+        ("a 'unclosed\nv '  FROM x", "a '?'  FROM x"),
+        ("aa 'unclosed\nv ' FROM x", "aa '?' FROM x"),
+        ("a 'unclosed\nv ')", "a '?')"),
+        ("a 'unclosed\nv '  )", "a '?'  )"),
+        ("a 'unclosed\nv '", "a '?'"),
+        ("a 'unclosed\nv '   ", "a '?'"),
+        ("a 'unclosed\nv' 'secret", "a '?'\nv' '?'"),
+        ("a 'unclosed\nv'", "a '?'"),
+        ("a 'unclosed\n E' foo", "a '?'\n '?'"),
+        ("a 'unclosed\n xE'  foo", "a '?'  foo"),
+        ("aa 'unclosed\nv 'AS secret", "aa '?'\nv '?'"),
+        ("a 'unclosed\nE', \\' 'ok'", "a '?', \\'?'ok'"),
+        ("a 'unclosed\nxE', \\' 'ok'", "a '?'\nxE', \\'?'ok'"),
+        ("a 'unclosed\nE', \\'' 'ok'", "a '?'\n'?' '?'"),
+        ("a 'unclosed\nE', x' 'ok'", "a '?'\n'?' '?'"),
+        ("a 'unclosed\n' 's", "a '?'\n'?'s"),
+        ("aa 'unclosed\n' 's\n'x", "aa '?'\n'?'s\n'?'"),
+        ("a 'unclosed\nv'\n'secret", "a '?'\n'?'"),
+        ("a 'unclosed\nv'\\'a 'ok'", "a '?'\\'?'ok'"),
+        ("a 'unclosed\nv' O\\'Brien 'ok'", "a '?' O\\'?'ok'"),
+        ("aa 'unclosed\nv' O\\'Brien 'ok'", "aa '?' O\\'?'ok'"),
+        ("a 'unclosed\nv' O\\'", "a '?'\nv' O\\'?'"),
+        ("a 'unclosed\nv' O\\'x", "a '?' O\\'?'"),
+        ("a 'unclosed\nv' O\\' 'ok'", "a '?'\nv' O\\'?'ok'"),
+        ("a 'unclosed\nv' '' 'ok'", "a '?' '?' '?'"),
+        ("a 'unclosed\nv' ''", "a '?' '?'"),
+        ("a 'unclosed\nv' ''''", "a '?' '?'"),
+        ("a 'unclosed\nv' '''x", "a '?'\nv' '?'"),
+        ("a 'unclosed\nv' don't", "a '?' don't"),
+        ("aa 'unclosed\nv' don't", "aa '?' don't"),
+        ("a 'unclosed\nv' don't 'x", "a '?'\nv' don't '?'"),
+        ("a 'unclosed\nv' don'AS", "a '?'\nv' don'AS"),
+        ("a 'unclosed\nv' x'bas", "a '?' '?'"),
+        ("a 'unclosed\nv' x'", "a '?'\nv' '?'"),
+        ("a 'unclosed\nv' x' 'y", "a '?' '?'y"),
+        ("a 'unclosed\nv' ' 't", "a '?' '?'t"),
+        ("a 'unclosed\nv' 't", "a '?'\nv' '?'"),
+        ("a 'unclosed\nv' 'x E' \\'", "a '?' '?' \\'?'"),
+        ("a 'unclosed\nv' E' \\'", "a '?' '?'"),
+        ("a 'unclosed\nv' 'x yE' \\'", "a '?'\nv' '?' \\'?'"),
+        ("a 'unclosed\nv' 'x' 'y' E' \\'", "a '?' '?' '?' '?'"),
+    ],
+)
+def test_redact_sql_literals_cross_line_and_apostrophe_guards(raw_sql: str, expected_sql: str) -> None:
+    """Verify cross-line quote closing, apostrophe guards, E-prefix escaping, and dollar-tag boundaries."""
+    assert redact_sql_literals(raw_sql) == expected_sql
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected_sql"),
+    [
+        ("SELECT 'a''", "SELECT '?'"),
+        ("a 'unclosed1\n''secret\nkeep", "a '?'\n'?'\nkeep"),
+        ("a 'unclosed1\nv 'line2\nline3' keep", "a '?'\nv '?' keep"),
+        ("SELECT '', keep", "SELECT '?', keep"),
+        ("SELECT 'a''', keep", "SELECT '?', keep"),
+        ("SELECT 'O\\'Brien', keep", "SELECT '?', keep"),
+        ("SELECT 'O\\'", "SELECT '?'"),
+        ("SELECT 'O\\'x", "SELECT '?'"),
+        ("SELECT 'O\\' 'ok'", "SELECT '?' '?'"),
+        ("SELECT 'O\\\\' 'ok'", "SELECT '?' '?'"),
+        ("SELECT E'O\\' 'ok'", "SELECT '?'ok'"),
+        ("SELECT  'O\\'Brien', keep", "SELECT  '?', keep"),
+        ("a $$secret$$, keep", "a '?', keep"),
+        ("a $$unclosed\nb\r\n$$ c", "a '?'\nb\r\n'?'"),
+        ("a $$unclosed\r\nb $$ c", "a '?'\r\nb '?'"),
+        ("a $$\r\n$$ c", "a '?'\r\n'?'"),
+        ("$$a$$ $$b$$ $$c$$ $$d$$", "'?' '?' '?' '?'"),
+        ("a $$unclosed\nb$$ $$c$$ $$d$$ $$e$$", "a '?' '?' '?' '?'"),
+        ("a $$unclos\ned\n$$ x", "a '?'\ned\n'?'"),
+        ("a $$unclosed\nb$$ $$secret$$", "a '?' '?'"),
+        ("$$x$$ a $$unclosed\nb$$ $$s$$", "'?' a '?' '?'"),
+        ("a $$unclosed\nb$$ $$s$$\n$$tail$$", "a '?' '?'\n'?'"),
+        ("a $$unclosed\nb$$$$ c", "a '?'\nb'?' c"),
+        ("a $$unclosed\nb$$ $$c", "a '?'\nb'?'c"),
+        ("a $$unclosed\nb$$ $$$$ c", "a '?' '?' c"),
+        ("a $$unclosed\nb$$ $$$$$ c", "a '?' '?'$ c"),
+        ("'secret'x", "'?'x"),
+        ("a'secret'", "a'secret'"),
+        ("SELECT E'", "SELECT '?'"),
+        ("SELECT E", "SELECT E"),
+        (" E", "E"),
+        ("  E", "E"),
+        ("SELECT E'', keep", "SELECT '?', keep"),
+        ('"a""b" \'secret\'', '"a""b" \'?\''),
+        ("\"unclosed'secret'", "\"unclosed'secret'"),
+        ("\"\" 'secret'", "\"\" '?'"),
+        (" \"x\" 'secret'", "\"x\" '?'"),
+        ('"a""" \'secret\'', '"a""" \'?\''),
+        ('"a""', '"a""'),
+        ('"a"', '"a"'),
+        ('"a" "b" \'secret\'', '"a" "b" \'?\''),
+        ('"abc""d" \'s\'', '"abc""d" \'?\''),
+        ("\"a\"'s'", "\"a\"'?'"),
+        ("\"ab\"'s'", "\"ab\"'?'"),
+        ("\"a\" 's'", "\"a\" '?'"),
+        ("SELECT -1", "SELECT -?"),
+        ("SELECT /-1", "SELECT /-?"),
+        ("SELECT 1 -", "SELECT ? -"),
+        ("SELECT --", "SELECT"),
+        ("--", ""),
+        (" --", ""),
+        ("SELECT 1 - 2", "SELECT ? - ?"),
+        ("--\n'secret'", "'?'"),
+        ("\n--\n'secret'", "'?'"),
+        ("x\n--\n'secret'", "x\n \n'?'"),
+        ("xx\n--\n'secret'", "xx\n \n'?'"),
+        ("SELECT * FROM t", "SELECT * FROM t"),
+        ("SELECT 0*1", "SELECT ?*?"),
+        ("SELECT 1/", "SELECT ?/"),
+        ("SELECT /*", "SELECT"),
+        ("/*a*/'s'", "'?'"),
+        (" /*a*/'s'", "'?'"),
+        ("SELECT 1/2", "SELECT ?/?"),
+        ("SELECT /*/ 'secret'", "SELECT"),
+        ("/**/ 'secret'", "'?'"),
+        ("*/ /*x*/ 's'", "*/   '?'"),
+        (" */ /*x*/ 's'", "*/   '?'"),
+        ("  */ /*x*/ 's'", "*/   '?'"),
+        ("/*ab*/'s'", "'?'"),
+        ("/*unclosed", ""),
+        ("123", "?"),
+        ("a1", "a1"),
+        (" 123", "?"),
+        ("x  a1", "x  a1"),
+        ("123a", "123a"),
+    ],
+)
+def test_redact_sql_literals_quotes_comments_numbers_and_idents(raw_sql: str, expected_sql: str) -> None:
+    """Verify single/dollar quotes, quoted identifiers, comments, and numeric boundary redaction."""
+    assert redact_sql_literals(raw_sql) == expected_sql
+
+
+def test_redact_sql_literals_long_eof_boundaries_and_jl_diag() -> None:
+    """Verify >256 integer-identity boundaries at EOF and _jl token/backslash/CR behavior."""
+    pad = "x" * 260
+    assert redact_sql_literals(f"a {pad}$") == f"a {pad}$"
+    assert redact_sql_literals(f"a 'unclosed\n{'b' * 260} '") == "a '?'"
+    assert redact_sql_literals(f"a 'unclosed\n{'b' * 260} '   ") == "a '?'"
+    assert redact_sql_literals(f"a 'unclosed\n{' ' * 260}' from") == "a '?' from"
+    assert redact_sql_literals(f"a 'unclosed\n{pad}b'") == "a '?'"
+    assert redact_sql_literals(f"a 'unclosed\nv' {pad} 'ok'") == f"a '?' {pad} '?'"
+    assert redact_sql_literals("$$x$$ " * 130 + "$$tail") == "'?' " * 130 + "'?'"
+    assert redact_sql_literals(f"a $$unclosed\n{pad}b$$$$ c") == f"a '?'\n{pad}b'?' c"
+    assert redact_sql_literals(f"{pad} 123") == f"{pad} ?"
+
+    assert _jl("'secret'") == "'?'"
+    assert _jl('{"message": "ok"}', "") == '{"message":"ok"}'
+    assert _jl('{"message": "ok"}\r') == '{"message":"ok"}\r'
+    assert _jl(r"err C:\Users\Alice\a.csv") == r"err C:\Users\<REDACTED_USER>\a.csv"
+    assert _jl(r"err C:\\Users\\Alice\\a.csv") == r"err C:\\Users\\<REDACTED_USER>\\a.csv"
