@@ -206,6 +206,7 @@ if ($Stack -eq "shell") {
         '    ;;',
         '  rust)',
         '    mkdir -p /cache/cargo',
+        '    if [ -z "${FUSED_PYTHON_PATH:-}" ]; then export FUSED_PYTHON_PATH="$(uv python find 3.12)"; fi',
         '    just mutate-rust-core "${FUSE_DOCKER_DIFF:-}" "$FUSE_DOCKER_WORKERS" "${FUSE_DOCKER_EXTRA:-}"',
         '    ;;',
         '  *)',
