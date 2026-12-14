@@ -171,21 +171,32 @@ def load_coverage_contexts(cov_path: Path, engine_root: Path) -> dict[str, dict[
     return out
 
 
-def load_junit_durations(junit_path: Path | None) -> dict[str, float]:
-    """Parse per-test wall-clock durations from a pytest JUnit XML report."""
+def _parse_junit_testcases(junit_path: Path | None) -> list[tuple[str, str, float]]:
     if junit_path is None or not junit_path.is_file():
-        return {}
-    tree = ET.parse(junit_path)  # noqa: S314
-    durations: dict[str, float] = {}
+        return []
+    try:
+        tree = ET.parse(junit_path)  # noqa: S314
+    except (ET.ParseError, OSError):
+        return []
+    parsed: list[tuple[str, str, float]] = []
     for tc in tree.iter("testcase"):
         name = tc.attrib.get("name", "")
-        classname = tc.attrib.get("classname", "")
-        if not name:
+        raw_time = tc.attrib.get("time")
+        if not name or not raw_time:
             continue
         try:
-            elapsed = float(tc.attrib.get("time", "0.0"))
+            elapsed = float(raw_time)
         except ValueError:
-            elapsed = 0.0
+            continue
+        if math.isfinite(elapsed) and elapsed >= 0.0:
+            parsed.append((tc.attrib.get("classname", ""), name, elapsed))
+    return parsed
+
+
+def load_junit_durations(junit_path: Path | None) -> dict[str, float]:
+    """Parse per-test wall-clock durations from a pytest JUnit XML report."""
+    durations: dict[str, float] = {}
+    for classname, name, elapsed in _parse_junit_testcases(junit_path):
         durations[f"{classname}::{name}"] = elapsed
         durations.setdefault(name, elapsed)
     return durations
@@ -193,20 +204,7 @@ def load_junit_durations(junit_path: Path | None) -> dict[str, float]:
 
 def load_junit_testcase_times(junit_path: Path | None) -> list[float]:
     """Parse exact per-testcase serial durations (seconds) from a pytest JUnit XML report."""
-    if junit_path is None or not junit_path.is_file():
-        return []
-    tree = ET.parse(junit_path)  # noqa: S314
-    times: list[float] = []
-    for tc in tree.iter("testcase"):
-        if not tc.attrib.get("name", ""):
-            continue
-        try:
-            elapsed = float(tc.attrib.get("time", "0.0"))
-        except ValueError:
-            continue
-        if math.isfinite(elapsed) and elapsed >= 0.0:
-            times.append(elapsed)
-    return times
+    return [elapsed for _, _, elapsed in _parse_junit_testcases(junit_path)]
 
 
 def compute_global_timeout(testcase_times: Sequence[float], *, fallback_timeout: float) -> float:

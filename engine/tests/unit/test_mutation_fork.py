@@ -22,9 +22,31 @@ from cosmic_ray.work_item import TestOutcome as CrTestOutcome
 from cosmic_ray.work_item import WorkerOutcome
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from _pytest.monkeypatch import MonkeyPatch
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_CHILD_ENV_KEYS = (
+    "FUSE_MUTATION_DUCKDB_THREADS",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "HYPOTHESIS_PROFILE",
+    "FUSE_RESOURCES_DIR",
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_child_env() -> Generator[None, None, None]:
+    saved = {k: os.environ.get(k) for k in _CHILD_ENV_KEYS}
+    try:
+        yield
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
 
 
 def _load_tool(name: str, filename: str) -> Any:
@@ -1620,14 +1642,28 @@ def test_junit_global_and_per_item_timeout_formulas_and_plan_threading(
     assert sel.compute_global_timeout([10.0] * 20, fallback_timeout=999.0) == 300.0
     assert sel.compute_global_timeout([65.0, 5.0], fallback_timeout=999.0) == 340.0
 
-    # load_junit_testcase_times parses exact serial durations without double-counting classname::name aliases
+    # load_junit_testcase_times/durations skip corrupt/empty XML and missing/invalid time attributes
+    empty_xml = tmp_path / "empty.xml"
+    empty_xml.write_text("", encoding="utf-8")
+    corrupt_xml = tmp_path / "corrupt.xml"
+    corrupt_xml.write_text("<testsuites><testcase", encoding="utf-8")
+    assert sel.load_junit_durations(empty_xml) == {}
+    assert sel.load_junit_testcase_times(empty_xml) == []
+    assert sel.load_junit_durations(corrupt_xml) == {}
+    assert sel.load_junit_testcase_times(corrupt_xml) == []
+    assert sel.compute_global_timeout(sel.load_junit_testcase_times(corrupt_xml), fallback_timeout=75.0) == 75.0
+
     junit_xml = tmp_path / "junit.xml"
     junit_xml.write_text(
         "<testsuites><testsuite>"
         '<testcase classname="tests.unit.test_a" name="test_fast" time="0.20"/>'
         '<testcase classname="tests.unit.test_a" name="test_mid[x::y]" time="4.00"/>'
         '<testcase classname="tests.unit.test_a" name="test_slow" time="80.00"/>'
-        '<testcase classname="tests.unit.test_a" name="test_bad" time="nan"/>'
+        '<testcase classname="tests.unit.test_a" name="test_no_time"/>'
+        '<testcase classname="tests.unit.test_a" name="test_neg" time="-1.0"/>'
+        '<testcase classname="tests.unit.test_a" name="test_inf" time="inf"/>'
+        '<testcase classname="tests.unit.test_a" name="test_bad" time="bad"/>'
+        '<testcase classname="tests.unit.test_a" name="test_nan" time="nan"/>'
         "</testsuite></testsuites>",
         encoding="utf-8",
     )
@@ -1636,6 +1672,12 @@ def test_junit_global_and_per_item_timeout_formulas_and_plan_threading(
     assert sel.compute_global_timeout(times, fallback_timeout=999.0) == 415.0
 
     durations = sel.load_junit_durations(junit_xml)
+    for invalid_name in ("test_no_time", "test_neg", "test_inf", "test_bad", "test_nan"):
+        assert invalid_name not in durations
+        assert (
+            sel.compute_item_timeout([f"tests/unit/test_a.py::{invalid_name}"], durations, global_timeout=250.0)
+            == 250.0
+        )
     # Targeted fast item: 5 * 0.2 + 15 = 16.0s (not 300s!)
     assert sel.compute_item_timeout(["tests/unit/test_a.py::test_fast"], durations, global_timeout=300.0) == 16.0
     # Parametrized with '::' inside bracket + multiple tests: 5 * (0.2 + 4.0) + 15 = 36.0s
@@ -2003,6 +2045,17 @@ def test_mutation_child_thread_caps_env_duckdb_and_docker_tmpfs(tmp_path: Path, 
         row2 = scon.execute("SELECT current_setting('threads')").fetchone()
         assert row2 is not None
         assert int(row2[0]) == 1
+
+    # Invalid/non-positive/non-ASCII-digit FUSE_MUTATION_DUCKDB_THREADS values never crash and disable cap
+    from tests import conftest as root_conftest
+
+    monkeypatch.delenv("FUSE_MUTATION_DUCKDB_THREADS", raising=False)
+    assert root_conftest._mutation_duckdb_thread_cap() is None
+    for raw_bad in ("0", "-1", "bad", "²"):
+        monkeypatch.setenv("FUSE_MUTATION_DUCKDB_THREADS", raw_bad)
+        assert root_conftest._mutation_duckdb_thread_cap() is None
+    bad_con = duckdb.connect(":memory:")
+    bad_con.close()
 
     # Docker runner mounts /tmp in RAM tmpfs and run_mutation.ps1 sets thread caps for parallel pre-pass
     docker_ps1 = (_REPO_ROOT / "tools/run_mutation_docker.ps1").read_text(encoding="utf-8")

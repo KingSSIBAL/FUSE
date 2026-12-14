@@ -47,7 +47,7 @@ _ORIG_APPLY_GOVERNOR_LIMITS = ProjectStore.apply_governor_limits
 
 def _mutation_duckdb_thread_cap() -> int | None:
     raw = (os.environ.get("FUSE_MUTATION_DUCKDB_THREADS") or "").strip()
-    if raw.isdigit() and (val := int(raw)) >= 1:
+    if raw.isascii() and raw.isdigit() and (val := int(raw)) >= 1:
         return val
     return None
 
