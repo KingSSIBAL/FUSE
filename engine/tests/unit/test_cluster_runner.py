@@ -3943,3 +3943,148 @@ def test_persist_bridges_predicates_widening_and_remount_mutants(tmp_path: Path)
                 assert mcon.execute("SELECT cluster_id FROM clusters_v1").fetchall() == [("c1",)]
         finally:
             con.close()
+
+
+def test_persist_storage_alt_target_and_z_uid_mutants(tmp_path: Path) -> None:
+    """Kill storage.py target_table<'clusters' comparison mutants."""
+    with ProjectStore(tmp_path / "stor_alt") as st:
+        st.initialize_layout("StorAlt")
+        con = st.get_duckdb_cursor()
+        try:
+            persist_storage_mod._persist_empty_clusters_table(st, con, "v1", "alt_clusters")
+            assert con.execute("SELECT COUNT(*) FROM clusters").fetchone() == (0,)
+
+            con.execute("CREATE TABLE cl_id (cluster_id VARCHAR, id VARCHAR); INSERT INTO cl_id VALUES ('c1', '9');")
+            persist_storage_mod._persist_populated_clusters_table(st, con, "v1", "alt_clusters", "cl_id", None)
+            assert con.execute("SELECT cluster_id, unique_id FROM clusters").fetchall() == [("c1", "9")]
+        finally:
+            con.close()
+
+    with ProjectStore.open_project(":memory:", project_name="StorAltMem", hydrate=False) as mem_st:
+        mcon = mem_st.get_duckdb_cursor()
+        try:
+            mcon.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('old', '0');"
+            )
+            mcon.execute(
+                "CREATE TABLE cl_in (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_in VALUES ('c2', '2');"
+            )
+            sz = persist_storage_mod._persist_inmem_populated_clusters(
+                mem_st, mcon, "v1", "alt_clusters", "SELECT cluster_id, unique_id FROM cl_in", 1
+            )
+            assert sz["total_records"] == 1
+            assert mcon.execute("SELECT cluster_id, unique_id FROM clusters").fetchall() == [("c2", "2")]
+        finally:
+            mcon.close()
+
+
+def test_persist_bridges_restore_and_rollback_mutants(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill bridges.py _restore_inmem_bridge_backup loop/cmp mutants and post-write finalize(False) rollback."""
+    with ProjectStore(tmp_path / "br_rb2") as st:
+        st.initialize_layout("BrRb2")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE bak_r (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO bak_r VALUES ('c1', '1');"
+            )
+            con.execute("CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR);")
+            con.execute("CREATE VIEW clusters AS SELECT 'stale' AS cluster_id, '0' AS unique_id;")
+            con.execute("CREATE VIEW clusters_v2 AS SELECT 'stale' AS cluster_id, '0' AS unique_id;")
+            mount = "".join(["clusters_", "v1"])
+            bridges_mod._restore_inmem_bridge_backup(con, "bak_r", mount, [mount, "clusters", "clusters_v2"])
+            assert [
+                con.execute(f"SELECT cluster_id FROM {t}").fetchall() for t in ("clusters", mount, "clusters_v2")
+            ] == [[("c1",)], [("c1",)], [("c1",)]]
+
+            st.write_parquet_atomic(
+                "SELECT * FROM (VALUES ('c1', '1'), ('c2', '2')) t(cluster_id, unique_id)",
+                st.cache_dir / "clusters_v1.parquet",
+                con=con,
+                mount_view_as="clusters_v1",
+            )
+            con.execute(
+                f"CREATE OR REPLACE VIEW clusters AS SELECT * FROM read_parquet('{(st.cache_dir / 'clusters_v1.parquet').as_posix()}')"
+            )
+        finally:
+            con.close()
+
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                bridges_mod,
+                "_remount_sibling_cluster_views",
+                lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom after write")),
+            )
+            with pytest.raises(RuntimeError, match="boom after write"):
+                runner.apply_bridge_resolution_to_clusters(st, "1", ["c1", "c2"], "merge", "c1", model_version="v1")
+
+        assert list(st.cache_dir.glob("*.bak*")) == []
+        with contextlib.closing(st.get_duckdb_cursor()) as chk:
+            assert dict(chk.execute("SELECT unique_id, cluster_id FROM clusters_v1").fetchall()) == {
+                "1": "c1",
+                "2": "c2",
+            }
+
+
+def test_persist_bridges_uid_pred_widen_and_target_mutants(tmp_path: Path) -> None:
+    """Kill bridges.py is_ms, _bridge_uid_fits_type, column widening/order, target parquet, and remount mutants."""
+    with ProjectStore(tmp_path / "br_upw") as st:
+        st.initialize_layout("BrUpw")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE cl_nullsrc (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); INSERT INTO cl_nullsrc VALUES ('c1', 'Alpha:1', NULL);"
+            )
+            pred_ns, _, _, _ = bridges_mod._build_bridge_uid_predicate(
+                con, "cl_nullsrc", '"unique_id"', '"source_dataset"', "1", "Alpha", None
+            )
+            assert con.execute(f"SELECT cluster_id FROM cl_nullsrc WHERE {pred_ns}").fetchall() == [("c1",)]
+
+            con.execute(
+                "CREATE TABLE cl_ms (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_ms VALUES ('c1', 'Alpha:Other:1'), ('c2', 'other:1');"
+            )
+            pred_lp, _, _, _ = bridges_mod._build_bridge_uid_predicate(
+                con, "cl_ms", '"unique_id"', None, "Other:1", "Alpha", None
+            )
+            assert con.execute(f"SELECT cluster_id FROM cl_ms WHERE {pred_lp}").fetchall() == [("c1",), ("c2",)]
+            assert bridges_mod._bridge_uid_fits_type(con, "abc", "VARCHAR") is True
+
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, alt_id VARCHAR, id BIGINT, z_extra BIGINT); INSERT INTO clusters VALUES ('c1', 'a', 1, 9);"
+            )
+            bsql = bridges_mod._build_bridge_resolution_sql(con, "clusters", "u_str", None, ["c1"], "merge", "c1", None)
+            assert '"alt_id"' in bsql
+            assert 'CAST("id" AS VARCHAR) AS "id"' in bsql
+            assert 'CAST("z_extra" AS VARCHAR)' not in bsql
+
+            pq_cfg, _ = bridges_mod._resolve_bridge_target_parquet(
+                con, st, "".join(["cl", "usters"]), None, {"active_model_version": "v0005"}
+            )
+            assert pq_cfg == st.cache_dir / "clusters_v0005.parquet"
+
+            con.execute("CREATE TABLE alt_clusters (cluster_id VARCHAR, unique_id VARCHAR);")
+            _, alt_rels = bridges_mod._resolve_bridge_target_parquet(con, st, "alt_clusters", "v0005", None)
+            assert "alt_clusters" in alt_rels
+
+            con.execute("CREATE VIEW clusters_v0005 AS SELECT * FROM clusters;")
+            pq_v5 = st.cache_dir / "clusters_v5.parquet"
+            pq_v5.write_bytes(b"v5")
+            no_inmem: Any = type("_S", (), {"cache_dir": st.cache_dir, "project_dir": st.project_dir})()
+            assert bridges_mod._resolve_bridge_target_parquet(con, st, "clusters", None, None)[0] == pq_v5
+            assert bridges_mod._resolve_bridge_target_parquet(con, no_inmem, "clusters", None, None)[0] == pq_v5
+
+            pq_disk = st.cache_dir / "clusters_v0001.parquet"
+            con.execute(f"COPY (SELECT 'from_pq' AS cluster_id, '1' AS unique_id) TO '{pq_disk.as_posix()}'")
+            con.execute(
+                "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v0001 VALUES ('from_tbl', '1');"
+            )
+            con.execute(
+                "DROP TABLE IF EXISTS clusters; CREATE OR REPLACE VIEW clusters AS SELECT 'stale' AS cluster_id, '0' AS unique_id;"
+            )
+            con.execute("CREATE OR REPLACE VIEW clusters_v1 AS SELECT 'stale' AS cluster_id, '0' AS unique_id;")
+            bridges_mod._remount_sibling_cluster_views(
+                con, no_inmem, pq_disk, "".join(["clusters_", "v0001"]), ["clusters_v0001", "clusters", "clusters_v1"]
+            )
+            assert con.execute("SELECT cluster_id FROM clusters").fetchall() == [("from_pq",)]
+            assert con.execute("SELECT cluster_id FROM clusters_v1").fetchall() == [("from_pq",)]
+        finally:
+            con.close()
