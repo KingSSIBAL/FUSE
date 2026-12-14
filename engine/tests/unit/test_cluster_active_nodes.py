@@ -2733,3 +2733,157 @@ def test_subgraph_cid_mapping_tiebreakers_and_singletons() -> None:
         {"n_comp": ["m1"], "o_comp": ["m2"]}, {"m1": "shared", "m2": "shared"}, new_node_ids={"n", "m2"}
     )
     assert mapped_new == {"n_comp": "shared", "o_comp": "m2"}
+
+
+def test_subgraph_cid_mapping_hungarian_and_empty_components() -> None:
+    """Kill surviving mutants in cid_mapping.py Hungarian pass, member sort, and in_job_new_cids."""
+    from fused_engine.cluster.incremental_subgraph import cid_mapping as cid_mod
+
+    tied = cid_mod._map_components_to_cids({"c_2": ["a"], "c_1": ["b"]}, {"a": "shared_old", "b": "shared_old"})
+    assert tied == {"c_2": "shared_old", "c_1": "b"}
+
+    in_job = cid_mod._map_components_to_cids(
+        {"c1": ["job_cid", "z"], "c2": ["b", "c"]},
+        {"job_cid": "job_cid", "b": "job_cid", "c": "job_cid"},
+        in_job_new_cids={"job_cid"},
+    )
+    assert in_job == {"c2": "job_cid", "c1": "z"}
+
+
+def test_subgraph_edges_kw_only_and_intra_thresholds() -> None:
+    """Kill surviving mutants in edges.py kw-only params, weights, fallbacks, and loop continue."""
+    from fused_engine.cluster.incremental_subgraph import edges as edges_mod
+
+    real = edges_mod._collect_real_intra_cluster_edges(
+        {"a": [{"target_uid": "b", "match_weight": 5.0}], "b": [{"target_uid": "a", "match_weight": 2.0}]},
+        {"a": "a", "b": "b"},
+        {"a": "c1", "b": "c1"},
+        {},
+        is_ms=False,
+        threshold_weight=0.0,
+    )
+    assert real == [("a", "b", 5.0)]
+    assert edges_mod._append_missing_fallback_edges([("b", "a", 5.0)], [("b", "a")], {"a", "b"}, 1.0) == [
+        ("b", "a", 5.0)
+    ]
+    assert edges_mod._collect_subgraph_pending(
+        subgraph_records=[("n1", [])], existing_clusters={}, is_ms=False, source_canon_map=None
+    ) == (set(), {"n1"}, [])
+    assert edges_mod._apply_mlcl_to_weighted_edges(
+        edges=[("a", "b", 1.0)], cl_keys=set(), active_ml=(), is_ms=False, source_canon_map=None, threshold_weight=0.0
+    ) == [("a", "b", 1.0)]
+    assert edges_mod._build_incoming_subgraph_edges(
+        pending=[], node_to_orig_cid={}, is_ms=False, source_canon_map=None
+    ) == (set(), [], [])
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_e (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_e VALUES "
+            "('c_backed', 'b1'), ('c_backed', 'b2'), ('c_mid', 'm1'), ('c_mid', 'm2'), "
+            "('c_unbacked', 'u1'), ('c_unbacked', 'u2'); "
+            "CREATE TABLE sp_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sp_e VALUES ('b1', 'b2', 5.0), ('m1', 'm2', 0.5);"
+        )
+        _, intra = edges_mod._fetch_touched_cluster_nodes_and_edges(
+            con=con,
+            clusters_table="cl_e",
+            touched_cids={"c_backed", "c_mid", "c_unbacked"},
+            existing_edges_table="sp_e",
+            eff_uid_cols=("unique_id_l", "unique_id_r"),
+        )
+        assert ("u1", "u2") in intra
+        assert ("m1", "m2") in intra
+    finally:
+        con.close()
+
+
+def test_subgraph_recluster_ml_blocks_and_cl_splits() -> None:
+    """Kill surviving mutants in recluster.py ML block union-find and CL splitting."""
+    from fused_engine.cluster.incremental_subgraph import recluster as recluster_mod
+
+    blocks1 = recluster_mod._build_consistent_ml_blocks([("b", "a"), ("a", "c")], [("b", "c")])
+    assert blocks1["a"] == blocks1["b"]
+    assert blocks1["c"] != blocks1["a"]
+
+    blocks2 = recluster_mod._build_consistent_ml_blocks([("b", "c"), ("a", "c"), ("a2", "d")], [])
+    assert blocks2["a"] == 0
+    assert blocks2["b"] == 0
+    assert blocks2["a2"] == 1
+    assert blocks2["d"] == 1
+
+    w_adj = {
+        "b0": {"u": 2.0, "v": 2.0, "b1": 10.0},
+        "b1": {"v": 3.0, "b0": 10.0},
+        "u": {"b0": 2.0},
+        "v": {"b0": 2.0, "b1": 3.0},
+    }
+    su, sv = recluster_mod._split_cc_cluster_for_cl(["u", "v", "b0", "b1"], "u", "v", w_adj, {})
+    assert su == ["u"]
+    assert sv == ["b0", "b1", "v"]
+
+    w_adj2 = {"b0": {"b1": 1.0}, "b1": {"b0": 1.0, "v": 5.0}, "v": {"b1": 5.0}}
+    _, sv2 = recluster_mod._split_cc_cluster_for_cl(["u", "v", "b0", "b1"], "u", "v", w_adj2, {})
+    assert sv2 == ["b0", "b1", "v"]
+
+    cc_split = recluster_mod._enforce_cc_cl_splits(
+        [("a", "g"), ("b", "g"), ("c", "g")], [("b", "a"), ("a", "c")], [], []
+    )
+    groups = {frozenset(n for n, c in cc_split if c == cid) for _, cid in cc_split}
+    assert groups == {frozenset({"a"}), frozenset({"b", "c"})}
+
+
+def test_subgraph_recluster_dispatch_thresholds_and_exclusions() -> None:
+    """Kill surviving mutants in recluster.py thresholds, temp-table cleanup, exclusions, and reserved CIDs."""
+    from fused_engine.cluster.incremental_subgraph import recluster as recluster_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        res_cc = recluster_mod._assign_subgraph_components(
+            con,
+            ["u", "v", "m"],
+            [("u", "v"), ("u", "m"), ("v", "m")],
+            [("u", []), ("v", []), ("m", [])],
+            {},
+            {"u", "v", "m"},
+            active_cl=[("u", "v")],
+            weighted_edges=[("u", "m", -0.5), ("v", "m", -0.2)],
+        )
+        by_uid_cc = {r["unique_id"]: r["cluster_id"] for r in res_cc}
+        assert by_uid_cc["m"] == by_uid_cc["u"]
+
+        recluster_mod._assign_subgraph_sbl(
+            con, ["a", "b"], [("a", "b", 5.0)], [("a", []), ("b", [])], {}, {"a", "b"}, is_ms=False
+        )
+        tables = {r[0] for r in con.execute("SHOW TABLES").fetchall()}
+        assert not ({"_fused_inc_sg_nodes", "_fused_inc_sg_edges", "_fused_inc_cc_out"} & tables)
+
+        res_corr = recluster_mod._assign_subgraph_correlation(
+            con, ["a", "b"], [("a", "b", 0.5)], [("a", []), ("b", [])], {}, {"a", "b"}, cl_pairs=(), ml_pairs=()
+        )
+        by_uid_corr = {r["unique_id"]: r["cluster_id"] for r in res_corr}
+        assert by_uid_corr["a"] == by_uid_corr["b"]
+
+        con.execute(
+            "CREATE TABLE cl_rc (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_rc VALUES ('c1', 'SRC:1'), ('c1', 'SRC:2'), ('new_1', 'OTHER:9');"
+        )
+        res_rc, _ = recluster_mod._recluster_induced_subgraph(
+            con,
+            [("new_1", [{"target_uid": "SRC:2", "match_weight": 5.0}])],
+            {"SRC:2": "c1", "OTHER:9": "new_1"},
+            "cl_rc",
+            is_ms=True,
+            exclude_nodes={"src:1"},
+            preloaded_mlcl=([("SRC:1", "new_1")], ()),
+        )
+        by_uid_rc = {r["unique_id"]: r for r in res_rc}
+        assert "SRC:1" not in by_uid_rc
+
+        res_col, _ = recluster_mod._recluster_induced_subgraph(
+            con, [("new_1", [])], {"OTHER:9": "new_1"}, "cl_rc", is_ms=True
+        )
+        assert {r["unique_id"]: r["cluster_id"] for r in res_col}["new_1"] == "new_1__s1"
+    finally:
+        con.close()
