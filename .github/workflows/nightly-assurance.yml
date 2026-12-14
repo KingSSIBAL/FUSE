@@ -151,7 +151,9 @@ jobs:
           - { label: "review-11-of-12", module: "review", shard: "11/12" }
           - { label: "dashboard-router", module: "api/routers/dashboard", shard: "" }
           - { label: "dashboard-misc-routers", module: "api/routers/dashboard_curves,api/routers/dashboard_report,api/routers/dashboard_stats", shard: "" }
-          - { label: "review-routers", module: "api/routers/review,api/routers/review_common,api/routers/review_labels,api/routers/review_oracle", shard: "" }
+          - { label: "review-routers", module: "api/routers/review,api/routers/review_common,api/routers/review_oracle", shard: "" }
+          - { label: "review-labels-0-of-2", module: "api/routers/review_labels", shard: "0/2" }
+          - { label: "review-labels-1-of-2", module: "api/routers/review_labels", shard: "1/2" }
           - { label: "review-tickets-routers", module: "api/routers/review_rounds,api/routers/review_tickets", shard: "" }
           - { label: "outputs-export-routers", module: "api/routers/outputs,api/routers/outputs_export", shard: "" }
           - { label: "outputs-cluster-routers", module: "api/routers/outputs_clusters,api/routers/outputs_bridges", shard: "" }
@@ -225,7 +227,11 @@ jobs:
           - { label: "storage-0-of-2", module: "storage", shard: "0/2" }
           - { label: "storage-1-of-2", module: "storage", shard: "1/2" }
           - { label: "core-jobs-api", module: "jobs/manager,jobs/context,jobs/events,api/deps,api/responses", shard: "" }
-          - { label: "core-app-misc", module: "logging,app,cache,errors,presets,governor,splink_layer/tf,splink_layer/_compat", shard: "" }
+          - { label: "core-logging-0-of-4", module: "logging", shard: "0/4" }
+          - { label: "core-logging-1-of-4", module: "logging", shard: "1/4" }
+          - { label: "core-logging-2-of-4", module: "logging", shard: "2/4" }
+          - { label: "core-logging-3-of-4", module: "logging", shard: "3/4" }
+          - { label: "core-app-misc", module: "app,cache,errors,presets,governor,splink_layer/tf,splink_layer/_compat", shard: "" }
           - { label: "routers-misc-a", module: "api/routers/system,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/ingest", shard: "" }
           - { label: "routers-misc-b", module: "api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
     defaults:
