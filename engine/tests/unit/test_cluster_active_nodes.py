@@ -2481,3 +2481,255 @@ def test_subgraph_recluster_dispatch_and_method_resolution(tmp_path: Path) -> No
                 assert any(r["unique_id"] == "n3" for r in ass_c)
         finally:
             con.close()
+
+
+def test_subgraph_recluster_ml_blocks_cl_splits_and_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in recluster.py ML blocks, CL splits, SBL/CC/corr defaults, and cleanup."""
+    from fused_engine.cluster.incremental_subgraph import recluster as rec_mod
+
+    # 1) _build_consistent_ml_blocks: cl_pairs u!=v, active_ml ordering, ru==rv non-interned, x>y in cl_set, keep/drop flip
+    assert rec_mod._build_consistent_ml_blocks([("a", "b")], [("a", "b")]) == {"a": 0, "b": 1}
+    assert rec_mod._build_consistent_ml_blocks([("a", "d"), ("b", "c"), ("a", "b")], [("c", "d")]) == {
+        "a": 0,
+        "d": 0,
+        "b": 1,
+        "c": 2,
+    }
+    a1, a2, b1 = "".join(["x_", "10"]), "".join(["x_", "10"]), "".join(["x_", "20"])
+    assert rec_mod._build_consistent_ml_blocks([(a1, b1), (a2, b1)], []) == {a1: 0, b1: 0}
+    assert rec_mod._build_consistent_ml_blocks([("a", "c"), ("b", "d"), ("a", "d")], [("b", "c")]) == {
+        "a": 0,
+        "c": 0,
+        "b": 1,
+        "d": 2,
+    }
+    assert rec_mod._build_consistent_ml_blocks([("a", "d"), ("b", "c")], []) == {"a": 0, "d": 0, "b": 1, "c": 1}
+
+    # 2) _split_cc_cluster_for_cl: non-interned v check & 2-block cascade (i==0, >, >=)
+    v_copy = "".join(["v_", "1"])
+    su_v, sv_v = rec_mod._split_cc_cluster_for_cl(["u", "v_1"], "u", v_copy, {}, {"u": 0, "v_1": 0})
+    assert (su_v, sv_v) == (["u"], ["v_1"])
+    su_c, sv_c = rec_mod._split_cc_cluster_for_cl(
+        ["u", "v", "b0", "b1"], "u", "v", {"b0": {"u": 5.0, "b1": 10.0}, "b1": {"v": 1.0, "b0": 10.0}}, {}
+    )
+    assert su_c == ["b0", "b1", "u"]
+    assert sv_c == ["v"]
+    su_tie, sv_tie = rec_mod._split_cc_cluster_for_cl(
+        ["u", "v", "b0", "b1"], "u", "v", {"b0": {"u": 2.0, "b1": 10.0}, "b1": {"v": 2.0, "b0": 10.0}}, {}
+    )
+    assert su_tie == ["b0", "b1", "u"]
+    assert sv_tie == ["v"]
+
+    # 3) _enforce_cc_cl_splits: default threshold_weight=0.0 and cl_norm normalization order
+    def_tau = dict(
+        rec_mod._enforce_cc_cl_splits(
+            [(n, "c0") for n in ("u", "u2", "v", "x")],
+            [("u", "v")],
+            [("u", "u2")],
+            [("x", "u", 0.0), ("x", "u2", 0.0), ("x", "v", 1.5)],
+        )
+    )
+    assert def_tau["x"] == def_tau["v"] != def_tau["u"]
+    cl_ord = dict(
+        rec_mod._enforce_cc_cl_splits([("a", "c0"), ("b", "c0"), ("c", "c0")], [("b", "a"), ("a", "c")], [], [])
+    )
+    assert cl_ord["b"] == cl_ord["c"] != cl_ord["a"]
+
+    # 4) _should_use_correlation_clustering + _assign_subgraph_{components,sbl,correlation} + _recluster_induced_subgraph
+    assert rec_mod._should_use_correlation_clustering(None, None, "single_best_links") is False
+    con = duckdb.connect(":memory:")
+    try:
+        cc_def = {
+            r["unique_id"]: r["cluster_id"]
+            for r in rec_mod._assign_subgraph_components(
+                con,
+                ["u", "u2", "v", "x"],
+                [("u", "v"), ("u", "u2"), ("x", "u"), ("x", "v")],
+                [(n, []) for n in ("u", "u2", "v", "x")],
+                {},
+                {"u", "u2", "v", "x"},
+                active_cl=[("u", "v")],
+                active_ml=[("u", "u2")],
+                weighted_edges=[("x", "u", 1.0), ("x", "u2", 1.0), ("x", "v", 2.5)],
+            )
+        }
+        assert cc_def["x"] == cc_def["u"] != cc_def["v"]
+
+        sbl_def = {
+            r["unique_id"]: r["cluster_id"]
+            for r in rec_mod._assign_subgraph_sbl(
+                con,
+                ["a:x", "b:v", "c:u", "d:u2"],
+                [("a:x", "b:v", 1.5), ("a:x", "c:u", 0.0), ("a:x", "d:u2", 0.0)],
+                [(n, []) for n in ("a:x", "b:v", "c:u", "d:u2")],
+                {},
+                {"a:x", "b:v", "c:u", "d:u2"},
+                active_cl=[("b:v", "c:u")],
+                active_ml=[("c:u", "d:u2")],
+                threshold_weight=None,
+            )
+        }
+        assert sbl_def["a:x"] == sbl_def["b:v"] != sbl_def["c:u"]
+
+        seen_seeds: list[int] = []
+        import fused_engine.cluster.correlation as corr_mod
+
+        orig_leiden = corr_mod.cluster_correlation_leiden
+
+        def _spy_leiden(*args: Any, **kwargs: Any) -> Any:
+            seen_seeds.append(int(kwargs["seed"]))
+            return orig_leiden(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(corr_mod, "cluster_correlation_leiden", _spy_leiden)
+            rec_mod._assign_subgraph_correlation(
+                con, ["u1", "u2"], [("u1", "u2", 5.0)], [("u1", [])], {}, {"u1"}, cl_pairs=(), ml_pairs=()
+            )
+        assert seen_seeds == [42]
+        assert (
+            con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fused_inc%'"
+            ).fetchall()
+            == []
+        )
+
+        ass_ms, _ = rec_mod._recluster_induced_subgraph(
+            con,
+            [("s1:1", [{"target_uid": "s1:2", "match_weight": 5.0}])],
+            {},
+            "no_cl_tbl",
+            method="single_best_links",
+            preloaded_mlcl=((), ()),
+        )
+        assert ass_ms[0]["status"] == "joined"
+    finally:
+        con.close()
+
+
+def test_subgraph_edges_fallback_mlcl_and_store_lookup(tmp_path: Path) -> None:
+    """Kill surviving mutants in edges.py fallback deduplication, lookup filters, ML/CL, and store resolution."""
+    from sqlalchemy import select
+
+    from fused_engine.cluster.incremental_subgraph import edges as edges_mod
+    from fused_engine.storage.models import Label, LabelSet
+    from fused_engine.storage.store import ProjectStore
+
+    assert edges_mod._norm_pair_key("b", "a", is_ms=False, src_canon_map=None) == ("a", "b")
+    assert edges_mod._append_missing_fallback_edges([("a", "b", 5.0)], [("a", "b")], {"a", "b"}, 1.0) == [
+        ("a", "b", 5.0)
+    ]
+    assert edges_mod._append_missing_fallback_edges([("b", "a", 5.0)], [("a", "b")], {"a", "b"}, 1.0) == [
+        ("b", "a", 5.0)
+    ]
+
+    w_ml = edges_mod._apply_mlcl_to_weighted_edges(
+        [("x", "y", -5.0)], set(), [("a", "b")], is_ms=False, source_canon_map=None, threshold_weight=-2.0
+    )
+    assert {(u, v): w for u, v, w in w_ml}[("a", "b")] == 100000.0
+    assert edges_mod._apply_mlcl_to_unweighted_edges(
+        [("x", "y")], set(), [("a", "b")], is_ms=False, source_canon_map=None
+    ) == [("x", "y"), ("a", "b")]
+    assert edges_mod._load_subgraph_mlcl_constraints(
+        None, ["a", "b"], is_ms=False, source_canon_map=None, is_link_only=False, cfg=None
+    ) == (set(), [], [])
+
+    with ProjectStore(tmp_path / "edges_mlcl") as st:
+        st.initialize_layout("EdgesMlCl")
+        with st.uow() as s:
+            ls = s.scalars(select(LabelSet)).first()
+            if ls is None:
+                ls = LabelSet(name="default", kind="manual")
+                s.add(ls)
+                s.flush()
+            s.add(
+                Label(
+                    label_set_id=ls.id,
+                    src_l="src",
+                    uid_l="1",
+                    src_r="src",
+                    uid_r="2",
+                    clerical_match_score=0.0,
+                    reviewer="test",
+                    queue_source="manual",
+                )
+            )
+        cl_keys, active_cl, _ = edges_mod._load_subgraph_mlcl_constraints(
+            st, ["1", "2"], is_ms=False, source_canon_map=None, is_link_only=False, cfg=None
+        )
+        assert cl_keys == {("1", "2")}
+        assert active_cl == [("1", "2")]
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_e (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_e VALUES ('c1', 'SRC:1'), ('c1', 'SRC:2'), ('c_neg', 'NEG:1'), ('c_neg', 'NEG:2'); "
+            "CREATE TABLE sp_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sp_e VALUES ('src:1', 'src:2', 5.0), ('neg:1', 'neg:2', -5.0), ('u1', 'u2', -5.0);"
+        )
+        _, intra_def = edges_mod._fetch_touched_cluster_nodes_and_edges(
+            con, "cl_e", {"c_neg"}, existing_edges_table="sp_e", eff_uid_cols=("unique_id_l", "unique_id_r")
+        )
+        assert intra_def == [("NEG:1", "NEG:2")]
+
+        w_ms = edges_mod._lookup_intra_edge_weights(
+            con,
+            "sp_e",
+            [("SRC:1", "SRC:2")],
+            {"SRC:1": "c1", "SRC:2": "c1"},
+            ("unique_id_l", "unique_id_r"),
+            {},
+            is_ms=True,
+            threshold_weight=0.0,
+        )
+        assert w_ms == [("SRC:1", "SRC:2", 5.0)]
+
+        w_neg = edges_mod._lookup_intra_edge_weights(
+            con,
+            "sp_e",
+            [("u1", "u2")],
+            {"u1": "c2", "u2": "c2"},
+            ("unique_id_l", "unique_id_r"),
+            {},
+            is_ms=False,
+            threshold_weight=0.0,
+        )
+        assert w_neg == []
+    finally:
+        con.close()
+
+
+def test_subgraph_cid_mapping_tiebreakers_and_singletons() -> None:
+    """Kill surviving mutants in cid_mapping.py sort keys and singleton_ids."""
+    from fused_engine.cluster.incremental_subgraph import cid_mapping as cid_mod
+
+    # 1) _claim_multi_cids: non-interned m == orig_cid and min(kv[1]) vs min(kv[0])
+    b1_copy = "".join(["b", "1"])
+    cids_eq, _ = cid_mod._claim_multi_cids(
+        {"c1": ["b1", "b2"], "c2": ["a1", "a2"]},
+        {"b1": b1_copy, "b2": "a_shared", "a1": "a_shared", "a2": "other"},
+        set(),
+    )
+    assert cids_eq == {"c1": "a_shared", "c2": "other"}
+
+    cids_min, _ = cid_mod._claim_multi_cids(
+        {"zzz": ["a1", "a2"], "bbb": ["c1", "c2"]},
+        {"a1": "shared_cid", "a2": "x1", "c1": "shared_cid", "c2": "x2"},
+        set(),
+    )
+    assert cids_min == {"zzz": "shared_cid", "bbb": "x2"}
+
+    # 2) _claim_singleton_cid: orig > m with orig in singleton_ids must NOT claim orig
+    claimed_s: set[str] = set()
+    assert cid_mod._claim_singleton_cid("c_s", ["a1"], {"a1": "z1"}, claimed_s, {"a1", "z1"}) == "a1"
+
+    # 3) _map_components_to_cids: singleton_ids exclusion + remaining singleton sort keys
+    mapped_s = cid_mod._map_components_to_cids(
+        {"c_m": ["a", "b"], "c_s": ["s1"]}, {"a": "s1", "b": "c_other", "s1": "s1"}
+    )
+    assert mapped_s == {"c_m": "c_other", "c_s": "s1"}
+
+    mapped_new = cid_mod._map_components_to_cids(
+        {"n_comp": ["m1"], "o_comp": ["m2"]}, {"m1": "shared", "m2": "shared"}, new_node_ids={"n", "m2"}
+    )
+    assert mapped_new == {"n_comp": "shared", "o_comp": "m2"}
