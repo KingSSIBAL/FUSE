@@ -87,19 +87,29 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { label: "cluster-incremental-a", module: "cluster/incremental,cluster/incremental_common,cluster/incremental_drift", shard: "" }
-          - { label: "cluster-incremental-b", module: "cluster/incremental_persist,cluster/incremental_scoring,cluster/incremental_subgraph", shard: "" }
-          - { label: "cluster-runner-corr", module: "cluster/runner,cluster/metrics,cluster/persist,cluster/correlation", shard: "" }
-          - { label: "review-0-of-2", module: "review", shard: "0/2" }
-          - { label: "review-1-of-2", module: "review", shard: "1/2" }
+          - { label: "cluster-incremental-core", module: "cluster/incremental", shard: "" }
+          - { label: "cluster-incremental-common-drift", module: "cluster/incremental_common,cluster/incremental_drift", shard: "" }
+          - { label: "cluster-incremental-persist", module: "cluster/incremental_persist", shard: "" }
+          - { label: "cluster-incremental-scoring", module: "cluster/incremental_scoring", shard: "" }
+          - { label: "cluster-incremental-subgraph", module: "cluster/incremental_subgraph", shard: "" }
+          - { label: "cluster-runner-persist", module: "cluster/runner,cluster/persist", shard: "" }
+          - { label: "cluster-metrics-corr", module: "cluster/metrics,cluster/correlation", shard: "" }
+          - { label: "review-0-of-3", module: "review", shard: "0/3" }
+          - { label: "review-1-of-3", module: "review", shard: "1/3" }
+          - { label: "review-2-of-3", module: "review", shard: "2/3" }
           - { label: "dashboard-review-routers-a", module: "api/routers/dashboard,api/routers/dashboard_curves,api/routers/dashboard_report,api/routers/dashboard_stats,api/routers/review,api/routers/review_common,api/routers/review_labels,api/routers/review_oracle", shard: "" }
           - { label: "review-outputs-routers", module: "api/routers/review_rounds,api/routers/review_tickets,api/routers/outputs,api/routers/outputs_export,api/routers/outputs_clusters,api/routers/outputs_bridges", shard: "" }
           - { label: "projects-holdout-routers", module: "api/routers/projects,api/routers/projects_crud,api/routers/projects_query,api/routers/dashboard_holdout,api/routers/dashboard_holdout_context,api/routers/dashboard_holdout_eval,api/routers/dashboard_holdout_errors", shard: "" }
-          - { label: "training-splink-a", module: "training,splink_layer/training,splink_layer/em,splink_layer/evaluation", shard: "" }
+          - { label: "training-0-of-2", module: "training", shard: "0/2" }
+          - { label: "training-1-of-2", module: "training", shard: "1/2" }
+          - { label: "splink-em-eval", module: "splink_layer/training,splink_layer/em,splink_layer/evaluation", shard: "" }
           - { label: "splink-b", module: "splink_layer/settings,splink_layer/slt_scoring,splink_layer/predict,splink_layer/cluster,splink_layer/charts,splink_layer/type_align", shard: "" }
-          - { label: "pipeline-a-predict", module: "predict,blocking,comparisons", shard: "" }
-          - { label: "pipeline-a-io", module: "ingest,export", shard: "" }
-          - { label: "pipeline-b-norm", module: "normalize,profile,libraries", shard: "" }
+          - { label: "pipeline-a-predict", module: "predict", shard: "" }
+          - { label: "pipeline-a-block-cmp", module: "blocking,comparisons", shard: "" }
+          - { label: "pipeline-a-ingest", module: "ingest", shard: "" }
+          - { label: "pipeline-a-export", module: "export", shard: "" }
+          - { label: "pipeline-b-norm", module: "normalize", shard: "" }
+          - { label: "pipeline-b-profile-lib", module: "profile,libraries", shard: "" }
           - { label: "pipeline-b-storage", module: "sqlutil,storage", shard: "" }
           - { label: "core-jobs-misc", module: "jobs/manager,jobs/context,jobs/events,api/deps,api/responses,logging,app,cache,errors,presets,governor,splink_layer/tf,splink_layer/_compat", shard: "" }
           - { label: "routers-misc", module: "api/routers/system,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/ingest,api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
@@ -175,9 +185,11 @@ jobs:
       matrix:
         include:
           - { label: "state-jobs", target: "src/state/jobStoreUtils.ts,src/state/useJobProgressStore.ts,src/state/useJobStore.ts", test_files: "" }
-          - { label: "state-ui-review", target: "src/state/reviewPairUtils.ts,src/state/useReviewStore.ts,src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts,src/state/useUIStore.ts", test_files: "" }
+          - { label: "state-review", target: "src/state/reviewPairUtils.ts,src/state/useReviewStore.ts", test_files: "" }
+          - { label: "state-ui", target: "src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts,src/state/useUIStore.ts", test_files: "" }
           - { label: "state-persist-lib", target: "src/state/workspacePersistence.ts,src/lib/columnUtils.ts", test_files: "" }
-          - { label: "hooks", target: "src/hooks/**/*.ts", test_files: "" }
+          - { label: "hooks-sync", target: "src/hooks/useJobEventSync.ts", test_files: "src/hooks/useJobEventSync*.test.ts,src/api/clientEngineSync.test.tsx,src/stages/ProjectsAndIngest.test.tsx,src/stages/projects/useProjectsLoader.test.tsx,src/features/review/HoldoutAndBridgeControls.test.tsx,src/features/review/useReviewHooks.test.tsx,src/components/shell/AppShell.test.tsx" }
+          - { label: "hooks-misc", target: "src/hooks/useGlobalHotkeys.ts,src/hooks/useProjectGuard.ts", test_files: "" }
           - { label: "api", target: "src/api/client.ts,src/api/sse.ts", test_files: "src/api/*.test.ts,src/api/*.test.tsx,src/hooks/useJobEventSync*.test.ts,src/context/EngineContext.test.tsx,src/lib/toast.test.ts" }
           - { label: "review-bridge", target: "src/features/review/SltIframeBridge.tsx,src/features/review/labelValidator.ts", test_files: "" }
     steps:
