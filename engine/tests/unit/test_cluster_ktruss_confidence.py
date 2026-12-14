@@ -558,3 +558,205 @@ def test_fiedler_lanczos_detects_alon_boppana_tight_gap_hairball_and_respects_se
     assert 0.0 < lam2_a < 0.05
     assert abs(lam2_a - lam2_b) < 1e-5
     assert detect_hairball_ktruss_cascade(g, seed=7) is True
+
+
+def test_topology_caps_and_trussness_boundaries() -> None:
+    # _validate_graph_caps valid=1 boundary and negative/bool/zero failures
+    assert compute_edge_trussness([], 1, max_vertices=1, max_edges=1) == {}
+    assert compute_edge_trussness([(0, 0)], 1) == {}
+    assert detect_hairball_ktruss_cascade(ig.Graph(n=1, edges=[], directed=False), max_vertices=1, max_edges=1) is False
+    for bad_kw in ({"max_edges": 0}, {"max_edges": -1}, {"max_edges": True}, {"max_vertices": -1}):
+        with pytest.raises(ValueError, match="max_vertices and max_edges"):
+            compute_edge_trussness([], 1, **bad_kw)
+
+    # _build_truss_state: u > n_vertices, non-interned equal ints, and exact trussness caps
+    u_big, v_big = int("1000"), int("1000")
+    assert compute_edge_trussness([(u_big, v_big)], 1001) == {}
+    assert compute_edge_trussness([(4, 1), (0, 1)], 3) == {(0, 1): 2}
+    assert compute_edge_trussness([(0, 1), (1, 2), (0, 2)], 3, max_vertices=3, max_edges=3) == {
+        (0, 1): 3,
+        (0, 2): 3,
+        (1, 2): 3,
+    }
+    assert detect_hairball_ktruss_cascade(ig.Graph.Full(4), max_vertices=4, max_edges=6) is False
+
+    # _peel_edge_triangles continue vs break: (20, 21) peels at b=1 with non-common neighbors before common 22
+    peel_edges = (
+        [(20, 0), (20, 1), (20, 30), (0, 1), (0, 30), (1, 30)]
+        + [(i, j) for i in (21, 2, 3, 4, 5, 6, 7) for j in (21, 2, 3, 4, 5, 6, 7) if i < j]
+        + [(20, 21), (20, 22), (21, 22)]
+        + [(20, 23), (20, 24), (22, 23), (22, 24), (23, 24)]
+        + [(21, 25), (21, 26), (22, 25), (22, 26), (25, 26)]
+    )
+    tr_peel = compute_edge_trussness(peel_edges, 31)
+    assert tr_peel[(20, 21)] == 3
+    assert tr_peel[(20, 22)] == 4
+    assert tr_peel[(21, 22)] == 4
+
+
+def test_topology_lanczos_sturm_restart_and_projection_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+    import random
+
+    from fused_engine.cluster.correlation import topology as topo_mod
+
+    # 1) _tridiagonal_max_eig: 60 Sturm iterations and initial mid=1.0 (kills lo/hi initial bounds & 59/61)
+    sturm_mids: list[float] = []
+    orig_sturm = topo_mod._sturm_count_gt
+
+    def _spy_sturm(alphas: list[float], betas: list[float], shift: float) -> int:
+        sturm_mids.append(shift)
+        return orig_sturm(alphas, betas, shift)
+
+    monkeypatch.setattr(topo_mod, "_sturm_count_gt", _spy_sturm)
+    topo_mod._tridiagonal_max_eig([1.0], [])
+    assert len(sturm_mids) == 60
+    assert sturm_mids[0] == pytest.approx(1.0)
+    monkeypatch.undo()
+
+    # 2) _project_out_basis 2-pass re-orthogonalization + _initial_lanczos_vec exact norm & 1e-12 boundary
+    v1 = [1.0, 0.0, 0.0, 0.0]
+    w_proj = topo_mod._project_out_basis([1e8, 1e8, 1e8, 1.0], v1, [[0.0, 1.0, 0.0, 0.0], [0.0, 1e-9, 1.0, 0.0]])
+    assert abs(w_proj[0]) < 1e-12
+    assert abs(w_proj[1]) < 1e-12
+    assert abs(w_proj[2]) < 1e-12
+    assert abs(w_proj[3] - 1.0) < 1e-12
+
+    rng42 = random.Random(42)
+    exp_x = topo_mod._orthogonalize_twice([rng42.gauss(0.0, 1.0) for _ in range(4)], [0.5, 0.5, 0.5, 0.5], ())
+    exp_n = math.sqrt(sum(xi * xi for xi in exp_x))
+    assert topo_mod._initial_lanczos_vec(4, [0.5, 0.5, 0.5, 0.5], 42) == pytest.approx([xi / exp_n for xi in exp_x])
+
+    monkeypatch.setattr(random.Random, "gauss", lambda _s, _m, _sd: 0.0)
+    assert topo_mod._initial_lanczos_vec(2, [math.sqrt(1.0 - 1e-24), 1e-12], 42) is None
+    monkeypatch.undo()
+
+
+def test_topology_lanczos_restart_and_p60_step_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    import math
+    import random
+
+    from fused_engine.cluster.correlation import topology as topo_mod
+
+    # 3) _restart_lanczos_vec: q_basis >= n-1 cap, deterministic gauss, and basis fallback loop
+    assert (
+        topo_mod._restart_lanczos_vec(3, [1.0, 0.0, 0.0], [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], random.Random(42)) is None
+    )
+    assert (
+        topo_mod._restart_lanczos_vec(
+            3, [1.0, 0.0, 0.0], [[0.0, 1.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 0.0]], random.Random(42)
+        )
+        is None
+    )
+
+    r_ref = random.Random(7)
+    rx = topo_mod._project_out_basis([r_ref.gauss(0.0, 1.0) for _ in range(4)], [0.5] * 4, [[0.5, -0.5, 0.5, -0.5]])
+    rn = math.sqrt(sum(xi * xi for xi in rx))
+    assert topo_mod._restart_lanczos_vec(4, [0.5] * 4, [[0.5, -0.5, 0.5, -0.5]], random.Random(7)) == pytest.approx(
+        [xi / rn for xi in rx]
+    )
+
+    monkeypatch.setattr(random.Random, "gauss", lambda _s, _m, _sd: 0.0)
+    inv_rt2 = 1.0 / math.sqrt(2.0)
+    fb_vec = topo_mod._restart_lanczos_vec(
+        4, [0.0, 0.0, inv_rt2, inv_rt2], [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], random.Random(7)
+    )
+    assert fb_vec == pytest.approx([0.0, 0.0, inv_rt2, -inv_rt2])
+    assert topo_mod._restart_lanczos_vec(3, [1.0, 0.0, 0.0], [[0.0, 1.0, 0.0]], random.Random(7)) == pytest.approx(
+        [0.0, 0.0, 1.0]
+    )
+    monkeypatch.undo()
+
+    # 4) P_60 max_steps == 59 (n-1 vs n), Random(seed+1) seed spy, and q_next is None break (vs continue IndexError)
+    tri_shapes: list[tuple[int, int]] = []
+    orig_tri = topo_mod._tridiagonal_max_eig
+
+    def _spy_tri(a: list[float], b: list[float]) -> float:
+        tri_shapes.append((len(a), len(b)))
+        return orig_tri(a, b)
+
+    monkeypatch.setattr(topo_mod, "_tridiagonal_max_eig", _spy_tri)
+    rand_seeds: list[int] = []
+    orig_rand = random.Random
+
+    def _spy_rand(s: int = 0) -> random.Random:
+        rand_seeds.append(s)
+        return orig_rand(s)
+
+    monkeypatch.setattr(random, "Random", _spy_rand)
+    g_p60 = ig.Graph(n=60, edges=[(i, i + 1) for i in range(59)], directed=False)
+    topo_mod._normalized_laplacian_fiedler(g_p60, seed=10)
+    assert tri_shapes == [(59, 58)]
+    assert rand_seeds == [10, 11]
+    monkeypatch.undo()
+
+    # Antisymmetric init on P_5 hits beta_1 == 0.0 at step=1 -> tests betas[-0] vs betas[-1] and q_next is None break
+    g_p5 = ig.Graph(n=5, edges=[(0, 1), (1, 2), (2, 3), (3, 4)], directed=False)
+    monkeypatch.setattr(topo_mod, "_initial_lanczos_vec", lambda _n, _v1, _s: [inv_rt2, 0.0, 0.0, 0.0, -inv_rt2])
+    monkeypatch.setattr(topo_mod, "_restart_lanczos_vec", lambda *_a, **_kw: None)
+    assert topo_mod._normalized_laplacian_fiedler(g_p5, seed=42) == pytest.approx(0.29289321881345254, abs=1e-6)
+
+
+def test_topology_bipartite_thresholds_c4_and_diagnostics_boundaries() -> None:
+    from fused_engine.cluster.correlation import topology as topo_mod
+
+    # _bipartite_density direct unit checks (1xn, nx1, fractional, isolated bipartite, non-bipartite)
+    assert topo_mod._bipartite_density(_complete_bipartite(1, 3)) == pytest.approx(1.0)
+    assert topo_mod._bipartite_density(_complete_bipartite(3, 1)) == pytest.approx(1.0)
+    g_23_4 = ig.Graph(n=5, edges=[(0, 2), (0, 3), (1, 2), (1, 4)], directed=False)
+    assert topo_mod._bipartite_density(g_23_4) == pytest.approx(4.0 / 6.0)
+    assert topo_mod._bipartite_density(ig.Graph(n=2, edges=[], directed=False)) == 0.0
+    assert topo_mod._bipartite_density(ig.Graph.Full(3)) is None
+
+    # Bipartite graphs with disconnected C4 + Fiedler < 0.25 at EXACT 0.75 and 0.7596 > 0.75
+    e_75 = (
+        [(i, 20 + j) for i in range(17) for j in range(17)]
+        + [(17 + i, 37 + j) for i in range(3) for j in range(3)]
+        + [(0, 37), (1, 38)]
+    )
+    e_76 = (
+        [(i, 21 + j) for i in range(18) for j in range(18)]
+        + [(18 + i, 39 + j) for i in range(3) for j in range(3)]
+        + [(0, 39), (1, 40)]
+    )
+    assert detect_hairball_ktruss_cascade(ig.Graph(n=40, edges=e_75, directed=False), seed=42) is False
+    assert detect_hairball_ktruss_cascade(ig.Graph(n=42, edges=e_76, directed=False), seed=42) is False
+
+    # Bipartite < 0.75, bridge-free, len(c4) < m, c4 connected, Fiedler >= 0.25 (kills and -> or on line 265)
+    e_c4_conn = [
+        (0, 1),
+        (0, 3),
+        (2, 1),
+        (2, 3),
+        (2, 5),
+        (4, 3),
+        (4, 5),
+        (4, 7),
+        (6, 5),
+        (6, 7),
+        (6, 9),
+        (8, 7),
+        (8, 9),
+        (0, 9),
+    ]
+    assert detect_hairball_ktruss_cascade(ig.Graph(n=10, edges=e_c4_conn, directed=False), seed=42) is False
+
+    # 260-node bipartite C4 (kills w != u -> w is not u in _bipartite_c4_surviving_edges)
+    g_260 = ig.Graph(n=260, edges=[(256, 257), (257, 258), (258, 259), (259, 256)], directed=False)
+    assert len(topo_mod._bipartite_c4_surviving_edges(g_260)) == 4
+
+    with pytest.raises(ValueError, match="edge_probs length"):
+        compute_maxst_bottleneck_confidence(ig.Graph(n=2, edges=[(0, 1)], directed=False), [])
+
+    # compute_cluster_topology_diagnostics boundaries (u > v, self-loop first, clamp [0,1], NaN->0.0, exact caps, round 4)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("b", "a", 0.8)]) == (False, 0.8)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "a", 0.9), ("a", "b", 0.8)]) == (False, 0.8)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", 1.5)]) == (False, 1.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", -0.5)]) == (False, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", float("nan"))]) == (False, 0.0)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", 0.3), ("a", "b", 0.8)]) == (False, 0.8)
+    assert corr_mod.compute_cluster_topology_diagnostics(3, []) == (False, 0.0)
+    k4_str = [(f"n{i}", f"n{j}", 0.9) for i in range(4) for j in range(i + 1, 4)]
+    assert corr_mod.compute_cluster_topology_diagnostics(4, k4_str, max_vertices=4, max_edges=6) == (False, 0.9)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, k4_str, max_vertices=4, max_edges=6) == (False, 0.9)
+    assert corr_mod.compute_cluster_topology_diagnostics(2, [("a", "b", 0.123456)]) == (False, 0.1235)
