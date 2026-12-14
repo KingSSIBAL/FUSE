@@ -15,7 +15,7 @@ pub use crate::state::{AppState, EngineEndpoint, SupervisorError};
 
 use crate::boot_log::DailyBootLogWriter;
 use crate::paths::{resolve_data_dir, resolve_logs_dir, resolve_portable_temp_dir};
-use rand::RngCore;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
