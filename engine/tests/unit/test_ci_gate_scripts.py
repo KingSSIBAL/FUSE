@@ -701,11 +701,19 @@ def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
 
 
 def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
-    """Verify nightly-assurance.yml stays within <= 26 mutate-py shards, 1 Windows runner, and covers all runtime engine modules."""
+    """Verify nightly-assurance.yml stays within <= 130 mutate-py shards, <= 160 total jobs, 1 Windows runner, and covers all runtime modules."""
     modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
-    assert 0 < len(matrix_items) <= 26
+    assert 0 < len(matrix_items) <= 130
+    py_labels = [str(it["label"]) for it in matrix_items]
+    assert len(py_labels) == len(set(py_labels)), "Duplicate mutate-py matrix labels"
+    total_jobs = sum(
+        len(m["include"]) if "include" in m else (len(m["shard"]) if "shard" in m else 1)
+        for job in wf["jobs"].values()
+        for m in (job.get("strategy", {}).get("matrix", {}),)
+    )
+    assert total_jobs <= 160
     win_jobs = sum(
         len(m["include"]) if "include" in m else (len(m["shard"]) if "shard" in m else 1)
         for job in wf["jobs"].values()
@@ -716,7 +724,7 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
     assert win_jobs == 1
 
     review_shards = {str(it["shard"]) for it in matrix_items if it["module"] == "review"}
-    assert review_shards == {"0/3", "1/3", "2/3"}
+    assert review_shards == {f"{i}/12" for i in range(12)}
 
     notify = wf["jobs"]["notify-failure"]
     assert notify["permissions"] == {"issues": "write"}
@@ -1479,16 +1487,25 @@ def test_nightly_assurance_cache_filters_and_scoped_ui_tests() -> None:
     assert "matrix.label" in str(stryker_step["if"])
     assert "matrix.shard" in str(wf["jobs"]["mutate-rust-core"]["steps"][0]["if"])
 
+
+def test_nightly_assurance_ui_shards_have_scoped_test_files() -> None:
+    """Verify all 14 mutate-ui shards have unique labels, single/pair targets, and valid non-empty scoped test_files."""
+    wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
+    ui_items: list[dict[str, str]] = wf["jobs"]["mutate-ui"]["strategy"]["matrix"]["include"]
+    assert len(ui_items) == 14
+    ui_labels = [str(it["label"]) for it in ui_items]
+    assert len(ui_labels) == len(set(ui_labels))
+
     pending_w2_tests = {"src/state/jobStoreUtils.test.ts", "src/state/reviewPairUtils.test.ts"}
-    ui_matrix = {it["label"]: it for it in mut_ui["strategy"]["matrix"]["include"]}
-    for label in ("state-jobs", "state-review", "state-ui"):
-        tf = str(ui_matrix[label]["test_files"]).strip()
+    ui_matrix = {it["label"]: it for it in ui_items}
+    for label, entry in ui_matrix.items():
+        tf = str(entry["test_files"]).strip()
         assert tf, f"{label} missing scoped test_files"
         for pat in tf.split(","):
             if pat not in pending_w2_tests:
                 assert list((_REPO_ROOT / "apps/desktop").glob(pat)), f"{label} unmatched test_files pattern: {pat}"
-    assert "src/state/jobStoreUtils.test.ts" in str(ui_matrix["state-jobs"]["test_files"]).split(",")
-    assert "src/state/reviewPairUtils.test.ts" in str(ui_matrix["state-review"]["test_files"]).split(",")
+    assert "src/state/jobStoreUtils.test.ts" in str(ui_matrix["state-job-utils"]["test_files"]).split(",")
+    assert "src/state/reviewPairUtils.test.ts" in str(ui_matrix["state-review-utils"]["test_files"]).split(",")
 
 
 def test_shard_py_tests_covers_all_files_deterministically_without_overlap(tmp_path: Path) -> None:
