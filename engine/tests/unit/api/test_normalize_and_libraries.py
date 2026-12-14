@@ -7,6 +7,8 @@ from unittest.mock import patch
 
 import pytest
 
+from fused_engine.cache import cache, invalidate_cache_sync
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -446,3 +448,173 @@ async def test_normalize_trigger_empty_macros_and_preview_outputs(
         r_ro = await client.post("/api/v1/normalize/macros/preview", json={"macro": ok_macro, "sample_values": ["abc"]})
     assert r_ro.status_code == 403
     assert r_ro.json()["code"] == "SQL_READ_ONLY_VIOLATION"
+
+
+@pytest.mark.asyncio
+async def test_libraries_pagination_bounds_filters_and_lazy_seeding(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify /libraries/synonyms pagination bounds, category/query/scope filters, and lazy seeding."""
+    del temp_project_store
+    r_cat_seed = await client.get("/api/v1/libraries/synonyms", params={"category": "company_suffixes"})
+    assert r_cat_seed.status_code == 200
+    body = r_cat_seed.json()
+    assert body["offset"] == 0
+    assert body["limit"] == 50
+    assert body["total"] > 0
+    assert body["items"][0]["created_at"] is not None
+
+    with patch(
+        "fused_engine.libraries.SynonymStore.seed_default_libraries", side_effect=AssertionError("already seeded")
+    ):
+        r_missing_cat = await client.get("/api/v1/libraries/synonyms", params={"category": "no_such_cat"})
+        assert r_missing_cat.status_code == 200
+        assert r_missing_cat.json()["total"] == 0
+
+    assert (await client.get("/api/v1/libraries/synonyms", params={"offset": 0, "limit": 1})).status_code == 200
+    assert (
+        await client.get("/api/v1/libraries/synonyms", params={"offset": 2_147_483_647, "limit": 1000})
+    ).status_code == 200
+    for bad in ({"offset": -1}, {"offset": 2_147_483_648}, {"limit": 0}, {"limit": 1001}):
+        assert (await client.get("/api/v1/libraries/synonyms", params=bad)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_libraries_mutations_cache_invalidation_and_export_responses(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify /libraries create/import/delete invalidate tables+charts caches and export returns CSV or JSON."""
+    counts = {"tables": 0, "charts": 0}
+
+    @cache(namespace="tables")
+    def _c_tbl() -> int:
+        counts["tables"] += 1
+        return counts["tables"]
+
+    @cache(namespace="charts")
+    def _c_cht() -> int:
+        counts["charts"] += 1
+        return counts["charts"]
+
+    invalidate_cache_sync()
+    assert (_c_tbl(), _c_cht()) == (1, 1)
+
+    r_create = await client.post(
+        "/api/v1/libraries/synonyms",
+        json={
+            "category": "  my_cat  ",
+            "term": "  foo  ",
+            "canonical": "  Bar  ",
+            "variants": ["f.", "foo."],
+            "scope": "project",
+        },
+    )
+    assert r_create.status_code == 201
+    created = r_create.json()
+    assert created["category"] == "my_cat"
+    assert created["term"] == "foo"
+    assert created["canonical"] == "Bar"
+    assert created["variants"] == ["f.", "foo."]
+    assert created["scope"] == "project"
+    assert (_c_tbl(), _c_cht()) == (2, 2)
+
+    r_q = await client.get("/api/v1/libraries/synonyms", params={"scope": "project", "query": "foo"})
+    assert r_q.status_code == 200
+    assert r_q.json()["total"] == 1
+    assert r_q.json()["items"][0]["id"] == created["id"]
+
+    imp_csv = tmp_path / "gen.csv"
+    imp_csv.write_text("term,canonical\nalpha,Alpha\n", encoding="utf-8")
+    r_imp = await client.post("/api/v1/libraries/import-csv", params={"file_path": str(imp_csv)})
+    assert r_imp.status_code == 200
+    assert r_imp.json() == {"status": "imported", "category": "general", "count": 1}
+    assert (_c_tbl(), _c_cht()) == (3, 3)
+
+    r_exp_all = await client.get("/api/v1/libraries/export-csv")
+    assert r_exp_all.status_code == 200
+    assert 'filename="library_all.csv"' in r_exp_all.headers["content-disposition"]
+
+    dest = temp_project_store.project_dir / "exports" / "out_all.csv"
+    r_exp_json = await client.get("/api/v1/libraries/export-csv", params={"destination_path": str(dest)})
+    assert r_exp_json.status_code == 200
+    assert r_exp_json.headers["content-type"].startswith("application/json")
+    assert r_exp_json.json()["status"] == "exported"
+    assert r_exp_json.json()["path"] == str(dest.resolve())
+    assert r_exp_json.json()["count"] > 0
+
+    assert (await client.delete(f"/api/v1/libraries/synonyms/{created['id']}")).status_code == 204
+    assert (_c_tbl(), _c_cht()) == (4, 4)
+
+
+@pytest.mark.asyncio
+async def test_normalize_cache_invalidation_output_col_guard_preview_duckdb_err_and_view_source(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify PUT /macros invalidates caches, invalid output_column 400, preview duckdb.Error 422, and src_<view> trigger."""
+    counts = {"tables": 0, "charts": 0}
+
+    @cache(namespace="tables")
+    def _c_tbl() -> int:
+        counts["tables"] += 1
+        return counts["tables"]
+
+    @cache(namespace="charts")
+    def _c_cht() -> int:
+        counts["charts"] += 1
+        return counts["charts"]
+
+    invalidate_cache_sync()
+    assert (_c_tbl(), _c_cht()) == (1, 1)
+
+    r_bad_out = await client.put(
+        "/api/v1/normalize/macros",
+        json=[
+            {
+                "id": "m_out",
+                "name": "BadOut",
+                "input_column": "name",
+                "output_column": "   ",
+                "steps": [{"type": "trim"}],
+            }
+        ],
+    )
+    assert r_bad_out.status_code == 400
+    assert r_bad_out.json()["code"] == "INVALID_COLUMN_NAME"
+
+    r_put = await client.put(
+        "/api/v1/normalize/macros",
+        json=[
+            {
+                "id": "m_ok",
+                "name": "Trim",
+                "input_column": "name",
+                "output_column": "name_c",
+                "steps": [{"type": "trim"}],
+            }
+        ],
+    )
+    assert r_put.status_code == 200
+    assert (_c_tbl(), _c_cht()) == (2, 2)
+
+    cast_err_macro = {
+        "id": "m_cast",
+        "name": "CastErr",
+        "input_column": "name",
+        "output_column": "name_i",
+        "steps": [{"type": "custom_sql", "params": {"sql_expression": "CAST({col} AS INTEGER)"}}],
+    }
+    r_duck_err = await client.post(
+        "/api/v1/normalize/macros/preview", json={"macro": cast_err_macro, "sample_values": ["not_an_int"]}
+    )
+    assert r_duck_err.status_code == 422
+    assert r_duck_err.json()["code"] == "INVALID_MACRO_DEFINITION"
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_view_only AS SELECT 1 AS __row, 'u1' AS uid, ' Alice ' AS name")
+    with patch("fused_engine.api.routers.normalize.submit_normalize_job", return_value="job_view_norm"):
+        r_view = await client.post("/api/v1/normalize", json={"source_name": "view_only"})
+    assert r_view.status_code == 202
+    assert r_view.json() == {"job_id": "job_view_norm", "message": "Normalization pipeline queued"}
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "bad!src"}]})
+    assert (await client.post("/api/v1/normalize", json={})).status_code == 400

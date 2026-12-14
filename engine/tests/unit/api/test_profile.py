@@ -9,8 +9,8 @@ from unittest.mock import patch
 import pytest
 
 from fused_engine.api.routers.profile import update_semantic_types
-from fused_engine.profile import ColumnProfile, save_column_profile
-from fused_engine.schemas import JunkStats, SemanticTypesUpdateRequest
+from fused_engine.profile import ColumnProfile, get_recommended_normalizations, save_column_profile
+from fused_engine.schemas import FrequencyItem, HistogramBucket, JunkStats, SemanticTypesUpdateRequest
 from fused_engine.sqlutil import sql_str
 from fused_engine.storage.models import Job
 
@@ -315,3 +315,186 @@ async def test_semantic_types_default_source_scoping_single_vs_multi_source(
             "/api/v1/profile/semantic-types", json={"source_name": "bad!src", "semantic_types": {"code": "email"}}
         )
     ).status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_profile_not_found_with_unrelated_jobs_and_progress_percentage(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify GET /profile returns PROFILE_NOT_FOUND when only unrelated/completed jobs exist, and formats running progress."""
+    with temp_project_store.get_sqlite_session() as session:
+        session.add_all(
+            [
+                Job(id="j_prof_null", kind="profile", status="queued", progress=None, params_json=None),
+                Job(
+                    id="j_prof_other",
+                    kind="profile",
+                    status="running",
+                    progress=0.5,
+                    params_json={"source_name": "other_src"},
+                ),
+                Job(
+                    id="j_prof_done",
+                    kind="profile",
+                    status="completed",
+                    progress=1.0,
+                    params_json={"source_name": "missing_src"},
+                ),
+            ]
+        )
+        session.commit()
+
+    r_404 = await client.get("/api/v1/profile", params={"source_name": "missing_src"})
+    assert r_404.status_code == 404
+    assert r_404.json()["code"] == "PROFILE_NOT_FOUND"
+    assert "missing_src" in r_404.json()["detail"]
+
+    with temp_project_store.get_sqlite_session() as session:
+        session.add(
+            Job(
+                id="j_prof_run",
+                kind="profile",
+                status="running",
+                progress=0.45,
+                params_json={"source_name": "missing_src"},
+            )
+        )
+        session.commit()
+
+    r_prog = await client.get("/api/v1/profile", params={"source_name": "missing_src"})
+    assert r_prog.status_code == 404
+    assert r_prog.json()["code"] == "PROFILE_IN_PROGRESS"
+    assert "status: running, progress: 45%" in r_prog.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_profile_trigger_validation_cache_invalidation_and_schema_fields(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify POST /profile validation, sample_size/columns forwarding, cache invalidation, and all ProfileResponse fields."""
+    con = temp_project_store.get_duckdb_connection()
+    ts = datetime(2025, 3, 1, 12, 0, tzinfo=UTC)
+    save_column_profile(
+        con,
+        "cfg_only",
+        ColumnProfile(
+            "name",
+            "VARCHAR",
+            10,
+            2,
+            20.0,
+            8,
+            "Alice",
+            "Zed",
+            4.5,
+            [FrequencyItem(value="Alice", count=3, percentage=30.0)],
+            [HistogramBucket(bucket_index=0, bucket_min=0.0, bucket_max=5.0, count=5, percentage=50.0)],
+            JunkStats(detected_patterns=["all_caps"]),
+            "",
+            0.75,
+            ts,
+        ),
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "cfg_only"}]})
+
+    r_miss = await client.get("/api/v1/profile", params={"source_name": "cfg_only"})
+    assert r_miss.status_code == 200
+    assert r_miss.headers.get("x-fuse-cache") == "MISS"
+    body = r_miss.json()
+    assert body["row_count"] == 10
+    assert body["profiled_at"] == ts.isoformat()
+    col0 = body["columns"][0]
+    assert col0["column"] == "name"
+    assert col0["dtype"] == "VARCHAR"
+    assert col0["total_count"] == 10
+    assert col0["null_count"] == 2
+    assert col0["null_percentage"] == 20.0
+    assert col0["distinct_count"] == 8
+    assert col0["min_value"] == "Alice"
+    assert col0["max_value"] == "Zed"
+    assert col0["avg_string_length"] == 4.5
+    assert col0["top_frequencies"] == [{"value": "Alice", "count": 3, "percentage": 30.0}]
+    assert col0["histogram_buckets"] == [
+        {"bucket_index": 0, "bucket_min": 0.0, "bucket_max": 5.0, "count": 5, "percentage": 50.0}
+    ]
+    assert col0["patterns"] == ["all_caps"]
+    assert col0["confidence"] == 0.75
+    assert col0["recommended_normalizations"] == get_recommended_normalizations("unknown")
+
+    assert (await client.get("/api/v1/profile", params={"source_name": "cfg_only"})).headers.get(
+        "x-fuse-cache"
+    ) == "HIT"
+
+    assert (await client.post("/api/v1/profile", json={"source_name": "bad!src"})).status_code == 400
+    assert (
+        await client.post("/api/v1/profile", json={"source_name": "cfg_only", "columns": ["   "]})
+    ).status_code == 400
+
+    with patch("fused_engine.api.routers.profile.submit_profile_job", return_value="job_p_opts") as mock_sub:
+        r_trig = await client.post(
+            "/api/v1/profile", params={"source_name": "cfg_only"}, json={"columns": ["name"], "sample_size": 50}
+        )
+        assert r_trig.status_code == 202
+        assert r_trig.json() == {"job_id": "job_p_opts", "message": "Profiling job for 'cfg_only' queued"}
+        assert mock_sub.call_args.args[1] == "cfg_only"
+        assert mock_sub.call_args.kwargs == {"columns": ["name"], "sample_size": 50}
+
+    assert (await client.get("/api/v1/profile", params={"source_name": "cfg_only"})).headers.get(
+        "x-fuse-cache"
+    ) == "MISS"
+
+    con.execute("CREATE OR REPLACE VIEW src_view_only AS SELECT 1 AS __row, 'Bob' AS name")
+    with patch("fused_engine.api.routers.profile.submit_profile_job", return_value="job_p_view") as mock_sub_v:
+        r_view = await client.post("/api/v1/profile", json={"source_name": "view_only"})
+        assert r_view.status_code == 202
+        assert mock_sub_v.call_args.args[1] == "view_only"
+
+
+@pytest.mark.asyncio
+async def test_semantic_types_bare_fallback_multi_source_isolation_and_staleness(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify multi-source semantic_types do not leak bare keys, bare fallback works, and stage staleness/cache fire."""
+    con = temp_project_store.get_duckdb_connection()
+    save_column_profile(
+        con,
+        "src_a",
+        ColumnProfile(
+            "code", "VARCHAR", 5, 0, 0.0, 5, "1", "5", 1.0, [], [], JunkStats(), "unknown", 0.5, datetime.now(UTC)
+        ),
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "src_a"}, {"name": "src_b"}], "semantic_types": {}}
+    )
+    temp_project_store.mark_stage_done("ingest")
+    temp_project_store.mark_stage_done("normalize")
+    assert (await client.get("/api/v1/profile", params={"source_name": "src_a"})).headers.get("x-fuse-cache") == "MISS"
+    assert (await client.get("/api/v1/profile", params={"source_name": "src_a"})).headers.get("x-fuse-cache") == "HIT"
+
+    r_bad_col = await client.put(
+        "/api/v1/profile/semantic-types", json={"source_name": "src_a", "semantic_types": {"   ": "email"}}
+    )
+    assert r_bad_col.status_code == 400
+
+    r_multi_a = await client.put(
+        "/api/v1/profile/semantic-types", json={"source_name": "src_a", "semantic_types": {"code": "postal_code"}}
+    )
+    assert r_multi_a.status_code == 200
+    assert r_multi_a.json() == {"status": "updated", "semantic_types": {"src_a.code": "postal_code"}}
+    assert temp_project_store.get_stage_state()["normalize"]["status"] == "stale"
+    assert temp_project_store.get_stage_state()["normalize"]["stale_reason"] == "Semantic types updated"
+    assert (await client.get("/api/v1/profile", params={"source_name": "src_a"})).headers.get("x-fuse-cache") == "MISS"
+
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "  "}], "semantic_types": {}}
+    )
+    r_blank_src = await client.put(
+        "/api/v1/profile/semantic-types", json={"source_name": "default", "semantic_types": {"code": "email"}}
+    )
+    assert r_blank_src.status_code == 200
+    assert r_blank_src.json()["semantic_types"] == {"code": "email"}
+
+    r_bare = await client.get("/api/v1/profile", params={"source_name": "src_a"})
+    assert r_bare.status_code == 200
+    assert r_bare.json()["columns"][0]["suggested_semantic_type"] == "email"
+    assert r_bare.json()["columns"][0]["recommended_normalizations"] == get_recommended_normalizations("email")
