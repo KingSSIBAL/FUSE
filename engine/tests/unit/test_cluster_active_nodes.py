@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import Any
 
 import duckdb
 import pytest
@@ -15,12 +16,9 @@ from fused_engine.cluster import incremental, runner
 from fused_engine.jobs.context import JobCancelledException, JobContext
 from fused_engine.splink_layer import cluster as splink_cluster
 from fused_engine.splink_layer.predict import create_splink_linker
-from fused_engine.storage.models import Job
+from fused_engine.storage.models import Job, ModelVersion
 from fused_engine.storage.store import ProjectStore
 from tests.conftest import capped_examples
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 
 def test_sbl_single_source_colon_uid_and_batched_gm_fast(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1079,3 +1077,494 @@ def test_bipartite_sbl_exact_matches_bruteforce_property(
             assert key in edge_w
             achieved += edge_w[key]
     assert achieved == pytest.approx(expected_opt, rel=1e-5, abs=1e-5)
+
+
+def test_discovery_cluster_summary_defaults_and_entity_tables(tmp_path: Path) -> None:
+    """Verify ClusterSummary defaults and _discover_entity_input_tables filtering."""
+    from fused_engine.cluster.runner import discovery
+
+    cs = discovery.ClusterSummary(output_table="out_t")
+    assert (cs.total_clusters, cs.singletons, cs.multi_record_clusters, cs.max_cluster_size, cs.total_records) == (
+        0,
+        0,
+        0,
+        0,
+        0,
+    )
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE e_ok (unique_id VARCHAR, name VARCHAR); "
+            "CREATE TABLE p_exact (unique_id_l VARCHAR, unique_id_r VARCHAR); "
+            "CREATE TABLE g_exact (src VARCHAR, dst VARCHAR); "
+            "CREATE TABLE g_extra (src VARCHAR, dst VARCHAR, w DOUBLE);"
+        )
+        with ProjectStore(tmp_path / "disc_ent") as st:
+            st.initialize_layout("DiscEnt")
+            st.write_config({**st.read_config(), "sources": [{"name": "ok", "table": "e_ok"}]})
+            ctx = JobContext("j_de", "cluster", {}, st, threading.Event())
+            got = discovery._discover_entity_input_tables(
+                con, ["e_ok", "p_exact", "g_exact", "g_extra", "missing_tbl"], ctx=ctx, cfg={}
+            )
+            assert got == ["e_ok"]
+            assert discovery._discover_entity_input_tables(con, None, ctx=ctx, cfg=None) == ["e_ok"]
+    finally:
+        con.close()
+
+
+def test_discovery_resolve_edges_cache_key_variants(tmp_path: Path) -> None:
+    """Cover _resolve_edges_cache_key across idx==0/1, version dir positions, invalid v-tags, and sha256 hash."""
+    import hashlib
+
+    from fused_engine.cluster.runner import discovery
+
+    with ProjectStore(tmp_path / "ck_proj") as st:
+        st.initialize_layout("CkProj")
+        ctx_v = JobContext("j_ck", "cluster", {"model_version": "2", "blocking_hash": "ovr_bh"}, st, threading.Event())
+        ctx_no_bh = JobContext("j_ck2", "cluster", {"model_version": "v3"}, st, threading.Event())
+        st_mem = ProjectStore(":memory:", in_memory=True)
+        ctx_mem: Any = JobContext("j_mem", "cluster", {}, st_mem, threading.Event())
+        ctx_mem.params = None
+
+        p_idx0 = Path("pairs/bh0/scored/v12/part.parquet")
+        assert discovery._resolve_edges_cache_key([p_idx0], None) == (None, "bh0", "v12")
+
+        p_idx1 = Path("proj/pairs/bh1/scored/v12/part.parquet")
+        assert discovery._resolve_edges_cache_key([p_idx1], None) == (Path("proj/cache"), "bh1", "v12")
+        p_v2 = Path("proj/pairs/bh1/scored/v2/part.parquet")
+        assert discovery._resolve_edges_cache_key([p_v2], None) == (Path("proj/cache"), "bh1", "v2")
+        assert discovery._resolve_edges_cache_key([p_idx1], ctx_mem) == (Path("proj/cache"), "bh1", "v12")
+        assert discovery._resolve_edges_cache_key([p_idx1], ctx_v) == (st.cache_dir, "ovr_bh", "v12")
+
+        p_deep = Path("proj/pairs/bh_d/scored/sub/v15/part.parquet")
+        assert discovery._resolve_edges_cache_key([p_deep], None) == (Path("proj/cache"), "bh_d", "v15")
+
+        p_last_v = Path("proj/pairs/bh_l/scored/v99")
+        assert discovery._resolve_edges_cache_key([p_last_v], ctx_no_bh) == (st.cache_dir, "bh_l", "v3")
+
+        p_bad_tags = Path("proj/pairs/v77/scored/v/v1a/v\u0661/part.parquet")
+        assert discovery._resolve_edges_cache_key([p_bad_tags], ctx_v) == (st.cache_dir, "ovr_bh", "v2")
+
+        p_len3 = Path("pairs/bh3/scored")
+        assert discovery._resolve_edges_cache_key([p_len3], None) == (None, "bh3", "v0001")
+
+        non_p = tmp_path / "other" / "file.parquet"
+        exp_hash = hashlib.sha256(f"{non_p.as_posix()},{p_idx1.as_posix()}".encode()).hexdigest()[:16]
+        assert discovery._resolve_edges_cache_key([non_p, p_idx1], ctx_no_bh) == (st.cache_dir, exp_hash, "v3")
+
+
+def test_discovery_maybe_cache_edges_above_min_boundaries(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _maybe_cache_edges_above_min -2.0 boundary, cache hit/stale mtime, in-memory skip, and error/cancel handling."""
+    import os
+
+    from fused_engine.cluster.runner import discovery
+
+    with ProjectStore(tmp_path / "cache_bnd") as st:
+        st.initialize_layout("CacheBnd")
+        con = st.get_duckdb_cursor()
+        try:
+            pq = st.pairs_dir / "bh1" / "scored" / "v1" / "part.parquet"
+            pq.parent.mkdir(parents=True, exist_ok=True)
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, -2.0::DOUBLE AS match_weight UNION ALL SELECT '2','3',-2.1) TO '{pq.as_posix()}' (FORMAT PARQUET)"
+            )
+            base_sql = f"SELECT unique_id_l, unique_id_r, match_weight FROM read_parquet('{pq.as_posix()}')"
+            ctx = JobContext("j_cb", "cluster", {"model_version": "v1"}, st, threading.Event())
+
+            assert discovery._maybe_cache_edges_above_min(con, base_sql, [], 0.0, ctx) == base_sql
+            assert discovery._maybe_cache_edges_above_min(con, base_sql, [pq], -2.1, ctx) == base_sql
+            missing = st.pairs_dir / "bh1" / "scored" / "v1" / "missing.parquet"
+            assert discovery._maybe_cache_edges_above_min(con, base_sql, [missing], 0.0, ctx) == base_sql
+
+            st_mem = ProjectStore(":memory:", in_memory=True)
+            ctx_mem: Any = JobContext("j_cm", "cluster", {}, st_mem, threading.Event())
+            ctx_mem.params = None
+            non_pairs_pq = tmp_path / "mem_plain.parquet"
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0::DOUBLE AS match_weight) TO '{non_pairs_pq.as_posix()}' (FORMAT PARQUET)"
+            )
+            assert discovery._maybe_cache_edges_above_min(con, base_sql, [non_pairs_pq], 0.0, ctx_mem) == base_sql
+
+            res1 = discovery._maybe_cache_edges_above_min(con, base_sql, [pq], -2.0, ctx)
+            assert res1 != base_sql
+            assert con.execute(f"SELECT COUNT(*) FROM ({res1})").fetchone() == (1,)
+
+            ec = st.cache_dir / "edges_bh1_v1_above_min.parquet"
+            os.utime(pq, (1000.0, 1000.0))
+            os.utime(ec, (2000.0, 2000.0))
+            writes: list[Path] = []
+            orig_cpa = sqlutil.copy_parquet_atomic
+
+            def _spy_cpa(c: Any, sql: str, tgt: Path) -> None:
+                writes.append(tgt)
+                orig_cpa(c, sql, tgt)
+
+            with monkeypatch.context() as mp:
+                mp.setattr(sqlutil, "copy_parquet_atomic", _spy_cpa)
+                discovery._maybe_cache_edges_above_min(con, base_sql, [pq], 0.0, ctx)
+                assert writes == []
+                os.utime(pq, (3000.0, 3000.0))
+                discovery._maybe_cache_edges_above_min(con, base_sql, [pq], 0.0, ctx)
+                assert writes == [ec]
+        finally:
+            con.close()
+
+
+def test_discovery_maybe_cache_edges_error_and_cancel(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _maybe_cache_edges_above_min error suppression vs cancellation re-raise."""
+    from fused_engine.cluster.runner import discovery
+
+    with ProjectStore(tmp_path / "cache_err") as st:
+        st.initialize_layout("CacheErr")
+        con = st.get_duckdb_cursor()
+        try:
+            pq = st.pairs_dir / "bh1" / "scored" / "v1" / "part.parquet"
+            pq.parent.mkdir(parents=True, exist_ok=True)
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0::DOUBLE AS match_weight) TO '{pq.as_posix()}' (FORMAT PARQUET)"
+            )
+            base_sql = f"SELECT unique_id_l, unique_id_r, match_weight FROM read_parquet('{pq.as_posix()}')"
+            ctx = JobContext("j_cb", "cluster", {"model_version": "v1"}, st, threading.Event())
+            with monkeypatch.context() as mp:
+                mp.setattr(sqlutil, "copy_parquet_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("io")))
+                assert discovery._maybe_cache_edges_above_min(con, base_sql, [pq], 0.0, ctx) == base_sql
+                ev = threading.Event()
+                ev.set()
+                ctx_c: Any = JobContext("j_cc", "cluster", {}, st, ev)
+                ctx_c.params = None
+                with pytest.raises(OSError, match="io"):
+                    discovery._maybe_cache_edges_above_min(con, base_sql, [pq], 0.0, ctx_c)
+        finally:
+            con.close()
+
+
+def test_discovery_build_nodes_materialize_and_stale_view(tmp_path: Path) -> None:
+    """Cover _clustering_source_canon_map, _build_all_nodes_sql, _materialize_cluster_output, and _is_stale_scored_pairs_view."""
+    from fused_engine.cluster.runner import discovery
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'); "
+            "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('2'); "
+            "CREATE TABLE ed_empty (id_l VARCHAR, id_r VARCHAR); "
+            "CREATE TABLE ed_one (id_l VARCHAR, id_r VARCHAR); INSERT INTO ed_one VALUES ('1','2');"
+        )
+        _, eff_c = discovery._clustering_source_canon_map(con, ["", "src_a"], None)
+        assert eff_c["a"] == "a"
+
+        assert discovery._build_all_nodes_sql(con, [], None) == (None, False, False)
+        _, ms_emp, _ = discovery._build_all_nodes_sql(con, ["src_a", "src_b"], "SELECT * FROM ed_empty")
+        assert ms_emp is True
+        _, ms_one, _ = discovery._build_all_nodes_sql(con, ["src_a", "src_b"], "SELECT * FROM ed_one")
+        assert ms_one is False
+        n_id_sql, _, _ = discovery._build_all_nodes_sql(con, [], "SELECT * FROM ed_one")
+        assert n_id_sql is not None
+        assert {r[0] for r in con.execute(n_id_sql).fetchall()} == {"1", "2"}
+
+        assert discovery._is_stale_scored_pairs_view(con, "") is False
+        assert discovery._is_stale_scored_pairs_view(con, "bh1") is False
+        con.execute("CREATE VIEW scored_pairs AS SELECT * FROM ed_one")
+        assert discovery._is_stale_scored_pairs_view(con, "bh1") is False
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "mat_out") as st:
+        st.initialize_layout("MatOut")
+        ctx = JobContext("j_mo", "cluster", {}, st, threading.Event())
+        mcon = st.get_duckdb_cursor()
+        try:
+            discovery._materialize_cluster_output(
+                mcon, "_fused_job_clusters_v", "SELECT 'c1' AS cluster_id, '1' AS unique_id", ctx
+            )
+            assert mcon.execute("SELECT COUNT(*) FROM _fused_job_clusters_v").fetchone() == (1,)
+            discovery._materialize_cluster_output(mcon, "clusters", "SELECT 'c1' AS cluster_id, '1' AS unique_id", ctx)
+            for p in st.temp_dir.glob("_fused_clusters_*.parquet"):
+                p.unlink()
+            discovery._materialize_cluster_output(mcon, "clusters", "SELECT 'c2' AS cluster_id, '2' AS unique_id", ctx)
+            assert mcon.execute("SELECT cluster_id FROM clusters").fetchone() == ("c2",)
+            discovery._materialize_cluster_output(
+                mcon, "_fused_job_clusters_inmem", "SELECT 'c3' AS cluster_id, '3' AS unique_id", None
+            )
+            loc_t = mcon.execute(
+                "SELECT table_type FROM information_schema.tables WHERE table_name = '_fused_job_clusters_inmem'"
+            ).fetchone()
+            assert loc_t == ("LOCAL TEMPORARY",)
+        finally:
+            mcon.close()
+
+
+def test_discovery_store_version_and_scored_input_edge_cases(tmp_path: Path) -> None:
+    """Cover _resolve_store_model_version, _discover_custom_scored_dir files, _discover_pairs_root_scored v10>v2, and cfg scored_dir."""
+    from fused_engine.cluster.runner import discovery
+
+    class _MockStore:
+        def __init__(self, mv: Any) -> None:
+            self._mv = mv
+
+        def get_active_or_latest_model(self) -> Any:
+            return self._mv
+
+    class _MV:
+        def __init__(self, version: str) -> None:
+            self.version = version
+
+    assert discovery._resolve_store_model_version(_MockStore(_MV("v7")), None) == "v7"
+    assert discovery._resolve_store_model_version(_MockStore(_MV("")), {"active_model_version": "4"}) == "v4"
+    assert discovery._resolve_store_model_version(_MockStore(None), None) is None
+
+    with ProjectStore(tmp_path / "disc_edge") as st:
+        st.initialize_layout("DiscEdge")
+        bad_file = tmp_path / "bad.txt"
+        bad_file.write_text("not parquet", encoding="utf-8")
+        assert discovery._discover_custom_scored_dir(bad_file, set(), None, "v1") == (None, "v1")
+        empty_dir = tmp_path / "empty_sc"
+        empty_dir.mkdir()
+        assert discovery._discover_custom_scored_dir(empty_dir, set(), None, "v1") == (None, "v1")
+
+        con = duckdb.connect(":memory:")
+        try:
+            single_pq = tmp_path / "single.parquet"
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0 AS match_weight) TO '{single_pq.as_posix()}'"
+            )
+            assert discovery._discover_custom_scored_dir(single_pq, set(), None, "v1") == ([single_pq], "v1")
+
+            for vd in ("v2", "v10"):
+                d = st.pairs_dir / "bh1" / "scored" / vd
+                d.mkdir(parents=True, exist_ok=True)
+                con.execute(
+                    f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0 AS match_weight) TO '{(d / 'p.parquet').as_posix()}'"
+                )
+        finally:
+            con.close()
+
+        assert discovery._discover_pairs_root_scored(
+            st.pairs_dir, {"active_blocking_hash": "missing_bh"}, set(), {}, "v1"
+        ) == (None, "v1")
+        p_latest, mv_latest = discovery._discover_pairs_root_scored(
+            st.pairs_dir, {"active_blocking_hash": "bh1"}, set(), {}, "v1"
+        )
+        assert mv_latest == "v10"
+        assert p_latest is not None
+        assert "v10" in p_latest[0].parts
+
+        ctx = JobContext("j_cfg", "cluster", {}, st, threading.Event())
+        p_v2_fb, mv_v2_fb = discovery._discover_job_scored_input(ctx, {"active_blocking_hash": "bh1"}, {}, "v2")
+        assert mv_v2_fb == "v2"
+        assert p_v2_fb is not None
+        assert "v2" in p_v2_fb[0].parts
+
+        with st.uow() as s:
+            s.add(ModelVersion(version="v1", kind="em", applied=False, threshold_weight=0.0, settings_json={}))
+        assert discovery._resolve_store_model_version(st, None) == "v1"
+
+        p_cfg, _ = discovery._discover_job_scored_input(ctx, {"scored_dir": str(single_pq)}, {}, "")
+        assert p_cfg == [single_pq]
+
+
+def test_mlcl_parse_token_quarantine_and_load_rows_unit(tmp_path: Path) -> None:
+    """Cover _parse_holdout_pair_token, _collect_holdout_round_quarantine, and _load_mlcl_label_rows edge cases."""
+    from fused_engine.cluster.runner import mlcl
+    from fused_engine.storage.models import Label, LabelSet, ReviewRound
+
+    ks = {"a", "default"}
+    assert mlcl._parse_holdout_pair_token("a:::1:::b:::2:::extra", ks) == ("a", "1", "b", "2:::extra")
+    assert mlcl._parse_holdout_pair_token(":::1::::::2", ks) == ("default", "1", "default", "2")
+    assert mlcl._parse_holdout_pair_token("1:2:3", ks) is None
+    assert mlcl._parse_holdout_pair_token("single", ks) is None
+
+    assert mlcl._load_mlcl_label_rows(None, ks) == []
+    assert mlcl._load_mlcl_label_rows(object(), ks) == []
+
+    with ProjectStore(tmp_path / "mlcl_unit") as st:
+        st.initialize_layout("MlclUnit")
+        with st.uow() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                    LabelSet(id="ls_h", name="h", kind="human"),
+                    LabelSet(id="ls_ho", name="ho", kind="holdout"),
+                ]
+            )
+            s.flush()
+            s.add_all(
+                [
+                    ReviewRound(
+                        id="rr_z",
+                        label_set_id="ls_h",
+                        model_in_version="v1",
+                        status="completed",
+                        record_ids_json=["1:2"],
+                        metrics_delta_json={"kind": "z_other"},
+                    ),
+                    ReviewRound(
+                        id="rr_ho_act",
+                        label_set_id="ls_ho",
+                        model_in_version="v1",
+                        status="active",
+                        record_ids_json=["3:4"],
+                        metrics_delta_json={"kind": "holdout_4band"},
+                    ),
+                ]
+            )
+            s.flush()
+            s.add(
+                Label(
+                    id="l_norm",
+                    label_set_id="ls_h",
+                    round_id="rr_z",
+                    uid_l="1",
+                    uid_r="2",
+                    src_l="a",
+                    src_r="a",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                )
+            )
+            s.add(
+                Label(
+                    id="l_ho_zero",
+                    label_set_id="ls_ho",
+                    uid_l="5",
+                    uid_r="6",
+                    src_l="a",
+                    src_r="a",
+                    clerical_match_score=0.0,
+                    reviewer="r",
+                    queue_source="al",
+                )
+            )
+        rows = mlcl._load_mlcl_label_rows(st, ks)
+        assert ("a", "1", "a", "2", 0.0, False) in rows
+        assert ("a", "5", "a", "6", -1.0, True) in rows
+        assert ("default", "3", "default", "4", -1.0, True) in rows
+        assert ("default", "1", "default", "2", 0.0, False) not in rows
+
+
+def test_mlcl_canon_endpoint_split_and_resolve_store(tmp_path: Path) -> None:
+    """Cover _canon_label_endpoint, _split_mlcl_pairs, and resolve_store_mlcl_pairs branches."""
+    from fused_engine.cluster.runner import mlcl
+    from fused_engine.storage.models import Label, LabelSet
+
+    eff = {"alias_a": "a", "a": "a", "b": "b"}
+    assert mlcl._canon_label_endpoint("a:b:c", "z_src", eff, has_ms=True) == ("z_src:a:b:c", "z_src")
+    assert mlcl._canon_label_endpoint("alias_a:9", "", eff, has_ms=True) == ("a:9", "a")
+    assert mlcl._canon_label_endpoint("x:9", "a", eff, has_ms=True) == ("a:x:9", "a")
+
+    cl_p, ml_p = mlcl._split_mlcl_pairs(
+        [
+            ("a", "1", "a", "1", 1.0, False),
+            ("a", "2", "a", "3", -1.0, False),
+            ("a", "4", "a", "5", 2.0, False),
+            ("a", "6", "a", "7", 0.5, False),
+            ("a", "8", "a", "9", 1.0, False),
+        ],
+        eff,
+        has_ms=True,
+        require_cross_src=False,
+    )
+    assert cl_p == []
+    assert ml_p == [("a:8", "a:9")]
+
+    with ProjectStore(tmp_path / "mlcl_res") as st:
+        st.initialize_layout("MlclRes")
+        with st.uow() as s:
+            s.add(LabelSet(id="ls_r", name="h", kind="human"))
+            s.flush()
+            s.add(
+                Label(
+                    id="lr1",
+                    label_set_id="ls_r",
+                    uid_l="1",
+                    uid_r="2",
+                    src_l="alias_a",
+                    src_r="alias_a",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="al",
+                )
+            )
+        cl_r, ml_r = mlcl.resolve_store_mlcl_pairs(
+            st, {"alias_a": "a"}, has_ms=False, use_sbl=True, eff_cfg={"link_mode": "link_only"}
+        )
+        assert cl_r == []
+        assert ml_r == [("1", "2")]
+
+
+def test_mlcl_apply_constraints_weight_formula_and_repair_cc(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify exact ML boosted weight formula and _repair_cc_cannot_links edge weights and filtering."""
+    from fused_engine.cluster.runner import mlcl
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP TABLE _fused_clustering_edges (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "CREATE TEMP TABLE src_n (unique_id VARCHAR); INSERT INTO src_n VALUES ('1'),('2'),('3');"
+        )
+        all_sql = "SELECT unique_id FROM src_n"
+        with monkeypatch.context() as mp:
+            mp.setattr(mlcl, "_resolve_human_mlcl_pairs", lambda *_a, **_kw: ([], [("1", "2")]))
+            mlcl._apply_human_mlcl_constraints(con, None, None, {}, 5.0, has_ms=False, use_sbl=False, eff_cfg=None)
+            assert con.execute("SELECT COUNT(*) FROM _fused_clustering_edges").fetchone() == (0,)
+
+            mlcl._apply_human_mlcl_constraints(
+                con, None, all_sql, {}, float("nan"), has_ms=False, use_sbl=False, eff_cfg=None
+            )
+            row0 = con.execute("SELECT match_weight FROM _fused_clustering_edges").fetchone()
+            assert row0 is not None
+            assert row0[0] == pytest.approx(100000.0)
+
+            con.execute(
+                "DELETE FROM _fused_clustering_edges; INSERT INTO _fused_clustering_edges VALUES ('2','3',-1.0,0.4);"
+            )
+            mlcl._apply_human_mlcl_constraints(con, None, all_sql, {}, -1.0, has_ms=False, use_sbl=False, eff_cfg=None)
+            neg_row = con.execute(
+                "SELECT match_weight FROM _fused_clustering_edges WHERE unique_id_l = '1' AND unique_id_r = '2'"
+            ).fetchone()
+            assert neg_row is not None
+            assert neg_row[0] == pytest.approx(100000.0)
+
+            con.execute(
+                "DELETE FROM _fused_clustering_edges; INSERT INTO _fused_clustering_edges VALUES ('2','3',10.0,0.99);"
+            )
+            mlcl._apply_human_mlcl_constraints(con, None, all_sql, {}, 5.0, has_ms=False, use_sbl=False, eff_cfg=None)
+            ml_row = con.execute(
+                "SELECT match_weight FROM _fused_clustering_edges WHERE unique_id_l = '1' AND unique_id_r = '2'"
+            ).fetchone()
+            assert ml_row is not None
+            assert ml_row[0] == pytest.approx(100015.0)
+
+        con.execute(
+            "CREATE OR REPLACE TEMP TABLE _fused_cc_nodes AS SELECT 'c1' AS cluster_id, u AS node_id FROM (VALUES ('1'),('2'),('3')) t(u); "
+            "CREATE OR REPLACE TEMP TABLE _fused_clustering_edges AS "
+            "SELECT '1' AS unique_id_l, '2' AS unique_id_r, 6.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability "
+            "UNION ALL SELECT '2', '3', 4.0::DOUBLE, 0.95::DOUBLE;"
+        )
+        seen_calls: list[tuple[set[tuple[str, str]], set[tuple[str, str]], list[tuple[str, str, float]]]] = []
+
+        def _spy_apply(
+            groups: list[list[str]],
+            ml_in: set[tuple[str, str]],
+            cl_in: set[tuple[str, str]],
+            edges: list[tuple[str, str, float]],
+        ) -> list[list[str]]:
+            seen_calls.append((set(ml_in), set(cl_in), list(edges)))
+            return [["1", "2"], ["3"]]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(mlcl, "_apply_constraints", _spy_apply)
+            mlcl._repair_cc_cannot_links(
+                con, [("1", "3"), ("1", "1"), ("1", "99")], [("1", "2"), ("1", "3")], threshold_match_weight=5.0
+            )
+            assert seen_calls == [({("1", "2")}, {("1", "3")}, [("1", "2", 2.0), ("2", "3", 1.0)])]
+            seen_calls.clear()
+            con.execute(
+                "CREATE OR REPLACE TEMP TABLE _fused_cc_nodes AS SELECT 'c1' AS cluster_id, u AS node_id FROM (VALUES ('1'),('2'),('3')) t(u);"
+            )
+            mlcl._repair_cc_cannot_links(con, [("1", "3")], [], threshold_match_weight=None)
+            assert seen_calls == [(set(), {("1", "3")}, [("1", "2", 7.0), ("2", "3", 5.0)])]
+    finally:
+        con.close()
