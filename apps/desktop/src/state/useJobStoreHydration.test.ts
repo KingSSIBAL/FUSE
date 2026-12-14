@@ -314,6 +314,7 @@ describe('useJobStore: stage gating, eviction, activeJobId precedence & error wa
     }));
     js.clearCompletedJobs();
     expect(useJobStore.getState().jobs['j_done_raw']).toBeUndefined();
+    expect(useJobStore.getState().activeJobIds).toEqual([]);
     expect(useJobStore.getState().activeJobId).toBeNull();
 
     useUIStore.getState().updateProjectMetadata({ hasClusters: false });
@@ -454,5 +455,117 @@ describe('useJobStore: hydrateJobs resumable terminal transitions (T8-01)', () =
     ]);
     expect(term2).toEqual([]);
     expect(useJobStore.getState().jobs['j_stale_run']?.status).toBe('running');
+  });
+});
+
+describe('useJobStore: hydrateJobs resumable revival edges', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('revives resumable jobs for queued, done/completed, and isResuming transitions', () => {
+    const js = useJobStore.getState();
+    js.handleJobEvent({ event_type: 'job.failed', job_id: 'j_rev_q', kind: 'profile', timestamp: '2026-11-01T00:00:10Z' });
+    js.handleJobEvent({ event_type: 'job.failed', job_id: 'j_rev_comp', kind: 'profile', timestamp: '2026-11-01T00:00:10Z' });
+    js.handleJobEvent({ event_type: 'job.failed', job_id: 'j_rev_done', kind: 'profile', error: 'Old fail', timestamp: '2026-11-01T00:00:10Z' });
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_rev_res', kind: 'profile', timestamp: '2026-11-01T00:00:01Z' });
+    js.handleJobEvent({ event_type: 'job.interrupted', job_id: 'j_rev_res', kind: 'profile', timestamp: '2026-11-01T00:00:10Z' });
+    js.setJobResuming('j_rev_res', true);
+
+    const terminated = js.hydrateJobs([
+      { id: 'j_rev_q', kind: 'profile', status: 'queued', progress: 0, created_at: '2026-11-01T00:00:00Z', started_at: '2026-11-01T00:00:01Z' },
+      { id: 'j_rev_comp', kind: 'profile', status: 'completed', progress: 1, created_at: '2026-11-01T00:00:00Z' },
+      { id: 'j_rev_done', kind: 'profile', status: 'done', progress: 0.4, created_at: '2026-11-01T00:00:00Z', finished_at: '2026-11-01T00:00:05Z' },
+      { id: 'j_rev_res', kind: 'profile', status: 'running', progress: 0.2, created_at: '2026-11-01T00:00:00Z', started_at: '2026-11-01T00:00:01Z' },
+    ]);
+
+    const jobs = useJobStore.getState().jobs;
+    expect(jobs['j_rev_q']?.status).toBe('queued');
+    expect(jobs['j_rev_comp']?.status).toBe('completed');
+    expect(jobs['j_rev_done']).toMatchObject({ status: 'done', progress: 1, error: null });
+    expect(terminated.find((t) => t.id === 'j_rev_done')?.error).toBeNull();
+    expect(jobs['j_rev_res']?.status).toBe('running');
+  });
+
+  it('guards non-newer started_at/finished_at and revives newer terminal states preserving error', () => {
+    const js = useJobStore.getState();
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_blk_diff_start', kind: 'profile', timestamp: '2026-11-01T00:00:01Z' });
+    js.handleJobEvent({ event_type: 'job.cancelled', job_id: 'j_blk_diff_start', kind: 'profile', timestamp: '2026-11-01T00:00:10Z' });
+    useJobStore.setState((s) => ({
+      jobs: {
+        ...s.jobs,
+        j_blk_null_fin: {
+          ...s.jobs['j_blk_diff_start']!,
+          id: 'j_blk_null_fin',
+          status: 'cancelled',
+          startedAt: '2026-11-01T00:00:10Z',
+          finishedAt: null,
+        },
+      },
+    }));
+    js.handleJobEvent({ event_type: 'job.failed', job_id: 'j_rev_term', kind: 'train', error: 'Old err', timestamp: '2026-11-01T00:00:05Z' });
+    js.handleJobEvent({ event_type: 'job.failed', job_id: 'j_blk_nonterm_fin', kind: 'train', timestamp: '2026-11-01T00:00:05Z' });
+
+    js.hydrateJobs([
+      { id: 'j_blk_diff_start', kind: 'profile', status: 'running', progress: 0.2, created_at: '2026-11-01T00:00:00Z', started_at: '2026-11-01T00:00:05Z' },
+      { id: 'j_blk_null_fin', kind: 'profile', status: 'running', progress: 0.2, created_at: '2026-11-01T00:00:00Z', started_at: '2026-11-01T00:00:10Z' },
+      { id: 'j_rev_term', kind: 'train', status: 'interrupted', progress: 0.3, created_at: '2026-11-01T00:00:00Z', finished_at: '2026-11-01T00:00:15Z' },
+      { id: 'j_blk_nonterm_fin', kind: 'train', status: 'running', progress: 0.3, created_at: '2026-11-01T00:00:00Z', started_at: '2026-11-01T00:00:01Z', finished_at: '2026-11-01T00:00:15Z' },
+    ]);
+
+    const jobs = useJobStore.getState().jobs;
+    expect(jobs['j_blk_diff_start']?.status).toBe('cancelled');
+    expect(jobs['j_blk_null_fin']?.status).toBe('cancelled');
+    expect(jobs['j_rev_term']).toMatchObject({ status: 'interrupted', error: 'Old err' });
+    expect(jobs['j_blk_nonterm_fin']?.status).toBe('failed');
+  });
+});
+
+describe('useJobStore: hydrateJobs field retention & progressStore null-error guard', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('preserves currentStep, params, flags, default kind, and progress message when error is null', () => {
+    const js = useJobStore.getState();
+    js.handleJobEvent({ event_type: 'job.queued', job_id: 'j_keep_flags', kind: 'predict', params: { k: 1 } });
+    js.handleJobEvent({ event_type: 'job.step', job_id: 'j_keep_flags', progress: 0.3, step: 'score_chunk' });
+    js.setJobCancelling('j_keep_flags', true);
+    js.setJobResuming('j_keep_flags', true);
+
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_null_err', kind: 'train', progress: 0.4 });
+    useJobProgressStore.getState().updateProgress({
+      jobId: 'j_null_err',
+      progress: 0.4,
+      status: 'running',
+      message: 'Working...',
+    });
+
+    js.hydrateJobs([
+      { id: 'j_empty_kind', kind: '', status: 'queued', progress: 0, params: { n: 2 }, created_at: '2026-11-01T00:00:00Z' },
+      { id: 'j_keep_flags', kind: 'predict', status: 'running', progress: 0.5, created_at: '2026-11-01T00:00:00Z' },
+      { id: 'j_null_err', kind: 'train', status: 'failed', progress: 0.4, error: null, created_at: '2026-11-01T00:00:00Z' },
+    ]);
+
+    const jobs = useJobStore.getState().jobs;
+    expect(jobs['j_empty_kind']).toMatchObject({ kind: 'task', params: { n: 2 } });
+    expect(jobs['j_keep_flags']).toMatchObject({
+      currentStep: 'score_chunk',
+      params: { k: 1 },
+      isCancelling: true,
+      isResuming: true,
+    });
+    expect(useJobProgressStore.getState()).toMatchObject({ status: 'failed', message: 'Working...' });
+
+    js.hydrateJobs([
+      { id: 'j_keep_flags', kind: 'predict', status: 'failed', progress: 0.5, created_at: '2026-11-01T00:00:00Z' },
+    ]);
+    expect(useJobStore.getState().jobs['j_keep_flags']).toMatchObject({
+      status: 'failed',
+      isCancelling: false,
+      isResuming: false,
+    });
   });
 });
