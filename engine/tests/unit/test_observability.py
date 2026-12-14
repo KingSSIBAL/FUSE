@@ -829,6 +829,7 @@ def test_f007_and_f027_token_redaction_and_linear_sql_scanner(monkeypatch: pytes
         ("a 'unclosed\nb 'secret'AS alias", "a '?'\nb '?'AS alias"),
         ("SELECT $foo$secret$a$foo$, keep_col", "SELECT '?', keep_col"),
         ("SELECT $$$secret$$, keep_col", "SELECT '?', keep_col"),
+        ("SELECT $$line1\nx$$ my_alias", "SELECT '?' my_alias"),
         ("a $$unclosed\nb $$$$ c", "a '?'\nb '?' c"),
         ("a $$unclosed\nb $$closed$$ c", "a '?'\nb '?' c"),
         ("a $$unclosed\nb $$also_unclosed", "a '?'\nb '?'"),

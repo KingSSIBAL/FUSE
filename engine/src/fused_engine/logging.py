@@ -357,7 +357,7 @@ def _is_opening_pos_on_line(text: str, pos: int) -> bool:
     prev = text[pos - 1]
     if prev in _SQL_OPEN_PREV:
         return True
-    return prev in "eEnNbBxX" and (pos < 2 or not _is_word_ch(text[pos - 2]))
+    return text[pos] == "'" and prev in "eEnNbBxX" and (pos < 2 or not _is_word_ch(text[pos - 2]))
 
 
 def _is_valid_sql_closing_follower(text: str, after_pos: int) -> bool:
