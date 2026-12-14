@@ -9580,3 +9580,350 @@ def test_wave6_backup_persist_coordinator_locks_and_link_only(tmp_path: Path, mo
         )
     finally:
         con.close()
+
+
+def test_wave7_persist_telemetry_edges_and_ec2st(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving telemetry.py mutants across edge fetching, vertex-disjoint slice, ec2st, and snapshot count."""
+    from types import SimpleNamespace
+
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+
+    class _FakeRes:
+        def __init__(self, one: Any = None, all_rows: list[Any] | None = None) -> None:
+            self._one = one
+            self._all = all_rows or []
+
+        def fetchone(self) -> Any:
+            return self._one
+
+        def fetchall(self) -> list[Any]:
+            return self._all
+
+    class _StubEdgeCon:
+        def __init__(self, *, count_row: Any = None, rows: list[Any] | None = None) -> None:
+            self._count_row = count_row
+            self._rows = rows or []
+            self.exec_calls = 0
+
+        def execute(self, _sql: str, _params: Any = None) -> _FakeRes:
+            self.exec_calls += 1
+            return _FakeRes(one=self._count_row, all_rows=self._rows)
+
+    monkeypatch.setattr(telem_mod, "_table_exists", lambda _c, _t: True)
+    monkeypatch.setattr(sqlutil, "describe_cols", lambda _c, _t: ["match_weight"])
+    assert telem_mod._count_valid_edge_drift_rows(_StubEdgeCon(count_row=None), "t") == 0  # type: ignore[arg-type]
+
+    nan_rows = [(None, 0.5), (float("nan"), 0.5), (0.5, float("nan")), (0.5, None), (1.0, 0.25)]
+    assert telem_mod._collect_edge_drift_vectors(_StubEdgeCon(rows=nan_rows), "t") == [[1.0, 0.25]]  # type: ignore[arg-type]
+    monkeypatch.undo()
+
+    con = duckdb.connect(":memory:")
+    try:
+        consumed = 0
+
+        def _yield_305(_c: Any, _sql: str, *, chunk_size: int = 2048) -> Any:
+            nonlocal consumed
+            for idx in range(305):
+                consumed += 1
+                yield (f"u{idx}", f"v{idx}", float(idx), 0.7)
+
+        monkeypatch.setattr(sqlutil, "iter_rows", _yield_305)
+        vec_300 = telem_mod._collect_vertex_disjoint_vectors(con, "SELECT 1", limit=300, offset=0)
+        assert (len(vec_300), consumed) == (300, 300)
+
+        valid_p = {
+            "fitted": True,
+            "theta": [0.1, 0.2],
+            "means": [0.0, 0.5],
+            "scales": [1.0, 2.0],
+            "bias": 0.0,
+            "ref_offset": 0,
+            "ref_train_count": 1,
+            "log_wealth": 2.0,
+        }
+        mon_empty, _ = telem_mod._run_drift_ec2st([], [[1.0, 0.9]], prev_state=valid_p, eval_ref_vecs=())
+        assert mon_empty._raw_ref_train == [[0.0, 0.0]]
+        mon_w1, st_w1 = telem_mod._run_drift_ec2st([[0.0, 0.5]], [[1.0, 0.8]], prev_state=valid_p, eval_ref_vecs=())
+        assert (mon_w1.wealth, st_w1.wealth) == (1.0, 1.0)
+
+        con.execute("CREATE TABLE _fused_drift_ref_v0001 (idx BIGINT, mw DOUBLE, mp DOUBLE)")
+        spy_c = _StubEdgeCon()
+        assert telem_mod._read_drift_ref_slice(spy_c, SimpleNamespace(in_memory=True), "v0001", start=0, count=0) == []  # type: ignore[arg-type]
+        assert spy_c.exec_calls == 0
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "tele_disk_cnt") as st_d:
+        st_d.initialize_layout("TeleDiskCnt")
+        con_d = st_d.get_duckdb_cursor()
+        try:
+            assert telem_mod._count_drift_ref_snapshot(con_d, st_d, "v0001") == 0
+        finally:
+            con_d.close()
+
+
+def test_wave7_persist_telemetry_compute_and_em() -> None:
+    """Kill surviving telemetry.py mutants in _compute_drift_telemetry pool_exhausted, link_only, and online EM."""
+    from fused_engine.cluster.incremental_persist import telemetry as telem_mod
+    from fused_engine.storage.models import ModelVersion
+
+    def _mv_metrics(m_hat: float) -> dict[str, Any]:
+        return {
+            "drift_telemetry": {
+                "fitted": True,
+                "theta": [0.1, 0.2],
+                "means": [0.0, 0.5],
+                "scales": [1.0, 2.0],
+                "bias": 0.0,
+                "ref_offset": 1,
+                "ref_train_count": 1,
+                "steps": 1,
+                "online_em_m_hat": m_hat,
+                "online_em_shock_streak": 1,
+            }
+        }
+
+    with ProjectStore(":memory:") as st_m:
+        st_m.initialize_layout("TeleM")
+        con_m = duckdb.connect(":memory:")
+        try:
+            con_m.execute(
+                "CREATE TABLE _fused_drift_ref_v0001 AS SELECT i::BIGINT AS idx, i::DOUBLE AS mw, 0.5::DOUBLE AS mp FROM range(5) t(i); "
+                "CREATE TABLE _fused_inc_edges_overlay AS SELECT 1.0::DOUBLE AS match_weight, 0.7::DOUBLE AS match_probability "
+                "UNION ALL SELECT -1.0::DOUBLE AS match_weight, 0.3::DOUBLE AS match_probability;"
+            )
+            with st_m.uow() as sess:
+                sess.add(
+                    ModelVersion(
+                        version="v0001", kind="em", applied=True, threshold_weight=0.0, metrics_json=_mv_metrics(0.5)
+                    )
+                )
+            dt_ok, _ = telem_mod._compute_drift_telemetry(
+                con_m,
+                st_m,
+                "missing_base",
+                "v0001",
+                n_base_records=10,
+                n_curr_records=5,
+                n_base_other=40,
+                n_curr_other=5,
+            )
+            assert dt_ok is not None
+            assert dt_ok["pool_exhausted"] is False
+            assert dt_ok["prior_shift_bits"] == pytest.approx(1.0)
+            assert dt_ok["online_em_shock_streak"] == 0
+            assert dt_ok["online_em_m_hat"] == 0.603456
+
+            con_m.execute(
+                "DELETE FROM _fused_inc_edges_overlay; INSERT INTO _fused_inc_edges_overlay VALUES (1.0, 0.9);"
+            )
+            with st_m.uow() as sess:
+                mv = sess.get(ModelVersion, "v0001")
+                assert mv is not None
+                mv.metrics_json = _mv_metrics(0.1)
+            dt_rej, _ = telem_mod._compute_drift_telemetry(con_m, st_m, "missing_base", "v0001")
+            assert dt_rej is not None
+            assert dt_rej["online_em_shock_streak"] == 2
+        finally:
+            con_m.close()
+
+
+def test_wave7_persist_staging_mutant_kills() -> None:
+    """Kill surviving staging.py mutants across base init, rescoring case, overlay dedup, and rollback."""
+    from types import SimpleNamespace
+
+    from fused_engine.cluster.incremental_persist import staging
+
+    con = duckdb.connect(":memory:")
+    try:
+        cl_name = "".join(["clus", "ters"])
+        con.execute(
+            f"CREATE TABLE {cl_name} (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO {cl_name} VALUES ('c1', 'u1')"
+        )
+        assert staging._init_inc_base(con, cl_name, is_ms=False, source_canon_map=None, update_active=True) is True
+        assert staging._restore_base_tbl(con, cl_name, update_active=True) is True
+        assert sqlutil.table_exists(con, "clusters")
+
+        con.execute("CREATE VIEW clusters_v2 AS SELECT 'c1' AS cluster_id, 'u1' AS unique_id")
+        con.execute("CREATE TABLE _fused_inc_base_tbl (cluster_id VARCHAR, unique_id VARCHAR)")
+        assert staging._restore_base_tbl(con, "clusters_v2", update_active=True) is True
+        assert not sqlutil.table_exists(con, "clusters")
+        sqlutil.drop_rel(con, "clusters_v2")
+
+        con.execute(
+            "CREATE TABLE _fused_inc_rescored_uids (qual_uid VARCHAR, bare_uid VARCHAR); INSERT INTO _fused_inc_rescored_uids VALUES ('srca:1', '1')"
+        )
+        con.execute(
+            "CREATE TABLE _fused_inc_edges_overlay "
+            "(source_dataset_l VARCHAR, unique_id_l VARCHAR, qual_uid_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, qual_uid_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO _fused_inc_edges_overlay VALUES ('srca', '9', 'srca:9', 'srcb', '2', 'srcb:2', 3.0, 0.9);"
+        )
+        staging._stage_rescored_uids(con, [("SRCA:1", "1"), ("SRCB:2", "2")], {}, is_ms=True)
+        assert con.execute("SELECT COUNT(*) FROM _fused_inc_rescored_uids").fetchone() == (2,)
+        assert con.execute("SELECT COUNT(*) FROM _fused_inc_edges_overlay").fetchone() == (0,)
+
+        row_ss = ("", "1", "1", "", "2", "SRC_X:2", 2.0, 0.8)
+        staging._stage_incremental_edges_overlay(con, [row_ss], None, is_ms=False)
+        staging._stage_incremental_edges_overlay(con, [(*row_ss[:6], 4.0, 0.95)], None, is_ms=False)
+        assert con.execute("SELECT COUNT(*), MAX(match_weight) FROM _fused_inc_edges_overlay").fetchone() == (1, 4.0)
+
+        hyd_calls = 0
+
+        def _hyd_spy(con: Any = None) -> None:
+            nonlocal hyd_calls
+            hyd_calls += 1
+
+        no_inmem_store: Any = SimpleNamespace(hydrate_views=_hyd_spy, read_config=dict)
+        for tbl_nm in ("a_clusters", "z_clusters"):
+            con.execute("CREATE TEMP TABLE _fused_inc_base AS SELECT 'c1' AS cluster_id, 'u1' AS unique_id")
+            con.execute(f"CREATE VIEW {tbl_nm} AS SELECT 'c1' AS cluster_id, 'u1' AS unique_id")
+            staging.rollback_incremental_staging(con, no_inmem_store, clusters_table=tbl_nm)
+            assert hyd_calls == 0
+            assert sqlutil.table_exists(con, "clusters")
+            sqlutil.drop_rel(con, tbl_nm)
+            sqlutil.drop_rel(con, "clusters")
+
+            con.execute(
+                "CREATE TABLE _fused_inc_base_tbl (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO _fused_inc_base_tbl VALUES ('c1', 'u1')"
+            )
+            staging.rollback_incremental_staging(con, no_inmem_store, clusters_table=tbl_nm)
+            assert sqlutil.table_exists(con, "clusters")
+            sqlutil.drop_rel(con, tbl_nm)
+            sqlutil.drop_rel(con, "clusters")
+    finally:
+        con.close()
+
+
+def test_wave7_persist_edges_mutant_kills(tmp_path: Path) -> None:
+    """Kill all 7 surviving edges.py mutants."""
+    from types import SimpleNamespace
+
+    from fused_engine.cluster.incremental_persist import edges
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE _fused_inc_edges_overlay "
+            "(source_dataset_l VARCHAR, unique_id_l VARCHAR, qual_uid_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, qual_uid_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO _fused_inc_edges_overlay VALUES ('a', '1', 'a:1', 'b', '2', 'b:2', 4.0, 0.9);"
+        )
+        assert edges._overlay_allows_bigint_uids(con, is_ms=True) is True
+        con.execute(
+            "DELETE FROM _fused_inc_edges_overlay; INSERT INTO _fused_inc_edges_overlay VALUES ('a', 'x1', 'a:x1', 'b', 'abc', 'b:abc', 4.0, 0.9);"
+        )
+        desc_jk = [("unique_id_l", "VARCHAR"), ("unique_id_r", "VARCHAR"), ("join_key_r", "BIGINT")]
+        assert (
+            edges._overlay_fits_edge_id_types(con, desc_jk, "unique_id_l", "unique_id_r", is_ms=False, has_src=True)
+            is False
+        )
+        assert (
+            edges._overlay_fits_edge_id_types(con, desc_jk, "unique_id_l", "unique_id_r", is_ms=True, has_src=True)
+            is True
+        )
+
+        con.execute(
+            "DELETE FROM _fused_inc_edges_overlay; "
+            "INSERT INTO _fused_inc_edges_overlay VALUES ('a', '1', 'a:1', 'b', '2', 'b:2', 5.0, 0.99); "
+            "CREATE TABLE phys_no_src (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO phys_no_src VALUES ('a:1', 'b:2', 1.0, 0.6), ('a:3', 'b:4', 2.0, 0.7);"
+        )
+        edges._append_edges_to_physical_table(con, "phys_no_src", {}, is_ms=True, has_overlay=True, has_rescored=False)
+        assert con.execute("SELECT COUNT(*), MAX(match_weight) FROM phys_no_src").fetchone() == (2, 5.0)
+
+        vd = tmp_path / "pairs" / "incremental" / "scored" / "v0001"
+        vd.mkdir(parents=True)
+        sib_pq = vd / "chunk_000.parquet"
+        con.execute(
+            "CREATE TABLE sib_src AS SELECT 'a:9' AS id_l, 'b:9' AS id_r, 3.0::DOUBLE AS match_weight, 0.8::DOUBLE AS match_probability; "
+            f"COPY sib_src TO {sqlutil.sql_str(sib_pq)} (FORMAT PARQUET);"
+        )
+        no_cnt_store: Any = SimpleNamespace(pairs_dir=tmp_path / "pairs")
+        edges._mount_version_scored_views(con, no_cnt_store, vd, update_active=True)
+        assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)
+
+        assert (
+            edges._prune_touched_scored_parquet(con, sib_pq, {}, is_ms=True, has_overlay=True, has_rescored=False)
+            is False
+        )
+        edges._write_incremental_edges_parquet(
+            con, no_cnt_store, "v0001", None, {}, is_ms=True, update_active=True, has_overlay=True, has_rescored=False
+        )
+        assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (2,)
+        con.execute("CREATE TEMP TABLE _fused_inc_rescored_uids AS SELECT 'a:9' AS qual_uid, '9' AS bare_uid")
+        assert (
+            edges._prune_touched_scored_parquet(con, sib_pq, {}, is_ms=True, has_overlay=False, has_rescored=True)
+            is True
+        )
+    finally:
+        con.close()
+
+
+def test_wave7_persist_backup_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill all 4 surviving backup.py mutants."""
+    from types import SimpleNamespace
+
+    from fused_engine.cluster.incremental_persist import backup
+
+    mount_calls = 0
+
+    def _spy_mount(*_a: Any, **_kw: Any) -> None:
+        nonlocal mount_calls
+        mount_calls += 1
+
+    monkeypatch.setattr(backup, "_mount_version_scored_views", _spy_mount)
+    hyd_b = 0
+
+    def _hyd_b(con: Any = None) -> None:
+        nonlocal hyd_b
+        hyd_b += 1
+
+    st_bak: Any = SimpleNamespace(hydrate_views=_hyd_b)
+    b_disk = backup._PersistBackupState(scored_dir=None)
+    orig_pq = tmp_path / "orig_cl.parquet"
+    orig_pq.write_bytes(b"old")
+    b_disk.stage_parquet(orig_pq)
+    orig_pq.write_bytes(b"new")
+    con_b = duckdb.connect(":memory:")
+    try:
+        backup._rollback_persist_backup_state(con_b, st_bak, "clusters", update_active=True, backup=b_disk)
+        assert (mount_calls, hyd_b, orig_pq.read_bytes()) == (0, 0, b"old")
+
+        two_src_calls = 0
+
+        def _spy_two_src(*_a: Any, **_kw: Any) -> None:
+            nonlocal two_src_calls
+            two_src_calls += 1
+
+        monkeypatch.setattr(backup, "_count_two_source_sizes", _spy_two_src)
+        monkeypatch.setattr(backup, "_compute_drift_telemetry", lambda *_a, **_kw: ({"steps": 1}, None))
+        monkeypatch.setattr(backup, "_persist_incremental_scored_edges", lambda *_a, **_kw: None)
+        con_b.execute(
+            "CREATE TABLE cl_ss (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_ss VALUES ('c1', '1')"
+        )
+        con_b.execute(
+            "CREATE TEMP TABLE _fused_inc_edges_overlay (match_weight DOUBLE); INSERT INTO _fused_inc_edges_overlay VALUES (1.0)"
+        )
+        st_lo: Any = SimpleNamespace(
+            in_memory=True,
+            project_dir=tmp_path,
+            read_config=lambda: {"link_mode": "link_only"},
+            write_parquet_atomic=lambda *_a, **_kw: None,
+        )
+        backup.persist_incremental_results(con_b, st_lo, [], [], clusters_table="cl_ss")
+        assert two_src_calls == 0
+
+        monkeypatch.setattr(backup, "_count_two_source_sizes", lambda *_a, **_kw: (2, 4))
+        seen_nc: list[tuple[int, int | None]] = []
+
+        def _cap_nc(*_a: Any, **kw: Any) -> tuple[dict[str, Any], None]:
+            seen_nc.append((kw["n_curr_records"], kw["n_curr_other"]))
+            return {"steps": 1}, None
+
+        monkeypatch.setattr(backup, "_compute_drift_telemetry", _cap_nc)
+        con_b.execute(
+            "CREATE TABLE cl_2s (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_2s VALUES ('c1', 'a:1'), ('c2', 'b:1')"
+        )
+        backup.persist_incremental_results(con_b, st_lo, [], [], clusters_table="cl_2s")
+        assert seen_nc == [(2, 4)]
+    finally:
+        con_b.close()
