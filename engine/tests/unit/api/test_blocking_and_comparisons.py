@@ -116,3 +116,240 @@ async def test_predict_pool_ready_scopes_to_active_blocking_hash(
     r_missing = await client.get("/api/v1/predict/status")
     assert r_missing.status_code == 200
     assert r_missing.json()["pool_ready"] is False
+
+
+@pytest.mark.asyncio
+async def test_comparisons_palette_exact_default_params(client: AsyncClient) -> None:
+    """Verify GET /api/v1/comparisons/palette returns exact default_params for all built-in comparisons."""
+    resp = await client.get("/api/v1/comparisons/palette")
+    assert resp.status_code == 200
+    by_name = {c["name"]: c["default_params"] for c in resp.json()["comparisons"]}
+    expected: dict[str, dict[str, object]] = {
+        "ExactMatch": {"term_frequency_adjustments": False},
+        "LevenshteinAtThresholds": {"distance_thresholds": [1, 2]},
+        "DamerauLevenshteinAtThresholds": {"distance_thresholds": [1, 2]},
+        "JaroAtThresholds": {"score_thresholds": [0.9, 0.7]},
+        "JaroWinklerAtThresholds": {"score_thresholds": [0.92, 0.88]},
+        "JaccardAtThresholds": {"score_thresholds": [0.9, 0.7]},
+        "PairwiseStringDistanceFunctionAtThresholds": {
+            "distance_function_name": "levenshtein",
+            "distance_thresholds": [1, 2],
+        },
+        "DistanceFunctionAtThresholds": {"distance_function_name": "jaro_winkler_similarity", "thresholds": [0.9, 0.8]},
+        "ArrayIntersectAtSizes": {"size_thresholds": [1]},
+        "AbsoluteDateDifferenceAtThresholds": {"thresholds": [30], "metrics": ["day"]},
+        "AbsoluteTimeDifferenceAtThresholds": {"thresholds": [60, 3600], "metrics": ["second", "second"]},
+        "DistanceInKMAtThresholds": {"km_thresholds": [5, 25]},
+        "CustomComparison": {},
+        "NameComparison": {"jaro_winkler_thresholds": [0.92, 0.88, 0.7]},
+        "ForenameSurnameComparison": {"jaro_winkler_thresholds": [0.92, 0.88]},
+        "DateOfBirthComparison": {"datetime_thresholds": [1, 1, 10], "datetime_metrics": ["month", "year", "year"]},
+        "EmailComparison": {},
+        "PostcodeComparison": {"km_thresholds": [1, 10, 100]},
+        "CosineSimilarityAtThresholds": {"score_thresholds": [0.9, 0.8, 0.7]},
+    }
+    assert by_name == expected
+
+
+@pytest.mark.asyncio
+async def test_comparisons_put_validation_normalization_and_stage_invalidation(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify PUT /api/v1/comparisons validation errors, tf unquoting, description handling, and stage invalidation."""
+    temp_project_store.mark_stage_done("training")
+    valid_comp = {
+        "output_column_name": "first_name",
+        "comparison_description": "",
+        "comparison_levels": [
+            {"sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"first_name_l" = "first_name_r"', "tf_adjustment_column": '"first_name"'},
+            {"sql_condition": "ELSE"},
+        ],
+    }
+    r_put = await client.put("/api/v1/comparisons", json=[valid_comp])
+    assert r_put.status_code == 200
+    saved = r_put.json()
+    assert saved[0]["comparison_levels"][1]["tf_adjustment_column"] == "first_name"
+    assert (await client.get("/api/v1/comparisons")).json() == saved
+    stages = temp_project_store.get_stage_state()
+    assert stages["comparisons"]["status"] == "done"
+    assert stages["training"]["status"] == "stale"
+
+    temp_project_store.mark_stage_done("training")
+    assert (await client.put("/api/v1/comparisons", json=[])).status_code == 200
+    assert temp_project_store.get_stage_state()["training"]["status"] == "stale"
+
+    bad_sql_lvl2 = {
+        "output_column_name": "first_name",
+        "comparison_levels": [
+            {"sql_condition": '"first_name_l" = "first_name_r"'},
+            {"sql_condition": "DROP TABLE src_people"},
+        ],
+    }
+    r_ro = await client.put("/api/v1/comparisons", json=[bad_sql_lvl2])
+    assert r_ro.status_code == 422
+    assert r_ro.json()["code"] == "INVALID_COMPARISON_SQL"
+    assert "level 2" in r_ro.json()["detail"]
+
+    bad_syntax = {
+        "output_column_name": "first_name",
+        "comparison_levels": [{"sql_condition": "((("}, {"sql_condition": "ELSE"}],
+    }
+    r_val = await client.put("/api/v1/comparisons", json=[bad_syntax])
+    assert r_val.status_code == 422
+    assert r_val.json()["code"] == "INVALID_COMPARISON_SQL"
+    assert "level 1" in r_val.json()["detail"]
+
+    bad_empty_name = {
+        "output_column_name": "",
+        "comparison_levels": [{"sql_condition": '"a_l" = "a_r"'}, {"sql_condition": "ELSE"}],
+    }
+    r_cfg = await client.put("/api/v1/comparisons", json=[bad_empty_name])
+    assert r_cfg.status_code == 422
+    assert r_cfg.json()["code"] == "INVALID_COMPARISON_CONFIG"
+    assert "<unknown>" in r_cfg.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_comparisons_compile_column_types_kwargs_and_errors(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify POST /api/v1/comparisons/compile column type injection, partner kwargs, and 422 error cases."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, code VARCHAR, age VARCHAR, zip VARCHAR)")
+    con.execute("CREATE TABLE src_b (unique_id INT, code VARCHAR, age BIGINT, surname_num BIGINT)")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
+
+    r_jw = await client.post(
+        "/api/v1/comparisons/compile",
+        json={"comparison_type": "JaroWinklerAtThresholds", "column": "AGE", "params": {"score_thresholds": [0.9]}},
+    )
+    assert r_jw.status_code == 200
+    assert any("CAST" in lv["sql_condition"] for lv in r_jw.json()["comparison_levels"])
+
+    r_fs = await client.post(
+        "/api/v1/comparisons/compile",
+        json={
+            "comparison_type": "ForenameSurnameComparison",
+            "column": "code",
+            "partner_column": "ignored_partner",
+            "params": {"surname_col": "SURNAME_NUM"},
+        },
+    )
+    assert r_fs.status_code == 200
+    assert any(
+        "surname_num" in lv["sql_condition"].lower() and "CAST" in lv["sql_condition"]
+        for lv in r_fs.json()["comparison_levels"]
+    )
+
+    r_fs_partner = await client.post(
+        "/api/v1/comparisons/compile",
+        json={"comparison_type": "ForenameSurnameComparison", "column": "code", "partner_column": "zip"},
+    )
+    assert r_fs_partner.status_code == 200
+    assert any("zip" in lv["sql_condition"].lower() for lv in r_fs_partner.json()["comparison_levels"])
+
+    r_km = await client.post(
+        "/api/v1/comparisons/compile",
+        json={
+            "comparison_type": "DistanceInKMAtThresholds",
+            "column": "lat",
+            "partner_column": "lon",
+            "params": {"km_thresholds": [5]},
+        },
+    )
+    assert r_km.status_code == 200
+    assert any("lon_l" in lv["sql_condition"] for lv in r_km.json()["comparison_levels"])
+
+    r_pc = await client.post(
+        "/api/v1/comparisons/compile",
+        json={
+            "comparison_type": "PostcodeComparison",
+            "column": "zip",
+            "partner_column": "lon",
+            "params": {"lat_col": "lat", "long_col": None, "km_thresholds": [5]},
+        },
+    )
+    assert r_pc.status_code == 200
+    assert not any("lon_l" in lv["sql_condition"] for lv in r_pc.json()["comparison_levels"])
+
+    r_pc_ok = await client.post(
+        "/api/v1/comparisons/compile",
+        json={
+            "comparison_type": "PostcodeComparison",
+            "column": "zip",
+            "partner_column": "lon",
+            "params": {"lat_col": "lat", "km_thresholds": [5]},
+        },
+    )
+    assert r_pc_ok.status_code == 200
+    assert any("lon_l" in lv["sql_condition"] for lv in r_pc_ok.json()["comparison_levels"])
+
+    r_cust = await client.post(
+        "/api/v1/comparisons/compile", json={"comparison_type": "CustomComparison", "column": "code"}
+    )
+    assert r_cust.status_code == 200
+    assert r_cust.json()["comparison_levels"][0]["is_null_level"] is True
+
+    for bad_payload in (
+        {"comparison_type": "ExactMatch", "column": "   "},
+        {"comparison_type": "ExactMatch", "column": "bad;col"},
+        {"comparison_type": "DistanceInKMAtThresholds", "column": "lat", "params": {"long_col": "bad;col"}},
+    ):
+        r_bad = await client.post("/api/v1/comparisons/compile", json=bad_payload)
+        assert r_bad.status_code == 422
+        assert r_bad.json()["code"] == "INVALID_COMPARISON_CONFIG"
+
+    r_unk = await client.post(
+        "/api/v1/comparisons/compile", json={"comparison_type": "NoSuchComparisonType", "column": "code"}
+    )
+    assert r_unk.status_code == 422
+    assert r_unk.json()["code"] == "COMPARISON_COMPILATION_ERROR"
+
+    stub_cmp = SimpleNamespace(
+        create_comparison_dict=lambda _eng: {
+            "output_column_name": "",
+            "comparison_description": None,
+            "comparison_levels": [{"sql_condition": '"code_l" = "code_r"'}, {"sql_condition": "ELSE"}],
+        }
+    )
+    with patch("fused_engine.api.routers.comparisons.build_splink_comparison", return_value=stub_cmp):
+        r_fallback = await client.post(
+            "/api/v1/comparisons/compile", json={"comparison_type": "ExactMatch", "column": "code"}
+        )
+    assert r_fallback.status_code == 200
+    assert r_fallback.json()["output_column_name"] == "code"
+    assert r_fallback.json()["comparison_description"] == ""
+
+
+@pytest.mark.asyncio
+async def test_comparisons_settings_json_empty_sources_and_error(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify GET /api/v1/comparisons/settings-json link_type fallback and 422 compilation error."""
+    temp_project_store.write_config({"sources": None, "link_mode": None, "link_type": "link_only", "comparisons": []})
+    r_empty = await client.get("/api/v1/comparisons/settings-json")
+    assert r_empty.status_code == 200
+    assert r_empty.json()["link_type"] == "link_only"
+
+    temp_project_store.write_config({"sources": None, "comparisons": []})
+    r_def = await client.get("/api/v1/comparisons/settings-json")
+    assert r_def.status_code == 200
+    assert r_def.json()["link_type"] == "dedupe_only"
+
+    temp_project_store.write_config({"sources": [{"name": "a"}], "link_mode": "link_only", "comparisons": []})
+    r_one = await client.get("/api/v1/comparisons/settings-json")
+    assert r_one.status_code == 200
+    assert r_one.json()["link_type"] == "dedupe_only"
+
+    temp_project_store.write_config(
+        {"sources": [{"name": "a"}], "comparisons": [{"output_column_name": "", "comparison_levels": []}]}
+    )
+    r_err = await client.get("/api/v1/comparisons/settings-json")
+    assert r_err.status_code == 422
+    assert r_err.json()["code"] == "SETTINGS_COMPILATION_ERROR"
