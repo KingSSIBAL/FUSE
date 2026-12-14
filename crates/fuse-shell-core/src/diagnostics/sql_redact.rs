@@ -136,6 +136,14 @@ fn is_e_prefix_before(bytes: &[u8], quote_pos: usize) -> bool {
         && !is_word_byte(quote_pos.checked_sub(2).and_then(|p| bytes.get(p).copied()))
 }
 
+fn is_typed_prefix_before(bytes: &[u8], quote_pos: usize) -> bool {
+    let Some(prev) = quote_pos.checked_sub(1).and_then(|p| bytes.get(p).copied()) else {
+        return false;
+    };
+    matches!(prev, b'e' | b'E' | b'n' | b'N' | b'b' | b'B' | b'x' | b'X')
+        && !is_word_byte(quote_pos.checked_sub(2).and_then(|p| bytes.get(p).copied()))
+}
+
 fn is_opening_position(bytes: &[u8], close_pos: usize) -> bool {
     let Some(prev) = close_pos.checked_sub(1).and_then(|p| bytes.get(p).copied()) else {
         return true;
@@ -143,12 +151,7 @@ fn is_opening_position(bytes: &[u8], close_pos: usize) -> bool {
     if prev.is_ascii_whitespace() || matches!(prev, b'=' | b'(' | b',' | b'[' | b':') {
         return true;
     }
-    if bytes.get(close_pos) == Some(&b'\'')
-        && matches!(prev, b'e' | b'E' | b'n' | b'N' | b'b' | b'B' | b'x' | b'X')
-    {
-        return !is_word_byte(close_pos.checked_sub(2).and_then(|p| bytes.get(p).copied()));
-    }
-    false
+    bytes.get(close_pos) == Some(&b'\'') && is_typed_prefix_before(bytes, close_pos)
 }
 
 fn is_valid_sql_closing_follower(bytes: &[u8], after_pos: usize) -> bool {
@@ -210,6 +213,7 @@ fn count_remaining_single_quotes_on_line(bytes: &[u8], close_pos: usize, line_en
                     j += 2;
                 } else if is_word_byte(j.checked_sub(1).and_then(|p| bytes.get(p).copied()))
                     && is_word_byte(bytes.get(j + 1).copied())
+                    && !is_typed_prefix_before(bytes, j)
                     && !is_adjacent_sql_keyword(bytes, j + 1)
                 {
                     j += 1;
@@ -546,5 +550,123 @@ mod tests {
         assert!(!scrubbed.contains("secret_value_"));
         assert!(scrubbed.starts_with("row 0 '?'\n"));
         assert!(scrubbed.ends_with(&format!("row {} '?'\n", count - 1)));
+    }
+
+    #[test]
+    fn sql_redact_helpers_and_cross_newline_boundary_conditions() {
+        assert_eq!(scan_dollar_tag(b"abc", 2), Err(3));
+        assert_eq!(line_end_in(&[5, 10], 5, 15), 5);
+        assert_eq!(line_end_in(&[5, 10], 6, 15), 10);
+
+        assert!(is_sql_closing_punct(b','));
+        assert!(!is_sql_closing_punct(b'a'));
+
+        assert!(is_e_prefix_before(b" E'x'", 2));
+        assert!(!is_e_prefix_before(b"AE'x'", 2));
+        assert!(!is_e_prefix_before(b" 'x'", 1));
+        assert!(!is_e_prefix_before(b"'x'", 0));
+
+        assert!(is_opening_position(b"E'x'", 1));
+        assert!(is_opening_position(b"N'x'", 1));
+        assert!(!is_opening_position(b"AE'x'", 2));
+        assert!(!is_opening_position(b"E$$x$$", 1));
+        assert!(!is_opening_position(b"a'x'", 1));
+
+        // Non-adjacent closing keywords, punctuation, and multi-space followers
+        assert_eq!(
+            scrub_sql_string_literals("WHERE a = 'line1\n'   ORDER BY 1"),
+            "WHERE a = '?'   ORDER BY 1"
+        );
+        assert_eq!(
+            scrub_sql_string_literals("WHERE a = 'line1\n', b = 1"),
+            "WHERE a = '?', b = 1"
+        );
+        assert_eq!(
+            scrub_sql_string_literals("WHERE a = 'line1\n'   , b = 1"),
+            "WHERE a = '?'   , b = 1"
+        );
+        assert_eq!(
+            scrub_sql_string_literals("WHERE a = 'line1\n'   \nSELECT 1"),
+            "WHERE a = '?'   \nSELECT 1"
+        );
+        assert_eq!(
+            scrub_sql_string_literals("a 'unclosed\n'   secret_pii"),
+            "a '?'\n'?'"
+        );
+
+        // Cross-newline parity rejection solely via odd remaining_on_line (non-opening + valid follower)
+        assert_eq!(
+            scrub_sql_string_literals("a 'unclosed\nfoo' AND 'unclosed2"),
+            "a '?'\nfoo' AND '?'"
+        );
+        assert_eq!(
+            scrub_sql_string_literals("a 'unclosed\n' AND 'unclosed2"),
+            "a '?'\n'?'unclosed2"
+        );
+
+        // Doubled quote '' at index > 2 kills += 2 vs *= 2
+        assert_eq!(
+            scrub_sql_string_literals("WHERE name = 'O''Brien'"),
+            "WHERE name = '?'"
+        );
+
+        // Overlapping dollar tags ($a$ shares trailing $ with closing $b$)
+        assert_eq!(
+            scrub_sql_string_literals("SELECT $b$hello$a$b$ tail"),
+            "SELECT '?' tail"
+        );
+
+        // Cross-newline dollar-quote remaining count, close_line_end break, and overlap skip
+        assert_eq!(
+            scrub_sql_string_literals("a $$unclosed\nfoo$$ AND $$unclosed2\n$$bar$$"),
+            "a '?'\nfoo'?'unclosed2\n'?'"
+        );
+        assert_eq!(
+            scrub_sql_string_literals("a $$unclosed\nfoo$$$, x"),
+            "a '?'$, x"
+        );
+        assert_eq!(
+            scrub_sql_string_literals("a $$unclosed\nfoo$$ AND $$ok$$ AND $$unclosed2\n$$z$$"),
+            "a '?'\nfoo'?'ok'?'unclosed2\n'?'"
+        );
+    }
+
+    #[test]
+    fn count_remaining_single_quotes_and_unclosed_cache_boundaries() {
+        // Direct count_remaining_single_quotes_on_line cases (E-escape, \'word, '', apostrophe, toggle)
+        let cases: &[(&[u8], usize, usize)] = &[
+            (b"x' a 'b' c", 1, 2),
+            (b"   E'abc\\'x'", 4, 1),
+            (b"   E'abc\\", 4, 0),
+            (b" 'O\\'Brien'", 1, 1),
+            (b" 'path\\' ", 1, 1),
+            (b" 'end\\", 1, 0),
+            (b" 'ab''cd'", 1, 1),
+            (b" 'a' don't", 1, 1),
+            (b" 'a' x'AS foo", 1, 2),
+            (b"x' AND E'a\\'b'", 1, 2),
+            (b" E'a' E'b\\'c'", 2, 3),
+            (b"x' E'a\\'b' E'c\\'d'", 1, 4),
+        ];
+        for &(raw, close_pos, expected) in cases {
+            assert_eq!(
+                count_remaining_single_quotes_on_line(raw, close_pos, raw.len()),
+                expected,
+                "raw={:?}",
+                String::from_utf8_lossy(raw),
+            );
+        }
+
+        // Direct scan_single_quote unclosed_from cache behavior
+        let mut cached_unclosed = Some(5);
+        assert_eq!(
+            scan_single_quote(b"0123456789'abc\ndef", 10, false, &mut cached_unclosed),
+            14
+        );
+        let mut cached_later = Some(10);
+        assert_eq!(
+            scan_single_quote(b"01'a\nb'", 2, false, &mut cached_later),
+            7
+        );
     }
 }

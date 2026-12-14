@@ -415,6 +415,14 @@ mod tests {
                 .join("System32")
                 .join("reg.exe")
         );
+
+        assert!(is_local_windows_drive_root(r"C:\Windows"));
+        assert!(is_local_windows_drive_root("C:/Windows"));
+        assert!(is_local_windows_drive_root(r"\\?\D:\WinSys"));
+        assert!(!is_local_windows_drive_root("C:"));
+        assert!(!is_local_windows_drive_root(r"1:\Windows"));
+        assert!(!is_local_windows_drive_root(r"CA\Windows"));
+        assert!(!is_local_windows_drive_root("C:Windows"));
     }
 
     #[test]

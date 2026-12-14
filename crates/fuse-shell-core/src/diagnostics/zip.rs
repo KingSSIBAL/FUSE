@@ -491,6 +491,24 @@ mod tests {
         Ok(out)
     }
 
+    #[test]
+    fn create_unique_tmp_file_with_returns_non_collision_errors_immediately() {
+        let missing = std::env::temp_dir()
+            .join(format!("fuse_nonexistent_zip_dir_{}", std::process::id()))
+            .join("nested")
+            .join("out.zip");
+        let mut calls = 0usize;
+        let result = create_unique_tmp_file_with(&missing, "out.zip", || {
+            calls += 1;
+            format!("tag_{calls}")
+        });
+        let Err(err) = result else {
+            panic!("expected NotFound error for missing parent directory");
+        };
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+        assert_eq!(calls, 1);
+    }
+
     fn zip_proptest_config() -> proptest::prelude::ProptestConfig {
         let cases = std::env::var("PROPTEST_CASES")
             .ok()
