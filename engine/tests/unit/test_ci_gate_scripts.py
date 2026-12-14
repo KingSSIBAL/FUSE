@@ -700,27 +700,55 @@ def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
     assert required_split_modules.issubset(modmap.keys())
 
 
-def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
+def _run_nightly_plan_matrix(
+    tmp_path: Path, *, event_name: str = "schedule", scope: str = "all", shard_filter: str = "", expect_rc: int = 0
+) -> dict[str, str]:
+    wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
+    step = wf["jobs"]["plan-matrix"]["steps"][0]
+    match = re.search(r"python3 - <<'PY'\n(.*?)\nPY(?:\n|$)", str(step["run"]), flags=re.DOTALL)
+    assert match is not None
+    raw_lines = match.group(1).splitlines()
+    non_empty = [len(line) - len(line.lstrip(" ")) for line in raw_lines if line.strip()]
+    indent = min(non_empty) if non_empty else 0
+    script = "\n".join(line[indent:] if len(line) >= indent else line for line in raw_lines)
+    gh_out = tmp_path / "github_output.txt"
+    gh_out.write_text("", encoding="utf-8")
+    proc = subprocess.run(
+        [sys.executable, "-c", script],
+        env={"EVENT_NAME": event_name, "SCOPE": scope, "SHARD_FILTER": shard_filter, "GITHUB_OUTPUT": str(gh_out)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == expect_rc, f"rc={proc.returncode} stderr={proc.stderr}"
+    if expect_rc != 0:
+        return {}
+    return dict(line.split("=", 1) for line in gh_out.read_text(encoding="utf-8").splitlines() if "=" in line)
+
+
+def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity(tmp_path: Path) -> None:
     """Verify nightly-assurance.yml stays within <= 130 mutate-py shards, <= 160 total jobs, 1 Windows runner, and covers all runtime modules."""
     modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
-    matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
+    plan = _run_nightly_plan_matrix(tmp_path, event_name="schedule")
+    matrix_items: list[dict[str, str]] = json.loads(plan["py_matrix"])
+    ui_items: list[dict[str, str]] = json.loads(plan["ui_matrix"])
+    rust_core_items: list[str] = json.loads(plan["rust_core_shards"])
     assert 0 < len(matrix_items) <= 130
     py_labels = [str(it["label"]) for it in matrix_items]
     assert len(py_labels) == len(set(py_labels)), "Duplicate mutate-py matrix labels"
-    total_jobs = sum(
-        len(m["include"]) if "include" in m else (len(m["shard"]) if "shard" in m else 1)
-        for job in wf["jobs"].values()
-        for m in (job.get("strategy", {}).get("matrix", {}),)
+    total_jobs = (
+        1  # plan-matrix
+        + 1  # nightly-hypothesis
+        + 1  # verify-formal
+        + len(matrix_items)
+        + len(ui_items)
+        + len(rust_core_items)
+        + (1 if plan["run_rust_win"] == "true" else 0)
+        + 1  # notify-failure
     )
     assert total_jobs <= 160
-    win_jobs = sum(
-        len(m["include"]) if "include" in m else (len(m["shard"]) if "shard" in m else 1)
-        for job in wf["jobs"].values()
-        if "windows" in str(job.get("runs-on", "")).lower()
-        for m in (job.get("strategy", {}).get("matrix", {}),)
-    )
-    assert win_jobs <= 6
+    win_jobs = sum(1 for job in wf["jobs"].values() if "windows" in str(job.get("runs-on", "")).lower())
     assert win_jobs == 1
 
     review_shards = {str(it["shard"]) for it in matrix_items if it["module"] == "review"}
@@ -729,7 +757,15 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
     notify = wf["jobs"]["notify-failure"]
     assert notify["permissions"] == {"issues": "write"}
     assert "failure()" in str(notify["if"])
-    assert set(notify["needs"]) == {"nightly-hypothesis", "mutate-py", "mutate-ui", "mutate-rust-core", "mutate-rust"}
+    assert set(notify["needs"]) == {
+        "plan-matrix",
+        "nightly-hypothesis",
+        "verify-formal",
+        "mutate-py",
+        "mutate-ui",
+        "mutate-rust-core",
+        "mutate-rust",
+    }
 
     nightly_mods = {tok.strip() for it in matrix_items for tok in str(it["module"]).split(",") if tok.strip()}
     assert nightly_mods.issubset(modmap.keys())
@@ -1104,6 +1140,7 @@ def test_f080_eager_bundle_budget_runtime_footprint_and_ci_pr_gates(tmp_path: Pa
         "verify-py-cov",
         "verify-py-accuracy",
         "verify-py-lowmem",
+        "verify-formal",
         "verify-ui",
         "verify-rust",
         "verify-e2e",
@@ -1432,7 +1469,7 @@ def test_nightly_assurance_wave_bc_mutation_wiring() -> None:
 
     mut_core = wf["jobs"]["mutate-rust-core"]
     assert mut_core["runs-on"] == "ubuntu-latest"
-    assert mut_core["strategy"]["matrix"]["shard"] == ["0/4", "1/4", "2/4", "3/4"]
+    assert mut_core["strategy"]["matrix"]["shard"] == "${{ fromJson(needs.plan-matrix.outputs.rust_core_shards) }}"
     assert "fuse-ld=lld" in str(mut_core["env"]["RUSTFLAGS"])
     assert "just mutate-rust-core" in "\n".join(str(s.get("run", "")) for s in mut_core["steps"])
 
@@ -1442,8 +1479,8 @@ def test_nightly_assurance_wave_bc_mutation_wiring() -> None:
     assert "just mutate-rust-win" in "\n".join(str(s.get("run", "")) for s in mut_win["steps"])
 
 
-def test_nightly_assurance_cache_filters_and_scoped_ui_tests() -> None:
-    """Verify failure-resilient mutation caches, workflow_dispatch scope/shard filters, and scoped Stryker test_files."""
+def test_nightly_assurance_cache_filters_and_scoped_ui_tests(tmp_path: Path) -> None:
+    """Verify failure-resilient mutation caches, dynamic plan-matrix filters, verify-formal, and failure-issue dedup."""
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     cache_sha = "55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
 
@@ -1458,7 +1495,6 @@ def test_nightly_assurance_cache_filters_and_scoped_ui_tests() -> None:
 
     mut_ui = wf["jobs"]["mutate-ui"]
     stryker_restore = next(s for s in mut_ui["steps"] if "Cache Stryker" in str(s.get("name", "")))
-    stryker_step = next(s for s in mut_ui["steps"] if "Run frontend mutation testing" in str(s.get("name", "")))
     stryker_save = next(s for s in mut_ui["steps"] if "Save Stryker" in str(s.get("name", "")))
     assert stryker_restore["uses"] == f"actions/cache/restore@{cache_sha}"
     assert stryker_save["uses"] == f"actions/cache/save@{cache_sha}"
@@ -1474,24 +1510,43 @@ def test_nightly_assurance_cache_filters_and_scoped_ui_tests() -> None:
     assert dispatch_inputs["shard_filter"]["type"] == "string"
     assert dispatch_inputs["shard_filter"]["default"] == ""
 
-    for job_id in ("nightly-hypothesis", "mutate-py", "mutate-ui", "mutate-rust-core", "mutate-rust"):
+    for job_id in ("nightly-hypothesis", "verify-formal", "mutate-py", "mutate-ui", "mutate-rust-core", "mutate-rust"):
         job_if = str(wf["jobs"][job_id]["if"])
         assert "github.event_name != 'workflow_dispatch'" in job_if
-        assert "matrix." not in job_if
+        assert re.search(r"(?<![A-Za-z0-9_-])matrix\.", job_if) is None
     assert "inputs.scope == 'all' && inputs.shard_filter == ''" in str(wf["jobs"]["nightly-hypothesis"]["if"])
-    assert "inputs.scope == 'py'" in str(wf["jobs"]["mutate-py"]["if"])
-    assert "inputs.scope == 'ui'" in str(wf["jobs"]["mutate-ui"]["if"])
-    assert "inputs.scope == 'rust'" in str(wf["jobs"]["mutate-rust-core"]["if"])
-    assert "rust-win" in str(wf["jobs"]["mutate-rust"]["if"])
-    assert "matrix.label" in str(mut_py_restore["if"])
-    assert "matrix.label" in str(stryker_step["if"])
-    assert "matrix.shard" in str(wf["jobs"]["mutate-rust-core"]["steps"][0]["if"])
+    assert "inputs.scope == 'all' && inputs.shard_filter == ''" in str(wf["jobs"]["verify-formal"]["if"])
+    assert "just --justfile ../Justfile verify-formal" in str(wf["jobs"]["verify-formal"]["steps"][-1]["run"])
+
+    for job_id, out_key in (
+        ("mutate-py", "has_py"),
+        ("mutate-ui", "has_ui"),
+        ("mutate-rust-core", "has_rust_core"),
+        ("mutate-rust", "run_rust_win"),
+    ):
+        assert wf["jobs"][job_id]["needs"] == ["plan-matrix"]
+        assert f"needs.plan-matrix.outputs.{out_key} == 'true'" in str(wf["jobs"][job_id]["if"])
+
+    assert (
+        wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
+        == "${{ fromJson(needs.plan-matrix.outputs.py_matrix) }}"
+    )
+    assert (
+        wf["jobs"]["mutate-ui"]["strategy"]["matrix"]["include"]
+        == "${{ fromJson(needs.plan-matrix.outputs.ui_matrix) }}"
+    )
+
+    notify_run = str(wf["jobs"]["notify-failure"]["steps"][0]["run"])
+    assert "gh issue list" in notify_run
+    assert "--state open" in notify_run
+    assert "gh issue comment" in notify_run
+    assert "gh issue create" in notify_run
 
 
-def test_nightly_assurance_ui_shards_have_scoped_test_files() -> None:
-    """Verify all 14 mutate-ui shards have unique labels, single/pair targets, and valid non-empty scoped test_files."""
-    wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
-    ui_items: list[dict[str, str]] = wf["jobs"]["mutate-ui"]["strategy"]["matrix"]["include"]
+def test_nightly_assurance_plan_matrix_filtering_and_ui_globs(tmp_path: Path) -> None:
+    """Verify plan-matrix filters shards on workflow_dispatch and preserves all 14 scoped UI shards."""
+    full_plan = _run_nightly_plan_matrix(tmp_path, event_name="schedule")
+    ui_items: list[dict[str, str]] = json.loads(full_plan["ui_matrix"])
     assert len(ui_items) == 14
     ui_labels = [str(it["label"]) for it in ui_items]
     assert len(ui_labels) == len(set(ui_labels))
@@ -1504,8 +1559,31 @@ def test_nightly_assurance_ui_shards_have_scoped_test_files() -> None:
         for pat in tf.split(","):
             if pat not in pending_w2_tests:
                 assert list((_REPO_ROOT / "apps/desktop").glob(pat)), f"{label} unmatched test_files pattern: {pat}"
-    assert "src/state/jobStoreUtils.test.ts" in str(ui_matrix["state-job-utils"]["test_files"]).split(",")
-    assert "src/state/reviewPairUtils.test.ts" in str(ui_matrix["state-review-utils"]["test_files"]).split(",")
+
+    ui_only = _run_nightly_plan_matrix(tmp_path, event_name="workflow_dispatch", scope="all", shard_filter="hooks-sync")
+    assert ui_only["has_py"] == "false"
+    assert ui_only["has_ui"] == "true"
+    assert [it["label"] for it in json.loads(ui_only["ui_matrix"])] == ["hooks-sync"]
+    assert ui_only["has_rust_core"] == "false"
+    assert ui_only["run_rust_win"] == "false"
+
+    py_only = _run_nightly_plan_matrix(
+        tmp_path, event_name="workflow_dispatch", scope="py", shard_filter="comparisons,libraries"
+    )
+    assert py_only["has_py"] == "true"
+    assert [it["label"] for it in json.loads(py_only["py_matrix"])] == ["comparisons", "libraries"]
+    assert py_only["has_ui"] == "false"
+
+    rc_only = _run_nightly_plan_matrix(
+        tmp_path, event_name="workflow_dispatch", scope="rust", shard_filter="rust-core-0/4"
+    )
+    assert rc_only["has_rust_core"] == "true"
+    assert json.loads(rc_only["rust_core_shards"]) == ["0/4"]
+    assert rc_only["run_rust_win"] == "false"
+
+    _run_nightly_plan_matrix(
+        tmp_path, event_name="workflow_dispatch", scope="all", shard_filter="unknown-shard", expect_rc=1
+    )
 
 
 def test_shard_py_tests_covers_all_files_deterministically_without_overlap(tmp_path: Path) -> None:
@@ -1646,6 +1724,7 @@ def test_ci_accuracy_lowmem_split_and_path_filter_matrix() -> None:
         "verify-py-cov",
         "verify-py-accuracy",
         "verify-py-lowmem",
+        "verify-formal",
         "verify-ui",
         "verify-rust",
         "verify-e2e",
@@ -1727,7 +1806,7 @@ def test_ci_verify_aggregator_script_semantics() -> None:
     assert step["env"]["NEEDS_JSON"] == "${{ toJSON(needs) }}"
     assert step["env"]["EVENT_NAME"] == "${{ github.event_name }}"
 
-    match = re.search(r"python3 - <<'PY'\n(.*?)\nPY", str(step["run"]), flags=re.DOTALL)
+    match = re.search(r"python3 - <<'PY'\n(.*?)\nPY(?:\n|$)", str(step["run"]), flags=re.DOTALL)
     assert match is not None
     script = "\n".join(line[10:] if line.startswith(" " * 10) else line for line in match.group(1).splitlines())
 
@@ -1792,3 +1871,87 @@ def test_shard_py_tests_measured_durations_and_overhead_balance(tmp_path: Path) 
     unlisted = syn_eng / "tests/unit/test_unlisted_new.py"
     unlisted.write_bytes(b"a" * 4321)
     assert sharder.file_weight_ms(syn_eng, Path("tests/unit/test_unlisted_new.py")) == 4321
+
+
+def test_secret_scanning_hygiene_gitignore_pre_commit_and_ci_gitleaks() -> None:
+    """Verify cert/key patterns in .gitignore, staged gitleaks in pre-commit, and SHA-256-pinned gitleaks in ci.yml."""
+    gitignore_lines = {
+        line.strip() for line in (_REPO_ROOT / ".gitignore").read_text(encoding="utf-8").splitlines() if line.strip()
+    }
+    assert {"*.pfx", "*.p12", "*.pem", "*.key"}.issubset(gitignore_lines)
+
+    pre_commit = (_REPO_ROOT / "scripts/pre-commit").read_text(encoding="utf-8")
+    assert "gitleaks" in pre_commit
+    assert "--staged" in pre_commit
+    assert "skipping staged secret scan" in pre_commit
+
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    wf_sec = ci_wf["jobs"]["workflow-security"]
+    assert wf_sec["steps"][0]["with"]["fetch-depth"] == 0
+    gitleaks_step = next(s for s in wf_sec["steps"] if "gitleaks" in str(s.get("name", "")).lower())
+    assert re.fullmatch(r"[0-9a-f]{64}", str(gitleaks_step["env"]["GITLEAKS_SHA256"]))
+    assert "sha256sum --check -" in str(gitleaks_step["run"])
+    assert "gitleaks" in str(gitleaks_step["run"])
+
+
+def test_ci_verify_formal_math_filter_and_gate() -> None:
+    """Verify ci.yml wires math path filter to live just verify-formal and includes verify-formal in verify.needs."""
+    ci_wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/ci.yml").read_text(encoding="utf-8"))
+    changes_job = ci_wf["jobs"]["changes"]
+    assert "math" in changes_job["outputs"]
+    filters: dict[str, list[str]] = yaml.safe_load(str(changes_job["steps"][0]["with"]["filters"]))
+    math_pats = filters["math"]
+    for rel in (
+        "tools/verify_math_formal.py",
+        "tools/formal_checks/pillar1_smt.py",
+        "docs/perf/math_formal_cert.json",
+        "engine/src/fused_engine/review/oasis.py",
+        "engine/src/fused_engine/splink_layer/em/estimation.py",
+    ):
+        assert any(_glob_matches_posix(pat, rel) for pat in math_pats), f"{rel} not matched by math filter"
+
+    formal_job = ci_wf["jobs"]["verify-formal"]
+    assert formal_job["needs"] == ["changes"]
+    assert "needs.changes.outputs.math == 'true'" in str(formal_job["if"])
+    assert "just --justfile ../Justfile verify-formal" in str(formal_job["steps"][-1]["run"])
+    assert "verify-formal" in ci_wf["jobs"]["verify"]["needs"]
+
+
+def test_build_installers_ps1_ast_version_matching_and_fail_closed_7z(tmp_path: Path) -> None:
+    """Verify build_installers.ps1 PowerShell 5.1 AST, strict $Version matching, and fail-closed 7z in CI/VerifyOnly."""
+    script = _REPO_ROOT / "tools/build_installers.ps1"
+    ps_harness = (
+        "$errs = $null\n"
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{script}', [ref]$null, [ref]$errs)\n"
+        "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }\n"
+        "foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {\n"
+        "    if ($fn.Name -in @('Get-SevenZipExecutable','Assert-PeExecutable','Assert-InstallerCompliance','Find-VersionedInstaller')) {\n"
+        "        Invoke-Expression $fn.Extent.Text\n"
+        "    }\n"
+        "}\n"
+        "function Get-SevenZipExecutable { return $null }\n"
+        f"$root = '{tmp_path}'\n"
+        "$nsisDir = Join-Path $root 'target\\release\\bundle\\nsis'; $msiDir = Join-Path $root 'target\\release\\bundle\\msi'\n"
+        "New-Item -ItemType Directory -Path $nsisDir, $msiDir -Force | Out-Null\n"
+        "$oldExe = New-Item -ItemType File -Path (Join-Path $nsisDir 'FUSE_0.8.0_x64-setup.exe') -Force\n"
+        "$oldMsi = New-Item -ItemType File -Path (Join-Path $msiDir 'FUSE_0.8.0_x64_en-US.msi') -Force\n"
+        "$null = $oldExe, $oldMsi\n"
+        "$miss = Find-VersionedInstaller -BundleRoots @((Join-Path $root 'target\\release\\bundle')) -Subdir 'nsis' -Extension 'exe' -AcceptedVersions @('0.9.0')\n"
+        "if ($null -ne $miss) { throw 'Expected null when only 0.8.0 exists' }\n"
+        "$rc10 = New-Item -ItemType File -Path (Join-Path $nsisDir 'FUSE_1.0.0-rc10_x64-setup.exe') -Force\n"
+        "$rc1 = New-Item -ItemType File -Path (Join-Path $nsisDir 'FUSE_1.0.0-rc1_x64-setup.exe') -Force\n"
+        "$wixRc1 = New-Item -ItemType File -Path (Join-Path $msiDir 'FUSE_1.0.0.1_x64_en-US.msi') -Force\n"
+        "$null = $rc10\n"
+        "$gotExe = Find-VersionedInstaller -BundleRoots @((Join-Path $root 'target\\release\\bundle')) -Subdir 'nsis' -Extension 'exe' -AcceptedVersions @('1.0.0-rc1')\n"
+        "$gotMsi = Find-VersionedInstaller -BundleRoots @((Join-Path $root 'target\\release\\bundle')) -Subdir 'msi' -Extension 'msi' -AcceptedVersions @('1.0.0-rc1', '1.0.0.1')\n"
+        'if ($gotExe.FullName -ne $rc1.FullName) { throw "Wrong NSIS match: $($gotExe.Name)" }\n'
+        'if ($gotMsi.FullName -ne $wixRc1.FullName) { throw "Wrong MSI match: $($gotMsi.Name)" }\n'
+        "$fakeNsis = Join-Path $root 'fake-setup.exe'\n"
+        "$fs = [System.IO.File]::OpenWrite($fakeNsis); try { $fs.Write([byte[]]@(0x4D,0x5A),0,2); $fs.SetLength(2MB) } finally { $fs.Dispose() }\n"
+        "$threw = $false; try { Assert-InstallerCompliance -NsisExePath $fakeNsis -RequireSevenZip } catch { $threw = $true }\n"
+        "if (-not $threw) { throw 'Expected Assert-InstallerCompliance -RequireSevenZip to fail when 7z missing' }\n"
+        "$env:CI = 'true'; $threwCi = $false; try { Assert-InstallerCompliance -NsisExePath $fakeNsis } catch { $threwCi = $true }\n"
+        "if (-not $threwCi) { throw 'Expected Assert-InstallerCompliance under CI=true to fail when 7z missing' }\n"
+    )
+    proc = subprocess.run(_pwsh_cmd("-Command", ps_harness), capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"

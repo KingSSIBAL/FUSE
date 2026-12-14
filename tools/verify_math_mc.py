@@ -12,10 +12,13 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import math
 import os
 import random
+import shutil
+import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -30,6 +33,44 @@ DEFAULT_CHUNKS = 40
 SEED_BASE = 20260700
 ROOT_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_OUTPUT = ROOT_DIR / "docs" / "perf" / "math_mc_10k.json"
+VERIFIED_MC_SOURCES: tuple[str, ...] = (
+    "engine/src/fused_engine/api/routers/dashboard_stats/__init__.py",
+    "engine/src/fused_engine/api/routers/dashboard_stats/survey_ci.py",
+    "engine/src/fused_engine/cluster/incremental_drift.py",
+    "engine/src/fused_engine/cluster/incremental_persist/telemetry.py",
+    "engine/src/fused_engine/export/imputation.py",
+    "engine/src/fused_engine/normalize/org_signature.py",
+    "engine/src/fused_engine/review/calibration.py",
+    "engine/src/fused_engine/review/oasis.py",
+    "engine/src/fused_engine/splink_layer/em/estimation.py",
+    "tools/verify_math_mc.py",
+)
+
+
+def _sha256_lf(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
+def _collect_source_hashes() -> dict[str, str]:
+    return {rel: _sha256_lf(ROOT_DIR / rel) for rel in VERIFIED_MC_SOURCES}
+
+
+def _git_commit_for_sources() -> str:
+    git_bin = shutil.which("git")
+    if git_bin is None:
+        return "unknown"
+    for cmd in (
+        [git_bin, "-C", str(ROOT_DIR), "log", "-n", "1", "--format=%H", "--", *VERIFIED_MC_SOURCES],
+        [git_bin, "-C", str(ROOT_DIR), "rev-parse", "HEAD"],
+    ):
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=5)  # noqa: S603
+        except (OSError, subprocess.SubprocessError):
+            continue
+        sha = proc.stdout.strip()
+        if proc.returncode == 0 and len(sha) == 40:
+            return sha
+    return "unknown"
 
 
 def _make_chunks(total: int, n_chunks: int) -> list[tuple[int, int]]:
@@ -1003,6 +1044,8 @@ def run_all_suites(reps: int, workers: int) -> dict[str, Any]:
     all_passed = all(bool(s["passed"]) for s in suites.values())
     return {
         "schema_version": 1,
+        "git_commit": _git_commit_for_sources(),
+        "source_sha256": _collect_source_hashes(),
         "generated_at_utc": datetime.now(UTC).isoformat(),
         "seed_base": SEED_BASE,
         "replications": reps,

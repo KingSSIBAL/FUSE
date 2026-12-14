@@ -118,7 +118,11 @@ def test_formal_math_certificate_provenance_and_source_freshness() -> None:
     assert _SHA_HEX_RE.fullmatch(git_commit), f"Invalid git_commit: {git_commit!r}"
     source_hashes = cert.get("source_sha256")
     assert isinstance(source_hashes, dict)
-    assert set(source_hashes) >= REQUIRED_VERIFIED_SOURCES
+    formal_check_rels = {
+        p.relative_to(ROOT_DIR).as_posix() for p in sorted((TOOLS_DIR / "formal_checks").glob("*.py")) if p.is_file()
+    }
+    assert formal_check_rels
+    assert set(source_hashes) >= (REQUIRED_VERIFIED_SOURCES | formal_check_rels)
     for rel, expected_sha in source_hashes.items():
         assert isinstance(expected_sha, str)
         assert _SHA256_HEX_RE.fullmatch(expected_sha)
@@ -173,3 +177,30 @@ def test_formal_math_tool_has_no_prohibited_static_imports() -> None:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         bad = _iter_imported_roots(tree) & PROHIBITED_IMPORTS
         assert not bad, f"{path.name} has prohibited static import(s): {sorted(bad)}"
+
+
+def test_monte_carlo_artifact_has_valid_provenance_and_source_hashes() -> None:
+    mc_path = ROOT_DIR / "docs" / "perf" / "math_mc_10k.json"
+    assert mc_path.is_file(), f"Missing Monte Carlo artifact at {mc_path}"
+    mc = json.loads(mc_path.read_text(encoding="utf-8"))
+    assert mc["schema_version"] == 1
+    assert mc["all_passed"] is True
+    assert mc["replications"] == 10_000
+    assert len(mc["suites"]) == 7
+
+    git_commit = mc.get("git_commit")
+    assert isinstance(git_commit, str)
+    assert _SHA_HEX_RE.fullmatch(git_commit), f"Invalid MC git_commit: {git_commit!r}"
+
+    source_hashes = mc.get("source_sha256")
+    assert isinstance(source_hashes, dict)
+    assert "tools/verify_math_mc.py" in source_hashes
+    assert len(source_hashes) >= 10
+    for rel, expected_sha in source_hashes.items():
+        assert isinstance(expected_sha, str)
+        assert _SHA256_HEX_RE.fullmatch(expected_sha)
+        src_path = ROOT_DIR / rel
+        assert src_path.is_file(), f"Certified MC source file missing: {rel}"
+        actual_sha = hashlib.sha256(src_path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+        assert actual_sha == expected_sha, f"Stale MC artifact for {rel}: {actual_sha[:12]} != {expected_sha[:12]}"
+    _check_git_commit_ancestry(git_commit, source_hashes)

@@ -145,6 +145,10 @@ exports/
 .env.*
 !.env.example
 !.env.template
+*.pfx
+*.p12
+*.pem
+*.key
 
 # ------------------------------------------------------------------------------
 # IDE, Editors & OS System Files

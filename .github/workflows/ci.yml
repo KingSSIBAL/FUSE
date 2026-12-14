@@ -30,6 +30,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Run actionlint
@@ -58,6 +59,36 @@ jobs:
           advanced-security: false
           annotations: true
 
+      - name: Run gitleaks secret scan
+        shell: bash
+        env:
+          GITLEAKS_VERSION: "8.30.1"
+          GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE_SHA: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "${tmpdir}"' EXIT
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl --fail --silent --show-error --location --proto '=https' --tlsv1.2 \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${archive}" \
+            -o "${tmpdir}/${archive}"
+          printf '%s  %s\n' "${GITLEAKS_SHA256}" "${tmpdir}/${archive}" | sha256sum --check -
+          tar -xzf "${tmpdir}/${archive}" -C "${tmpdir}" gitleaks
+          sha_re='^[0-9a-f]{40}$'
+          log_opts="-1"
+          if [ "${EVENT_NAME}" = "pull_request" ] && [[ "${PR_BASE_SHA}" =~ $sha_re ]] && [[ "${PR_HEAD_SHA}" =~ $sha_re ]]; then
+            log_opts="${PR_BASE_SHA}..${PR_HEAD_SHA}"
+          elif [ "${EVENT_NAME}" = "push" ] && [[ "${PUSH_BEFORE_SHA}" =~ $sha_re ]] && [ "${PUSH_BEFORE_SHA}" != "0000000000000000000000000000000000000000" ]; then
+            if git cat-file -e "${PUSH_BEFORE_SHA}^{commit}" 2>/dev/null; then
+              log_opts="${PUSH_BEFORE_SHA}..HEAD"
+            fi
+          fi
+          "${tmpdir}/gitleaks" git --no-banner --redact --exit-code 1 --log-opts="${log_opts}" .
+
   changes:
     name: Detect changed paths
     runs-on: ubuntu-latest
@@ -68,6 +99,7 @@ jobs:
     outputs:
       py: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.py == 'true') && 'true' || 'false' }}
       py_lint: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.py == 'true' || steps.filter.outputs.version_files == 'true') && 'true' || 'false' }}
+      math: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.math == 'true') && 'true' || 'false' }}
       ui: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.ui == 'true') && 'true' || 'false' }}
       rust: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true') && 'true' || 'false' }}
       e2e: ${{ (github.event_name != 'pull_request' || steps.filter.outputs.py == 'true' || steps.filter.outputs.ui == 'true') && 'true' || 'false' }}
@@ -147,6 +179,24 @@ jobs:
               - 'tools/check_drift.py'
               - 'Justfile'
               - '.github/workflows/ci.yml'
+            math:
+              - 'engine/src/fused_engine/api/routers/dashboard_stats/**'
+              - 'engine/src/fused_engine/cluster/correlation/**'
+              - 'engine/src/fused_engine/cluster/incremental_drift.py'
+              - 'engine/src/fused_engine/cluster/metrics/**'
+              - 'engine/src/fused_engine/export/imputation.py'
+              - 'engine/src/fused_engine/review/calibration.py'
+              - 'engine/src/fused_engine/review/oasis.py'
+              - 'engine/src/fused_engine/splink_layer/cluster/**'
+              - 'engine/src/fused_engine/splink_layer/em/**'
+              - 'engine/src/fused_engine/splink_layer/evaluation/**'
+              - 'tools/verify_math_formal.py'
+              - 'tools/formal_checks/**'
+              - 'docs/perf/math_formal_cert.json'
+              - 'Justfile'
+              - 'engine/uv.lock'
+              - 'engine/pyproject.toml'
+              - '.github/workflows/ci.yml'
 
   verify-py-lint:
     name: Verify Python Lint & Drift
@@ -160,6 +210,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
@@ -206,6 +257,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
@@ -264,6 +316,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Select deterministic test shard
@@ -358,6 +411,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
@@ -404,6 +458,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
@@ -445,6 +500,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
@@ -472,6 +528,33 @@ jobs:
       - name: Run Python lowmem integration suite (serial)
         run: uv run --frozen --directory engine pytest tests/integration -m "lowmem" --tb=short -q
 
+  verify-formal:
+    name: Verify Formal Math (4 Pillars)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    needs: [changes]
+    if: github.event_name != 'pull_request' || needs.changes.outputs.math == 'true'
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Run 4-pillar formal math verification (just verify-formal)
+        run: uv run --frozen --directory engine just --justfile ../Justfile verify-formal
+
   verify-ui:
     name: Verify UI
     runs-on: ubuntu-latest
@@ -484,6 +567,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install just
@@ -542,6 +626,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
@@ -595,6 +680,7 @@ jobs:
       - verify-py-cov
       - verify-py-accuracy
       - verify-py-lowmem
+      - verify-formal
       - verify-ui
       - verify-rust
       - verify-e2e
@@ -650,6 +736,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
@@ -746,6 +833,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
@@ -794,6 +882,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12

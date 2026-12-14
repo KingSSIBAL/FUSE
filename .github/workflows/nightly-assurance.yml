@@ -33,6 +33,219 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  plan-matrix:
+    name: Plan Mutation Matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      py_matrix: ${{ steps.plan.outputs.py_matrix }}
+      has_py: ${{ steps.plan.outputs.has_py }}
+      ui_matrix: ${{ steps.plan.outputs.ui_matrix }}
+      has_ui: ${{ steps.plan.outputs.has_ui }}
+      rust_core_shards: ${{ steps.plan.outputs.rust_core_shards }}
+      has_rust_core: ${{ steps.plan.outputs.has_rust_core }}
+      run_rust_win: ${{ steps.plan.outputs.run_rust_win }}
+    steps:
+      - name: Compute filtered mutation matrix
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SCOPE: ${{ inputs.scope }}
+          SHARD_FILTER: ${{ inputs.shard_filter }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+
+          PY_SHARDS = [
+              {"label": "cluster-incr-0-of-4", "module": "cluster/incremental", "shard": "0/4"},
+              {"label": "cluster-incr-1-of-4", "module": "cluster/incremental", "shard": "1/4"},
+              {"label": "cluster-incr-2-of-4", "module": "cluster/incremental", "shard": "2/4"},
+              {"label": "cluster-incr-3-of-4", "module": "cluster/incremental", "shard": "3/4"},
+              {"label": "cluster-incr-common-drift-0-of-2", "module": "cluster/incremental_common,cluster/incremental_drift", "shard": "0/2"},
+              {"label": "cluster-incr-common-drift-1-of-2", "module": "cluster/incremental_common,cluster/incremental_drift", "shard": "1/2"},
+              {"label": "cluster-incr-persist-0-of-5", "module": "cluster/incremental_persist", "shard": "0/5"},
+              {"label": "cluster-incr-persist-1-of-5", "module": "cluster/incremental_persist", "shard": "1/5"},
+              {"label": "cluster-incr-persist-2-of-5", "module": "cluster/incremental_persist", "shard": "2/5"},
+              {"label": "cluster-incr-persist-3-of-5", "module": "cluster/incremental_persist", "shard": "3/5"},
+              {"label": "cluster-incr-persist-4-of-5", "module": "cluster/incremental_persist", "shard": "4/5"},
+              {"label": "cluster-incr-scoring-0-of-4", "module": "cluster/incremental_scoring", "shard": "0/4"},
+              {"label": "cluster-incr-scoring-1-of-4", "module": "cluster/incremental_scoring", "shard": "1/4"},
+              {"label": "cluster-incr-scoring-2-of-4", "module": "cluster/incremental_scoring", "shard": "2/4"},
+              {"label": "cluster-incr-scoring-3-of-4", "module": "cluster/incremental_scoring", "shard": "3/4"},
+              {"label": "cluster-incr-subgraph-0-of-4", "module": "cluster/incremental_subgraph", "shard": "0/4"},
+              {"label": "cluster-incr-subgraph-1-of-4", "module": "cluster/incremental_subgraph", "shard": "1/4"},
+              {"label": "cluster-incr-subgraph-2-of-4", "module": "cluster/incremental_subgraph", "shard": "2/4"},
+              {"label": "cluster-incr-subgraph-3-of-4", "module": "cluster/incremental_subgraph", "shard": "3/4"},
+              {"label": "cluster-runner-0-of-5", "module": "cluster/runner", "shard": "0/5"},
+              {"label": "cluster-runner-1-of-5", "module": "cluster/runner", "shard": "1/5"},
+              {"label": "cluster-runner-2-of-5", "module": "cluster/runner", "shard": "2/5"},
+              {"label": "cluster-runner-3-of-5", "module": "cluster/runner", "shard": "3/5"},
+              {"label": "cluster-runner-4-of-5", "module": "cluster/runner", "shard": "4/5"},
+              {"label": "cluster-persist", "module": "cluster/persist", "shard": ""},
+              {"label": "cluster-metrics-0-of-4", "module": "cluster/metrics", "shard": "0/4"},
+              {"label": "cluster-metrics-1-of-4", "module": "cluster/metrics", "shard": "1/4"},
+              {"label": "cluster-metrics-2-of-4", "module": "cluster/metrics", "shard": "2/4"},
+              {"label": "cluster-metrics-3-of-4", "module": "cluster/metrics", "shard": "3/4"},
+              {"label": "cluster-corr-0-of-4", "module": "cluster/correlation", "shard": "0/4"},
+              {"label": "cluster-corr-1-of-4", "module": "cluster/correlation", "shard": "1/4"},
+              {"label": "cluster-corr-2-of-4", "module": "cluster/correlation", "shard": "2/4"},
+              {"label": "cluster-corr-3-of-4", "module": "cluster/correlation", "shard": "3/4"},
+              {"label": "review-0-of-12", "module": "review", "shard": "0/12"},
+              {"label": "review-1-of-12", "module": "review", "shard": "1/12"},
+              {"label": "review-2-of-12", "module": "review", "shard": "2/12"},
+              {"label": "review-3-of-12", "module": "review", "shard": "3/12"},
+              {"label": "review-4-of-12", "module": "review", "shard": "4/12"},
+              {"label": "review-5-of-12", "module": "review", "shard": "5/12"},
+              {"label": "review-6-of-12", "module": "review", "shard": "6/12"},
+              {"label": "review-7-of-12", "module": "review", "shard": "7/12"},
+              {"label": "review-8-of-12", "module": "review", "shard": "8/12"},
+              {"label": "review-9-of-12", "module": "review", "shard": "9/12"},
+              {"label": "review-10-of-12", "module": "review", "shard": "10/12"},
+              {"label": "review-11-of-12", "module": "review", "shard": "11/12"},
+              {"label": "dashboard-router", "module": "api/routers/dashboard", "shard": ""},
+              {"label": "dashboard-misc-routers", "module": "api/routers/dashboard_curves,api/routers/dashboard_report,api/routers/dashboard_stats", "shard": ""},
+              {"label": "review-routers", "module": "api/routers/review,api/routers/review_common,api/routers/review_oracle", "shard": ""},
+              {"label": "review-labels-0-of-2", "module": "api/routers/review_labels", "shard": "0/2"},
+              {"label": "review-labels-1-of-2", "module": "api/routers/review_labels", "shard": "1/2"},
+              {"label": "review-tickets-routers", "module": "api/routers/review_rounds,api/routers/review_tickets", "shard": ""},
+              {"label": "outputs-export-routers", "module": "api/routers/outputs,api/routers/outputs_export", "shard": ""},
+              {"label": "outputs-cluster-routers", "module": "api/routers/outputs_clusters,api/routers/outputs_bridges", "shard": ""},
+              {"label": "projects-routers", "module": "api/routers/projects,api/routers/projects_crud,api/routers/projects_query", "shard": ""},
+              {"label": "holdout-routers", "module": "api/routers/dashboard_holdout,api/routers/dashboard_holdout_context,api/routers/dashboard_holdout_eval,api/routers/dashboard_holdout_errors", "shard": ""},
+              {"label": "training-0-of-12", "module": "training", "shard": "0/12"},
+              {"label": "training-1-of-12", "module": "training", "shard": "1/12"},
+              {"label": "training-2-of-12", "module": "training", "shard": "2/12"},
+              {"label": "training-3-of-12", "module": "training", "shard": "3/12"},
+              {"label": "training-4-of-12", "module": "training", "shard": "4/12"},
+              {"label": "training-5-of-12", "module": "training", "shard": "5/12"},
+              {"label": "training-6-of-12", "module": "training", "shard": "6/12"},
+              {"label": "training-7-of-12", "module": "training", "shard": "7/12"},
+              {"label": "training-8-of-12", "module": "training", "shard": "8/12"},
+              {"label": "training-9-of-12", "module": "training", "shard": "9/12"},
+              {"label": "training-10-of-12", "module": "training", "shard": "10/12"},
+              {"label": "training-11-of-12", "module": "training", "shard": "11/12"},
+              {"label": "splink-em-0-of-8", "module": "splink_layer/em", "shard": "0/8"},
+              {"label": "splink-em-1-of-8", "module": "splink_layer/em", "shard": "1/8"},
+              {"label": "splink-em-2-of-8", "module": "splink_layer/em", "shard": "2/8"},
+              {"label": "splink-em-3-of-8", "module": "splink_layer/em", "shard": "3/8"},
+              {"label": "splink-em-4-of-8", "module": "splink_layer/em", "shard": "4/8"},
+              {"label": "splink-em-5-of-8", "module": "splink_layer/em", "shard": "5/8"},
+              {"label": "splink-em-6-of-8", "module": "splink_layer/em", "shard": "6/8"},
+              {"label": "splink-em-7-of-8", "module": "splink_layer/em", "shard": "7/8"},
+              {"label": "splink-train-eval-0-of-2", "module": "splink_layer/training,splink_layer/evaluation", "shard": "0/2"},
+              {"label": "splink-train-eval-1-of-2", "module": "splink_layer/training,splink_layer/evaluation", "shard": "1/2"},
+              {"label": "splink-settings-0-of-3", "module": "splink_layer/settings", "shard": "0/3"},
+              {"label": "splink-settings-1-of-3", "module": "splink_layer/settings", "shard": "1/3"},
+              {"label": "splink-settings-2-of-3", "module": "splink_layer/settings", "shard": "2/3"},
+              {"label": "splink-runtime-0-of-2", "module": "splink_layer/slt_scoring,splink_layer/predict,splink_layer/cluster,splink_layer/charts,splink_layer/type_align", "shard": "0/2"},
+              {"label": "splink-runtime-1-of-2", "module": "splink_layer/slt_scoring,splink_layer/predict,splink_layer/cluster,splink_layer/charts,splink_layer/type_align", "shard": "1/2"},
+              {"label": "predict-0-of-6", "module": "predict", "shard": "0/6"},
+              {"label": "predict-1-of-6", "module": "predict", "shard": "1/6"},
+              {"label": "predict-2-of-6", "module": "predict", "shard": "2/6"},
+              {"label": "predict-3-of-6", "module": "predict", "shard": "3/6"},
+              {"label": "predict-4-of-6", "module": "predict", "shard": "4/6"},
+              {"label": "predict-5-of-6", "module": "predict", "shard": "5/6"},
+              {"label": "blocking-0-of-5", "module": "blocking", "shard": "0/5"},
+              {"label": "blocking-1-of-5", "module": "blocking", "shard": "1/5"},
+              {"label": "blocking-2-of-5", "module": "blocking", "shard": "2/5"},
+              {"label": "blocking-3-of-5", "module": "blocking", "shard": "3/5"},
+              {"label": "blocking-4-of-5", "module": "blocking", "shard": "4/5"},
+              {"label": "comparisons", "module": "comparisons", "shard": ""},
+              {"label": "ingest-0-of-3", "module": "ingest", "shard": "0/3"},
+              {"label": "ingest-1-of-3", "module": "ingest", "shard": "1/3"},
+              {"label": "ingest-2-of-3", "module": "ingest", "shard": "2/3"},
+              {"label": "export-0-of-8", "module": "export", "shard": "0/8"},
+              {"label": "export-1-of-8", "module": "export", "shard": "1/8"},
+              {"label": "export-2-of-8", "module": "export", "shard": "2/8"},
+              {"label": "export-3-of-8", "module": "export", "shard": "3/8"},
+              {"label": "export-4-of-8", "module": "export", "shard": "4/8"},
+              {"label": "export-5-of-8", "module": "export", "shard": "5/8"},
+              {"label": "export-6-of-8", "module": "export", "shard": "6/8"},
+              {"label": "export-7-of-8", "module": "export", "shard": "7/8"},
+              {"label": "normalize-0-of-6", "module": "normalize", "shard": "0/6"},
+              {"label": "normalize-1-of-6", "module": "normalize", "shard": "1/6"},
+              {"label": "normalize-2-of-6", "module": "normalize", "shard": "2/6"},
+              {"label": "normalize-3-of-6", "module": "normalize", "shard": "3/6"},
+              {"label": "normalize-4-of-6", "module": "normalize", "shard": "4/6"},
+              {"label": "normalize-5-of-6", "module": "normalize", "shard": "5/6"},
+              {"label": "profile-0-of-6", "module": "profile", "shard": "0/6"},
+              {"label": "profile-1-of-6", "module": "profile", "shard": "1/6"},
+              {"label": "profile-2-of-6", "module": "profile", "shard": "2/6"},
+              {"label": "profile-3-of-6", "module": "profile", "shard": "3/6"},
+              {"label": "profile-4-of-6", "module": "profile", "shard": "4/6"},
+              {"label": "profile-5-of-6", "module": "profile", "shard": "5/6"},
+              {"label": "libraries", "module": "libraries", "shard": ""},
+              {"label": "sqlutil-0-of-2", "module": "sqlutil", "shard": "0/2"},
+              {"label": "sqlutil-1-of-2", "module": "sqlutil", "shard": "1/2"},
+              {"label": "storage-0-of-2", "module": "storage", "shard": "0/2"},
+              {"label": "storage-1-of-2", "module": "storage", "shard": "1/2"},
+              {"label": "core-jobs-api", "module": "jobs/manager,jobs/context,jobs/events,api/deps,api/responses", "shard": ""},
+              {"label": "core-logging-0-of-4", "module": "logging", "shard": "0/4"},
+              {"label": "core-logging-1-of-4", "module": "logging", "shard": "1/4"},
+              {"label": "core-logging-2-of-4", "module": "logging", "shard": "2/4"},
+              {"label": "core-logging-3-of-4", "module": "logging", "shard": "3/4"},
+              {"label": "core-app-misc", "module": "app,cache,errors,presets,governor,splink_layer/tf,splink_layer/_compat", "shard": ""},
+              {"label": "routers-misc-a", "module": "api/routers/system,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/ingest", "shard": ""},
+              {"label": "routers-misc-b", "module": "api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", "shard": ""},
+          ]
+          UI_SHARDS = [
+              {"label": "api-client", "target": "src/api/client.ts", "test_files": "src/api/*.test.ts,src/api/*.test.tsx,src/hooks/useJobEventSync*.test.ts,src/context/EngineContext.test.tsx,src/lib/toast.test.ts"},
+              {"label": "api-sse", "target": "src/api/sse.ts", "test_files": "src/api/sse*.test.ts,src/api/client.test.ts,src/api/waitForJob.test.ts"},
+              {"label": "hooks-sync", "target": "src/hooks/useJobEventSync.ts", "test_files": "src/hooks/useJobEventSync*.test.ts,src/api/clientEngineSync.test.tsx,src/stages/ProjectsAndIngest.test.tsx,src/stages/projects/useProjectsLoader.test.tsx,src/features/review/HoldoutAndBridgeControls.test.tsx,src/features/review/useReviewHooks.test.tsx,src/components/shell/AppShell.test.tsx"},
+              {"label": "hooks-misc", "target": "src/hooks/useGlobalHotkeys.ts,src/hooks/useProjectGuard.ts", "test_files": "src/hooks/useGlobalHotkeys*.test.ts,src/hooks/useProjectGuard.test.tsx,src/components/shell/ShellWidgets.test.tsx,src/stages/review/ReviewPersistenceAndGates.test.tsx"},
+              {"label": "state-job-utils", "target": "src/state/jobStoreUtils.ts", "test_files": "src/state/jobStoreUtils.test.ts,src/state/useJobStore*.test.ts,src/hooks/useJobEventSync*.test.ts"},
+              {"label": "state-job-progress", "target": "src/state/useJobProgressStore.ts", "test_files": "src/state/useJobProgressStore*.test.ts,src/state/useJobStore*.test.ts,src/hooks/useJobEventSync*.test.ts,src/api/waitForJob.test.ts"},
+              {"label": "state-job-store", "target": "src/state/useJobStore.ts", "test_files": "src/state/useJobStore*.test.ts,src/state/workspacePersistence*.test.ts,src/hooks/useJobEventSync*.test.ts,src/api/waitForJob.test.ts,src/api/client.test.ts,src/api/sseReconnect.test.ts"},
+              {"label": "state-review-utils", "target": "src/state/reviewPairUtils.ts", "test_files": "src/state/reviewPairUtils.test.ts,src/state/useReviewStore*.test.ts,src/state/workspacePersistence*.test.ts"},
+              {"label": "state-review-store", "target": "src/state/useReviewStore.ts", "test_files": "src/state/useReviewStore*.test.ts,src/state/workspacePersistence*.test.ts,src/stages/review/reviewSessionHelpers.test.ts,src/stages/review/useReviewMutations.test.tsx,src/stages/review/useReviewRoundsQuery.test.tsx"},
+              {"label": "state-ui-prefs", "target": "src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts", "test_files": "src/state/useUIStore*.test.ts,src/state/workspacePersistence*.test.ts"},
+              {"label": "state-ui-store", "target": "src/state/useUIStore.ts", "test_files": "src/state/useUIStore*.test.ts,src/state/workspacePersistence*.test.ts,src/state/useJobStore*.test.ts,src/state/useReviewStore*.test.ts,src/hooks/useJobEventSync*.test.ts,src/hooks/useGlobalHotkeys*.test.ts,src/lib/columnUtils.test.ts"},
+              {"label": "state-persist", "target": "src/state/workspacePersistence.ts", "test_files": "src/state/workspacePersistence*.test.ts,src/state/useUIStore*.test.ts,src/features/outputs/IncrementalMatchingView.test.tsx"},
+              {"label": "lib-column-utils", "target": "src/lib/columnUtils.ts", "test_files": "src/lib/columnUtils.test.ts,src/state/useUIStore*.test.ts,src/features/matching/ComparisonBuilder.test.tsx,src/features/matching/ComparisonLevelEditor.test.tsx,src/features/matching/matching.test.tsx,src/stages/matching/TrainingPanel.test.tsx,src/stages/ReviewView.test.tsx"},
+              {"label": "review-bridge", "target": "src/features/review/SltIframeBridge.tsx,src/features/review/labelValidator.ts", "test_files": "src/features/review/labelValidator.test.ts,src/features/review/SltIframeBridge*.test.tsx"},
+          ]
+          RUST_CORE_SHARDS = ["0/4", "1/4", "2/4", "3/4"]
+
+          event_name = os.environ.get("EVENT_NAME", "")
+          if event_name == "workflow_dispatch":
+              scope = (os.environ.get("SCOPE") or "all").strip() or "all"
+              tokens = {t.strip() for t in os.environ.get("SHARD_FILTER", "").split(",") if t.strip()}
+          else:
+              scope = "all"
+              tokens = set()
+
+          py_out = [s for s in PY_SHARDS if not tokens or s["label"] in tokens] if scope in ("all", "py") else []
+          ui_out = [s for s in UI_SHARDS if not tokens or s["label"] in tokens] if scope in ("all", "ui") else []
+          rc_out = (
+              [s for s in RUST_CORE_SHARDS if not tokens or f"rust-core-{s}" in tokens or "rust-core" in tokens]
+              if scope in ("all", "rust")
+              else []
+          )
+          run_win = (scope in ("all", "rust")) and (not tokens or "rust-win" in tokens)
+
+          if tokens and not (py_out or ui_out or rc_out or run_win):
+              print(f"shard_filter={sorted(tokens)} matched 0 shards under scope={scope}", file=sys.stderr)
+              sys.exit(1)
+
+          lines = [
+              f"py_matrix={json.dumps(py_out, separators=(',', ':'))}",
+              f"has_py={'true' if py_out else 'false'}",
+              f"ui_matrix={json.dumps(ui_out, separators=(',', ':'))}",
+              f"has_ui={'true' if ui_out else 'false'}",
+              f"rust_core_shards={json.dumps(rc_out, separators=(',', ':'))}",
+              f"has_rust_core={'true' if rc_out else 'false'}",
+              f"run_rust_win={'true' if run_win else 'false'}",
+          ]
+          out_path = os.environ["GITHUB_OUTPUT"]
+          with open(out_path, "a", encoding="utf-8") as fh:
+              fh.write("\n".join(lines) + "\n")
+          PY
+
   nightly-hypothesis:
     name: Deep Hypothesis Suites
     if: github.event_name != 'workflow_dispatch' || (inputs.scope == 'all' && inputs.shard_filter == '')
@@ -91,9 +304,36 @@ jobs:
           uv run --frozen --directory engine pytest -n auto --maxprocesses=4 --dist=worksteal tests/unit tests/integration tests/contract -m "not cold_start and not lowmem" -q --tb=short
           uv run --frozen --directory engine pytest tests/unit tests/integration -m "cold_start or lowmem" -q --tb=short
 
+  verify-formal:
+    name: Formal Math Verification (4 Pillars)
+    if: github.event_name != 'workflow_dispatch' || (inputs.scope == 'all' && inputs.shard_filter == '')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv and Python 3.12
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "engine/uv.lock"
+
+      - name: Install Python dependencies
+        run: uv sync --directory engine --frozen
+
+      - name: Run 4-pillar formal math verification (just verify-formal)
+        run: uv run --frozen --directory engine just --justfile ../Justfile verify-formal
+
   mutate-py:
     name: Python Mutation (${{ matrix.label }})
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'py'
+    needs: [plan-matrix]
+    if: (github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'py') && needs.plan-matrix.outputs.has_py == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -103,150 +343,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { label: "cluster-incr-0-of-4", module: "cluster/incremental", shard: "0/4" }
-          - { label: "cluster-incr-1-of-4", module: "cluster/incremental", shard: "1/4" }
-          - { label: "cluster-incr-2-of-4", module: "cluster/incremental", shard: "2/4" }
-          - { label: "cluster-incr-3-of-4", module: "cluster/incremental", shard: "3/4" }
-          - { label: "cluster-incr-common-drift-0-of-2", module: "cluster/incremental_common,cluster/incremental_drift", shard: "0/2" }
-          - { label: "cluster-incr-common-drift-1-of-2", module: "cluster/incremental_common,cluster/incremental_drift", shard: "1/2" }
-          - { label: "cluster-incr-persist-0-of-5", module: "cluster/incremental_persist", shard: "0/5" }
-          - { label: "cluster-incr-persist-1-of-5", module: "cluster/incremental_persist", shard: "1/5" }
-          - { label: "cluster-incr-persist-2-of-5", module: "cluster/incremental_persist", shard: "2/5" }
-          - { label: "cluster-incr-persist-3-of-5", module: "cluster/incremental_persist", shard: "3/5" }
-          - { label: "cluster-incr-persist-4-of-5", module: "cluster/incremental_persist", shard: "4/5" }
-          - { label: "cluster-incr-scoring-0-of-4", module: "cluster/incremental_scoring", shard: "0/4" }
-          - { label: "cluster-incr-scoring-1-of-4", module: "cluster/incremental_scoring", shard: "1/4" }
-          - { label: "cluster-incr-scoring-2-of-4", module: "cluster/incremental_scoring", shard: "2/4" }
-          - { label: "cluster-incr-scoring-3-of-4", module: "cluster/incremental_scoring", shard: "3/4" }
-          - { label: "cluster-incr-subgraph-0-of-4", module: "cluster/incremental_subgraph", shard: "0/4" }
-          - { label: "cluster-incr-subgraph-1-of-4", module: "cluster/incremental_subgraph", shard: "1/4" }
-          - { label: "cluster-incr-subgraph-2-of-4", module: "cluster/incremental_subgraph", shard: "2/4" }
-          - { label: "cluster-incr-subgraph-3-of-4", module: "cluster/incremental_subgraph", shard: "3/4" }
-          - { label: "cluster-runner-0-of-5", module: "cluster/runner", shard: "0/5" }
-          - { label: "cluster-runner-1-of-5", module: "cluster/runner", shard: "1/5" }
-          - { label: "cluster-runner-2-of-5", module: "cluster/runner", shard: "2/5" }
-          - { label: "cluster-runner-3-of-5", module: "cluster/runner", shard: "3/5" }
-          - { label: "cluster-runner-4-of-5", module: "cluster/runner", shard: "4/5" }
-          - { label: "cluster-persist", module: "cluster/persist", shard: "" }
-          - { label: "cluster-metrics-0-of-4", module: "cluster/metrics", shard: "0/4" }
-          - { label: "cluster-metrics-1-of-4", module: "cluster/metrics", shard: "1/4" }
-          - { label: "cluster-metrics-2-of-4", module: "cluster/metrics", shard: "2/4" }
-          - { label: "cluster-metrics-3-of-4", module: "cluster/metrics", shard: "3/4" }
-          - { label: "cluster-corr-0-of-4", module: "cluster/correlation", shard: "0/4" }
-          - { label: "cluster-corr-1-of-4", module: "cluster/correlation", shard: "1/4" }
-          - { label: "cluster-corr-2-of-4", module: "cluster/correlation", shard: "2/4" }
-          - { label: "cluster-corr-3-of-4", module: "cluster/correlation", shard: "3/4" }
-          - { label: "review-0-of-12", module: "review", shard: "0/12" }
-          - { label: "review-1-of-12", module: "review", shard: "1/12" }
-          - { label: "review-2-of-12", module: "review", shard: "2/12" }
-          - { label: "review-3-of-12", module: "review", shard: "3/12" }
-          - { label: "review-4-of-12", module: "review", shard: "4/12" }
-          - { label: "review-5-of-12", module: "review", shard: "5/12" }
-          - { label: "review-6-of-12", module: "review", shard: "6/12" }
-          - { label: "review-7-of-12", module: "review", shard: "7/12" }
-          - { label: "review-8-of-12", module: "review", shard: "8/12" }
-          - { label: "review-9-of-12", module: "review", shard: "9/12" }
-          - { label: "review-10-of-12", module: "review", shard: "10/12" }
-          - { label: "review-11-of-12", module: "review", shard: "11/12" }
-          - { label: "dashboard-router", module: "api/routers/dashboard", shard: "" }
-          - { label: "dashboard-misc-routers", module: "api/routers/dashboard_curves,api/routers/dashboard_report,api/routers/dashboard_stats", shard: "" }
-          - { label: "review-routers", module: "api/routers/review,api/routers/review_common,api/routers/review_oracle", shard: "" }
-          - { label: "review-labels-0-of-2", module: "api/routers/review_labels", shard: "0/2" }
-          - { label: "review-labels-1-of-2", module: "api/routers/review_labels", shard: "1/2" }
-          - { label: "review-tickets-routers", module: "api/routers/review_rounds,api/routers/review_tickets", shard: "" }
-          - { label: "outputs-export-routers", module: "api/routers/outputs,api/routers/outputs_export", shard: "" }
-          - { label: "outputs-cluster-routers", module: "api/routers/outputs_clusters,api/routers/outputs_bridges", shard: "" }
-          - { label: "projects-routers", module: "api/routers/projects,api/routers/projects_crud,api/routers/projects_query", shard: "" }
-          - { label: "holdout-routers", module: "api/routers/dashboard_holdout,api/routers/dashboard_holdout_context,api/routers/dashboard_holdout_eval,api/routers/dashboard_holdout_errors", shard: "" }
-          - { label: "training-0-of-12", module: "training", shard: "0/12" }
-          - { label: "training-1-of-12", module: "training", shard: "1/12" }
-          - { label: "training-2-of-12", module: "training", shard: "2/12" }
-          - { label: "training-3-of-12", module: "training", shard: "3/12" }
-          - { label: "training-4-of-12", module: "training", shard: "4/12" }
-          - { label: "training-5-of-12", module: "training", shard: "5/12" }
-          - { label: "training-6-of-12", module: "training", shard: "6/12" }
-          - { label: "training-7-of-12", module: "training", shard: "7/12" }
-          - { label: "training-8-of-12", module: "training", shard: "8/12" }
-          - { label: "training-9-of-12", module: "training", shard: "9/12" }
-          - { label: "training-10-of-12", module: "training", shard: "10/12" }
-          - { label: "training-11-of-12", module: "training", shard: "11/12" }
-          - { label: "splink-em-0-of-8", module: "splink_layer/em", shard: "0/8" }
-          - { label: "splink-em-1-of-8", module: "splink_layer/em", shard: "1/8" }
-          - { label: "splink-em-2-of-8", module: "splink_layer/em", shard: "2/8" }
-          - { label: "splink-em-3-of-8", module: "splink_layer/em", shard: "3/8" }
-          - { label: "splink-em-4-of-8", module: "splink_layer/em", shard: "4/8" }
-          - { label: "splink-em-5-of-8", module: "splink_layer/em", shard: "5/8" }
-          - { label: "splink-em-6-of-8", module: "splink_layer/em", shard: "6/8" }
-          - { label: "splink-em-7-of-8", module: "splink_layer/em", shard: "7/8" }
-          - { label: "splink-train-eval-0-of-2", module: "splink_layer/training,splink_layer/evaluation", shard: "0/2" }
-          - { label: "splink-train-eval-1-of-2", module: "splink_layer/training,splink_layer/evaluation", shard: "1/2" }
-          - { label: "splink-settings-0-of-3", module: "splink_layer/settings", shard: "0/3" }
-          - { label: "splink-settings-1-of-3", module: "splink_layer/settings", shard: "1/3" }
-          - { label: "splink-settings-2-of-3", module: "splink_layer/settings", shard: "2/3" }
-          - { label: "splink-runtime-0-of-2", module: "splink_layer/slt_scoring,splink_layer/predict,splink_layer/cluster,splink_layer/charts,splink_layer/type_align", shard: "0/2" }
-          - { label: "splink-runtime-1-of-2", module: "splink_layer/slt_scoring,splink_layer/predict,splink_layer/cluster,splink_layer/charts,splink_layer/type_align", shard: "1/2" }
-          - { label: "predict-0-of-6", module: "predict", shard: "0/6" }
-          - { label: "predict-1-of-6", module: "predict", shard: "1/6" }
-          - { label: "predict-2-of-6", module: "predict", shard: "2/6" }
-          - { label: "predict-3-of-6", module: "predict", shard: "3/6" }
-          - { label: "predict-4-of-6", module: "predict", shard: "4/6" }
-          - { label: "predict-5-of-6", module: "predict", shard: "5/6" }
-          - { label: "blocking-0-of-5", module: "blocking", shard: "0/5" }
-          - { label: "blocking-1-of-5", module: "blocking", shard: "1/5" }
-          - { label: "blocking-2-of-5", module: "blocking", shard: "2/5" }
-          - { label: "blocking-3-of-5", module: "blocking", shard: "3/5" }
-          - { label: "blocking-4-of-5", module: "blocking", shard: "4/5" }
-          - { label: "comparisons", module: "comparisons", shard: "" }
-          - { label: "ingest-0-of-3", module: "ingest", shard: "0/3" }
-          - { label: "ingest-1-of-3", module: "ingest", shard: "1/3" }
-          - { label: "ingest-2-of-3", module: "ingest", shard: "2/3" }
-          - { label: "export-0-of-8", module: "export", shard: "0/8" }
-          - { label: "export-1-of-8", module: "export", shard: "1/8" }
-          - { label: "export-2-of-8", module: "export", shard: "2/8" }
-          - { label: "export-3-of-8", module: "export", shard: "3/8" }
-          - { label: "export-4-of-8", module: "export", shard: "4/8" }
-          - { label: "export-5-of-8", module: "export", shard: "5/8" }
-          - { label: "export-6-of-8", module: "export", shard: "6/8" }
-          - { label: "export-7-of-8", module: "export", shard: "7/8" }
-          - { label: "normalize-0-of-6", module: "normalize", shard: "0/6" }
-          - { label: "normalize-1-of-6", module: "normalize", shard: "1/6" }
-          - { label: "normalize-2-of-6", module: "normalize", shard: "2/6" }
-          - { label: "normalize-3-of-6", module: "normalize", shard: "3/6" }
-          - { label: "normalize-4-of-6", module: "normalize", shard: "4/6" }
-          - { label: "normalize-5-of-6", module: "normalize", shard: "5/6" }
-          - { label: "profile-0-of-6", module: "profile", shard: "0/6" }
-          - { label: "profile-1-of-6", module: "profile", shard: "1/6" }
-          - { label: "profile-2-of-6", module: "profile", shard: "2/6" }
-          - { label: "profile-3-of-6", module: "profile", shard: "3/6" }
-          - { label: "profile-4-of-6", module: "profile", shard: "4/6" }
-          - { label: "profile-5-of-6", module: "profile", shard: "5/6" }
-          - { label: "libraries", module: "libraries", shard: "" }
-          - { label: "sqlutil-0-of-2", module: "sqlutil", shard: "0/2" }
-          - { label: "sqlutil-1-of-2", module: "sqlutil", shard: "1/2" }
-          - { label: "storage-0-of-2", module: "storage", shard: "0/2" }
-          - { label: "storage-1-of-2", module: "storage", shard: "1/2" }
-          - { label: "core-jobs-api", module: "jobs/manager,jobs/context,jobs/events,api/deps,api/responses", shard: "" }
-          - { label: "core-logging-0-of-4", module: "logging", shard: "0/4" }
-          - { label: "core-logging-1-of-4", module: "logging", shard: "1/4" }
-          - { label: "core-logging-2-of-4", module: "logging", shard: "2/4" }
-          - { label: "core-logging-3-of-4", module: "logging", shard: "3/4" }
-          - { label: "core-app-misc", module: "app,cache,errors,presets,governor,splink_layer/tf,splink_layer/_compat", shard: "" }
-          - { label: "routers-misc-a", module: "api/routers/system,api/routers/charts,api/routers/predict,api/routers/blocking,api/routers/ingest", shard: "" }
-          - { label: "routers-misc-b", module: "api/routers/comparisons,api/routers/training,api/routers/profile,api/routers/libraries,api/routers/normalize", shard: "" }
+        include: ${{ fromJson(needs.plan-matrix.outputs.py_matrix) }}
     defaults:
       run:
         shell: pwsh
     steps:
       - name: Checkout repository
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Set up uv and Python 3.12
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.12"
@@ -254,25 +362,22 @@ jobs:
           cache-dependency-glob: "engine/uv.lock"
 
       - name: Install Python dependencies
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         run: uv sync --directory engine --frozen
 
       - name: Cache Linux DuckDB extensions
         id: duckdb-ext-cache
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fuse-duckdb-extensions
           key: duckdb-ext-v1.5.6-${{ runner.os }}-${{ hashFiles('engine/uv.lock') }}
 
       - name: Install Linux DuckDB extensions (excel, splink_udfs)
-        if: (github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))) && steps.duckdb-ext-cache.outputs.cache-hit != 'true'
+        if: steps.duckdb-ext-cache.outputs.cache-hit != 'true'
         run: |
           uv run --frozen --directory engine python -c 'import duckdb, os, pathlib; ext = pathlib.Path(os.environ["FUSE_DUCKDB_EXTENSIONS_DIR"]).expanduser(); ext.mkdir(parents=True, exist_ok=True); c = duckdb.connect(":memory:", config={"extension_directory": str(ext)}); c.execute("INSTALL excel"); c.execute("INSTALL splink_udfs FROM community")'
 
       - name: Cache per-module Python mutation results (restore)
         id: mut-py-cache
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fuse-mutation
@@ -282,7 +387,6 @@ jobs:
             fuse-mut-py-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Run Python mutation testing (cosmic-ray)
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         env:
           MODULE: ${{ matrix.module }}
           SHARD: ${{ matrix.shard }}
@@ -303,7 +407,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Save per-module Python mutation results
-        if: always() && (github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))) && steps.mut-py-cache.outcome == 'success' && steps.mut-py-cache.outputs.cache-hit != 'true'
+        if: always() && steps.mut-py-cache.outcome == 'success' && steps.mut-py-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/fuse-mutation
@@ -311,7 +415,8 @@ jobs:
 
   mutate-ui:
     name: Frontend Mutation (${{ matrix.label }})
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'ui'
+    needs: [plan-matrix]
+    if: (github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'ui') && needs.plan-matrix.outputs.has_ui == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -319,35 +424,18 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { label: "api-client", target: "src/api/client.ts", test_files: "src/api/*.test.ts,src/api/*.test.tsx,src/hooks/useJobEventSync*.test.ts,src/context/EngineContext.test.tsx,src/lib/toast.test.ts" }
-          - { label: "api-sse", target: "src/api/sse.ts", test_files: "src/api/sse*.test.ts,src/api/client.test.ts,src/api/waitForJob.test.ts" }
-          - { label: "hooks-sync", target: "src/hooks/useJobEventSync.ts", test_files: "src/hooks/useJobEventSync*.test.ts,src/api/clientEngineSync.test.tsx,src/stages/ProjectsAndIngest.test.tsx,src/stages/projects/useProjectsLoader.test.tsx,src/features/review/HoldoutAndBridgeControls.test.tsx,src/features/review/useReviewHooks.test.tsx,src/components/shell/AppShell.test.tsx" }
-          - { label: "hooks-misc", target: "src/hooks/useGlobalHotkeys.ts,src/hooks/useProjectGuard.ts", test_files: "src/hooks/useGlobalHotkeys*.test.ts,src/hooks/useProjectGuard.test.tsx,src/components/shell/ShellWidgets.test.tsx,src/stages/review/ReviewPersistenceAndGates.test.tsx" }
-          - { label: "state-job-utils", target: "src/state/jobStoreUtils.ts", test_files: "src/state/jobStoreUtils.test.ts,src/state/useJobStore*.test.ts,src/hooks/useJobEventSync*.test.ts" }
-          - { label: "state-job-progress", target: "src/state/useJobProgressStore.ts", test_files: "src/state/useJobProgressStore*.test.ts,src/state/useJobStore*.test.ts,src/hooks/useJobEventSync*.test.ts,src/api/waitForJob.test.ts" }
-          - { label: "state-job-store", target: "src/state/useJobStore.ts", test_files: "src/state/useJobStore*.test.ts,src/state/workspacePersistence*.test.ts,src/hooks/useJobEventSync*.test.ts,src/api/waitForJob.test.ts,src/api/client.test.ts,src/api/sseReconnect.test.ts" }
-          - { label: "state-review-utils", target: "src/state/reviewPairUtils.ts", test_files: "src/state/reviewPairUtils.test.ts,src/state/useReviewStore*.test.ts,src/state/workspacePersistence*.test.ts" }
-          - { label: "state-review-store", target: "src/state/useReviewStore.ts", test_files: "src/state/useReviewStore*.test.ts,src/state/workspacePersistence*.test.ts,src/stages/review/reviewSessionHelpers.test.ts,src/stages/review/useReviewMutations.test.tsx,src/stages/review/useReviewRoundsQuery.test.tsx" }
-          - { label: "state-ui-prefs", target: "src/state/uiDisplayPrefs.ts,src/state/uiStoreTypes.ts", test_files: "src/state/useUIStore*.test.ts,src/state/workspacePersistence*.test.ts" }
-          - { label: "state-ui-store", target: "src/state/useUIStore.ts", test_files: "src/state/useUIStore*.test.ts,src/state/workspacePersistence*.test.ts,src/state/useJobStore*.test.ts,src/state/useReviewStore*.test.ts,src/hooks/useJobEventSync*.test.ts,src/hooks/useGlobalHotkeys*.test.ts,src/lib/columnUtils.test.ts" }
-          - { label: "state-persist", target: "src/state/workspacePersistence.ts", test_files: "src/state/workspacePersistence*.test.ts,src/state/useUIStore*.test.ts,src/features/outputs/IncrementalMatchingView.test.tsx" }
-          - { label: "lib-column-utils", target: "src/lib/columnUtils.ts", test_files: "src/lib/columnUtils.test.ts,src/state/useUIStore*.test.ts,src/features/matching/ComparisonBuilder.test.tsx,src/features/matching/ComparisonLevelEditor.test.tsx,src/features/matching/matching.test.tsx,src/stages/matching/TrainingPanel.test.tsx,src/stages/ReviewView.test.tsx" }
-          - { label: "review-bridge", target: "src/features/review/SltIframeBridge.tsx,src/features/review/labelValidator.ts", test_files: "src/features/review/labelValidator.test.ts,src/features/review/SltIframeBridge*.test.tsx" }
+        include: ${{ fromJson(needs.plan-matrix.outputs.ui_matrix) }}
     steps:
       - name: Checkout repository
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: ${{ inputs.diff_ref == '' && 1 || 0 }}
           persist-credentials: false
 
       - name: Set up pnpm
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Set up Node.js
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version-file: ".node-version"
@@ -355,12 +443,10 @@ jobs:
           cache-dependency-path: "pnpm-lock.yaml"
 
       - name: Install Node.js dependencies
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         run: pnpm install --frozen-lockfile
 
       - name: Cache Stryker incremental results (restore)
         id: stryker-cache
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apps/desktop/reports/stryker-incremental.json
@@ -369,7 +455,6 @@ jobs:
             stryker-${{ runner.os }}-${{ matrix.label }}-
 
       - name: Run frontend mutation testing (Stryker)
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))
         shell: bash
         env:
           MUTATE_TARGET: ${{ matrix.target }}
@@ -409,7 +494,7 @@ jobs:
           pnpm --dir apps/desktop exec stryker run "${stryker_args[@]}"
 
       - name: Save Stryker incremental results
-        if: always() && (github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',{0},', matrix.label))) && steps.stryker-cache.outcome == 'success' && steps.stryker-cache.outputs.cache-hit != 'true'
+        if: always() && steps.stryker-cache.outcome == 'success' && steps.stryker-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: apps/desktop/reports/stryker-incremental.json
@@ -417,7 +502,8 @@ jobs:
 
   mutate-rust-core:
     name: Rust Core Mutation (${{ matrix.shard }}, Linux x64)
-    if: github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'rust'
+    needs: [plan-matrix]
+    if: (github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'rust') && needs.plan-matrix.outputs.has_rust_core == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -427,7 +513,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        shard: ["0/4", "1/4", "2/4", "3/4"]
+        shard: ${{ fromJson(needs.plan-matrix.outputs.rust_core_shards) }}
     permissions:
       contents: read
     defaults:
@@ -435,14 +521,12 @@ jobs:
         shell: pwsh
     steps:
       - name: Checkout repository
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: Install lld linker
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         shell: bash
         run: |
           set -euo pipefail
@@ -450,18 +534,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends lld
 
       - name: Set up Rust toolchain
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         uses: dtolnay/rust-toolchain@fa51344246423bb1896f389ae2a83b9784ddb363 # 1.97.0
 
       - name: Cache Rust build artifacts
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: "rust-linux-core-v1"
           workspaces: ". -> target"
 
       - name: Install Cargo mutation tools
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: just, cargo-mutants, cargo-nextest
@@ -469,7 +550,6 @@ jobs:
           fallback: none
 
       - name: Run Rust core mutation testing (cargo-mutants)
-        if: github.event_name != 'workflow_dispatch' || inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), format(',rust-core-{0},', matrix.shard)) || contains(format(',{0},', inputs.shard_filter), ',rust-core,')
         env:
           SHARD: ${{ matrix.shard }}
           DIFF_REF: ${{ inputs.diff_ref }}
@@ -489,7 +569,8 @@ jobs:
 
   mutate-rust:
     name: Rust Mutation (Windows x64)
-    if: github.event_name != 'workflow_dispatch' || ((inputs.scope == 'all' || inputs.scope == 'rust') && (inputs.shard_filter == '' || contains(format(',{0},', inputs.shard_filter), ',rust-win,')))
+    needs: [plan-matrix]
+    if: (github.event_name != 'workflow_dispatch' || inputs.scope == 'all' || inputs.scope == 'rust') && needs.plan-matrix.outputs.run_rust_win == 'true'
     runs-on: windows-latest
     timeout-minutes: 60
     env:
@@ -556,12 +637,12 @@ jobs:
     name: Open Issue on Assurance Failure
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    needs: [nightly-hypothesis, mutate-py, mutate-ui, mutate-rust-core, mutate-rust]
+    needs: [plan-matrix, nightly-hypothesis, verify-formal, mutate-py, mutate-ui, mutate-rust-core, mutate-rust]
     if: ${{ failure() }}
     permissions:
       issues: write
     steps:
-      - name: Create failure tracking issue
+      - name: Create or update failure tracking issue
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -571,7 +652,23 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          gh issue create \
-            --repo "${GH_REPO}" \
-            --title "Nightly Assurance failed on ${RUN_REF}" \
-            --body "The Nightly Assurance workflow (${EVENT_NAME}) failed on \`${RUN_REF}\`. See run logs: ${RUN_URL}"
+          issue_title="Nightly Assurance failed on ${RUN_REF}"
+          issues_json="$(gh issue list --repo "${GH_REPO}" --state open --limit 100 --json number,title)"
+          existing_num="$(
+            ISSUE_TITLE="${issue_title}" ISSUES_JSON="${issues_json}" python3 - <<'PY'
+          import json
+          import os
+
+          title = os.environ["ISSUE_TITLE"]
+          for item in json.loads(os.environ["ISSUES_JSON"]):
+              if item.get("title") == title:
+                  print(item["number"])
+                  break
+          PY
+          )"
+          body="The Nightly Assurance workflow (${EVENT_NAME}) failed on \`${RUN_REF}\`. See run logs: ${RUN_URL}"
+          if [ -n "${existing_num}" ]; then
+            gh issue comment "${existing_num}" --repo "${GH_REPO}" --body "${body}"
+          else
+            gh issue create --repo "${GH_REPO}" --title "${issue_title}" --body "${body}"
+          fi
