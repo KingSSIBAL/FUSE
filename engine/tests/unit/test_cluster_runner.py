@@ -2534,7 +2534,7 @@ def test_autotune_probe_bcubed_all_seven_offsets_and_tie_guard(tmp_path: Path, m
                 con,
                 ctx,
                 None,
-                4.5,
+                4.0,
                 "connected_components",
                 "lowest_id",
                 ["src_p"],
@@ -2543,11 +2543,11 @@ def test_autotune_probe_bcubed_all_seven_offsets_and_tie_guard(tmp_path: Path, m
                 None,
                 "clusters",
             )
-            assert probed == [4.5, 1.5, 2.5, 3.5, 5.5, 6.5, 7.5]
-            assert cut0 == 4.5
+            assert probed == [4.0, 1.0, 2.0, 3.0, 5.0, 6.0, 7.0]
+            assert cut0 == 4.0
             assert sum0 is not None
 
-            for win_idx, expected_cut in enumerate((4.5, 1.5, 2.5, 3.5, 5.5, 6.5, 7.5)):
+            for win_idx, expected_cut in enumerate((4.0, 1.0, 2.0, 3.0, 5.0, 6.0, 7.0)):
                 probed.clear()
                 scores_by_call[:] = [0.5] * 7
                 scores_by_call[win_idx] = 0.9
@@ -2557,7 +2557,7 @@ def test_autotune_probe_bcubed_all_seven_offsets_and_tie_guard(tmp_path: Path, m
                     con,
                     ctx,
                     None,
-                    4.5,
+                    4.0,
                     "connected_components",
                     "lowest_id",
                     ["src_p"],
@@ -2622,6 +2622,21 @@ def test_autotune_row_threshold_25000_boundary_params_and_cleanup(
                 con, ctx_bare, None, 1.25, "connected_components", "lowest_id", ["src_k"], False
             )
             assert (th_no_ev, sum_no_ev) == (1.25, None)
+            warns: list[str] = []
+            with monkeypatch.context() as mp:
+                mp.setattr(autotune.logger, "warning", lambda msg, *_a: warns.append(str(msg)))
+                th_no_tr, sum_no_tr = autotune._auto_tune_cluster_threshold(
+                    con,
+                    JobContext("j_nt", "cluster", {"truth_col": "missing_tc"}, st, threading.Event()),
+                    None,
+                    1.5,
+                    "connected_components",
+                    "lowest_id",
+                    ["src_k"],
+                    False,
+                )
+            assert (th_no_tr, sum_no_tr) == (1.5, None)
+            assert warns == []
             con.execute("DROP TABLE scored_pairs")
             th_miss, sum_miss = autotune._auto_tune_cluster_threshold(
                 con, ctx_col, None, 2.5, "connected_components", "lowest_id", ["src_k"], False
@@ -2899,26 +2914,49 @@ def test_execute_run_job_progress_and_autotune_skip(tmp_path: Path, monkeypatch:
             orig_rc(step, chunk, key, cnt, ms)
 
         orig_cp = runner.cluster_predictions
+        seen_out: list[str] = []
 
         def _spy_cp(**kw: Any) -> runner.ClusterSummary:
             seen_thr.append(float(kw["threshold_match_weight"]))
+            seen_out.append(str(kw["output_table"]))
             return orig_cp(**kw)
 
+        from types import SimpleNamespace
+
         with monkeypatch.context() as mp:
+            mp.setattr(exec_mod, "time", SimpleNamespace(perf_counter=iter([0.5, 2.0, 0.5, 2.5, 0.5, 3.0]).__next__))
             mp.setattr(ctx_p, "report_progress", _spy_rp)
             mp.setattr(ctx_p, "record_checkpoint", _spy_rc)
             mp.setattr(runner, "cluster_predictions", _spy_cp)
             runner.run_cluster_job(ctx_p)
 
         assert seen_thr == [2.0]
+        assert len(seen_out[0].rsplit("_", 1)[-1]) == 8
         assert prog_calls == [(0, 100, 10), (50, 100, 5), (80, 100, 2), (100, 100, 0)]
         assert [(s, c, k, n) for s, c, k, n, _ in ckpt_calls] == [
             ("cluster", "0", "clusters", 1),
             ("graph_metrics", "0", "metrics", 1),
             ("persist", "0", "clusters_v1", 1),
         ]
-        assert all(0 <= ms < 60_000 for *_, ms in ckpt_calls)
+        assert [ms for *_, ms in ckpt_calls] == [1500, 2000, 2500]
 
+
+def test_execute_run_job_autotune_skip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover run_cluster_job autotune summary/work_tbl skip branches."""
+    import fused_engine.cluster.runner.execute as exec_mod
+
+    with ProjectStore(tmp_path / "exec_skip") as st:
+        st.initialize_layout("ExecSkip")
+        with st.uow() as s:
+            s.add(Job(id="j_skip", kind="cluster", status="running"))
+            s.add(ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json={}))
+        st.write_config({**st.read_config(), "sources": [{"name": "a"}]})
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'),('2'); "
+                "CREATE TABLE scored_pairs AS SELECT '1' AS unique_id_l, '2' AS unique_id_r, 3.0::DOUBLE AS match_weight;"
+            )
+        orig_cp = runner.cluster_predictions
         with monkeypatch.context() as mp:
             called_count = 0
 
@@ -2940,9 +2978,222 @@ def test_execute_run_job_progress_and_autotune_skip(tmp_path: Path, monkeypatch:
             mp.setattr(
                 exec_mod, "_auto_tune_cluster_threshold", lambda *a, **kw: _fake_auto(*a, create_tbl=False, **kw)
             )
-            runner.run_cluster_job(JobContext("j_prog", "cluster", {"model_version": "v1"}, st, threading.Event()))
+            runner.run_cluster_job(JobContext("j_skip", "cluster", {"model_version": "v1"}, st, threading.Event()))
             assert called_count == 1
             called_count = 0
             mp.setattr(exec_mod, "_auto_tune_cluster_threshold", lambda *a, **kw: _fake_auto(*a, create_tbl=True, **kw))
-            runner.run_cluster_job(JobContext("j_prog", "cluster", {"model_version": "v1"}, st, threading.Event()))
+            runner.run_cluster_job(JobContext("j_skip", "cluster", {"model_version": "v1"}, st, threading.Event()))
             assert called_count == 0
+
+
+def test_execute_store_no_in_memory_and_preset_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _NoInMemStore defaults, non-streaming corr target, SBL ctx=None CL repair, no-nodes CC, and preset guards."""
+    from fused_engine.cluster.runner import execute
+
+    class _NoInMemStore:
+        def read_config(self) -> dict[str, Any]:
+            return {"active_blocking_hash": "bh_new"}
+
+    execute._record_cluster_threshold_preset(object(), "v1", "ltt_auto_accept")
+    with ProjectStore(tmp_path / "preset_miss") as st:
+        st.initialize_layout("PresetMiss")
+        execute._record_cluster_threshold_preset(st, "v_missing", "ltt_auto_accept")
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP TABLE _fused_clustering_edges AS "
+            "SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0::DOUBLE AS match_weight, 0.99::DOUBLE AS match_probability; "
+            "CREATE TABLE src_n (unique_id VARCHAR); INSERT INTO src_n VALUES ('1'),('2');"
+        )
+        ctx_no_mem = JobContext("j_nm", "cluster", {}, _NoInMemStore(), threading.Event())  # type: ignore[arg-type]
+        from fused_engine.cluster.correlation import cluster_correlation_leiden
+
+        seen_corr_out: list[str] = []
+        orig_leiden = cluster_correlation_leiden
+
+        def _spy_leiden(*args: Any, **kwargs: Any) -> Any:
+            seen_corr_out.append(str(kwargs["output_table"]))
+            return orig_leiden(*args, **kwargs)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(execute, "cluster_correlation_leiden", _spy_leiden)
+            execute._execute_correlation_clustering(
+                con, "clusters", None, ctx_no_mem, threshold_match_weight=0.0, cl_pairs=(), ml_pairs=(), seed=42
+            )
+        assert seen_corr_out == ["clusters"]
+        assert _rel_type(con, "clusters") == "BASE TABLE"
+
+        execute._execute_sbl_clustering(
+            con,
+            "cl_sbl_nomem",
+            None,
+            "lowest_id",
+            ctx_no_mem,
+            seed=42,
+            threshold_match_weight=0.0,
+            has_ms=False,
+            cl_pairs=(),
+            ml_pairs=(),
+        )
+        assert _rel_type(con, "cl_sbl_nomem") == "BASE TABLE"
+
+        execute._execute_sbl_clustering(
+            con,
+            "cl_sbl_ctx_none",
+            None,
+            "lowest_id",
+            None,
+            seed=42,
+            threshold_match_weight=0.0,
+            has_ms=False,
+            cl_pairs=[("1", "2")],
+            ml_pairs=(),
+        )
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM cl_sbl_ctx_none").fetchall()}) == 2
+
+        execute._execute_clustering_mode(con, "cl_cc_nonodes", None, False, "lowest_id", None)
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM cl_cc_nonodes").fetchall()}) == 1
+
+        pq_old = tmp_path / "pairs" / "bh_old" / "scored" / "v1" / "p.parquet"
+        pq_old.parent.mkdir(parents=True)
+        con.execute(
+            f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 6.0::DOUBLE AS match_weight) TO '{pq_old.as_posix()}'"
+        )
+        con.execute(f"CREATE OR REPLACE VIEW scored_pairs AS SELECT * FROM read_parquet('{pq_old.as_posix()}')")
+        sm_nm = runner.cluster_predictions(con, output_table="cl_nm_stale", input_tables=["src_n"], ctx=ctx_no_mem)
+        assert sm_nm.total_clusters == 1
+    finally:
+        con.close()
+
+
+def test_execute_thresholds_cleanup_edges_cache_and_job_defaults(tmp_path: Path) -> None:
+    """Kill remaining execute.py mutants: negative corr split, default 0.0, z_unknown V-graph, 1-node, temp cleanup, and edges cache."""
+    with ProjectStore(tmp_path / "exec_rem") as st:
+        st.initialize_layout("ExecRem")
+        with st.uow() as s:
+            s.add(Job(id="j_rem", kind="cluster", status="running"))
+        st.write_config({**st.read_config(), "sources": [{"name": "a"}], "truth_col": "gt_c"})
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR, gt_c VARCHAR); "
+                "INSERT INTO src_a VALUES ('1','e1'),('2','e1'),('3','e2'),('4','e2'); "
+                "CREATE TABLE src_one (unique_id VARCHAR); INSERT INTO src_one VALUES ('1'); "
+                "CREATE TABLE ed_corr_neg (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO ed_corr_neg VALUES ('1','2',5.0),('2','3',1.0),('1','3',-10.0); "
+                "CREATE TABLE ed_def (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO ed_def VALUES ('1','2',0.5),('3','4',-0.5); "
+                "CREATE TABLE ed_v (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO ed_v VALUES ('1','2',5.0),('1','3',5.0); "
+                "CREATE TABLE ed_ms_src (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO ed_ms_src VALUES ('a','1','a','2',5.0);"
+            )
+            runner.cluster_predictions(
+                con,
+                scored_table="ed_corr_neg",
+                threshold_match_weight=0.0,
+                output_table="cl_cn",
+                method="correlation_clustering",
+                input_tables=["src_a"],
+            )
+            cm_cn = dict(con.execute("SELECT unique_id, cluster_id FROM cl_cn").fetchall())
+            assert cm_cn["1"] == cm_cn["2"] != cm_cn["3"]
+
+            runner.cluster_predictions(con, scored_table="ed_def", output_table="cl_def", input_tables=["src_a"])
+            cm_def = dict(con.execute("SELECT unique_id, cluster_id FROM cl_def").fetchall())
+            assert cm_def["1"] == cm_def["2"]
+            assert cm_def["3"] != cm_def["4"]
+
+            sm_zu = runner.cluster_predictions(
+                con,
+                scored_table="ed_v",
+                threshold_match_weight=0.0,
+                output_table="cl_zu",
+                method="z_unknown",
+                input_tables=["src_a"],
+            )
+            assert (sm_zu.method, sm_zu.total_clusters) == ("connected_components", 2)
+
+            sm_one = runner.cluster_predictions(con, output_table="cl_one", input_tables=["src_one"])
+            assert sm_one.max_cluster_size == 1
+
+            sm_ms = runner.cluster_predictions(
+                con,
+                scored_table="ed_ms_src",
+                threshold_match_weight=0.0,
+                output_table="cl_single_src",
+                input_tables=["src_a"],
+            )
+            cm_ms = dict(con.execute("SELECT unique_id, cluster_id FROM cl_single_src").fetchall())
+            assert sm_ms.total_clusters == 3
+            assert cm_ms["1"] == cm_ms["2"]
+
+            for tbl in (
+                "_fused_clustering_edges",
+                "_fused_active_edges_noself",
+                "_fused_active_nodes",
+                "_fused_cc_nodes",
+            ):
+                assert not sqlutil.table_exists(con, tbl)
+
+            pq_cc = st.pairs_dir / "bh_cc" / "scored" / "v1" / "part.parquet"
+            pq_cc.parent.mkdir(parents=True)
+            con.execute(
+                f"COPY (SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0::DOUBLE AS match_weight) TO '{pq_cc.as_posix()}'"
+            )
+            runner.cluster_predictions(
+                con,
+                scored_dir=[pq_cc],
+                threshold_match_weight=0.0,
+                output_table="cl_cc_pq",
+                input_tables=["src_a"],
+                ctx=JobContext("j_rem", "cluster", {"model_version": "v1"}, st, threading.Event()),
+            )
+            assert list(st.cache_dir.glob("edges_bh_cc_v1_above_min.parquet"))
+        finally:
+            con.close()
+
+
+def test_execute_run_job_defaults_and_truth_col_resolution(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill run_cluster_job default threshold/model_version and truth_col resolution mutants."""
+    with ProjectStore(tmp_path / "exec_job_def") as st:
+        st.initialize_layout("ExecJobDef")
+        with st.uow() as s:
+            s.add(Job(id="j_def", kind="cluster", status="running"))
+        st.write_config({**st.read_config(), "sources": [{"name": "a"}], "truth_col": "gt_c"})
+        with contextlib.closing(st.get_duckdb_cursor()) as con:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR, gt_c VARCHAR); "
+                "INSERT INTO src_a VALUES ('1','e1'),('2','e1'),('3','e2'),('4','e2'); "
+                "CREATE TABLE scored_pairs AS SELECT '1' AS unique_id_l, '2' AS unique_id_r, -0.5::DOUBLE AS match_weight UNION ALL SELECT '3','4',0.5;"
+            )
+
+        runner.run_cluster_job(JobContext("j_def", "cluster", {"auto_threshold": False}, st, threading.Event()))
+        assert (st.cache_dir / "clusters_v0001.parquet").is_file()
+        with contextlib.closing(st.get_duckdb_cursor()) as chk:
+            cm_job1 = dict(chk.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert cm_job1["1"] != cm_job1["2"]
+            assert cm_job1["3"] == cm_job1["4"]
+
+        from fused_engine.cluster.metrics import compute_cluster_graph_metrics
+
+        seen_truth_cols: list[str | None] = []
+        orig_gm = compute_cluster_graph_metrics
+
+        def _spy_gm(**kw: Any) -> Any:
+            seen_truth_cols.append(kw.get("truth_col"))
+            return orig_gm(**kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(runner, "compute_cluster_graph_metrics", _spy_gm)
+            for p_extra in (
+                {"threshold": None, "threshold_match_weight": None, "auto_threshold": False},
+                {"threshold": 0.0, "truth_col": "gt_c"},
+            ):
+                runner.run_cluster_job(JobContext("j_def", "cluster", p_extra, st, threading.Event()))
+            st.write_config({**st.read_config(), "truth_col": None})
+            runner.run_cluster_job(
+                JobContext("j_def", "cluster", {"threshold": 0.0, "truth_column": "gt_c"}, st, threading.Event())
+            )
+        assert seen_truth_cols == ["gt_c", "gt_c", "gt_c"]
