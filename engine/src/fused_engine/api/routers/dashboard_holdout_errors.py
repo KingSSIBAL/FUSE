@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 from fused_engine.api.deps import find_scored_source, mount_scored_table
 from fused_engine.cluster.runner import clean_truth_expr, resolve_all_truth_tables, verify_truth_cluster_cardinality
 from fused_engine.sqlutil import (
+    canon_src_sql,
     canonical_source_name,
     describe_cols,
     escape_identifier,
@@ -16,6 +17,7 @@ from fused_engine.sqlutil import (
     resolve_input_tables,
     resolve_link_type,
     resolve_pair_id_col,
+    sql_str,
 )
 
 if TYPE_CHECKING:
@@ -43,8 +45,8 @@ def cfg_truth_link_type(con: Any, cfg: Mapping[str, Any] | None, *, fallback_tab
 
 def _scored_needs_source_join(con: Any, scored_table: str, truth_srcs: Sequence[str]) -> bool:
     q_sp = escape_identifier(scored_table)
-    sl_c = "NULLIF(regexp_replace(LOWER(TRIM(CAST(source_dataset_l AS VARCHAR))), '^(norm_|src_)', ''), '')"
-    sr_c = "NULLIF(regexp_replace(LOWER(TRIM(CAST(source_dataset_r AS VARCHAR))), '^(norm_|src_)', ''), '')"
+    sl_c = f"NULLIF({canon_src_sql('source_dataset_l', default_empty=None)}, '')"
+    sr_c = f"NULLIF({canon_src_sql('source_dataset_r', default_empty=None)}, '')"
     t_list = sorted({s for s in truth_srcs if s})
     if t_list:
         cond = (
@@ -72,12 +74,11 @@ def _truth_table_src_info(
 ) -> tuple[str, str, str, list[str], bool]:
     verify_fn(con, tbl, truth_col=t_col, link_type=link_type)
     t_cols = {c.lower(): c for c in describe_cols(con, tbl)}
-    src_lit = tbl.replace("'", "''")
-    tbl_src_sql = f"regexp_replace(LOWER('{src_lit}'), '^(src_|norm_)', '')"
+    tbl_src_sql = canon_src_sql(sql_str(tbl), default_empty=None)
     if "source_dataset" not in t_cols:
         return tbl_src_sql, u_col, t_col, [canonical_source_name(tbl, lower=True)], False
     q_sd = escape_identifier(t_cols["source_dataset"])
-    sd_clean = f"NULLIF(regexp_replace(LOWER(TRIM(CAST({q_sd} AS VARCHAR))), '^(src_|norm_)', ''), '')"
+    sd_clean = f"NULLIF({canon_src_sql(q_sd, default_empty=None)}, '')"
     src_expr = f"COALESCE({sd_clean}, {tbl_src_sql})"
     distinct_srcs = [
         str(r[0])
@@ -132,25 +133,26 @@ def _build_benchmark_errors_sql(
         )
     part_cols = "src_key, uid" if use_src_join else "uid"
     join_l = (
-        f"CAST({q_uid_l} AS VARCHAR) = tl.uid AND regexp_replace(LOWER(CAST(s.source_dataset_l AS VARCHAR)), '^(src_|norm_)', '') = tl.src_key"
+        f"CAST({q_uid_l} AS VARCHAR) = tl.uid AND {canon_src_sql('s.source_dataset_l', default_empty=None)} = tl.src_key"
         if use_src_join
         else f"CAST({q_uid_l} AS VARCHAR) = tl.uid"
     )
     join_r = (
-        f"CAST({q_uid_r} AS VARCHAR) = tr.uid AND regexp_replace(LOWER(CAST(s.source_dataset_r AS VARCHAR)), '^(src_|norm_)', '') = tr.src_key"
+        f"CAST({q_uid_r} AS VARCHAR) = tr.uid AND {canon_src_sql('s.source_dataset_r', default_empty=None)} = tr.src_key"
         if use_src_join
         else f"CAST({q_uid_r} AS VARCHAR) = tr.uid"
     )
     not_self = "NOT (tl.src_key = tr.src_key AND tl.uid = tr.uid)" if use_src_join else "tl.uid != tr.uid"
     src_cols = "CAST(s.source_dataset_l AS VARCHAR), CAST(s.source_dataset_r AS VARCHAR)" if has_sources else "'', ''"
+    mw_d = "CAST(s.match_weight AS DOUBLE)"
     return (
         f"WITH raw_truth AS ({' UNION ALL '.join(union_parts)}), "  # noqa: S608
         f"dedup_truth AS (SELECT src_key, uid, raw_cid FROM raw_truth QUALIFY ROW_NUMBER() OVER (PARTITION BY {part_cols} ORDER BY raw_cid) = 1), "
         f"truth_nodes AS (SELECT src_key, uid, COALESCE(raw_cid, '__singleton_truth__' || src_key || ':' || uid) AS truth_cid FROM dedup_truth) "
-        f"SELECT CAST({q_uid_l} AS VARCHAR), CAST({q_uid_r} AS VARCHAR), COALESCE(s.match_weight, 0.0)::DOUBLE, (tl.truth_cid = tr.truth_cid) AS is_tm, {src_cols}, COUNT(*) OVER () "
+        f"SELECT CAST({q_uid_l} AS VARCHAR), CAST({q_uid_r} AS VARCHAR), {mw_d}, (tl.truth_cid = tr.truth_cid) AS is_tm, {src_cols}, COUNT(*) OVER () "
         f"FROM {escape_identifier(scored_table)} s INNER JOIN truth_nodes tl ON {join_l} INNER JOIN truth_nodes tr ON {join_r} "
-        f"WHERE {not_self} AND ((s.match_weight >= ? AND tl.truth_cid != tr.truth_cid) OR (s.match_weight < ? AND tl.truth_cid = tr.truth_cid)) "
-        f"ORDER BY ABS(COALESCE(s.match_weight, 0.0) - ?) ASC, CAST({q_uid_l} AS VARCHAR) ASC, CAST({q_uid_r} AS VARCHAR) ASC LIMIT 100"
+        f"WHERE {not_self} AND isfinite({mw_d}) AND (({mw_d} >= ? AND tl.truth_cid != tr.truth_cid) OR ({mw_d} < ? AND tl.truth_cid = tr.truth_cid)) "
+        f"ORDER BY ABS({mw_d} - ?) ASC, CAST({q_uid_l} AS VARCHAR) ASC, CAST({q_uid_r} AS VARCHAR) ASC LIMIT 100"
     )
 
 

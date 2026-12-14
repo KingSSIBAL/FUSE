@@ -1181,3 +1181,38 @@ async def test_create_project_existing_config_seed_preservation_and_noop(client:
     finally:
         await client.post("/api/v1/projects/close")
         set_active_store(None)
+
+
+@pytest.mark.asyncio
+async def test_f028_link_mode_change_invalidates_normalize_stage_and_purges_norm_artifacts(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify F-028: PUT /api/v1/projects/settings invalidates normalize stage and drops stale norm_<source> artifacts on link_mode change."""
+    from fused_engine.sqlutil import table_exists
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, name VARCHAR); INSERT INTO src_a VALUES (1, 'Acme');")
+    con.execute("CREATE TABLE src_b (unique_id INT, name VARCHAR); INSERT INTO src_b VALUES (2, 'Beta');")
+    temp_project_store.write_parquet_atomic(
+        "SELECT 1 AS unique_id, 'acme' AS name",
+        temp_project_store.cache_dir / "norm_a.parquet",
+        con=con,
+        mount_view_as="norm_a",
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}, {"name": "b"}]}
+    )
+    for stage in ("ingest", "normalize", "blocking", "training"):
+        temp_project_store.mark_stage_done(stage)
+
+    resp = await client.put("/api/v1/projects/settings", json={"link_mode": "link_only"})
+    assert resp.status_code == 200
+    assert resp.json()["link_mode"] == "link_only"
+
+    stages = temp_project_store.get_stage_state()
+    assert stages["ingest"]["status"] == "done"
+    assert stages["normalize"]["status"] == "stale"
+    assert stages["blocking"]["status"] == "stale"
+    assert stages["training"]["status"] == "stale"
+    assert not table_exists(con, "norm_a")
+    assert not (temp_project_store.cache_dir / "norm_a.parquet").exists()

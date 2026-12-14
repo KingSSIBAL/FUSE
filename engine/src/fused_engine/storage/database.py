@@ -201,6 +201,20 @@ def _add_col(conn: Connection, tbl: str, col: str, ddl: str) -> None:
         conn.execute(text(f"ALTER TABLE {tbl} ADD COLUMN {col} {ddl}"))
 
 
+def _norm_view_sql(sql: str) -> str:
+    return " ".join(sql.replace("IF NOT EXISTS ", "").strip().rstrip(";").split())
+
+
+def _ensure_current_views(engine: Engine) -> None:
+    expected = _norm_view_sql(CREATE_LABELS_CURRENT_VIEW_SQL)
+    with engine.connect() as conn:
+        row = conn.execute(text("SELECT sql FROM sqlite_master WHERE type='view' AND name='labels_current'")).fetchone()
+    if row is not None and isinstance(row[0], str) and _norm_view_sql(row[0]) == expected:
+        return
+    with engine.begin() as tx:
+        _recreate_views(tx)
+
+
 def _recreate_views(conn: Connection) -> None:
     for stmt in (
         "DROP VIEW IF EXISTS labels_current",
@@ -360,6 +374,7 @@ def run_migrations(engine: Engine, sqlite_path: Path | None = None) -> str:
             remediation="Upgrade FUSE to open this project.",
         )
     if _vtuple(cur) == _vtuple(CURRENT_SCHEMA_VERSION):
+        _ensure_current_views(engine)
         return cur
     raw_snap = _snapshot_pre_migrate_raw(sqlite_path)
     try:

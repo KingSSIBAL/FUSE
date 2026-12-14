@@ -2266,3 +2266,49 @@ def test_cluster_detail_no_match_weight_tiebreak_and_empty_topo_edges(temp_proje
     assert det_empty["edges"] == []
     assert det_empty["is_ktruss_hairball"] is False
     assert det_empty["maxst_bottleneck_confidence"] is None
+
+
+@pytest.mark.asyncio
+async def test_f011_clusters_page_and_detail_guard_nan_probability_and_weight(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify F-011: NaN match_probability is not promoted to 1.0 and NaN match_weight never leaks into cluster topology/stats."""
+    import math
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v0001 (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters_v0001 VALUES "
+        "('c_nan_mp', '1'), ('c_nan_mp', '2'), "
+        "('c_nan_mw', '3'), ('c_nan_mw', '4'); "
+        "CREATE TABLE scored_v0001 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_v0001 VALUES "
+        "('1', '2', 0.0, 'NaN'::DOUBLE), "
+        "('3', '4', 'NaN'::DOUBLE, 'NaN'::DOUBLE);"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "active_model_version": "v0001", "sources": [{"name": "s"}]}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, threshold_weight=-1.0, applied=True))
+        s.commit()
+
+    r_page = await client.get("/api/v1/outputs/clusters", params={"model_version": "v0001"})
+    assert r_page.status_code == 200
+    by_id = {c["cluster_id"]: c for c in r_page.json()}
+    # c_nan_mp has match_weight=0.0 -> fallback prob=0.5 (MUST NOT be promoted to 1.0)
+    assert by_id["c_nan_mp"]["maxst_bottleneck_confidence"] == pytest.approx(0.5)
+    # c_nan_mw has only a NaN weight edge -> excluded by isfinite guard (no NaN leak)
+    assert by_id["c_nan_mw"]["maxst_bottleneck_confidence"] == pytest.approx(0.0)
+    assert math.isfinite(by_id["c_nan_mw"]["maxst_bottleneck_confidence"])
+
+    r_det = await client.get("/api/v1/outputs/clusters/c_nan_mp", params={"model_version": "v0001"})
+    assert r_det.status_code == 200
+    det = r_det.json()
+    assert det["maxst_bottleneck_confidence"] == pytest.approx(0.5)
+    assert det["min_weight"] == pytest.approx(0.0)
+
+    r_det_mw = await client.get("/api/v1/outputs/clusters/c_nan_mw", params={"model_version": "v0001"})
+    assert r_det_mw.status_code == 200
+    assert r_det_mw.json()["edges"] == []
+    assert r_det_mw.json()["min_weight"] is None

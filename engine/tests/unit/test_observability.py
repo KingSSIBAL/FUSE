@@ -778,3 +778,72 @@ def test_cache_pure_frozen_zero_copy_fast_path_and_nested_thaw_isolation() -> No
     assert m_hit1._needs_thaw is True
     assert isinstance(m_hit1[0], cache_mod._FrozenDict)
     assert m_hit1[0]._needs_thaw is True
+
+
+def test_f007_and_f027_token_redaction_and_linear_sql_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-007 (JSON-quoted/escaped/dict-keyed FUSED_TOKEN) and F-027 (parity-inversion, apostrophes, linear $tag$)."""
+    monkeypatch.delenv("FUSED_TOKEN", raising=False)
+
+    # F-007: JSON-quoted, JSON-escaped, single-quoted, unterminated, and dict-keyed FUSED_TOKEN (even with env unset)
+    for raw, secret in (
+        ('{"FUSED_TOKEN": "tok_json_secret_1", "ok": 1}', "tok_json_secret_1"),
+        (r"{\"FUSED_TOKEN\": \"tok_esc_\"secret_2\"}", "tok_esc_"),
+        ("{'fused_token': 'tok_sq_secret_3'}", "tok_sq_secret_3"),
+        ('FUSED_TOKEN="tok_unterm_4\nkeep_next_line', "tok_unterm_4"),
+        ("Bearer token.secret_5", "token.secret_5"),
+    ):
+        scrubbed = scrub_pii_paths_and_tokens(raw)
+        assert secret not in scrubbed
+        assert "[REDACTED_TOKEN]" in scrubbed
+    assert "keep_next_line" in scrub_pii_paths_and_tokens('FUSED_TOKEN="tok_unterm_4\nkeep_next_line')
+
+    dict_scrubbed = scrub_value(
+        {
+            "FUSED_TOKEN": "plain_secret_6",
+            " fused_token ": {"nested": [1, "secret_7"]},
+            "Fused_Token": 987654321,
+            "alice@example.com": "ok_val",
+        }
+    )
+    assert dict_scrubbed["FUSED_TOKEN"] == "[REDACTED_TOKEN]"
+    assert dict_scrubbed[" fused_token "] == "[REDACTED_TOKEN]"
+    assert dict_scrubbed["Fused_Token"] == "[REDACTED_TOKEN]"
+    assert "alice@example.com" not in dict_scrubbed
+    assert dict_scrubbed["[REDACTED_EMAIL]"] == "ok_val"
+
+    # F-027: apostrophe guard, cross-newline parity inversion, and dollar-quote parity inversion
+    sql_cases = [
+        ("Error: don't fail on 'AliceSecret'", "Error: don't fail on '?'"),
+        ("a 'unclosed\nb 'AliceSecret'\nc", "a '?'\nb '?'\nc"),
+        ("a 'unclosed\nb ' secret PII", "a '?'\nb '?'"),
+        ("a 'unclosed\nb 'AS secret", "a '?'\nb '?'"),
+        ("WHERE a = 'line1\nline2' AND b = 'ok'", "WHERE a = '?' AND b = '?'"),
+        ("WHERE a = 'line1\n' AND b = 'ok'", "WHERE a = '?' AND b = '?'"),
+        ("WHERE a = 'line1\nline2'AS full_name", "WHERE a = '?'AS full_name"),
+        ("a 'unclosed\nb 'secret PII' c 'unclosed2", "a '?'\nb '?' c '?'"),
+        ("a 'unclosed\nb ' secret PII' c 'unclosed2", "a '?'\nb '?' c '?'"),
+        ("a $$unclosed\nb $$secret PII$$ c $$unclosed2", "a '?'\nb '?' c '?'"),
+        ("a 'unclosed\nINFO: 'secret PII' and users' data", "a '?'\nINFO: '?' and users' data"),
+        ("a 'unclosed\nINFO: don't touch 'secret'", "a '?'\nINFO: don't touch '?'"),
+        ("a E'unclosed\nb ' AND secret\\' AND x = 'ok'", "a '?'\nb '?' AND x = '?'"),
+        ("a 'unclosed\nb 'secret'AS alias", "a '?'\nb '?'AS alias"),
+        ("SELECT $foo$secret$a$foo$, keep_col", "SELECT '?', keep_col"),
+        ("SELECT $$$secret$$, keep_col", "SELECT '?', keep_col"),
+        ("SELECT $$line1\nx$$ my_alias", "SELECT '?' my_alias"),
+        ("a $$unclosed\nb $$$$ c", "a '?'\nb '?' c"),
+        ("a $$unclosed\nb $$closed$$ c", "a '?'\nb '?' c"),
+        ("a $$unclosed\nb $$also_unclosed", "a '?'\nb '?'"),
+        ("a 'abc\n''\nKEEP", "a '?'\n'?'\nKEEP"),
+        ("WHERE n = 'O\\'Brien' AND m = 'O''Brien'", "WHERE n = '?' AND m = '?'"),
+    ]
+    for raw_sql, expected_sql in sql_cases:
+        assert redact_sql_literals(raw_sql) == expected_sql, f"raw={raw_sql!r}"
+
+    # F-027: O(N) performance on 5,000 distinct unclosed $tag$ tokens
+    many_tags = "\n".join(f"a $t{i}$secret_{i}" for i in range(5000))
+    t0 = time.perf_counter()
+    redacted_many = redact_sql_literals(many_tags)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0
+    assert "secret_0" not in redacted_many
+    assert "secret_4999" not in redacted_many

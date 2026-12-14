@@ -1104,3 +1104,44 @@ async def test_f090_certify_ltt_uses_store_update_config_without_clobber(
     cfg_after = temp_project_store.read_config()
     assert cfg_after["concurrent_marker"] == "kept"
     assert cfg_after["ltt"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_f009_label_csv_import_preserves_gt64bit_and_int_ids_with_canonical_order(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify F-009: CSV label import avoids DOUBLE inference and preserves arbitrary-precision canonical pair ordering."""
+    csv_path = tmp_path / "gt64_labels.csv"
+    csv_path.write_text(
+        "unique_id_l,unique_id_r,source_dataset_l,source_dataset_r,clerical_match_score\n"
+        "100000000000000000000,99999999999999999999,input_src_A,NORM_A,1.0\n"
+        "99999999999999999999,100000000000000000000,a,a,1.0\n"
+        "12345678901234567890,1,a,a,1.0\n"
+        "2,3,a,a,0.0\n"
+        "1,-12345678901234567890,a,a,1.0\n"
+        "-10000000000000000000,-20000000000000000000,a,a,0.0\n"
+        "abc,12345678901234567890,a,a,1.0\n",
+        encoding="utf-8",
+    )
+
+    resp = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(csv_path), "label_set_name": "gt64_set"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["imported_count"] == 6
+    assert body["skipped_count"] == 1
+
+    with temp_project_store.get_sqlite_session() as sess:
+        rows = [
+            (r.src_l, r.uid_l, r.src_r, r.uid_r, r.clerical_match_score)
+            for r in sess.query(Label).filter(Label.label_set_id == body["label_set_id"]).all()
+        ]
+    assert set(rows) == {
+        ("a", "99999999999999999999", "a", "100000000000000000000", 1.0),
+        ("a", "1", "a", "12345678901234567890", 1.0),
+        ("a", "2", "a", "3", 0.0),
+        ("a", "-12345678901234567890", "a", "1", 1.0),
+        ("a", "-20000000000000000000", "a", "-10000000000000000000", 0.0),
+        ("a", "12345678901234567890", "a", "abc", 1.0),
+    }

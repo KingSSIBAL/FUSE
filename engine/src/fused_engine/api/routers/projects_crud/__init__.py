@@ -439,7 +439,7 @@ def update_project_settings(
     link_changed, seed_changed, updated_cfg = store.update_config(_mutate)
     if link_changed:
         with contextlib.suppress(Exception):
-            store.invalidate_downstream_stages("normalize", reason=f"Link mode changed to '{updated_cfg['link_mode']}'")
+            store.invalidate_normalization_artifacts(reason=f"Link mode changed to '{updated_cfg['link_mode']}'")
     if seed_changed:
         mark_seed_dependents_stale(store, int(updated_cfg["seed"]), clear_caches=False)
     with contextlib.suppress(Exception):

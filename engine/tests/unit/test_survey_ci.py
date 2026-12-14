@@ -160,3 +160,17 @@ def test_property_joint_ws_matches_exact_greedy_waterfill(strata: list[tuple[int
     caps = [min(n - nh, 4) for n, nh in strata]
     got = wendell_schmee_joint_upper([(float(n), nh) for n, nh in strata], alpha=0.025, caps=[float(c) for c in caps])
     assert got == pytest.approx(_exact_greedy_ws(strata, caps, alpha=0.025))
+
+
+def test_f012_joint_ws_large_multistratum_pair_spaces_finish_fast_and_accurately() -> None:
+    """Verify F-012: wendell_schmee_joint_upper finishes in bounded O(K log N) time on huge multi-stratum pair spaces."""
+    import time
+
+    t0 = time.perf_counter()
+    for strata in ([(1e12, 10), (1e12, 10)], [(1e15, 5), (1e15, 10)], [(1e15, 1), (2e15, 2), (5e15, 5)]):
+        upper = wendell_schmee_joint_upper(strata, alpha=0.025)
+        single_max = max(wendell_schmee_joint_upper([s], alpha=0.025) for s in strata)
+        assert math.isfinite(upper)
+        assert upper >= single_max - 1.0
+        assert upper <= sum(n - nh for n, nh in strata)
+    assert time.perf_counter() - t0 < 2.0

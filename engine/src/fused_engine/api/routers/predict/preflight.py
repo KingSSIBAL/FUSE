@@ -131,7 +131,8 @@ def _estimate_scored_threshold(
     cfg: dict[str, Any] | None = None,
 ) -> tuple[int, int, int]:
     quoted, uid_l, uid_r = _scored_endpoint_sql(con, scored_tbl, cfg if cfg is not None else store.read_config())
-    pairs_row = con.execute(f"SELECT COUNT(*) FROM {quoted} WHERE match_weight >= ?", [thresh_val]).fetchone()  # noqa: S608
+    mw_cond = "isfinite(CAST(match_weight AS DOUBLE)) AND CAST(match_weight AS DOUBLE) >= ?"
+    pairs_row = con.execute(f"SELECT COUNT(*) FROM {quoted} WHERE {mw_cond}", [thresh_val]).fetchone()  # noqa: S608
     est_pairs = int(pairs_row[0] or 0) if pairs_row else 0
     edge_limit = int(_pkg_attr("_PREFLIGHT_EXACT_EDGE_LIMIT", _PREFLIGHT_EXACT_EDGE_LIMIT))
     fast = est_pairs > edge_limit
@@ -140,7 +141,7 @@ def _estimate_scored_threshold(
         return 0, 0, total_nodes
     if fast:
         row = con.execute(
-            f"SELECT approx_count_distinct(u) FROM (SELECT unnest([{uid_l}, {uid_r}]) AS u FROM {quoted} WHERE match_weight >= ? AND {uid_l} != {uid_r}) WHERE u IS NOT NULL",  # noqa: S608
+            f"SELECT approx_count_distinct(u) FROM (SELECT unnest([{uid_l}, {uid_r}]) AS u FROM {quoted} WHERE {mw_cond} AND {uid_l} != {uid_r}) WHERE u IS NOT NULL",  # noqa: S608
             [thresh_val],
         ).fetchone()
         active_cnt = int(row[0] or 0) if row else 0
@@ -149,7 +150,7 @@ def _estimate_scored_threshold(
         est_clusters = 0 if active_cnt == 0 else max(1, round(active_cnt / 2))
     else:
         stat_row = con.execute(
-            f"WITH RECURSIVE raw_edges AS (SELECT {uid_l} AS u, {uid_r} AS v FROM {quoted} WHERE match_weight >= ?), "  # noqa: S608
+            f"WITH RECURSIVE raw_edges AS (SELECT {uid_l} AS u, {uid_r} AS v FROM {quoted} WHERE {mw_cond}), "  # noqa: S608
             "dedup_edges AS (SELECT LEAST(u, v) AS u, GREATEST(u, v) AS v FROM raw_edges WHERE u != v GROUP BY 1, 2), "
             "sym_edges AS (SELECT u AS src, v AS dst FROM dedup_edges UNION ALL SELECT v AS src, u AS dst FROM dedup_edges), "
             "comp(n, c) USING KEY (n) AS (SELECT src AS n, MIN(LEAST(src, dst)) AS c FROM sym_edges GROUP BY src UNION "

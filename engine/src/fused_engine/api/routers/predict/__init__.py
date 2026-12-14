@@ -373,6 +373,12 @@ def preview_scored_pairs(
                 if "match_probability" in cols
                 else (escape_identifier("probability") if "probability" in cols else "0.5")
             )
+            w_fin = f"CASE WHEN isfinite(CAST({w_expr} AS DOUBLE)) THEN CAST({w_expr} AS DOUBLE) ELSE NULL END"
+            p_fin = f"CASE WHEN isfinite(CAST({p_expr} AS DOUBLE)) THEN LEAST(1.0, GREATEST(0.0, CAST({p_expr} AS DOUBLE))) ELSE NULL END"
+            p_fallback = (
+                f"CASE WHEN {w_fin} IS NOT NULL "
+                f"THEN 1.0 / (1.0 + POW(2.0, -LEAST(60.0, GREATEST(-60.0, {w_fin})))) ELSE 0.5 END"
+            )
             sl_expr = (
                 f"CAST({escape_identifier('source_dataset_l')} AS VARCHAR)" if "source_dataset_l" in cols else "NULL"
             )
@@ -380,7 +386,9 @@ def preview_scored_pairs(
                 f"CAST({escape_identifier('source_dataset_r')} AS VARCHAR)" if "source_dataset_r" in cols else "NULL"
             )
             cal_expr = (
-                f"CAST({escape_identifier('calibrated_probability')} AS DOUBLE)"
+                f"CASE WHEN isfinite(CAST({escape_identifier('calibrated_probability')} AS DOUBLE)) "
+                f"THEN LEAST(1.0, GREATEST(0.0, CAST({escape_identifier('calibrated_probability')} AS DOUBLE))) "
+                f"ELSE NULL::DOUBLE END"
                 if "calibrated_probability" in cols
                 else "NULL::DOUBLE"
             )
@@ -390,7 +398,7 @@ def preview_scored_pairs(
                 else ("read_parquet(?, union_by_name=true)", [paths, int(limit), int(offset)])
             )
             rel = con.execute(
-                f"SELECT {id_l} AS join_key_l, {id_r} AS join_key_r, COALESCE(CAST({w_expr} AS DOUBLE), 0.0) AS match_weight, COALESCE(CAST({p_expr} AS DOUBLE), 0.5) AS match_probability, {sl_expr} AS source_dataset_l, {sr_expr} AS source_dataset_r, {cal_expr} AS calibrated_probability FROM {source_from} ORDER BY match_weight DESC, join_key_l ASC, join_key_r ASC, source_dataset_l ASC NULLS FIRST, source_dataset_r ASC NULLS FIRST LIMIT ? OFFSET ?",  # noqa: S608
+                f"SELECT {id_l} AS join_key_l, {id_r} AS join_key_r, COALESCE({w_fin}, 0.0) AS match_weight, COALESCE({p_fin}, {p_fallback}) AS match_probability, {sl_expr} AS source_dataset_l, {sr_expr} AS source_dataset_r, {cal_expr} AS calibrated_probability FROM {source_from} ORDER BY {w_fin} DESC NULLS LAST, join_key_l ASC, join_key_r ASC, source_dataset_l ASC NULLS FIRST, source_dataset_r ASC NULLS FIRST LIMIT ? OFFSET ?",  # noqa: S608
                 params,
             )
             arrow_rows = (

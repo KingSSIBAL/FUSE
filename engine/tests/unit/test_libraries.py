@@ -632,6 +632,17 @@ def test_f056_import_csv_enforces_extension_allowlist_and_vt_ff_formula_sanitiza
         ok_file.write_text("term,canonical\ncorp_ok,Corporation OK\n", encoding="utf-8")
         assert st.import_csv(ok_file, category="ext_ok") == 1
 
+    # F-032: real tab-delimited .tsv and .tab files (including comma-containing variants) must import 100% of rows
+    for tsv_name, term_key in (("real.tsv", "inc_tsv"), ("real.tab", "inc_tab")):
+        tsv_file = tmp_path / tsv_name
+        tsv_file.write_text(
+            f"term\tcanonical\tvariants\n{term_key}\tIncorporated\t{term_key}.,corp\n", encoding="utf-8"
+        )
+        assert st.import_csv(tsv_file, category="tsv_cat") == 1
+        mapping = st.get_canonical_mapping("tsv_cat")
+        assert mapping[term_key] == "Incorporated"
+        assert mapping["corp"] == "Incorporated"
+
     assert lib_mod._sanitize_formula("\x0b=CMD()") == "'\x0b=CMD()"
     assert lib_mod._sanitize_formula("\x0c+1") == "'\x0c+1"
     assert lib_mod._sanitize_formula("\u00a0=HYPERLINK()") == "'\u00a0=HYPERLINK()"
