@@ -1814,3 +1814,475 @@ def test_slt_html_render_branches_orient_pcols_fbp_and_column_visibility(monkeyp
         nonce="nm_sp",
     )
     assert 'FUSE_VISIBLE_COLUMNS = ["first_name"]' in html_nomatch
+
+
+def test_typing_batch_tf_cleanup_link_type_and_schema_tables(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving typing_batch.py mutants in TF lookup, cleanup, link_type, _wide_linker, and _linker_schema_types."""
+    from types import SimpleNamespace
+
+    from fused_engine.splink_layer.slt_scoring import typing_batch as tb_mod
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tf_fn AS SELECT 'A' AS fn, 1.0::DOUBLE AS tf_fn;")
+    con.execute("CREATE TABLE tf_sn AS SELECT 'S' AS sn, 1.0::DOUBLE AS tf_sn;")
+    monkeypatch.setattr(_compat, "linker_tf_column_names", lambda _lnk: ["fn", "fn", "sn"])
+    assert len(tb_mod._register_wide_tf_lookups(con, cast("Any", MagicMock()), None, [])) == 2
+    monkeypatch.setattr(_compat, "linker_tf_column_names", lambda _lnk: ["missing_col"])
+    assert tb_mod._register_wide_tf_lookups(con, cast("Any", MagicMock()), None, []) == []
+
+    drop_calls: list[tuple[tuple[Any, ...], bool]] = []
+    monkeypatch.setattr(_compat, "drop_sdfs", lambda *args, force=False, **_kw: drop_calls.append((args, force)))
+    monkeypatch.setattr(_compat, "drop_created_tables", lambda *_a, **_kw: None)
+    tb_mod._cleanup_wide_linker(con, None, [], [], [], None)
+    tb_mod._cleanup_wide_linker(
+        con, cast("Any", SimpleNamespace(_input_tables_dict={"a": "sdf_in"})), ["sdf_tf"], [], [], None
+    )
+    assert drop_calls == [(("sdf_tf", "sdf_in"), True)]
+
+    assert tb_mod._resolve_wide_link_type({"link_type": "auto"}, {"a": "a"}, None) == "auto"
+    assert (
+        tb_mod._resolve_wide_link_type({"link_type": "auto"}, {"a": "a", "b": "b"}, {"link_mode": "link_only"})
+        == "auto"
+    )
+    con.execute("CREATE TABLE bw2_a (unique_id INT, fn VARCHAR); CREATE TABLE bw2_b (unique_id INT, fn VARCHAR);")
+    tv: list[str] = []
+    try:
+        it_dd, lt_dd, _ = tb_mod._build_wide_inputs(
+            con, {"link_type": "dedupe_only"}, {"bw2_a": "bw2_a", "bw2_b": "bw2_b"}, None, tv
+        )
+        assert len(it_dd) == 1
+        assert lt_dd == "dedupe_only"
+    finally:
+        slt_scoring.drop_temp_views(con, tv)
+
+    seen_vs: list[bool] = []
+    orig_mk = predict.create_splink_linker
+
+    def _spy_mk(*args: Any, **kwargs: Any) -> Any:
+        seen_vs.append(bool(kwargs.get("validate_settings")))
+        return orig_mk(*args, **kwargs)
+
+    monkeypatch.setattr(slt_scoring, "create_splink_linker", _spy_mk)
+    with tb_mod._wide_linker(
+        con,
+        {"link_type": "dedupe_only", "comparisons": []},
+        tmp_path / "wl_tbls",
+        ["unique_id", "fn"],
+        tbls={"bw2_a": "bw2_a"},
+    ) as w_lnk:
+        assert w_lnk._settings_obj._retain_matching_columns is True
+        assert w_lnk._settings_obj._retain_intermediate_calculation_columns is True
+    assert seen_vs == [False]
+
+    con.execute("CREATE TEMP TABLE _fuse_dummy_wide_real (dummy_col INT)")
+    fake_lnk = SimpleNamespace(
+        _input_tables_dict={
+            "bad_int": SimpleNamespace(physical_name=123, templated_name="", dataset_display_name=""),
+            "dum": SimpleNamespace(physical_name="_fuse_dummy_wide_real", templated_name="", dataset_display_name=""),
+        }
+    )
+    assert tb_mod._linker_schema_types(cast("Any", fake_lnk), con) == ({}, {})
+
+
+def test_typing_batch_typed_rel_widening_arrays_and_batch_guards(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving typing_batch.py mutants in _infer_fixed_double_arrays, _typed_rel, _score_typed_batch, and _extract_model_columns."""
+    from types import SimpleNamespace
+
+    import pyarrow as pa
+
+    from fused_engine.splink_layer.slt_scoring import typing_batch as tb_mod
+
+    con = ephemeral_duckdb_con
+    pa_arr = pa.table(
+        {
+            "v_empty": pa.array([[]], type=pa.list_(pa.float64())),
+            "v_one": pa.array([[1.0]], type=pa.list_(pa.float64())),
+            "VEC": pa.array([[1.0, 2.0]], type=pa.list_(pa.float64())),
+        }
+    )
+    inf = tb_mod._infer_fixed_double_arrays(
+        pa_arr,
+        pa_arr,
+        pa_arr.to_pylist(),
+        pa_arr.to_pylist(),
+        ({"vec": "FLOAT[2]"}, {"vec": "FLOAT[2]"}),
+        {"v_empty", "v_one", "VEC"},
+    )
+    assert inf == {"v_one": "DOUBLE[1]"}
+    assert (
+        tb_mod._fixed_array_cmp_cols(
+            cast(
+                "Any",
+                SimpleNamespace(
+                    _settings_obj=SimpleNamespace(comparisons=[{"comparison_levels": [{"sql_condition": None}]}])
+                ),
+            )
+        )
+        == set()
+    )
+
+    rel_age = con.from_arrow(pa.table({"Age": ["42"]}))
+    tr_age = tb_mod._typed_rel(con, rel_age, set(), ({"age": "INTEGER"}, {"age": "INTEGER"}), {})
+    assert dict(zip(tr_age.columns, tr_age.types, strict=True))["Age"] == "INTEGER"
+
+    rel_mix = con.from_arrow(
+        pa.table(
+            {
+                "unique_id": pa.array(["r1"], type=pa.string()),
+                "a_col": pa.array([1], type=pa.int32()),
+                "z_col": pa.array([2], type=pa.int32()),
+                "s_col": pa.array([3], type=pa.int16()),
+                "b_col": pa.array([4], type=pa.int64()),
+                "eq_col": pa.array([5], type=pa.int32()),
+                "z_st": pa.array(["7"], type=pa.string()),
+                "keep_st": pa.array([8], type=pa.int32()),
+            }
+        )
+    )
+    tr_mix = tb_mod._typed_rel(
+        con,
+        rel_mix,
+        set(),
+        ({"z_st": "INTEGER", "keep_st": "INTEGER"}, {"z_st": "INTEGER", "keep_st": "INTEGER"}),
+        {
+            "unique_id": "BIGINT",
+            "a_col": "VARCHAR",
+            "z_col": "VARCHAR",
+            "s_col": "BIGINT",
+            "b_col": "INTEGER",
+            "eq_col": "".join(["INT", "EGER"]),
+            "z_st": "VARCHAR",
+            "keep_st": "VARCHAR",
+        },
+        uid_col="".join(["unique", "_id"]),
+    )
+    tmap = {k: str(v).upper() for k, v in zip(tr_mix.columns, tr_mix.types, strict=True)}
+    assert tmap == {
+        "unique_id": "VARCHAR",
+        "a_col": "VARCHAR",
+        "z_col": "VARCHAR",
+        "s_col": "BIGINT",
+        "b_col": "BIGINT",
+        "eq_col": "INTEGER",
+        "z_st": "INTEGER",
+        "keep_st": "INTEGER",
+    }
+    sql_q = tr_mix.sql_query()
+    assert 'TRY_CAST("b_col"' not in sql_q
+    assert 'TRY_CAST("eq_col"' not in sql_q
+
+    mock_nb: Any = MagicMock()
+    tb_mod._score_typed_batch(mock_nb, [{"a": 1}, {"a": 9}], [{"a": 2}, {"a": 8}], single=True)
+    mock_nb.inference.score_pair.assert_called_once_with({"a": 1}, {"a": 2})
+
+    con.execute("CREATE TABLE tb_real (unique_id INT, fn VARCHAR); INSERT INTO tb_real VALUES (1, 'A'), (2, 'A');")
+    lnk_real = predict.create_splink_linker(
+        con, "tb_real", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    calls: list[str] = []
+    orig_sp, orig_sps = lnk_real.inference.score_pair, lnk_real.inference.score_pairs
+
+    def _spy_sp(a: Any, b: Any) -> Any:
+        calls.append("single")
+        return orig_sp(a, b)
+
+    def _spy_sps(a: Any, b: Any) -> Any:
+        calls.append("batch")
+        return orig_sps(a, b)
+
+    monkeypatch.setattr(lnk_real.inference, "score_pair", _spy_sp)
+    monkeypatch.setattr(lnk_real.inference, "score_pairs", _spy_sps)
+    try:
+        _compat.drop_sdfs(
+            tb_mod._score_typed_batch(
+                lnk_real, [{"unique_id": 1, "fn": "A"}], [{"unique_id": 2, "fn": "A"}], single=True
+            ),
+            force=True,
+        )
+        _compat.drop_sdfs(
+            tb_mod._score_typed_batch(
+                lnk_real, [{"unique_id": 1, "fn": "A"}], [{"unique_id": 2, "fn": "A"}], single=False
+            ),
+            force=True,
+        )
+    finally:
+        _compat.drop_sdfs(*(getattr(lnk_real, "_input_tables_dict", None) or {}).values(), force=True)
+        _compat.drop_created_tables(con, lnk_real)
+    assert calls == ["single", "batch"]
+
+    dob_null_res = slt_scoring.score_pairs_wide(
+        con,
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [cl.ExactMatch("fn"), cl.DateOfBirthComparison("dob", input_is_string=False)],
+        },
+        tmp_path / "dob_null",
+        [
+            ({"unique_id": 1, "fn": "A", "dob": None}, {"unique_id": 2, "fn": "A", "dob": datetime.date(1990, 1, 1)}),
+            ({"unique_id": 3, "fn": "A", "dob": datetime.date(1990, 1, 1)}, {"unique_id": 4, "fn": "A", "dob": None}),
+        ],
+    )
+    assert [r["gamma_dob"] for r in dob_null_res] == [-1, -1]
+    assert tb_mod._extract_model_columns(
+        {
+            "comparisons": [
+                cl.ExactMatch("fn"),
+                {"output_column_name": "", "comparison_levels": [{"sql_condition": "__row_id_l = __row_id_r"}]},
+                {"output_column_name": 123, "comparison_levels": []},
+            ]
+        }
+    ) == ["fn", "__row_id"]
+
+
+def test_html_render_orient_tiebreaks_clamping_and_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving html_render.py mutants in clamping, _is_self_slt_row, _orient_slt_rows, _normalize_slt_inputs, and defaults."""
+    from fused_engine.splink_layer.slt_scoring import html_render as hr_mod
+
+    monkeypatch.setenv("FUSE_RESOURCES_DIR", str(_REPO_ROOT / "resources"))
+
+    r_low = hr_mod._slt_row(
+        {"unique_id_l": "1", "unique_id_r": "2", "match_weight": -60.0, "match_probability": None},
+        "unique_id",
+        "source_dataset",
+        set(),
+    )
+    r_hi = hr_mod._slt_row(
+        {"unique_id_l": "1", "unique_id_r": "2", "match_weight": 60.0, "match_probability": None},
+        "unique_id",
+        "source_dataset",
+        set(),
+    )
+    assert r_low["match_probability"] == pytest.approx(1.0 / (1.0 + 2.0**50.0), rel=1e-12, abs=0.0)
+    assert 1.0 - r_hi["match_probability"] == pytest.approx(1.0 / (1.0 + 2.0**50.0), rel=1e-12, abs=0.0)
+
+    assert (
+        hr_mod._is_self_slt_row(
+            {"unique_id_l": 100001, "unique_id_r": "100001", "source_dataset_l": 100002, "source_dataset_r": "100002"},
+            "unique_id",
+            "source_dataset",
+        )
+        is True
+    )
+    assert (
+        hr_mod._is_self_slt_row(
+            {"unique_id_l": "1", "unique_id_r": "1", "source_dataset_l": "b", "source_dataset_r": "a"},
+            "unique_id",
+            "source_dataset",
+        )
+        is False
+    )
+
+    sr_tie, or_tie = hr_mod._orient_slt_rows(
+        [
+            {
+                "unique_id_l": "1",
+                "unique_id_r": "2",
+                "source_dataset_l": "s",
+                "source_dataset_r": "s",
+                "fn_l": "A",
+                "fn_r": "FocalA",
+            },
+            {
+                "unique_id_l": "3",
+                "unique_id_r": "4",
+                "source_dataset_l": "s",
+                "source_dataset_r": "s",
+                "fn_l": "B",
+                "fn_r": "C",
+            },
+        ],
+        "unique_id",
+        "source_dataset",
+        {"unique_id", "fn"},
+        frozenset(),
+    )
+    assert len(sr_tie) == 1
+    assert sr_tie[0]["unique_id_l"] == "2"
+    assert sr_tie[0]["fn_l"] == "FocalA"
+    assert sr_tie[0]["match_weight"] == 20.0
+    assert sr_tie[0]["match_probability"] == 1.0
+    assert or_tie[0]["unique_id_r"] == "2"
+
+    sr_cnt, or_cnt = hr_mod._orient_slt_rows(
+        [
+            {
+                "unique_id_l": "1",
+                "unique_id_r": "1",
+                "source_dataset_l": "s",
+                "source_dataset_r": "s",
+                "match_weight": 15.0,
+            },
+            {"unique_id_l": "9", "unique_id_r": "2", "source_dataset_l": "s", "source_dataset_r": "s"},
+            {"unique_id_l": "8", "unique_id_r": "2", "source_dataset_l": "s", "source_dataset_r": "s"},
+        ],
+        "unique_id",
+        "source_dataset",
+        {"unique_id"},
+        frozenset(),
+    )
+    assert len(sr_cnt) == 1
+    assert sr_cnt[0]["match_weight"] == 15.0
+    assert all(r["unique_id_r"] == "2" for r in or_cnt)
+
+    _, or_swp = hr_mod._orient_slt_rows(
+        [
+            {"unique_id_l": "5", "unique_id_r": "6", "source_dataset_l": "s", "source_dataset_r": "s"},
+            {"unique_id_l": "5", "unique_id_r": "7", "source_dataset_l": "s", "source_dataset_r": "s"},
+            {"unique_id_l": "5", "unique_id_r": "8", "source_dataset_l": "s", "source_dataset_r": "s"},
+            {"unique_id_l": "1", "unique_id_r": "6", "source_dataset_l": "s", "source_dataset_r": "s"},
+            {"unique_id_l": "9", "unique_id_r": "8", "source_dataset_l": "s", "source_dataset_r": "s"},
+        ],
+        "unique_id",
+        "source_dataset",
+        {"unique_id"},
+        frozenset(),
+    )
+    assert [(r["unique_id_l"], r["unique_id_r"]) for r in or_swp] == [
+        ("6", "5"),
+        ("7", "5"),
+        ("8", "5"),
+        ("1", "6"),
+        ("9", "8"),
+    ]
+
+    recs_empty, sn_empty = hr_mod._normalize_slt_inputs([], {})
+    assert sn_empty["link_type"] == "dedupe_only"
+    assert sn_empty["comparisons"] == []
+    assert sn_empty["additional_columns_to_retain"] == []
+    assert (recs_empty[0]["match_weight"], recs_empty[0]["match_probability"]) == (20.0, 1.0)
+    assert (recs_empty[1]["match_weight"], recs_empty[1]["match_probability"]) == (-10.0, 0.001)
+
+    for lt_in, sl_in, sr_in, lt_exp in (
+        ("link_only", "b", "a", "link_only"),
+        ("link_only", "a", "b", "link_only"),
+        ("".join(["link", "_only"]), 100001, "100001", "link_and_dedupe"),
+        ("dedupe_only", "a", "a", "dedupe_only"),
+        ("z_mode", "a", "a", "z_mode"),
+    ):
+        _, sn_lt = hr_mod._normalize_slt_inputs(
+            [{"unique_id_l": "1", "unique_id_r": "2", "source_dataset_l": sl_in, "source_dataset_r": sr_in}],
+            {"link_type": lt_in},
+        )
+        assert sn_lt["link_type"] == lt_exp
+
+    bjs = hr_mod._slt_bridge_js('"n"', "[]", "[]", '"u"', '"s"', '"http://tauri.localhost"')
+    assert "const FUSE_HOLDOUT_LOCKED = false;" in bjs
+    assert "Boolean(false)" in bjs
+
+    hr_mod._cached_slt_template_parts.cache_clear()
+    seen_jupyter: list[bool] = []
+    orig_frags = _compat.labelling_template_fragments
+
+    def _spy_frags(
+        *, view_in_jupyter: bool = False, show_splink_predictions_in_interface: bool = False
+    ) -> dict[str, str]:
+        seen_jupyter.append(view_in_jupyter)
+        return orig_frags(
+            view_in_jupyter=view_in_jupyter, show_splink_predictions_in_interface=show_splink_predictions_in_interface
+        )
+
+    monkeypatch.setattr(_compat, "labelling_template_fragments", _spy_frags)
+    html_bang = slt_scoring.render_labelling_tool_html([], {}, nonce="n_bang", parent_origin="!custom")
+    assert 'const FUSE_PARENT_ORIGIN = "!custom"' in html_bang
+    assert seen_jupyter == [False]
+
+
+def test_wide_waterfall_formatting_canon_and_settings_defaults(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving wide.py mutants in _format_waterfall_spec, score_pair_waterfall, _canon_rec, and settings defaults."""
+    from fused_engine.splink_layer.slt_scoring import typing_batch as tb_mod
+    from fused_engine.splink_layer.slt_scoring import wide as wide_mod
+
+    con = ephemeral_duckdb_con
+    assert wide_mod._format_waterfall_spec({"layer": ["height"]}, 1) == {"layer": ["height"]}
+    fmt_p = wide_mod._format_waterfall_spec(
+        {
+            "params": [
+                {"name": "record_" + "".join(["num", "ber"]), "bind": {"x": 1}},
+                {"name": "z_other", "bind": {"x": 2}},
+            ]
+        },
+        1,
+    )
+    assert "bind" not in fmt_p["params"][0]
+    assert "bind" in fmt_p["params"][1]
+
+    assert wide_mod._canon_rec({"fn": None}, {"fn": "fn"}) == {"fn": None}
+    assert wide_mod._canon_rec({"fn": "Alice", "FN": "Bob"}, {"fn": "fn"}) == {"fn": "Bob"}
+
+    con.execute("CREATE TABLE wf_def_t (unique_id INT, fn VARCHAR); INSERT INTO wf_def_t VALUES (1, 'Ada');")
+    lnk_nc = predict.create_splink_linker(
+        con, "wf_def_t", {"link_type": "dedupe_only", "comparisons": []}, validate_settings=False
+    )
+    captured_wf: list[list[dict[str, Any]]] = []
+    vis_cls = type(lnk_nc.visualisations)
+    orig_wfc = vis_cls.waterfall_chart
+
+    def _spy_wfc(self_vis: Any, recs: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+        captured_wf.append(recs)
+        return orig_wfc(self_vis, recs, *args, **kwargs)
+
+    monkeypatch.setattr(vis_cls, "waterfall_chart", _spy_wfc)
+    try:
+        slt_scoring.score_pair_waterfall(lnk_nc, {"fn": "Ada"}, {"fn": "Bob"})
+    finally:
+        _compat.drop_sdfs(*(getattr(lnk_nc, "_input_tables_dict", None) or {}).values(), force=True)
+        _compat.drop_created_tables(con, lnk_nc)
+    assert captured_wf[0][0]["unique_id_l"] == 0
+    assert captured_wf[0][0]["unique_id_r"] == 1
+
+    seen_ctx: list[tuple[list[str], Any]] = []
+    orig_wl = tb_mod._wide_linker
+
+    def _spy_wl(c: Any, cfg: Any, td: Any, ks: Any, it: Any = None, *, project_cfg: Any = None) -> Any:
+        seen_ctx.append((list(ks), project_cfg))
+        return orig_wl(c, cfg, td, ks, it, project_cfg=project_cfg)
+
+    monkeypatch.setattr(slt_scoring, "_wide_linker", _spy_wl)
+    slt_scoring.score_pair_waterfall_from_settings(
+        con,
+        {"link_type": "dedupe_only", "comparisons": []},
+        tmp_path / "wf_cfg1",
+        {"fn": "Ada"},
+        {"fn": "Bob"},
+        cfg={"link_mode": "link_only"},
+    )
+    slt_scoring.score_pair_waterfall_from_settings(
+        con,
+        {"link_type": "dedupe_only", "comparisons": []},
+        tmp_path / "wf_cfg2",
+        {"fn": "Ada"},
+        {"fn": "Bob"},
+        cfg="not_a_mapping",
+    )
+    assert "unique_id" in seen_ctx[0][0]
+    assert seen_ctx[0][1] == {"link_mode": "link_only"}
+    assert seen_ctx[1][1] is None
+
+    res_sc = slt_scoring.score_pairs_wide(
+        con,
+        {"link_type": "dedupe_only", "comparisons": []},
+        tmp_path / "sw_none_sc",
+        [({"unique_id": 1, "NONE": "x"}, {"unique_id": 2, "NONE": "y"})],
+    )
+    assert "None_l" not in res_sc[0]
+
+    monkeypatch.setattr(
+        slt_scoring,
+        "_score_typed_batch",
+        lambda *_a, single=False, **_kw: (
+            MagicMock(as_record_list=list) if single else (_ for _ in ()).throw(RuntimeError("boom"))
+        ),
+    )
+    res_empty_fb = slt_scoring.score_pairs_wide(
+        con,
+        {"link_type": "dedupe_only", "comparisons": [_cmp("fn", m=0.9, u=0.1)]},
+        tmp_path / "sw_empty_fb",
+        [({"unique_id": 1, "fn": "A"}, {"unique_id": 2, "fn": "B"})],
+    )
+    assert res_empty_fb[0]["unique_id_l"] == 1

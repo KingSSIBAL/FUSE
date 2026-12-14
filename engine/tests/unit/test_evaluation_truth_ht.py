@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
 import pytest
@@ -722,5 +722,264 @@ def test_holdout_default_cutpoints_all_four_bands_and_band_join_sql(tmp_path: Pa
         )
         assert ho_mod.cutpoint_band_case_sql("w", []) == "0::INTEGER"
         assert "WHEN w < -4.0::DOUBLE THEN 0::INTEGER" in ho_mod.cutpoint_band_case_sql("w", (-4.0, 0.0, 4.0))
+    finally:
+        con.close()
+
+
+def test_holdout_uid_type_inspection_alias_map_and_nocomp_rounding(tmp_path: Path) -> None:
+    """Kill surviving holdout.py mutants in _linker_uid_int_sql_type, _eval_label_alias_map, and nocomp rounding."""
+    from types import SimpleNamespace
+
+    from fused_engine.splink_layer.evaluation import holdout as ho_mod
+    from fused_engine.splink_layer.evaluation.holdout import evaluate_thresholds_from_labels
+    from fused_engine.splink_layer.predict import create_splink_linker
+    from fused_engine.sqlutil import drop_rel
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE ho_uid_mid (a_col VARCHAR, q_col VARCHAR, person_id BIGINT, z_col VARCHAR);"
+            "CREATE TABLE ho_no_uid (other_col VARCHAR);"
+        )
+        fake_lnk = SimpleNamespace(
+            _input_tables_dict={
+                "skip_none": SimpleNamespace(physical_name=None),
+                "skip_int": SimpleNamespace(physical_name=123),
+                "skip_empty": SimpleNamespace(physical_name=""),
+                "no_uid": SimpleNamespace(physical_name="ho_no_uid"),
+                "ok": SimpleNamespace(physical_name="ho_uid_mid"),
+            }
+        )
+        assert ho_mod._linker_uid_int_sql_type(con, cast("Any", fake_lnk), "PERSON_ID") == "BIGINT"
+
+        assert ho_mod._eval_label_alias_map({"unique_id_l", "source_dataset_l"}, "z_id", "z_src") == {
+            "unique_id_l": "z_id_l",
+            "unique_id_r": "z_id_r",
+            "source_dataset_l": "z_src_l",
+            "source_dataset_r": "z_src_r",
+        }
+        assert ho_mod._eval_label_alias_map(
+            {"unique_id_l", "source_dataset_l"}, "".join(["unique", "_id"]), "z_src"
+        ) == {"source_dataset_l": "z_src_l", "source_dataset_r": "z_src_r"}
+
+        con.execute("CREATE TABLE ho_zid_t (z_id INT, fn VARCHAR); INSERT INTO ho_zid_t VALUES (1, 'Ada'), (2, 'Ada');")
+        con.execute(
+            "CREATE TABLE ho_zid_lbl (unique_id_l VARCHAR, unique_id_r VARCHAR, clerical_match_score DOUBLE);"
+            "INSERT INTO ho_zid_lbl VALUES ('1', '2', 1.0), ('1', '2', -1.0);"
+        )
+        lnk_zid = create_splink_linker(
+            con,
+            "ho_zid_t",
+            {"link_type": "dedupe_only", "unique_id_column_name": "z_id", "comparisons": []},
+            tmp_path / "ho_zid",
+            validate_settings=False,
+        )
+        _, tmp_incl, uid_c, _, dec_incl = ho_mod._prepare_eval_labels_temp(lnk_zid, "ho_zid_lbl", include_unsure=True)
+        try:
+            assert uid_c == "z_id"
+            assert dec_incl == 2
+            cols_incl = {str(r[0]) for r in con.execute(f"DESCRIBE {tmp_incl}").fetchall()}
+            assert {"z_id_l", "z_id_r"} <= cols_incl
+        finally:
+            drop_rel(con, tmp_incl)
+
+        con.execute("CREATE TABLE ho_nc6 (unique_id INT, fn VARCHAR); INSERT INTO ho_nc6 VALUES (1, 'A'), (2, 'A');")
+        con.execute(
+            "CREATE TABLE ho_nc6_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE);"
+            "INSERT INTO ho_nc6_lbl VALUES (1, 2, 1.0);"
+        )
+        lnk_nc6 = create_splink_linker(
+            con,
+            "ho_nc6",
+            {"link_type": "dedupe_only", "probability_two_random_records_match": 0.6, "comparisons": []},
+            tmp_path / "ho_nc6",
+            validate_settings=False,
+        )
+        ev_nc6 = evaluate_thresholds_from_labels(lnk_nc6, "ho_nc6_lbl")
+        assert ev_nc6[0]["truth_threshold"] == pytest.approx(0.6, abs=1e-4)
+    finally:
+        con.close()
+
+
+def test_holdout_default_cutpoints_exact_weights_and_missing_band_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving holdout.py line 322/307 mutants on exact band counts and missing joined band_id."""
+    from fused_engine.splink_layer.evaluation import holdout as ho_mod
+    from fused_engine.splink_layer.evaluation.holdout import (
+        evaluate_holdout_with_linker,
+        score_holdout_labels_with_linker,
+    )
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    def _cmp_mw(col: str, w_match: float, w_miss: float) -> dict[str, object]:
+        r_pos, r_neg = 2.0**w_match, 2.0**w_miss
+        u_m = (1.0 - r_neg) / (r_pos - r_neg)
+        m_m = r_pos * u_m
+        return {
+            "output_column_name": col,
+            "comparison_levels": [
+                {"sql_condition": f'"{col}_l" IS NULL OR "{col}_r" IS NULL', "is_null_level": True},
+                {"sql_condition": f'"{col}_l" = "{col}_r"', "m_probability": m_m, "u_probability": u_m},
+                {"sql_condition": "ELSE", "m_probability": 1.0 - m_m, "u_probability": 1.0 - u_m},
+            ],
+        }
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE hc2_tbl (unique_id INT, c1 VARCHAR, c2 VARCHAR, c3 VARCHAR);"
+            "INSERT INTO hc2_tbl VALUES "
+            "(1,'a','a','a'),(2,'b','b','b'),"
+            "(3,'a','a','a'),(4,'a','b','b'),"
+            "(5,'a','a','a'),(6,'a','a','b'),"
+            "(7,'a','a','a'),(8,'b','b','a'),"
+            "(9,'a','a','a'),(10,'b','a','a'),"
+            "(11,'a','a','a'),(12,'a','a','a');"
+        )
+        lnk = create_splink_linker(
+            con,
+            "hc2_tbl",
+            {
+                "link_type": "dedupe_only",
+                "probability_two_random_records_match": 0.5,
+                "comparisons": [_cmp_mw("c1", 0.5, -0.5), _cmp_mw("c2", 1.5, -1.5), _cmp_mw("c3", 2.5, -2.5)],
+            },
+            tmp_path / "hc2_lnk",
+            validate_settings=False,
+        )
+        con.execute(
+            "CREATE TABLE hc2_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE);"
+            "INSERT INTO hc2_lbl VALUES (1,2,0.0), (3,4,0.0), (5,6,0.0), (7,8,1.0), (9,10,1.0), (11,12,1.0);"
+        )
+        recs, _ = evaluate_holdout_with_linker(lnk, "hc2_lbl", {0: 2.0, 1: 4.0, 2: 4.0, 3: 2.0})
+        assert recs[0]["p"] == pytest.approx(6.0)
+        assert recs[0]["n"] == pytest.approx(6.0)
+
+        monkeypatch.setattr(
+            ho_mod, "_build_holdout_band_join_sql", lambda *_a, **_kw: "SELECT NULL::INTEGER AS band_id"
+        )
+        with pytest.raises(ValueError, match="missing valid non-negative band_id"):
+            score_holdout_labels_with_linker(lnk, "hc2_lbl")
+    finally:
+        con.close()
+
+
+def test_truth_space_horvitz_thompson_and_pairwise_remaining_mutants() -> None:
+    """Kill surviving truth_space, horvitz_thompson, and pairwise_truth mutants and cover remaining branches."""
+    from fused_engine.splink_layer.evaluation import horvitz_thompson as ht_mod
+    from fused_engine.splink_layer.evaluation import pairwise_truth as pt_mod
+    from fused_engine.splink_layer.evaluation import truth_space as ts_mod
+    from fused_engine.splink_layer.evaluation.truth_space import extract_truth_space_metrics_at_threshold
+
+    assert ts_mod._parse_pr_row({"tp": 0.5, "fp": -0.5, "recall": 0.5, "precision": 0.5}) == (
+        0.5,
+        0.5,
+        0.0,
+        0.0,
+        0.0,
+        False,
+    )
+    assert ts_mod._parse_pr_row({"tp": 1.0, "fp": 1.0, "recall": -0.5, "precision": 0.5}) == (
+        -0.5,
+        0.5,
+        1.0,
+        1.0,
+        0.0,
+        True,
+    )
+    assert ts_mod.compute_pr_auc(
+        [
+            {"truth_threshold": 2.0, "tp": 2.0, "fp": 0.0, "recall": 0.4, "precision": 1.0, "p": 5.0},
+            {"truth_threshold": 1.0, "tp": 1.0, "fp": 0.0, "recall": 0.5, "precision": 0.5, "p": 5.0},
+        ]
+    ) == pytest.approx(0.45, abs=1e-6)
+    assert ts_mod._normalize_truth_space_records(
+        [{"x": 1}, {"truth_threshold": None}, {"truth_threshold": float("nan")}, {"truth_threshold": 1.1234567}]
+    ) == [{"x": 1}, {"truth_threshold": None}, {"truth_threshold": 1.123457}]
+
+    assert extract_truth_space_metrics_at_threshold([], threshold_weight=None)["optimal_threshold_weight"] == 0.0
+    m_zero_f1 = extract_truth_space_metrics_at_threshold(
+        [{"truth_threshold": 2.0, "f1": 0.0, "p": 1.0}, {"truth_threshold": 1.0, "f1": 0.5, "p": 1.0}]
+    )
+    assert m_zero_f1["optimal_threshold_weight"] == 1.0
+    assert extract_truth_space_metrics_at_threshold([{"truth_threshold": 1.0, "f1": 0.0, "p": 1.0}])["max_f1"] == 0.0
+    m_acc_tie = extract_truth_space_metrics_at_threshold(
+        [
+            {"truth_threshold": 1.0, "f1": 0.5, "accuracy": -0.5, "p": 1.0},
+            {"truth_threshold": 2.0, "f1": 0.5, "accuracy": 0.0, "p": 1.0},
+        ]
+    )
+    assert m_acc_tie["optimal_threshold_weight"] == 2.0
+    assert (
+        extract_truth_space_metrics_at_threshold(
+            [{"truth_threshold": 1.0, "p": 1.0, "tp": 0.0, "fp": -1.0, "precision": 1.0}]
+        )["precision"]
+        == 0.0
+    )
+    m_zeros = extract_truth_space_metrics_at_threshold(
+        [
+            {
+                "truth_threshold": 1.0,
+                "p": 1.0,
+                "tp": 1.0,
+                "fp": 0.0,
+                "precision": 1.0,
+                "recall": 0.0,
+                "f1": 0.0,
+                "f0_5": 0.0,
+            }
+        ]
+    )
+    assert (m_zeros["recall"], m_zeros["f1"], m_zeros["f0_5"]) == (0.0, 0.0, 0.0)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TEMP TABLE __splink__labels_with_predictions AS SELECT 1 AS id")
+        assert ts_mod._sanitize_truth_space_table(con) == 1
+
+        with pytest.raises(ValueError, match="finite number"):
+            ht_mod._normalize_band_populations({0: float("nan")})
+        with pytest.raises(ValueError, match="match_weight_round_to_nearest"):
+            compute_horvitz_thompson_truth_space_from_scored(
+                con,
+                "SELECT 0 AS band_id, 1.0::DOUBLE AS clerical_match_score, 1.0::DOUBLE AS match_weight",
+                {0: 1.0},
+                match_weight_round_to_nearest=0.0,
+            )
+        assert (
+            compute_horvitz_thompson_truth_space_from_scored(
+                con,
+                "SELECT 0 AS band_id, 1.0::DOUBLE AS clerical_match_score, 1.0::DOUBLE AS match_weight WHERE 1=0",
+                {},
+            )
+            == []
+        )
+        assert compute_horvitz_thompson_truth_space_from_scored(
+            con, "SELECT 0 AS band_id, 1.0::DOUBLE AS clerical_match_score, 1.0::DOUBLE AS match_weight", {}
+        )[0]["p"] == pytest.approx(1.0)
+        assert (
+            compute_horvitz_thompson_truth_space_from_scored(
+                con,
+                "SELECT 0 AS band_id, 1.0::DOUBLE AS clerical_match_score, 1.0::DOUBLE AS match_weight",
+                {0: 2.0, 1: 2.0},
+            )
+            == []
+        )
+
+        con.execute(
+            "CREATE TABLE pt_one_src (unique_id VARCHAR, source_dataset VARCHAR, truth_cid VARCHAR);"
+            "INSERT INTO pt_one_src VALUES ('1', 'a', 'c1'), ('2', 'a', 'c1'), ('3', 'a', 'c2');"
+            "CREATE TABLE pt_cross_sc (unique_id_l VARCHAR, unique_id_r VARCHAR, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE);"
+            "INSERT INTO pt_cross_sc VALUES ('1', '4', 'a', 'b', 1.0);"
+            "CREATE TABLE pt_empty_tr (unique_id VARCHAR, source_dataset VARCHAR, truth_cid VARCHAR);"
+        )
+        _, tl_one = pt_mod._pairwise_truth_ctes_sql(con, "pt_cross_sc", "pt_one_src", "unique_id", "truth_cid")
+        assert tl_one == 3
+        ctes_empty, tl_empty = pt_mod._pairwise_truth_ctes_sql(
+            con, "pt_cross_sc", "pt_empty_tr", "unique_id", "truth_cid"
+        )
+        assert tl_empty == 1
+        assert "sl != sr" not in ctes_empty
     finally:
         con.close()
