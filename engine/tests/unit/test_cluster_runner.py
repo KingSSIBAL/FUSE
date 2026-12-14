@@ -22,6 +22,8 @@ from fused_engine import training as tr_mod
 from fused_engine.api.routers import blocking as blk_router
 from fused_engine.api.routers import projects as proj_router
 from fused_engine.cluster import incremental, runner
+from fused_engine.cluster.persist import bridges as bridges_mod
+from fused_engine.cluster.persist import storage as persist_storage_mod
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
 from fused_engine.schemas import ClusterRequest
 from fused_engine.splink_layer import training as splink_training
@@ -3197,3 +3199,381 @@ def test_execute_run_job_defaults_and_truth_col_resolution(tmp_path: Path, monke
                 JobContext("j_def", "cluster", {"threshold": 0.0, "truth_column": "gt_c"}, st, threading.Event())
             )
         assert seen_truth_cols == ["gt_c", "gt_c", "gt_c"]
+
+
+def test_persist_clusters_cutoffs_kpis_and_empty_inmem() -> None:
+    """Cover persist/storage.py hairball cutoff=0->1, KPIs, and empty in-memory persistence."""
+    assert persist_storage_mod._resolve_hairball_cutoff(None, 0) == 1
+    assert persist_storage_mod._resolve_hairball_cutoff({"hairball_node_cutoff": 0}, None) == 1
+    gm = runner.GraphMetricsSummary(
+        density_summary={"mean_density": 0.75},
+        suspicious_clusters=[],
+        node_centrality={},
+        bridge_edges=[],
+        hairball_node_cutoff=0,
+    )
+    assert persist_storage_mod._resolve_hairball_cutoff(gm, None) == 1
+    kpis_none = persist_storage_mod._build_cluster_kpis(
+        {
+            "total_clusters": 1,
+            "singletons": 1,
+            "multi_record_clusters": 0,
+            "max_cluster_size": 1,
+            "size_histogram": {"1": 1},
+        },
+        None,
+    )
+    assert kpis_none["density_summary"] == {"mean_density": 1.0}
+    assert kpis_none["ktruss_hairball_count"] == 0
+    assert "truth_col" not in kpis_none
+    kpis_truth = persist_storage_mod._build_cluster_kpis(
+        {
+            "total_clusters": 1,
+            "singletons": 1,
+            "multi_record_clusters": 0,
+            "max_cluster_size": 1,
+            "size_histogram": {"1": 1},
+        },
+        {"truth_col": "gt_c", "ktruss_hairball_count": 2},
+    )
+    assert (kpis_truth["truth_col"], kpis_truth["ktruss_hairball_count"]) == ("gt_c", 2)
+
+    with ProjectStore.open_project(":memory:", project_name="EmptyInMem", hydrate=False) as mem_st:
+        with mem_st.uow() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        con = mem_st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('x', '1');"
+        )
+        con.execute("CREATE VIEW clusters_v1 AS SELECT * FROM clusters;")
+        runner.persist_clusters(mem_st, "v0001", clusters_table="missing_tbl", con=con, method=None)
+        assert not sqlutil.table_exists(con, "clusters_v1")
+        assert con.execute("SELECT COUNT(*) FROM clusters").fetchone() == (0,)
+        with mem_st.uow() as s:
+            mv = s.get(ModelVersion, "v0001")
+            assert mv is not None
+            assert mv.metrics_json is not None
+            cm = mv.metrics_json["cluster_metrics"]
+            assert cm["total_clusters"] == 0
+            assert cm["density_summary"] == {"mean_density": 1.0, "min_density": 1.0, "max_density": 1.0}
+            assert "method" not in cm
+
+
+def test_persist_clusters_empty_disk_and_stale_cleanup(tmp_path: Path) -> None:
+    """Cover persist/storage.py empty disk persistence, cache_dir mkdir, stale parquet cleanup, and method KPI."""
+    import shutil as _sh
+
+    with ProjectStore(tmp_path / "empty_disk") as st:
+        st.initialize_layout("EmptyDisk")
+        with st.uow() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        stale_pq = st.cache_dir / "clusters_v1.parquet"
+        _sh.rmtree(st.cache_dir)
+        con = st.get_duckdb_connection()
+        try:
+            con.execute("CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR);")
+            st._hydrated_views.add("clusters_v1")
+            runner.persist_clusters(st, "v0001", clusters_table="missing_tbl", con=con, method="leiden")
+            assert (st.cache_dir / "clusters_v0001.parquet").is_file()
+            stale_pq.write_bytes(b"stale")
+            con.execute("CREATE VIEW clusters_v1 AS SELECT * FROM clusters;")
+            st._hydrated_views.add("clusters_v1")
+            runner.persist_clusters(st, "v0001", clusters_table="missing_tbl", con=con, method="leiden")
+            assert not stale_pq.exists()
+            assert "clusters_v1" not in st._hydrated_views
+            assert not sqlutil.table_exists(con, "clusters_v1")
+            with st.uow() as s:
+                mv = s.get(ModelVersion, "v0001")
+                assert mv is not None
+                assert mv.metrics_json is not None
+                assert mv.metrics_json["cluster_metrics"]["method"] == "leiden"
+        finally:
+            con.close()
+
+
+def test_persist_clusters_populated_stage_cleanup_uid_and_mismatch_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover persist/storage.py _store_write_locks, z_id uid_col, 5->2 drop count, stage_pq unlink, and mismatch guards."""
+    with persist_storage_mod._store_write_locks(object())[0], persist_storage_mod._store_write_locks(object())[1]:
+        pass
+
+    with ProjectStore.open_project(":memory:", project_name="PopInMem", hydrate=False) as mem_st:
+        with mem_st.uow() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        con = mem_st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, id VARCHAR); INSERT INTO clusters VALUES ('c1', 'z1'), ('c1', 'z2');"
+        )
+        con.execute("CREATE VIEW clusters_v1 AS SELECT * FROM clusters;")
+        runner.persist_clusters(mem_st, "v0001", clusters_table="clusters", con=con)
+        assert not sqlutil.table_exists(con, "clusters_v1")
+        assert con.execute("SELECT unique_id FROM clusters ORDER BY unique_id").fetchall() == [("z1",), ("z2",)]
+
+        # 5 rows, 2 distinct -> exact drop count = 3 (kills arithmetic/bitwise mutants on tot_in - dist_in)
+        con.execute(
+            "CREATE TABLE cl_dups (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_dups VALUES ('c1', 'u1'), ('c1', 'u1'), ('c1', 'u1'), ('c2', 'u2'), ('c2', NULL);"
+        )
+        with pytest.raises(ValueError, match="3 duplicate or NULL"):
+            runner.persist_clusters(mem_st, "v1", clusters_table="cl_dups", con=con)
+
+        # Row mismatch on in-memory store (< and >)
+        for bad_cnt in (1, 3):
+            with monkeypatch.context() as mp:
+                mp.setattr(
+                    persist_storage_mod, "summarize_cluster_sizes", lambda *_a, _c=bad_cnt, **_kw: {"total_records": _c}
+                )
+                with pytest.raises(ValueError, match="mismatch"):
+                    runner.persist_clusters(mem_st, "v1", clusters_table="clusters", con=con)
+
+    with ProjectStore(tmp_path / "pop_disk") as st:
+        st.initialize_layout("PopDisk")
+        with st.uow() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        con = st.get_duckdb_connection()
+        try:
+            stg_pq = st.temp_dir / "_fused_clusters_stg.parquet"
+            other_pq = st.cache_dir / "_fused_clusters_other.parquet"
+            con.execute(f"COPY (SELECT 'c1' AS cluster_id, 'u1' AS unique_id) TO '{stg_pq.as_posix()}'")
+            con.execute(f"COPY (SELECT 'c1' AS cluster_id, 'u1' AS unique_id) TO '{other_pq.as_posix()}'")
+            con.execute(f"CREATE VIEW cl_stg AS SELECT * FROM read_parquet('{stg_pq.as_posix()}')")
+            con.execute(f"CREATE VIEW cl_other AS SELECT * FROM read_parquet('{other_pq.as_posix()}')")
+            assert persist_storage_mod._stage_parquet_path(con, st, "cl_other") is None
+            assert persist_storage_mod._stage_parquet_path(con, st, "cl_stg") == stg_pq.resolve()
+            runner.persist_clusters(st, "v0001", clusters_table="cl_stg", con=con)
+            assert not stg_pq.exists()
+            assert other_pq.exists()
+
+            for bad_cnt in (0, 2):
+                with monkeypatch.context() as mp:
+                    mp.setattr(
+                        persist_storage_mod,
+                        "summarize_cluster_sizes",
+                        lambda *_a, _c=bad_cnt, **_kw: {"total_records": _c},
+                    )
+                    with pytest.raises(ValueError, match="mismatch"):
+                        runner.persist_clusters(st, "v0001", clusters_table="clusters_v0001", con=con)
+        finally:
+            con.close()
+
+
+def test_bridge_helpers_uid_resolution_and_widening(tmp_path: Path) -> None:
+    """Cover persist/bridges.py view version, uid col resolution, src normalization, multisource detection, and BIGINT->VARCHAR widening."""
+    with ProjectStore(tmp_path / "br_helpers") as st:
+        st.initialize_layout("BrHelpers")
+        con = st.get_duckdb_connection()
+        try:
+            pq_v2 = st.cache_dir / "clusters_v0002.parquet"
+            con.execute(f"COPY (SELECT 'c1' AS cluster_id, 1::BIGINT AS id, 'extra' AS tag) TO '{pq_v2.as_posix()}'")
+            con.execute(f"CREATE VIEW clusters AS SELECT * FROM read_parquet('{pq_v2.as_posix()}')")
+            assert bridges_mod._resolve_clusters_view_version(con, "clusters") == "v0002"
+            con.execute("CREATE VIEW clusters_v0003 AS SELECT * FROM clusters")
+            con.execute("DROP VIEW clusters; CREATE TABLE clusters (cluster_id VARCHAR, id BIGINT, tag VARCHAR);")
+            con.execute("INSERT INTO clusters VALUES ('c1', 1, 'keep'), ('c2', 2, 'other');")
+            assert bridges_mod._resolve_clusters_view_version(con, "clusters") == "v0003"
+            assert bridges_mod.resolve_clusters_uid_col(con, "clusters", None) == "id"
+            con.execute("CREATE TABLE cl_custom (cluster_id VARCHAR, custom_pk VARCHAR);")
+            assert bridges_mod.resolve_clusters_uid_col(con, "cl_custom", None) == "custom_pk"
+            con.execute("CREATE TABLE cl_only_cid (cluster_id VARCHAR);")
+            assert bridges_mod.resolve_clusters_uid_col(con, "cl_only_cid", None) == "unique_id"
+
+            assert bridges_mod._normalize_bridge_src_and_uid("a:1", "default", {}) == ("default", "", "a:1")
+            assert bridges_mod._normalize_bridge_src_and_uid("Alpha:123:456", "src_Alpha", {}) == (
+                "Alpha",
+                "alpha",
+                "123:456",
+            )
+            assert bridges_mod._normalize_bridge_src_and_uid("b:123", "a", {}) == ("a", "a", "b:123")
+
+            con.execute(
+                "CREATE TABLE cl_ms_tbl (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_ms_tbl VALUES ('c1', 'alpha:1');"
+            )
+            assert bridges_mod._is_multisource_bridge_table(con, "cl_ms_tbl", "unique_id", "alpha", "1", None) is True
+            assert (
+                bridges_mod._is_multisource_bridge_table(
+                    con,
+                    "cl_ms_tbl",
+                    "unique_id",
+                    "alpha",
+                    "1",
+                    {"link_mode": "dedupe_only", "sources": [{"name": "a"}]},
+                )
+                is False
+            )
+            assert (
+                bridges_mod._is_multisource_bridge_table(
+                    con,
+                    "cl_ms_tbl",
+                    "unique_id",
+                    "alpha",
+                    "1",
+                    {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]},
+                )
+                is True
+            )
+
+            # BIGINT id column: numeric '3' stays BIGINT; non-numeric 'u_str' widens id to VARCHAR
+            fin_num = runner.apply_bridge_resolution_to_clusters(st, "3", ["c1"], "attach", "c1")
+            fin_num(True)
+            desc_num = {r[0]: r[1] for r in con.execute("DESCRIBE clusters").fetchall()}
+            assert desc_num["id"] == "BIGINT"
+
+            fin_str = runner.apply_bridge_resolution_to_clusters(st, "u_str", ["c1"], "attach", "c1")
+            fin_str(True)
+            desc_str = {r[0]: r[1] for r in con.execute("DESCRIBE clusters").fetchall()}
+            assert desc_str["id"] == "VARCHAR"
+            assert con.execute("SELECT cluster_id, tag FROM clusters WHERE id = '1'").fetchone() == ("c1", "keep")
+        finally:
+            con.close()
+
+
+def test_bridge_multisource_actions_nonactive_and_rollback_modes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover persist/bridges.py multisource predicates, merge/attach/new_cluster, non-active MV, and all rollback branches."""
+    with ProjectStore(tmp_path / "br_ms") as st:
+        st.initialize_layout("BrMs")
+        st.write_config(
+            {
+                **st.read_config(),
+                "link_mode": "link_only",
+                "sources": [{"name": "Alpha", "alias": "a"}, {"name": "Beta"}],
+            }
+        )
+        with st.uow() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=False),
+                    ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, applied=True),
+                ]
+            )
+        con = st.get_duckdb_connection()
+        try:
+            # 1. Non-active v0001 with sibling clusters_v1 view, source_dataset present + NULL row
+            st.write_parquet_atomic(
+                "SELECT 'c1' AS cluster_id, '1' AS unique_id, 'Alpha' AS source_dataset "
+                "UNION ALL SELECT 'c2', '2', 'Beta' UNION ALL SELECT 'c3', 'alpha:3', NULL",
+                st.cache_dir / "clusters_v0001.parquet",
+                con=con,
+                mount_view_as="clusters_v0001",
+            )
+            con.execute("CREATE VIEW clusters_v1 AS SELECT * FROM clusters_v0001")
+            fin_m = runner.apply_bridge_resolution_to_clusters(
+                st, "3", ["c1", "c2"], "merge", "c1", br_src="a", model_version="v0001"
+            )
+            fin_m(True)
+            rows_v1 = dict(con.execute("SELECT unique_id, cluster_id FROM clusters_v1").fetchall())
+            assert rows_v1 == {"1": "c1", "2": "c1", "alpha:3": "c1"}
+
+            # 2. Failure mid-write with had_pq=True rolls back to bak_pq
+            with monkeypatch.context() as mp:
+                mp.setattr(st, "write_parquet_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("pq_fail")))
+                with pytest.raises(OSError, match="pq_fail"):
+                    runner.apply_bridge_resolution_to_clusters(
+                        st, "4", ["c1"], "attach", "c1", br_src="Beta", model_version="v0001"
+                    )
+            assert dict(con.execute("SELECT unique_id, cluster_id FROM clusters_v0001").fetchall()) == rows_v1
+
+            # 3. Disk store with had_pq=False (no target parquet yet) + update_active=True rollback restores bak_tbl & sibling view
+            sqlutil.drop_rel(con, "clusters")
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c9', 'Alpha:9'), ('c8', 'Beta:8');"
+            )
+            con.execute("CREATE VIEW clusters_v2 AS SELECT * FROM clusters;")
+            with monkeypatch.context() as mp:
+                mp.setattr(st, "write_parquet_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("nopq_fail")))
+                with pytest.raises(OSError, match="nopq_fail"):
+                    runner.apply_bridge_resolution_to_clusters(
+                        st, "9", [], "new_cluster", "c_new", br_src="Alpha", model_version="v0002"
+                    )
+            assert not (st.cache_dir / "clusters_v0002.parquet").exists()
+            assert dict(con.execute("SELECT unique_id, cluster_id FROM clusters_v2").fetchall()) == {
+                "Alpha:9": "c9",
+                "Beta:8": "c8",
+            }
+        finally:
+            con.close()
+
+    # 4. In-memory store rollback with sibling view + dedupe_only with source_dataset
+    with ProjectStore.open_project(":memory:", project_name="BrInMem", hydrate=False) as mem_st:
+        mem_st.write_config({**mem_st.read_config(), "link_mode": "dedupe_only", "sources": [{"name": "a"}]})
+        con_m = mem_st.get_duckdb_connection()
+        con_m.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
+            "INSERT INTO clusters VALUES ('c1', 'u1', 'a'), ('c1', 'u2', 'a');"
+        )
+        con_m.execute("CREATE VIEW clusters_v1 AS SELECT * FROM clusters;")
+        fin_ded = runner.apply_bridge_resolution_to_clusters(
+            mem_st, "u_new", ["c1"], "new_cluster", "c_new", br_src="a"
+        )
+        fin_ded(True)
+        assert con_m.execute(
+            "SELECT cluster_id, source_dataset FROM clusters WHERE unique_id = 'u_new'"
+        ).fetchone() == ("c_new", "a")
+        with monkeypatch.context() as mp:
+            mp.setattr(mem_st, "write_parquet_atomic", lambda *_a, **_kw: (_ for _ in ()).throw(OSError("mem_fail")))
+            with pytest.raises(OSError, match="mem_fail"):
+                runner.apply_bridge_resolution_to_clusters(mem_st, "u1", ["c_new"], "attach", "c_new", br_src="a")
+        assert dict(con_m.execute("SELECT unique_id, cluster_id FROM clusters_v1").fetchall())["u1"] == "c1"
+
+
+def test_persist_and_bridge_remaining_edge_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover persist_clusters con=None, in-memory _stage_parquet_path, absent bridge table, and no-bak rollback."""
+    with ProjectStore.open_project(":memory:", project_name="MemStageGuard", hydrate=False) as mem_st:
+        assert persist_storage_mod._stage_parquet_path(mem_st.get_duckdb_connection(), mem_st, "clusters") is None
+
+    with ProjectStore(tmp_path / "rem_guards") as st:
+        st.initialize_layout("RemGuards")
+        with st.uow() as s:
+            s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+
+        # No clusters table -> returns no-op finalizer
+        runner.apply_bridge_resolution_to_clusters(st, "u1", ["c1"], "attach", "c1")(True)
+
+        # persist_clusters with con=None opens and closes its own cursor
+        runner.persist_clusters(st, "v0001", clusters_table="missing_tbl", con=None)
+        assert (st.cache_dir / "clusters_v0001.parquet").is_file()
+
+        con = st.get_duckdb_connection()
+        try:
+            con.execute("CREATE VIEW clusters_v1 AS SELECT * FROM clusters;")
+            hyd_calls: list[bool] = []
+            with monkeypatch.context() as mp:
+                mp.setattr(st, "hydrate_views", lambda **_kw: hyd_calls.append(True))
+                bridges_mod._rollback_bridge_clusters(
+                    st,
+                    "clusters",
+                    st.cache_dir / "clusters_v1.parquet",
+                    None,
+                    "missing_bak_tbl",
+                    ["clusters_v1"],
+                    in_mem=False,
+                    had_pq=False,
+                    update_active=True,
+                )
+            assert hyd_calls == [True]
+            assert not sqlutil.table_exists(con, "clusters_v1")
+
+            # Bare store without read_config attribute
+            class _NoCfgStore:
+                in_memory = True
+                project_dir = st.project_dir
+
+                def get_duckdb_cursor(self) -> Any:
+                    return st.get_duckdb_cursor()
+
+                def write_parquet_atomic(self, sql: str, pq_path: Path, *, con: Any, mount_view_as: str) -> int:
+                    return st.write_parquet_atomic(sql, pq_path, con=con, mount_view_as=mount_view_as)
+
+            st.write_parquet_atomic(
+                "SELECT 'c1' AS cluster_id, 'u1' AS unique_id",
+                st.cache_dir / "clusters_v0001.parquet",
+                con=con,
+                mount_view_as="clusters",
+            )
+            no_cfg: Any = _NoCfgStore()
+            bridges_mod.apply_bridge_resolution_to_clusters(no_cfg, "u2", ["c1"], "attach", "c1")(True)
+            assert con.execute("SELECT cluster_id FROM clusters WHERE unique_id = 'u2'").fetchone() == ("c1",)
+        finally:
+            con.close()
