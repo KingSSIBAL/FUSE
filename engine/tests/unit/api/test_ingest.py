@@ -1051,3 +1051,15 @@ async def test_mapping_validates_uid_when_parquet_only_has_row_or_lacks_uid_col(
     assert (
         await client.put("/api/v1/sources/mapping", json={"source_name": "missing_uid", "mapping": {}})
     ).status_code == 200
+
+    with temp_project_store.get_sqlite_session() as sess:
+        meta_del = sess.get(Meta, 1)
+        if meta_del is not None:
+            sess.delete(meta_del)
+            sess.commit()
+    with patch.object(temp_project_store, "update_config", return_value="pq_truth"):
+        r_no_meta = await client.put(
+            "/api/v1/sources/truth-column", json={"source_name": "pq_only", "truth_col": "pq_truth"}
+        )
+    assert r_no_meta.status_code == 200
+    assert r_no_meta.json()["truth_col"] == "pq_truth"

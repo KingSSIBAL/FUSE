@@ -442,3 +442,290 @@ async def test_comparisons_description_and_compiled_sql_validation(
         )
     assert r_bad_sql.status_code == 422
     assert r_bad_sql.json()["code"] == "COMPARISON_COMPILATION_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_blocking_rules_validation_or_splitting_and_empty_invalidation(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover blocking rule validation failures, OR splitting with array filtering, and empty-rules downstream invalidation."""
+    for bad_sql, exp_code in (
+        ("   ", "EMPTY_BLOCKING_RULE"),
+        ("1 = 1", "BLOCKING_NO_EQUI_JOIN"),
+        ("(((", "INVALID_BLOCKING_RULE"),
+    ):
+        r_v = await client.post("/api/v1/blocking/validate", json={"rule_sql": bad_sql})
+        assert r_v.status_code == 200
+        assert r_v.json()["valid"] is False
+        assert r_v.json()["code"] == exp_code
+
+    for bad_put, exp_code in (
+        ([{"id": "empty_r", "rule_sql": "   "}], "INVALID_BLOCKING_RULE"),
+        ([{"id": "no_eq", "rule_sql": "1 = 1"}], "BLOCKING_NO_EQUI_JOIN"),
+    ):
+        r_err = await client.put("/api/v1/blocking/rules", json=bad_put)
+        assert r_err.status_code == 400
+        assert r_err.json()["code"] == exp_code
+
+    r_or = await client.put(
+        "/api/v1/blocking/rules",
+        json=[
+            {"id": "or_r", "rule_sql": "l.first_name = r.first_name OR l.tags = r.tags", "arrays_to_explode": ["tags"]}
+        ],
+    )
+    assert r_or.status_code == 200
+    assert [r["id"] for r in r_or.json()] == ["or_r_1", "or_r_2"]
+    assert r_or.json()[0]["arrays_to_explode"] == []
+    assert r_or.json()[1]["arrays_to_explode"] == ["tags"]
+
+    temp_project_store.mark_stage_done("predict")
+    r_clear = await client.put("/api/v1/blocking/rules", json=[])
+    assert r_clear.status_code == 200
+    assert r_clear.json() == []
+    assert temp_project_store.get_stage_state()["predict"]["status"] == "stale"
+
+
+@pytest.mark.asyncio
+async def test_blocking_suggestions_single_multi_sampled_and_error_guards(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover GET /blocking/suggestions across empty, 1-col, multi-source, >1M sampled estimation, and error paths."""
+    from unittest.mock import patch
+
+    from fastapi import HTTPException
+
+    assert (await client.get("/api/v1/blocking/suggestions")).json() == []
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s1 (unique_id INT, fn VARCHAR, cluster_lbl VARCHAR); INSERT INTO src_s1 VALUES (1, 'A', 'c1'), (2, 'A', 'c1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "truth_col": "cluster_lbl",
+            "sources": ["not_a_dict", {"name": "s1"}],
+            "link_mode": "dedupe_only",
+        }
+    )
+    r_1col = await client.get("/api/v1/blocking/suggestions")
+    assert r_1col.status_code == 200
+    assert [s["rule_sql"] for s in r_1col.json()] == ['l."fn" = r."fn"']
+    assert r_1col.json()[0]["estimated_pairs"] == 1
+
+    con.execute(
+        "CREATE TABLE src_s2 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_s2 VALUES (10, 'A', 'X'), (11, 'B', 'Y')"
+    )
+    con.execute(
+        "DROP TABLE src_s1; CREATE TABLE src_s1 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_s1 VALUES (1, 'A', 'X'), (2, 'A', 'Y')"
+    )
+    for mode, exp_est in (("link_only", 2), ("link_and_dedupe", 3)):
+        temp_project_store.write_config(
+            {**temp_project_store.read_config(), "sources": [{"name": "s1"}, {"name": "s2"}], "link_mode": mode}
+        )
+        r_ms = await client.get("/api/v1/blocking/suggestions")
+        assert r_ms.status_code == 200
+        assert len(r_ms.json()) == 3
+        assert r_ms.json()[1]["estimated_pairs"] == exp_est
+
+    with patch("fused_engine.api.routers.blocking.count_table_rows", return_value=1_500_000):
+        for mode in ("dedupe_only", "link_only", "link_and_dedupe"):
+            temp_project_store.write_config(
+                {**temp_project_store.read_config(), "sources": [{"name": "s1"}, {"name": "s2"}], "link_mode": mode}
+            )
+            r_smp = await client.get("/api/v1/blocking/suggestions")
+            assert r_smp.status_code == 200
+            assert len(r_smp.json()) >= 1
+
+    with patch("fused_engine.api.routers.blocking.resolve_input_tables", side_effect=RuntimeError("sug-boom")):
+        r_err = await client.get("/api/v1/blocking/suggestions")
+        assert r_err.status_code == 422
+        assert r_err.json()["code"] == "BLOCKING_SUGGESTIONS_FAILED"
+
+    with patch(
+        "fused_engine.api.routers.blocking.resolve_input_tables",
+        side_effect=HTTPException(status_code=409, detail="busy"),
+    ):
+        assert (await client.get("/api/v1/blocking/suggestions")).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_blocking_analyse_or_disabled_skew_cache_sampling_and_errors(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover /blocking/analyse empty/no-tables, OR rules, disabled rules, skew cache & sampling, large-row cap, and errors."""
+    from unittest.mock import patch
+
+    from fused_engine.api.routers.blocking import skew_cache_key
+    from fused_engine.blocking import blocking_cache_prefix
+    from fused_engine.schemas import BlockingRule
+    from fused_engine.storage.models import BlockingCache
+
+    r_empty = await client.post("/api/v1/blocking/analyse", json={"rules": []})
+    assert r_empty.status_code == 200
+    assert (r_empty.json()["results"], r_empty.json()["cumulative_pair_count"]) == ([], 0)
+
+    r_no_tbl = await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r1", "rule_sql": "l.fn = r.fn"}]})
+    assert r_no_tbl.status_code == 422
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR, sn VARCHAR)")
+    con.executemany(
+        "INSERT INTO src_a VALUES (?, ?, ?)",
+        [(i, "A" if i <= 4 else f"F{i}", "X" if i % 2 == 0 else f"S{i}") for i in range(1, 13)],
+    )
+    con.execute(
+        "CREATE TABLE src_b (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_b VALUES (100, 'A', 'X'), (101, 'B', 'Y')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
+
+    rules_mix = [
+        {"id": "r_off", "rule_sql": "l.fn = r.fn", "enabled": False},
+        {"id": "r_or1", "rule_sql": "l.fn = r.fn OR l.sn = r.sn", "enabled": True},
+        {"id": "r_sn", "rule_sql": "l.sn = r.sn", "enabled": True},
+        {"id": "r_or2", "rule_sql": "l.fn = r.fn OR l.sn = r.sn", "enabled": True},
+    ]
+    r_mix1 = await client.post("/api/v1/blocking/analyse", json={"rules": rules_mix})
+    assert r_mix1.status_code == 200
+    res1 = r_mix1.json()["results"]
+    assert res1[0]["pair_count"] == 0
+    assert res1[0]["skew_estimate"] == 0.0
+    assert res1[1]["pair_count"] == res1[3]["pair_count"] > 0
+
+    # Second call hits cached skew dict and `if not misses: return cached_skew`
+    r_mix2 = await client.post("/api/v1/blocking/analyse", json={"rules": rules_mix})
+    assert r_mix2.status_code == 200
+    assert r_mix2.json()["results"] == res1
+
+    # Seed legacy list-format largest_block_json (non-empty and empty) + unexpected non-dict/list + skew failure fallback
+    pfx = blocking_cache_prefix(["src_a", "src_b"], "link_only", 1.0, 42, 14, con=con, store=temp_project_store)
+    h_fn = skew_cache_key(BlockingRule(id="r_fn_list", rule_sql="l.fn = r.fn"), pfx)
+    h_sn = skew_cache_key(BlockingRule(id="r_sn_empty", rule_sql="l.sn = r.sn"), pfx)
+    h_unk = skew_cache_key(BlockingRule(id="r_unk_lb", rule_sql="l.fn = r.fn AND l.sn = r.sn"), pfx)
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.merge(
+            BlockingCache(
+                rule_hash=h_fn,
+                input_fingerprint="fp1",
+                est_pairs=1,
+                largest_block_json=[{"block_key": "A", "block_size": 7}],
+            )
+        )
+        sess.merge(BlockingCache(rule_hash=h_sn, input_fingerprint="fp2", est_pairs=0, largest_block_json=[]))
+        sess.merge(BlockingCache(rule_hash=h_unk, input_fingerprint="fp3", est_pairs=0, largest_block_json="ignored"))
+        sess.commit()
+    r_list = await client.post(
+        "/api/v1/blocking/analyse",
+        json={
+            "rules": [
+                {"id": "r_fn_list", "rule_sql": "l.fn = r.fn"},
+                {"id": "r_sn_empty", "rule_sql": "l.sn = r.sn"},
+                {"id": "r_unk_lb", "rule_sql": "l.fn = r.fn AND l.sn = r.sn"},
+            ]
+        },
+    )
+    assert r_list.status_code == 200
+    assert r_list.json()["results"][0]["skew_estimate"] == pytest.approx(0.5)
+    assert r_list.json()["results"][1]["skew_estimate"] == 0.0
+
+    with patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=RuntimeError("skew boom")):
+        r_sk_err = await client.post(
+            "/api/v1/blocking/analyse", json={"rules": [{"id": "r_sk_err", "rule_sql": "l.fn = r.sn"}]}
+        )
+        assert r_sk_err.status_code == 200
+        assert r_sk_err.json()["results"][0]["skew_estimate"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_blocking_analyse_skew_sampling_large_row_cap_and_errors(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover /blocking/analyse _prepare_skew_tables sampling, large-row _analysis_sample_prop cap, and error guards."""
+    from unittest.mock import patch
+
+    from fastapi import HTTPException
+
+    from fused_engine.blocking import ComparisonCountResult
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR, sn VARCHAR)")
+    con.executemany("INSERT INTO src_a VALUES (?, ?, ?)", [(i, "A" if i <= 4 else f"F{i}", "X") for i in range(1, 13)])
+    con.execute("CREATE TABLE src_b (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_b VALUES (100, 'A', 'X')")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
+
+    with patch("fused_engine.api.routers.blocking._SKEW_SAMPLE_LIMIT", 5):
+        r_smp_link = await client.post(
+            "/api/v1/blocking/analyse", json={"rules": [{"id": "r_smp1", "rule_sql": "l.fn = r.fn"}]}
+        )
+        assert r_smp_link.status_code == 200
+        temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only"})
+        with patch("fused_engine.api.routers.blocking.resolve_input_tables", return_value={"a": "src_a", "b": "src_b"}):
+            r_smp_ded = await client.post(
+                "/api/v1/blocking/analyse", json={"rules": [{"id": "r_smp2", "rule_sql": "l.fn = r.fn"}]}
+            )
+        assert r_smp_ded.status_code == 200
+
+    # Large-row _analysis_sample_prop (0.20 and 0.05) + cap when eff_prop < 1.0 + error propagation
+    fake_cnt = [
+        ComparisonCountResult(rule_id="r_cap", rule_sql="l.fn = r.fn", pair_count=999, cumulative_pair_count=999)
+    ]
+    for fake_rows in (200_000, 2_000_000):
+        with (
+            patch("fused_engine.api.routers.blocking.count_table_rows", return_value=fake_rows),
+            patch(
+                "fused_engine.api.routers.blocking.count_comparisons_with_records", return_value=(fake_cnt, [], {}, 0.2)
+            ),
+            patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=50),
+            patch("fused_engine.api.routers.blocking._compute_rule_skews", return_value={}),
+        ):
+            r_cap = await client.post(
+                "/api/v1/blocking/analyse", json={"rules": [{"id": "r_cap", "rule_sql": "l.fn = r.fn"}]}
+            )
+            assert r_cap.status_code == 200
+            assert r_cap.json()["cumulative_pair_count"] == 50
+            assert r_cap.json()["results"][0]["pair_count"] == 50
+
+    with patch(
+        "fused_engine.api.routers.blocking.count_comparisons_with_records", side_effect=RuntimeError("ana-boom")
+    ):
+        assert (
+            await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r1", "rule_sql": "l.fn = r.fn"}]})
+        ).status_code == 422
+    with patch(
+        "fused_engine.api.routers.blocking.count_comparisons_with_records",
+        side_effect=HTTPException(status_code=409, detail="conflict"),
+    ):
+        assert (
+            await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r1", "rule_sql": "l.fn = r.fn"}]})
+        ).status_code == 409
+
+
+@pytest.mark.asyncio
+async def test_metablocking_preview_no_columns_and_unexpected_error(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover metablocking preview empty-column early return (line 207) and 422 error handler (lines 471-472)."""
+    from unittest.mock import patch
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_uid_only (unique_id INT); INSERT INTO src_uid_only VALUES (1), (2)")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "uid_only"}],
+            "link_mode": "dedupe_only",
+            "blocking": [],
+        }
+    )
+    r_none = await client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True})
+    assert r_none.status_code == 200
+    assert (r_none.json()["raw_pairs"], r_none.json()["kept_pairs"]) == (0, 0)
+
+    with patch("fused_engine.api.routers.blocking._compute_mb_preview", side_effect=RuntimeError("mb-boom")):
+        r_err = await client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True})
+        assert r_err.status_code == 422
+        assert "Meta-blocking preview failed" in r_err.json()["detail"]
