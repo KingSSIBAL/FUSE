@@ -5,12 +5,14 @@
 
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
-use std::fs::{self, File};
+use rand::RngCore;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_ZIP_SEQ: AtomicU64 = AtomicU64::new(0);
+const TMP_CREATE_MAX_ATTEMPTS: usize = 16;
 
 fn dos_datetime_from_epoch(epoch_secs: u64) -> (u16, u16) {
     let dt = time::OffsetDateTime::from_unix_timestamp(i64::try_from(epoch_secs).unwrap_or(0))
@@ -77,17 +79,45 @@ fn rename_with_retry_using(
     unreachable!("attempts >= 1 always returns inside loop")
 }
 
+fn create_unique_tmp_file_with(
+    output_path: &Path,
+    file_name: &str,
+    mut next_tag: impl FnMut() -> String,
+) -> io::Result<(PathBuf, File)> {
+    for _ in 0..TMP_CREATE_MAX_ATTEMPTS {
+        let tag = next_tag();
+        let tmp_path = output_path.with_file_name(format!(".{file_name}.{tag}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(file) => return Ok((tmp_path, file)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create unique temporary zip file",
+    ))
+}
+
 fn write_atomic_file(output_path: &Path, data: &[u8]) -> io::Result<()> {
     let file_name = output_path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing output filename"))?
         .to_string_lossy();
-    let seq = TMP_ZIP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path =
-        output_path.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+    let pid = std::process::id();
+    let (tmp_path, mut f) = create_unique_tmp_file_with(output_path, &file_name, || {
+        let seq = TMP_ZIP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mut rng = rand::rng();
+        let n1 = rng.next_u64();
+        let n2 = rng.next_u64();
+        format!("{pid}.{seq}.{n1:016x}{n2:016x}")
+    })?;
 
     let write_and_rename = || -> io::Result<()> {
-        let mut f = File::create(&tmp_path)?;
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
@@ -308,6 +338,43 @@ mod tests {
         });
         assert!(ok_delayed.is_ok());
         assert_eq!(delayed_calls, 2);
+    }
+
+    #[test]
+    fn f021_create_unique_tmp_file_refuses_clobber_retries_and_handles_exhaustion() -> io::Result<()>
+    {
+        let dir = unique_zip_dir("create_new")?;
+        let res = (|| -> io::Result<()> {
+            let target = dir.join("bundle.zip");
+            let collided = dir.join(".bundle.zip.collide.tmp");
+            fs::write(&collided, b"untouched_existing_target")?;
+
+            let mut tags = ["collide", "fresh_unique"].into_iter();
+            let (created_path, mut file) =
+                create_unique_tmp_file_with(&target, "bundle.zip", || {
+                    tags.next().unwrap_or("fallback").to_string()
+                })?;
+            file.write_all(b"new_zip_bytes")?;
+            drop(file);
+
+            assert_eq!(created_path, dir.join(".bundle.zip.fresh_unique.tmp"));
+            assert_eq!(
+                fs::read(&collided)?,
+                b"untouched_existing_target",
+                "create_new(true) must never overwrite pre-existing colliding file"
+            );
+
+            // Exhausting all attempts on colliding names returns AlreadyExists without clobbering.
+            let err = create_unique_tmp_file_with(&target, "bundle.zip", || "collide".to_string());
+            assert_eq!(
+                err.err().map(|e| e.kind()),
+                Some(io::ErrorKind::AlreadyExists)
+            );
+            assert_eq!(fs::read(&collided)?, b"untouched_existing_target");
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     #[test]

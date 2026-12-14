@@ -122,12 +122,29 @@ pub fn default_evergreen_install_dirs() -> Vec<PathBuf> {
 /// Default Windows system root fallback when `SystemRoot` is absent or invalid.
 const DEFAULT_WINDOWS_SYSTEM_ROOT: &str = r"C:\Windows";
 
+fn is_local_windows_drive_root(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/'))
+        || crate::diagnostics::is_local_verbatim_disk_str(raw)
+}
+
+fn is_valid_system_root(raw: &str) -> bool {
+    let path = Path::new(raw);
+    !raw.is_empty()
+        && !crate::diagnostics::is_unc_path(path)
+        && is_local_windows_drive_root(raw)
+        && (!cfg!(windows) || path.is_absolute())
+        && !path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 /// Resolve a trusted Windows executable under `%SystemRoot%` (falling back to `C:\Windows`).
 #[must_use]
 pub fn resolve_system_binary_with(system_root: Option<&str>, segments: &[&str]) -> PathBuf {
     let root = system_root
         .map(str::trim)
-        .filter(|val| !val.is_empty() && (!cfg!(windows) || Path::new(val).is_absolute()))
+        .filter(|val| is_valid_system_root(val))
         .unwrap_or(DEFAULT_WINDOWS_SYSTEM_ROOT);
     let mut path = PathBuf::from(root);
     for seg in segments {
@@ -368,17 +385,36 @@ mod tests {
                 .join("reg.exe")
         );
 
-        #[cfg(windows)]
-        {
-            let fallback_rel =
-                resolve_system_binary_with(Some(r".\planted"), &["System32", "reg.exe"]);
+        for rejected in [
+            r"\\evil\share\Windows",
+            "//evil/share/Windows",
+            r"\\?\UNC\evil\share\Windows",
+            r"\??\UNC\evil\share\Windows",
+            r"\\.\pipe\evil",
+            r"\Windows",
+            "C:Windows",
+            r".\planted",
+            "Windows",
+            r"C:\Windows\..\evil",
+        ] {
+            let fallback = resolve_system_binary_with(Some(rejected), &["System32", "reg.exe"]);
             assert_eq!(
-                fallback_rel,
+                fallback,
                 PathBuf::from(r"C:\Windows")
                     .join("System32")
-                    .join("reg.exe")
+                    .join("reg.exe"),
+                "expected fallback for untrusted SystemRoot {rejected:?}"
             );
         }
+
+        let verbatim_local =
+            resolve_system_binary_with(Some(r"\\?\D:\WinSys"), &["System32", "reg.exe"]);
+        assert_eq!(
+            verbatim_local,
+            PathBuf::from(r"\\?\D:\WinSys")
+                .join("System32")
+                .join("reg.exe")
+        );
     }
 
     #[test]
