@@ -877,7 +877,11 @@ async def test_in_memory_flags_and_query_timeout_watchdog(client: AsyncClient, m
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
+    import fused_engine.api.routers.projects_query as pq_router
+
+    orig_open_console = pq_router._open_readonly_console_connection
     monkeypatch.setattr(mem, "get_duckdb_cursor", lambda: _TrackedCursor(orig_get_cur()))
+    monkeypatch.setattr(pq_router, "_open_readonly_console_connection", lambda s: _TrackedCursor(orig_open_console(s)))
     set_active_store(mem)
     try:
         st = (await client.get("/api/v1/projects/status")).json()
@@ -2433,14 +2437,20 @@ def _install_watchdog_spies(store: ProjectStore, monkeypatch: pytest.MonkeyPatch
     orig_event = threading.Event
     query_entered, allow_finish = orig_event(), orig_event()
     state: dict[str, Any] = {"interrupts": 0, "wait_calls": [], "daemons": [], "joins": []}
-    orig_get_cur = store.get_duckdb_cursor
+    import fused_engine.api.routers.projects_query as pq_router
+
+    orig_open_console = pq_router._open_readonly_console_connection
 
     def _blocking_page(_c: Any, _s: str, _p: Any = None) -> tuple[list[str], list[dict[str, Any]]]:
         query_entered.set()
         allow_finish.wait(timeout=2.0)
         return ["v"], [{"v": 1}]
 
-    monkeypatch.setattr(store, "get_duckdb_cursor", lambda: _InterruptSpyCursor(orig_get_cur(), allow_finish, state))
+    monkeypatch.setattr(
+        pq_router,
+        "_open_readonly_console_connection",
+        lambda s: _InterruptSpyCursor(orig_open_console(s), allow_finish, state),
+    )
     monkeypatch.setattr(
         "fused_engine.api.routers.projects_query.threading.Event", _make_spy_event_cls(query_entered, state, orig_event)
     )
@@ -2735,3 +2745,69 @@ async def test_presets_norm_failure_logging_and_stage_isolation(
             temp_project_store, "fake_1000", ["fake_1000"], presets_cfg_mod._PRESET_CONFIGS["fake_1000"]
         )
     assert temp_project_store.get_stage_state()["training"]["status"] == "done"
+
+
+@pytest.mark.asyncio
+async def test_w1b_sql_console_duckdb_sandbox_blocks_external_access_even_without_ast(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify SQL Console runs on a locked-down :memory: DuckDB connection that blocks external file/env access."""
+    import contextlib
+
+    import duckdb
+    import sqlglot
+
+    import fused_engine.api.routers.projects_query as pq_router
+    from fused_engine.sqlutil import sql_str
+
+    pq_path = temp_project_store.sources_dir / "people.parquet"
+    temp_project_store.write_parquet_atomic(
+        "SELECT 1 AS id, 'Ada' AS name UNION ALL SELECT 2 AS id, 'Grace' AS name", pq_path, mount_view_as="src_people"
+    )
+    outside_dir = tmp_path / "outside_secret_dir"
+    outside_dir.mkdir()
+    outside_csv = outside_dir / "secret.csv"
+    outside_csv.write_text("k,v\n1,topsecret\n", encoding="utf-8")
+
+    r_valid = await client.post("/api/v1/queries/execute", json={"sql": "SELECT id, name FROM src_people ORDER BY id"})
+    assert r_valid.status_code == 200
+    assert r_valid.json()["rows"] == [{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]
+
+    with monkeypatch.context() as mp:
+        mp.setattr(pq_router, "validate_read_only_sql", lambda sql: sqlglot.parse_one(sql, read="duckdb"))
+        r_csv = await client.post(
+            "/api/v1/queries/execute", json={"sql": f"SELECT * FROM read_csv_auto({sql_str(outside_csv)})"}
+        )
+        assert r_csv.status_code == 400
+        assert "Cannot access file" in r_csv.json()["detail"] or "Permission" in r_csv.json()["detail"]
+
+        r_env = await client.post("/api/v1/queries/execute", json={"sql": "SELECT getenv('PATH') AS p"})
+        assert r_env.status_code == 400
+
+    with (
+        contextlib.closing(pq_router._open_readonly_console_connection(temp_project_store)) as locked_con,
+        pytest.raises(duckdb.InvalidInputException, match="configuration has been locked"),
+    ):
+        locked_con.execute("SET enable_external_access = true")
+
+    mem_store = ProjectStore(":memory:", in_memory=True)
+    mem_store.initialize_layout("MemSandbox")
+    mem_store.get_duckdb_connection().execute("CREATE TABLE mem_tbl (id INT); INSERT INTO mem_tbl VALUES (7)")
+    prev_store = temp_project_store
+    set_active_store(mem_store)
+    try:
+        r_mem_ok = await client.post("/api/v1/queries/execute", json={"sql": "SELECT id FROM mem_tbl"})
+        assert r_mem_ok.status_code == 200
+        assert r_mem_ok.json()["rows"] == [{"id": 7}]
+
+        with monkeypatch.context() as mp:
+            mp.setattr(pq_router, "validate_read_only_sql", lambda sql: sqlglot.parse_one(sql, read="duckdb"))
+            r_mem_csv = await client.post(
+                "/api/v1/queries/execute", json={"sql": f"SELECT * FROM read_csv_auto({sql_str(outside_csv)})"}
+            )
+            assert r_mem_csv.status_code == 400
+            r_mem_env = await client.post("/api/v1/queries/execute", json={"sql": "SELECT getenv('PATH') AS p"})
+            assert r_mem_env.status_code == 400
+    finally:
+        set_active_store(prev_store)
+        mem_store.close()

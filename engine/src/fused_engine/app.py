@@ -38,6 +38,9 @@ _LIGHT_SHELL_PATHS = {"/health", "/api/v1/health", "/api/v1/system/info", "/api/
 _TAURI_ORIGINS = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]
 _DEV_ORIGINS = ["http://localhost:1420", "http://127.0.0.1:1420", "http://localhost:5173", "http://127.0.0.1:5173"]
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
+_ALLOWED_CORS_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS")
+_ALLOWED_CORS_HEADERS = ("Authorization", "Content-Type", "Accept", "X-Request-Id", "Last-Event-ID", "Cache-Control")
+_SHUTDOWN_UNWIND_TIMEOUT_S = 1.0
 _EXCEPTION_MAP: dict[str, tuple[int, str, str, str]] = {
     "ReadOnlySQLViolationError": (
         403,
@@ -147,6 +150,30 @@ def _mount_all_routers(app: FastAPI) -> None:
     app.state.routers_mounted = True
 
 
+async def _shutdown_engine_resources(app: FastAPI, warmup_task: asyncio.Task[None] | None) -> None:
+    app.state.shutdown_event.set()
+    event_bus.shutdown()
+    if warmup_task is not None and not warmup_task.done():
+        warmup_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await warmup_task
+    with suppress(Exception):
+        invalidate_cache_sync()
+    with suppress(Exception):
+        from fused_engine.jobs.manager import job_manager
+
+        await asyncio.to_thread(job_manager.shutdown, permanent=True)
+        if (store := get_optional_store()) is not None and job_manager.has_store_jobs(store):
+            drained = await asyncio.to_thread(job_manager.wait_for_store_idle, store, _SHUTDOWN_UNWIND_TIMEOUT_S)
+            if not drained:
+                logger.warning("Timed out waiting for active store jobs to unwind before closing store")
+    with suppress(Exception):
+        if (store := get_optional_store()) is not None:
+            store.close()
+    with suppress(Exception):
+        set_active_store(None)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     logger.info("Initializing FUSE Engine API v%s", __version__)
@@ -176,23 +203,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
         warmup_task = asyncio.create_task(_run_warmup())
     yield
-    app.state.shutdown_event.set()
-    event_bus.shutdown()
-    if warmup_task is not None and not warmup_task.done():
-        warmup_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await warmup_task
-    with suppress(Exception):
-        invalidate_cache_sync()
-    with suppress(Exception):
-        from fused_engine.jobs.manager import job_manager
-
-        job_manager.shutdown(permanent=True)
-    with suppress(Exception):
-        if (store := get_optional_store()) is not None:
-            store.close()
-    with suppress(Exception):
-        set_active_store(None)
+    await _shutdown_engine_resources(app, warmup_task)
 
 
 def _problem_response(request: Request, err: FuseProblemError) -> CustomORJSONResponse:
@@ -341,6 +352,12 @@ def _is_allowed_loopback_host(hosts: Sequence[str]) -> bool:
     return host.lower() in _ALLOWED_HOSTS and _valid_port_suffix(rest)
 
 
+def _apply_security_headers(response: Response) -> Response:
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
 def _register_host_guard(app: FastAPI) -> None:
     @app.middleware("http")
     async def host_allowlist_middleware(
@@ -354,8 +371,8 @@ def _register_host_guard(app: FastAPI) -> None:
                 code="INVALID_HOST_HEADER",
                 remediation="Send requests strictly to loopback (127.0.0.1, localhost, or [::1]).",
             )
-            return _problem_response(request, err)
-        return await call_next(request)
+            return _apply_security_headers(_problem_response(request, err))
+        return _apply_security_headers(await call_next(request))
 
 
 def _register_warmup_gate(app: FastAPI) -> None:
@@ -440,8 +457,8 @@ def create_app(
         CORSMiddleware,
         allow_origins=_allowed_cors_origins(dev_mode=dev_mode),
         allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_methods=list(_ALLOWED_CORS_METHODS),
+        allow_headers=list(_ALLOWED_CORS_HEADERS),
     )
     _register_host_guard(app)
     app.add_middleware(LogContextMiddleware)

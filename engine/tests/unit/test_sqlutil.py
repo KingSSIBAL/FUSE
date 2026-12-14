@@ -1901,3 +1901,66 @@ def test_sqlutil_duckdb_ops_mutant_kills(tmp_path: Path, monkeypatch: pytest.Mon
     with duckdb.connect(":memory:") as con:
         su.invalidate_tf_cache(con, cache_dir)
     assert unlink_flags == [True]
+
+
+def test_w1b_replace_atomic_fsyncs_file_and_posix_parent_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify replace_atomic calls os.fsync on src before replace and fsyncs parent dir on POSIX."""
+    src = tmp_path / "data.tmp"
+    dst = tmp_path / "data.parquet"
+    src.write_bytes(b"durable-payload")
+
+    events: list[str] = []
+    orig_fsync = os.fsync
+    orig_replace = Path.replace
+
+    def _spy_fsync(fd: int) -> None:
+        events.append("fsync_file")
+        orig_fsync(fd)
+
+    def _spy_replace(self_p: Path, target: Path) -> Path:
+        events.append("replace")
+        return orig_replace(self_p, target)
+
+    monkeypatch.setattr(os, "fsync", _spy_fsync)
+    monkeypatch.setattr(Path, "replace", _spy_replace)
+    su.replace_atomic(src, dst)
+    assert events == ["fsync_file", "replace"]
+    assert dst.read_bytes() == b"durable-payload"
+
+    # Simulate POSIX parent-directory fsync path (safely skipped on nt).
+    src2 = tmp_path / "data2.tmp"
+    dst2 = tmp_path / "data2.parquet"
+    src2.write_bytes(b"posix-payload")
+    posix_events: list[str] = []
+    closed_fds: list[int] = []
+    fake_dir_fd = 987654
+
+    def _fake_open(path: Any, flags: int) -> int:
+        assert Path(path) == dst2.parent
+        assert flags & os.O_RDONLY == os.O_RDONLY
+        posix_events.append("open_dir")
+        return fake_dir_fd
+
+    def _spy_posix_fsync(fd: int) -> None:
+        if fd == fake_dir_fd:
+            posix_events.append("fsync_dir")
+        else:
+            posix_events.append("fsync_file")
+            orig_fsync(fd)
+
+    def _spy_posix_close(fd: int) -> None:
+        closed_fds.append(fd)
+
+    def _spy_posix_replace(self_p: Path, target: Path) -> Path:
+        posix_events.append("replace")
+        return orig_replace(self_p, target)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(os, "open", _fake_open)
+    monkeypatch.setattr(os, "fsync", _spy_posix_fsync)
+    monkeypatch.setattr(os, "close", _spy_posix_close)
+    monkeypatch.setattr(Path, "replace", _spy_posix_replace)
+    su.replace_atomic(src2, dst2)
+    assert posix_events == ["fsync_file", "replace", "open_dir", "fsync_dir"]
+    assert closed_fds == [fake_dir_fd]
+    assert dst2.read_bytes() == b"posix-payload"

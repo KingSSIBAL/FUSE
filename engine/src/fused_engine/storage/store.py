@@ -407,7 +407,7 @@ class ProjectStore:
 
     @retriable_uow()
     def _mutate_stages(self, fn: Callable[[Any], dict[str, dict[str, Any]]]) -> dict[str, dict[str, Any]]:
-        with self.get_sqlite_session() as s:
+        with self.uow() as s:
             meta = s.get(Meta, 1)
             updated = fn(meta.stage_state_json if meta else None)
             if meta is not None:
@@ -440,7 +440,7 @@ class ProjectStore:
         _meta_ops.write_config(self, config)
 
     def update_config[T](self, mutator: Callable[[dict[str, Any]], T]) -> T:
-        with self._lock:
+        with self._sqlite_lock, self._lock:
             self._ensure_open()
             cfg = self.read_config()
             result = mutator(cfg)

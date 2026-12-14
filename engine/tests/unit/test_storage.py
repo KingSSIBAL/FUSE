@@ -1527,7 +1527,7 @@ def _conc_cfg_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
 def _conc_legacy_locked_write_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
     barrier.wait(timeout=5.0)
     for i in range(16):
-        with st._lock:
+        with st._sqlite_lock, st._lock:
             cfg = st.read_config()
             cfg["legacy_settings"] = i
             st.write_config(cfg)
@@ -1548,7 +1548,7 @@ def _conc_view_worker(st: ProjectStore, barrier: threading.Barrier) -> None:
 
 
 def test_store_concurrent_uow_config_and_hydrated_views_lock_order(tmp_path: Path) -> None:
-    """Verify global _lock -> _duckdb_lock -> _sqlite_lock order across update_config and `with st._lock: st.write_config(...)`."""
+    """Verify F-062 _sqlite_lock -> _lock -> _duckdb_lock order across update_config, uow(), and locked metadata writes."""
     import concurrent.futures
 
     with ProjectStore.open_project(tmp_path / "conc_lock_proj") as st:
@@ -1804,18 +1804,18 @@ def test_f018_metadata_and_invalidation_errors_propagate(tmp_path: Path, monkeyp
         monkeypatch.setattr(st, "get_sqlite_session", _boom)
         with pytest.raises(RuntimeError, match="sqlite_io_failure"):
             st.get_active_or_latest_model()
-        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
-            st.update_table_count("src_ok", 99)
-        assert st._table_counts_cache["src_ok"] == 10
-        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
-            st.clear_table_counts("src_ok")
-        assert st._table_counts_cache["src_ok"] == 10
         st._table_counts_loaded = False
         with pytest.raises(RuntimeError, match="sqlite_io_failure"):
             st.get_table_counts()
         monkeypatch.undo()
 
         monkeypatch.setattr(st, "uow", _boom)
+        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
+            st.update_table_count("src_ok", 99)
+        assert st._table_counts_cache["src_ok"] == 10
+        with pytest.raises(RuntimeError, match="sqlite_io_failure"):
+            st.clear_table_counts("src_ok")
+        assert st._table_counts_cache["src_ok"] == 10
         with pytest.raises(RuntimeError, match="sqlite_io_failure"):
             st.invalidate_normalization_artifacts()
         monkeypatch.undo()
@@ -1997,18 +1997,19 @@ def test_store_metadata_cache_invalidation_and_error_propagation(
 
         bad_op = SAOperationalError("SELECT 1", {}, sqlite3.OperationalError("database disk image is malformed"))
         monkeypatch.setattr(st, "get_sqlite_session", lambda: (_ for _ in ()).throw(bad_op))
-        for call in (
-            st.get_active_or_latest_model,
-            lambda: st.update_table_count("t2", 9),
-            lambda: st.clear_table_counts("t2"),
-            lambda: smeta.get_table_counts(st),
-        ):
+        for call in (st.get_active_or_latest_model, lambda: smeta.get_table_counts(st)):
             st._table_counts_loaded = False
             with pytest.raises(SAOperationalError):
                 call()
         monkeypatch.setattr(st, "uow", lambda: (_ for _ in ()).throw(bad_op))
-        with pytest.raises(SAOperationalError):
-            st.invalidate_normalization_artifacts()
+        for write_call in (
+            lambda: st.update_table_count("t2", 9),
+            lambda: st.clear_table_counts("t2"),
+            st.invalidate_normalization_artifacts,
+        ):
+            st._table_counts_loaded = False
+            with pytest.raises(SAOperationalError):
+                write_call()
 
 
 def test_database_busy_timeouts_and_errorcode_detection(tmp_path: Path) -> None:
@@ -2225,3 +2226,36 @@ def test_locking_staleness_and_udfs_edge_cases(tmp_path: Path) -> None:
         assert udfs_mod._ok(con, "SELECT * FROM nonexistent_table") is False
     finally:
         con.close()
+
+
+def test_w1b_metadata_writes_route_through_uow_begin_immediate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify write_config, update_table_count, clear_table_counts, and stage mutations serialize via store.uow()."""
+    from contextlib import contextmanager
+
+    with ProjectStore.open_project(tmp_path / "uow_meta_proj") as st:
+        uow_calls = 0
+        orig_uow = st.uow
+
+        @contextmanager
+        def _counting_uow() -> Any:
+            nonlocal uow_calls
+            uow_calls += 1
+            with orig_uow() as s:
+                yield s
+
+        monkeypatch.setattr(st, "uow", _counting_uow)
+
+        st.write_config({**st.read_config(), "uow_check": 1})
+        assert uow_calls == 1
+
+        st.update_table_count("src_a", 42)
+        assert uow_calls == 2
+
+        st.clear_table_counts("src_a")
+        assert uow_calls == 3
+
+        st.mark_stage_done("ingest")
+        assert uow_calls == 4
+
+        st.invalidate_downstream_stages("ingest", reason="edited")
+        assert uow_calls == 5

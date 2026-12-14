@@ -4,9 +4,9 @@
 schema_version = "1.0.0"
 
 [runtime]
-python_version = "3.12.8"
-python_embed_url = "https://www.python.org/ftp/python/3.12.8/python-3.12.8-embed-amd64.zip"
-python_embed_sha256 = "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"
+python_version = "3.12.10"
+python_embed_url = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip"
+python_embed_sha256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
 
 [duckdb_extensions]
 version = "1.5.6"

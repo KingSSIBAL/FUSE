@@ -113,6 +113,34 @@ def resolve_resources_dir() -> Path:
     return base / "resources"
 
 
+def _fsync_file(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        with path.open("r+b") as fh:
+            os.fsync(fh.fileno())
+    except PermissionError:
+        if sys.platform == "win32":
+            raise
+        with path.open("rb") as fh:
+            os.fsync(fh.fileno())
+
+
+def _fsync_dir(directory: Path) -> None:
+    if sys.platform == "win32":
+        return
+    flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    try:
+        dir_fd = os.open(directory, flags)
+    except OSError:
+        return
+    try:
+        with suppress(OSError):
+            os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
+
+
 @tenacity.retry(
     retry=tenacity.retry_if_exception_type((PermissionError, OSError)),
     stop=tenacity.stop_after_attempt(5),
@@ -120,9 +148,11 @@ def resolve_resources_dir() -> Path:
     reraise=True,
 )
 def replace_atomic(src: Path | str, dst: Path | str) -> None:
-    dst_p = Path(dst)
+    src_p, dst_p = Path(src), Path(dst)
     dst_p.parent.mkdir(parents=True, exist_ok=True)
-    Path(src).replace(dst_p)
+    _fsync_file(src_p)
+    src_p.replace(dst_p)
+    _fsync_dir(dst_p.parent)
 
 
 def copy_parquet_atomic(con: Any, select_sql: str, dest: Path | str) -> int:
