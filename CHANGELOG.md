@@ -10,7 +10,7 @@ All notable changes to **FUSE** are documented in this file.
 - **Workspace Split, CI Acceleration & Mutation Schemata (`PR #50`, `PR #52`):**
   - Split `crates/fuse-shell-core` out of the Tauri desktop crate and accelerated CI/mutation workflows via PR path filtering, `accuracy`/`lowmem` test splits, 2-shard worker E2E, Linux fork mutation pooling, and mutant schemata + kill history.
 - **37-Finding Audit Remediation & Nightly Shard Split (`PR #55`, `37/37` findings closed `F-001`–`F-037`):**
-  - Remediated all 37 audit findings (`F-001`..`F-037`), unified the 3-stack redaction contract, refreshed `docs/perf/math_formal_cert.json`, and split Nightly Assurance across `26` Python + `8` UI shards.
+  - Remediated all 37 audit findings (`F-001`..`F-037`), unified the 3-stack redaction contract, refreshed `docs/perf/math_formal_cert.json`, and split Nightly Assurance across `130` Python + `14` UI + `4` Rust shards.
 - **SignPath Code Signing Policy & Automated CI Firewall Audit (`PR #68`, Wave 1):**
   - Published the SignPath Foundation Code Signing Policy across `README.md`, `SECURITY.md`, `site/index.html`, and `site/cite.html`.
   - Added the automated Windows Firewall (`mpssvc`) + WFP/ETW (`auditpol`) `NFR-S1` zero-egress audit gate (`tools/smoke_zero_egress.ps1 -StageDir dist\FUSE -RequireFirewallAudit`) to `.github/workflows/release.yml`.

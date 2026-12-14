@@ -70,7 +70,7 @@ On **`4 GB` RAM machines** or large workloads (`>= 1M` rows):
 
 ## 6. Read-Only `C:\Program Files\FUSE\` vs. `portable.flag`
 
-FUSE supports two filesystem layouts (`apps/desktop/src-tauri/src/paths.rs`):
+FUSE supports two filesystem layouts (`crates/fuse-shell-core/src/paths.rs`):
 
 | Mode | Trigger | Where State, Logs & WebView2 Data Are Written |
 | :--- | :--- | :--- |
@@ -87,5 +87,5 @@ FUSE supports two filesystem layouts (`apps/desktop/src-tauri/src/paths.rs`):
 When reporting a bug or crash, never attach raw CSVs or `project.sqlite` files containing sensitive records. Instead, generate a **PII-scrubbed diagnostics `.zip` bundle** from inside FUSE (**About / Diagnostics → Export Diagnostics Bundle**):
 
 - **What Is Included:** Tailed engine & boot logs, hardware/governor telemetry, active project metadata summary, and non-sensitive configuration state.
-- **Automatic Rust-Side Redaction (`apps/desktop/src-tauri/src/diagnostics/`):** Before archiving, the Rust diagnostics collector strips `FUSED_TOKEN` / `Bearer` secrets, email addresses, SSNs, Windows/UNC OS usernames (`C:\Users\<REDACTED_USER>`), and SQL string literals (`sql_redact.rs`), and rejects UNC/relative target paths (`..` or `\\server\share`) to prevent SMB/NTLM credential leaks.
+- **Automatic Rust-Side Redaction (`crates/fuse-shell-core/src/diagnostics/`):** Before archiving, the Rust diagnostics collector strips `FUSED_TOKEN` / `Bearer` secrets, email addresses, SSNs, Windows/UNC OS usernames (`C:\Users\<REDACTED_USER>`), and SQL string literals (`sql_redact.rs`), and rejects UNC/relative target paths (`..` or `\\server\share`) to prevent SMB/NTLM credential leaks.
 - **Inspect Before Sharing:** Unzip and inspect the generated archive locally if your organization requires a second compliance check before uploading it to a GitHub issue.
