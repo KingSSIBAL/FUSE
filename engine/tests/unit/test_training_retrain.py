@@ -4191,3 +4191,116 @@ def test_cleanlab_filter_uid_column_fallbacks_and_default_settings(
         assert {p[0].get("unique_id") or p[0].get("first_pk") for p in seen_pairs} == {"u1", "p1"}
     finally:
         con.close()
+
+
+def test_label_tokens_parsing_and_quarantine_mutant_kills(tmp_path: Path) -> None:
+    """Kill surviving mutants in label_tokens.py and holdout_benchmark.py seen_pairs/quarantine helpers."""
+    from fused_engine.storage.models import ReviewRound
+
+    # parse_review_pair_token: 3-part ::: rejection, case-preserving _split_side_token, longest-source sort, colon loop
+    assert tr_mod.parse_review_pair_token("a:::b:::c") is None
+    assert tr_mod.parse_review_pair_token("Alpha:1:::Beta:2", known_sources=["alpha", "beta"]) == (
+        "Alpha",
+        "1",
+        "Beta",
+        "2",
+    )
+    assert tr_mod.parse_review_pair_token("s:long:1:s:2", known_sources=["s", "s:long"]) == ("s:long", "1", "s", "2")
+    assert tr_mod.parse_review_pair_token("srca::srcb:12:srcb:34", known_sources=["srca", "srcb"]) == (
+        "srca",
+        ":srcb:12",
+        "srcb",
+        "34",
+    )
+    assert tr_mod.parse_review_pair_token("s1:a:x:x:u2", known_sources=["s1", "x"]) == ("s1", "a", "x", "x:u2")
+    assert tr_mod.parse_review_pair_token("s1::srcb:srcb:u2", known_sources=["s1", "srcb"]) == (
+        "s1",
+        ":srcb",
+        "srcb",
+        "u2",
+    )
+
+    with ProjectStore(tmp_path / "lt_mut") as st:
+        st.initialize_layout("LTMut")
+        st.write_config({"sources": [{"name": "alpha"}, {"name": "beta"}], "link_mode": "link_and_dedupe"})
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}),
+                    LabelSet(id="ls_ho", name="HO", kind="holdout"),
+                    LabelSet(id="ls_hu", name="HU", kind="human"),
+                ]
+            )
+            s.flush()
+            s.add_all(
+                [
+                    ReviewRound(
+                        id="rr_ho",
+                        label_set_id="ls_ho",
+                        model_in_version="v1",
+                        status="completed",
+                        record_ids_json=["beta:urn:1:::beta:urn:2"],
+                    ),
+                    Label(
+                        id="l_ho_empty_src",
+                        label_set_id="ls_ho",
+                        uid_l="alpha:urn:10",
+                        src_l="",
+                        uid_r="gamma:urn:20",
+                        src_r="",
+                        clerical_match_score=1.0,
+                        reviewer="r",
+                        queue_source="holdout",
+                    ),
+                    Label(
+                        id="l_hu_leak",
+                        label_set_id="ls_hu",
+                        uid_l="BETA:urn:1",
+                        src_l="default",
+                        uid_r="".join(["def", "ault"]) + ":urn:2",
+                        src_r="beta",
+                        clerical_match_score=1.0,
+                        reviewer="r",
+                        queue_source="al",
+                    ),
+                    Label(
+                        id="l_hu_keep",
+                        label_set_id="ls_hu",
+                        uid_l="90",
+                        src_l="zzz",
+                        uid_r="91",
+                        src_r="",
+                        clerical_match_score=0.0,
+                        reviewer="r",
+                        queue_source="al",
+                    ),
+                    Label(
+                        id="l_hu_case",
+                        label_set_id="ls_hu",
+                        uid_l="SRC_Alpha:92",
+                        src_l="default",
+                        uid_r="93",
+                        src_r="Beta",
+                        clerical_match_score=0.0,
+                        reviewer="r",
+                        queue_source="al",
+                    ),
+                ]
+            )
+            s.commit()
+
+        with st.get_sqlite_session() as s:
+            kept = tr_mod._query_retrain_label_rows(s, "ls_hu")
+            assert {(r["unique_id_l"], r["unique_id_r"], r["queue_source"]) for r in kept} == {
+                ("93", "SRC_Alpha:92", "al"),
+                ("91", "90", "al"),
+            }
+
+        seen = tr_mod._collect_non_holdout_seen_pairs(st, "".join(["def", "ault"]))
+        assert ("zzz", "90", "default", "91") in seen
+        assert ("default", "SRC_Alpha:92", "Beta", "93") in seen
+        assert ("Beta", "93", "Beta", "93") not in seen
+        seen_mmm = tr_mod._collect_non_holdout_seen_pairs(st, "mmm")
+        assert ("zzz", "90", "default", "91") in seen_mmm
+        assert ("mmm", "90", "mmm", "91") not in seen_mmm
+        assert ("alpha", "92", "Beta", "93") in seen_mmm
