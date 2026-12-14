@@ -555,3 +555,84 @@ describe('Property-based invariants: Last-Event-ID SSE ordering', () => {
     );
   });
 });
+
+describe('ApiError message formatting & trimming', () => {
+  afterEach(cleanupClientTest);
+
+  it('trims title/detail and avoids redundant separators when empty or identical', () => {
+    const trimmedBoth = new ApiError(400, { title: '  Bad Input  ', detail: '  Missing field  ' });
+    expect(trimmedBoth.message).toBe('Bad Input: Missing field');
+
+    const blankTitle = new ApiError(400, { title: '   ', detail: 'Detail only' });
+    expect(blankTitle.message).toBe('Detail only');
+
+    const blankDetail = new ApiError(400, { title: 'Title only', detail: '   ' });
+    expect(blankDetail.message).toBe('Title only');
+
+    const onlyTitle = new ApiError(400, { title: 'Just Title' });
+    expect(onlyTitle.message).toBe('Just Title');
+
+    const onlyDetail = new ApiError(400, { detail: 'Just Detail' });
+    expect(onlyDetail.message).toBe('Just Detail');
+
+    const identical = new ApiError(409, { title: 'Conflict', detail: 'Conflict' });
+    expect(identical.message).toBe('Conflict');
+  });
+});
+
+describe('ApiClient.requestRaw empty-body and content-type edge cases', () => {
+  afterEach(cleanupClientTest);
+
+  it('short-circuits 204, 205, and content-length: 0 even with application/json content-type', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    fetchSpy
+      .mockResolvedValueOnce(new Response(null, { status: 204, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(new Response(null, { status: 205, headers: { 'Content-Type': 'application/json' } }))
+      .mockResolvedValueOnce(
+        new Response(null, { status: 200, headers: { 'Content-Type': 'application/json', 'Content-Length': '0' } }),
+      );
+
+    const client = new ApiClient(ENDPOINT);
+    const r204 = await client.requestRaw<unknown>('/api/v1/e204');
+    expect(r204.status).toBe(204);
+    expect(r204.data).toBeUndefined();
+
+    const r205 = await client.requestRaw<unknown>('/api/v1/e205');
+    expect(r205.status).toBe(205);
+    expect(r205.data).toBeUndefined();
+
+    const rZero = await client.requestRaw<unknown>('/api/v1/ezero');
+    expect(rZero.status).toBe(200);
+    expect(rZero.data).toBeUndefined();
+  });
+
+  it('handles application/csv with charset, JSON responses without calling text(), and non-JSON responses without text()', async () => {
+    const fetchSpy = vi.spyOn(globalThis, 'fetch');
+    fetchSpy
+      .mockResolvedValueOnce(
+        new Response('col1,col2\n1,2\n', { status: 200, headers: { 'Content-Type': 'application/csv; charset=utf-8' } }),
+      )
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'Content-Type': 'application/json' }),
+        json: async () => ({ viaJson: true }),
+        text: async () => {
+          throw new Error('should not call text() for json');
+        },
+      } as unknown as Response)
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'Content-Type': 'application/octet-stream' }),
+        json: async () => ({ fallbackJson: true }),
+      } as unknown as Response);
+
+    const client = new ApiClient(ENDPOINT);
+    expect((await client.requestRaw<string>('/api/v1/app-csv')).data).toBe('col1,col2\n1,2\n');
+    expect((await client.requestRaw<{ viaJson: boolean }>('/api/v1/json-direct')).data).toEqual({ viaJson: true });
+    expect((await client.requestRaw<{ fallbackJson: boolean }>('/api/v1/no-text-fn')).data).toEqual({
+      fallbackJson: true,
+    });
+  });
+});

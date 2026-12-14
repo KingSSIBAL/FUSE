@@ -217,17 +217,17 @@ def widen_type(con: _Con, t1: str, t2: str) -> str:
     if nb1 or nb2:
         return f"VARCHAR{sfx}" if nb1 and nb2 else f"{b2 if nb1 else b1}{sfx}"
     if not _bases_compatible(con, b1, b2):
-        return "VARCHAR"
+        return f"VARCHAR{sfx}"
     if _type_family(b1) == "union":
         canon = _canonical_typeof(con, b1)
-        return f"{canon}{sfx}" if canon is not None and canon == _canonical_typeof(con, b2) else "VARCHAR"
+        return f"{canon}{sfx}" if canon is not None and canon == _canonical_typeof(con, b2) else f"VARCHAR{sfx}"
     q1, q2 = f"{b1}{sfx}", f"{b2}{sfx}"
     with contextlib.suppress(Exception):
         if row := con.execute(
             f"SELECT typeof(u) FROM (SELECT NULL::{q1} AS u UNION ALL SELECT NULL::{q2} AS u) LIMIT 1"  # noqa: S608
         ).fetchone():
             return str(row[0])
-    return "VARCHAR"
+    return f"VARCHAR{sfx}"
 
 
 _widen_type = widen_type

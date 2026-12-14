@@ -192,12 +192,12 @@ function normSrc(src: string | null | undefined): string {
   return s === '' ? 'default' : s;
 }
 
-function stripSrcPrefix(uid: string, src: string): string {
+function stripSrcPrefix(uid: string, src: string, peerSrc?: string): string {
   const idx = uid.indexOf(':');
   if (idx <= 0) return uid;
   const prefix = normSrc(uid.slice(0, idx));
-  if (prefix === src || src === 'default') return uid.slice(idx + 1);
-  return uid;
+  if (src !== 'default') return prefix === src ? uid.slice(idx + 1) : uid;
+  return peerSrc !== undefined && peerSrc !== 'default' && prefix === peerSrc ? uid.slice(idx + 1) : uid;
 }
 
 function sameEndpoint(
@@ -210,7 +210,7 @@ function sameEndpoint(
   const pSrc = normSrc(pairSrc);
   if (rSrc !== 'default' && pSrc !== 'default' && rSrc !== pSrc) return false;
   const rawRow = String(rowUid);
-  return rawRow === pairUid || stripSrcPrefix(rawRow, rSrc) === stripSrcPrefix(pairUid, pSrc);
+  return rawRow === pairUid || stripSrcPrefix(rawRow, rSrc, pSrc) === stripSrcPrefix(pairUid, pSrc, rSrc);
 }
 
 export function parseScorePairProbability(raw: unknown, preferCalibrated: boolean): number | null {

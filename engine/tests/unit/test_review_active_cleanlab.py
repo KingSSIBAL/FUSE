@@ -12,6 +12,7 @@ from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+    from pathlib import Path
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -24,6 +25,7 @@ from fused_engine.review import (
     estimate_active_inference_metrics,
     fit_noise_aware_beta_calibration,
 )
+from fused_engine.review.calibration import compute_calibrated_confident_joint
 
 
 def test_calibration_standardize_and_logistic_backtrack_branches() -> None:
@@ -189,13 +191,13 @@ def test_calibration_ltt_betting_and_grid_helpers_exact() -> None:
     assert cal_mod._resolve_ltt_weights([], None, 0) == ([], True, 1.0)
     with pytest.raises(ValueError, match="max_weight"):
         certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], max_weight=0.0)
-    _, is_u_eq, mw_eq = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2, max_weight=3.0)
+    _, is_u_eq, mw_eq = cal_mod._resolve_ltt_weights([0.5, 0.5 + 4e-10], None, 2, max_weight=3.0)
     assert is_u_eq is False  # PR43-80: max_weight >> max(ws) must remain non-uniform
     assert mw_eq == 3.0
-    _, is_u_true, mw_true = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2)
+    _, is_u_true, mw_true = cal_mod._resolve_ltt_weights([0.5, 0.5 + 4e-10], None, 2)
     assert is_u_true is True
-    assert mw_true == pytest.approx(0.5 + 8e-10)
-    _, is_u_diff, mw_diff = cal_mod._resolve_ltt_weights([0.5, 0.5 + 1.5e-9], None, 2, max_weight=1.0)
+    assert mw_true == pytest.approx(0.5 + 4e-10)
+    _, is_u_diff, mw_diff = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2, max_weight=1.0)
     assert is_u_diff is False
     assert mw_diff == 1.0
 
@@ -1054,5 +1056,290 @@ def test_oasis_duckdb_order_by_validation_and_determinism(monkeypatch: pytest.Mo
             monkeypatch.setattr(sqlglot, "parse", lambda sql, read="duckdb", n=fake_len: orig_parse(sql, read=read) * n)
             with pytest.raises(ValueError, match="order_by"):
                 compute_oasis_f1_propensities_duckdb(con, "SELECT id, match_probability FROM pop_fwd", order_by="id")
+    finally:
+        con.close()
+
+
+def test_cleanlab_deterministic_solver_validation_and_pbnr_asymmetric() -> None:
+    """Verify exact deterministic Cleanlab self_conf, input validation, soft 0.5 label, and k_01/k_10 PBNR counts."""
+    feats = [
+        [0.0, 5.0, -2.0, -3.0e-5],
+        [0.0, 5.0, -1.5, -2.0e-5],
+        [0.0, 5.0, -1.0, -1.0e-5],
+        [0.0, 5.0, -0.5, 0.5e-5],
+        [0.0, 5.0, 0.5, -0.5e-5],
+        [0.0, 5.0, 1.0, 1.0e-5],
+        [0.0, 5.0, 1.5, 2.0e-5],
+        [0.0, 5.0, 2.0, 3.0e-5],
+    ]
+    ys = [0, 0, 0, 0, 0.5, 1, 1, 1]
+    m0, c0 = detect_noisy_labels_confident_learning(feats, ys, folds=3, l2=0.0, seed=7)
+    m2, c2 = detect_noisy_labels_confident_learning(feats, ys, folds=3, l2=2.0, seed=7)
+    assert m0 == [True] * 8
+    assert m2 == [True] * 8
+    assert c0 == pytest.approx(
+        [1.0, 0.999999999999, 0.999999979517, 0.999999999978, 0.999999999978, 0.999999979517, 0.999999999999, 1.0],
+        abs=1e-11,
+    )
+    assert c2 == pytest.approx(
+        [
+            0.875865887533,
+            0.807595936511,
+            0.656049154517,
+            0.517666243796,
+            0.517666243796,
+            0.656049154517,
+            0.807595936511,
+            0.875865887533,
+        ],
+        abs=1e-11,
+    )
+
+    f_a = [[-3.0], [-2.5], [-2.0], [-1.5], [2.5], [1.5], [2.0], [2.5], [3.0], [3.5]]
+    k_a, sc_a = detect_noisy_labels_confident_learning(f_a, [0, 0, 0, 0, 0, 1, 1, 1, 1, 1], folds=2, l2=1.0, seed=1)
+    assert k_a == [True, True, True, True, False, True, True, True, True, True]
+    assert sc_a[4] == pytest.approx(0.24107979737118157, abs=1e-11)
+
+    f_b = [[-3.5], [-3.0], [-2.5], [-2.0], [-1.5], [-2.5], [1.5], [2.0], [2.5], [3.0]]
+    k_b, sc_b = detect_noisy_labels_confident_learning(f_b, [0, 0, 0, 0, 0, 1, 1, 1, 1, 1], folds=2, l2=1.0, seed=1)
+    assert k_b == [True, True, True, True, True, False, True, True, True, True]
+    assert sc_b[5] == pytest.approx(0.2564212834937829, abs=1e-11)
+
+    assert detect_noisy_labels_confident_learning([[-2.0], [1.0], [2.0], [3.0]], [0, 1, 1, 1]) == (
+        [True, True, True, True],
+        [1.0, 1.0, 1.0, 1.0],
+    )
+    bad_calls: tuple[tuple[Callable[[], object], str], ...] = (
+        (lambda: detect_noisy_labels_confident_learning([[1.0, 2.0], [1.0]], [0, 1]), "Invalid"),
+        (lambda: detect_noisy_labels_confident_learning([[1.0], [2.0]], [0]), "Invalid"),
+        (lambda: detect_noisy_labels_confident_learning([[1.0], [2.0]], [0, 1.5]), "labels"),
+    )
+    for bad_call, pat in bad_calls:
+        with pytest.raises(ValueError, match=pat):
+            bad_call()
+
+
+def test_calibrated_confident_joint_edges_scaling_and_ties() -> None:
+    """Verify compute_calibrated_confident_joint empty, mismatched, single-class, unconfident scaling, and p1==p0 ties."""
+    assert compute_calibrated_confident_joint([], []) == ((0.0, 0.0), (0.0, 0.0))
+    assert compute_calibrated_confident_joint([0.1, 0.9], [0]) == ((0.0, 0.0), (0.0, 0.0))
+    assert compute_calibrated_confident_joint([0.1], [0, 1]) == ((0.0, 0.0), (0.0, 0.0))
+    assert compute_calibrated_confident_joint([0.1, 0.2], [0, 0]) == ((0.0, 0.0), (0.0, 0.0))
+    assert compute_calibrated_confident_joint([0.8, 0.9], [1, 1]) == ((0.0, 0.0), (0.0, 0.0))
+
+    q_unconf = compute_calibrated_confident_joint([0.1, 0.5, 0.8, 0.9, 0.9, 0.4], [0, 0, 0, 1, 1, 1])
+    assert q_unconf[0] == pytest.approx((0.25, 0.25), abs=1e-12)
+    assert q_unconf[1] == pytest.approx((1.0 / 6.0, 1.0 / 3.0), abs=1e-12)
+
+    q_tie = compute_calibrated_confident_joint([0.9, 0.5, 0.1, 0.1, 0.5], [0, 0, 1, 1, 1])
+    assert q_tie[0] == pytest.approx((0.0, 0.4), abs=1e-12)
+    assert q_tie[1] == pytest.approx((0.4, 0.2), abs=1e-12)
+
+
+def test_calibration_logistic_and_confident_joint_boundary_kills(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill boundary mutants in _standardize_fold, _logistic_*, _stratified_fold_ids, and PBNR."""
+    import fused_engine.review.calibration as cal_mod
+
+    std1, st1 = cal_mod._standardize_fold([[2.0, 4.0]])
+    assert std1 == [[0.0, 0.0]]
+    assert st1 == [(2.0, 1.0, 0.0), (4.0, 1.0, 0.0)]
+    with pytest.raises(ValueError, match="zip"):
+        cal_mod._logistic_nll([[1.0]], [1], [0.0, 0.0], [1.0])
+
+    cur0 = math.log(2.0)
+    _, _, acc_pow, _ = cal_mod._logistic_backtrack(
+        [[1.0]], [1], [0.0, 0.0], [0.0, -10.0], [0.0, 0.0], cur0, dir_deriv=100.0
+    )
+    assert acc_pow is True
+    _, _, acc_add, _ = cal_mod._logistic_backtrack(
+        [[1.0]], [1], [0.0, 0.0], [0.0, 0.0001], [0.0, 0.0], cur0, dir_deriv=1.0
+    )
+    assert acc_add is False
+
+    bt_calls = 0
+
+    def _spy_bt(*_a: object) -> tuple[list[float], float, bool, float]:
+        nonlocal bt_calls
+        bt_calls += 1
+        return [0.0, 0.0], 0.5, False, 0.0
+
+    monkeypatch.setattr(cal_mod, "_logistic_grad_hess", lambda *_a: ([1.0, 0.0], [[1e12, 0.0], [0.0, 1.0]]))
+    monkeypatch.setattr(cal_mod, "_logistic_backtrack", _spy_bt)
+    assert cal_mod._fit_l2_logistic([[1.0]], [1], 1.0) == [0.0, 0.0]
+    assert bt_calls == 0
+
+    monkeypatch.setattr(cal_mod, "_logistic_grad_hess", lambda *_a: ([1.0, 0.0], [[1.0, 0.0], [0.0, 1.0]]))
+    cal_mod._fit_l2_logistic([[1.0]], [1], 1.0)
+    assert bt_calls == 1
+
+    assert cal_mod._stratified_fold_ids([0, 0, 0, 0, 1, 1, 1, 1], 2) == cal_mod._stratified_fold_ids(
+        [0, 0, 0, 0, 1, 1, 1, 1], 2, seed=42
+    )
+    assert cal_mod._stratified_fold_ids([-1, -1, -1, 0, 1, 1], 3, seed=7)[:3] == [0, 0, 0]
+
+    with pytest.raises(ValueError, match="zip"):
+        cal_mod._confident_joint_counts([0.5, 0.5], [0], 0.5, 0.5)
+    assert cal_mod._confident_joint_counts([0.5], [0], 0.5 + 1e-12, 0.9) == [[1, 0], [0, 0]]
+    assert cal_mod._confident_joint_counts([0.7 - 0.5e-12], [1], 0.9, 0.7) == [[0, 0], [0, 1]]
+    assert cal_mod._confident_joint_counts([0.6, 0.4], [1, 0], 0.2, 0.2) == [[1, 0], [0, 1]]
+
+    keep_imb = cal_mod._pbnr_keep_mask([0.98] * 10 + [0.02] * 10 + [0.95, 0.95], [0] * 20 + [1, 1])
+    assert sum(1 for k in keep_imb[:20] if not k) == 10
+
+
+def test_calibration_beta_nll_nelder_mead_and_ltt_kills(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill exact arithmetic, 5D shrink, Nelder-Mead ties, betting, and LTT grid/weight mutants."""
+    import fused_engine.review.calibration as cal_mod
+
+    lp = [math.log(0.2), math.log(0.8)]
+    l1p = [math.log(0.8), math.log(0.2)]
+    exp_ab = (-math.log(4.0 / 9.0) - math.log(5.0 / 6.0)) / 2.0 + 0.025 + 2500.0
+    assert cal_mod._beta_nll((-0.5, 1.0, 0.0, 0.0), lp, l1p, [0.0, 1.0], 0.3) == pytest.approx(exp_ab, rel=1e-12)
+    assert cal_mod._beta_nll((1.0, -0.5, 0.0, 0.0), lp, l1p, [0.0, 1.0], 0.3) == pytest.approx(exp_ab, rel=1e-12)
+    assert cal_mod._beta_nll((1.0, 1.0, 0.0, -0.2), lp, l1p, [0.0, 1.0], 0.3) == pytest.approx(
+        -math.log(0.8) + 400.0, rel=1e-12
+    )
+    assert math.isfinite(cal_mod._beta_nll((1.0, 1.0, 0.0, 0.0), [0.0], [0.0], [0.0], 0.3, weights=[0.0]))
+
+    base5 = [1.0, 1.0, 0.0, 0.0, 0.0]
+    pts5 = [base5, *([1.0, 1.0, 0.0, 0.05, 0.01 * i] for i in range(1, 6))]
+    simp5 = [(cal_mod._beta_nll(p, lp, l1p, [0.0, 1.0], 0.25), p) for p in pts5]
+    simp5[-1] = (-100.0, pts5[-1])
+    cent5 = [sum(simp5[i][1][j] for i in range(5)) / 5.0 for j in range(5)]
+    sh5 = cal_mod._nm_contract_or_shrink(list(simp5), cent5, [5.0] * 5, 1e6, lp, l1p, [0.0, 1.0], 0.25)
+    assert len(sh5) == 6
+    assert sh5[5][1] == pytest.approx([0.5 * (base5[j] + pts5[5][j]) for j in range(5)], abs=1e-12)
+
+    simp_nm = [(1.0, [0.0, 0.0]), (2.0, [1.0, 0.0]), (4.0, [3.0, 0.0])]
+    monkeypatch.setattr(cal_mod, "_beta_nll", lambda pt, *_a: 2.0 if pt[0] < 0.0 else 10.0)
+    res_eq = cal_mod._nm_simplex_step(list(simp_nm), [0.0], [0.0], [0.0], 0.3)
+    assert res_eq[-1][1][0] == pytest.approx(-0.75)
+    monkeypatch.setattr(cal_mod, "_beta_nll", lambda *_a: 0.5)
+    res_exp = cal_mod._nm_simplex_step(list(simp_nm), [0.0], [0.0], [0.0], 0.3)
+    assert res_exp[-1][1][0] == pytest.approx(-2.0)
+
+    assert cal_mod._binom_cdf_le(1, 5, -0.5) == 1.0
+    assert cal_mod._binom_cdf_le(1, 5, 1.5) == 1.0
+    assert cal_mod._weighted_betting_p_value([1.0], [0], 1.0, 1.5) == 1.0
+    assert cal_mod._weighted_betting_p_value([1.0], [0], 1.0, -0.5) == 1.0
+    assert cal_mod._weighted_betting_p_value([1.0], [0], 1.0, 1.0) == 1.0
+    assert 0.3 < cal_mod._weighted_betting_p_value([1.0] * 5, [0] * 5, 1.0, 0.1) < 0.9
+
+    assert cal_mod._resolve_ltt_grid(custom_grid=None, grid_steps=4) == (0.75, 0.5, 0.25)
+    with pytest.raises(ValueError, match="max_weight must be >="):
+        cal_mod._resolve_ltt_weights(None, None, 5, max_weight=0.5)
+    assert cal_mod._resolve_ltt_weights(None, None, 0, max_weight=2.0) == (None, True, 2.0)
+    assert cal_mod._region_items([(0.9, 1, 1.0)], tau=0.5, is_upper=True) == ([1.0], [0])
+    assert (
+        cal_mod._fst_certify_tail(
+            [(0.95, 1, 1.0)], (), alpha=0.05, delta_half=0.025, uniform=True, max_weight=1.0, is_upper=True
+        )
+        == []
+    )
+    assert (
+        cal_mod._fst_certify_tail(
+            [(0.95, 1, 1.0)], (0.9,), alpha=0.05, delta_half=0.0, uniform=True, max_weight=1.0, is_upper=True
+        )
+        == []
+    )
+    assert cal_mod._fst_certify_tail(
+        [(0.95, 1, 1.0)] * 2, (0.9,), alpha=0.5, delta_half=0.25, uniform=True, max_weight=1.0, is_upper=True
+    ) == [0.9]
+
+
+def test_oasis_sampling_and_holdout_mutant_kills(tmp_path: Path) -> None:
+    """Kill surviving mutants in oasis.py, sampling.py, and holdout.py."""
+    import duckdb
+
+    import fused_engine.review.holdout as holdout_mod
+    import fused_engine.review.oasis as oasis_mod
+    import fused_engine.review.sampling as sampling_mod
+
+    assert oasis_mod._oasis_f1_baseline([0.0, 0.0], 0.5) == 0.0
+    assert estimate_active_inference_metrics([-0.5], [], [], [], threshold_p=0.5)["fn"] == 0.0
+    assert math.isfinite(estimate_active_inference_metrics([0.2], [0], [1], [1e308])["fn"])
+    assert oasis_mod._sample_row_corrections([], 0.5) == (0.0, 0.0)
+    assert oasis_mod._sample_row_corrections([(0.2, 1.0, 0.5), (0.8, 0.0, 0.5)], 0.5) == pytest.approx((-0.8, 0.8))
+    assert oasis_mod._wald_ci95(0.5, float("nan")) == (0.5, 0.5)
+    assert oasis_mod._wald_ci95(1.5, 0.0) == (1.0, 1.0)
+    assert "f1_var" not in oasis_mod._finalize_active_metrics(1.0, 0.0, 0.0, 1.0, [], 0.5)
+    assert len(estimate_active_inference_metrics([0.5] * 300, list(range(300)), [1] * 300, [1.0] * 300)) == 7
+
+    est_v = estimate_active_inference_metrics(
+        [0.2, 0.4, 0.6, 0.8], [0, 1, 2, 3], [1, 1, 0, 1], [0.5, 0.5, 0.5, 0.5], threshold_p=0.5, include_variance=True
+    )
+    assert est_v["f1_var"] == pytest.approx(0.011529949702789208, rel=1e-9)
+    assert est_v["recall_var"] == pytest.approx(0.0077312, rel=1e-9)
+
+    q_big, ws_big = sampling_mod.apportion_batch_quotas(10, 1e151, 2e151, 1e151)
+    assert q_big == (3, 5, 2)
+    assert ws_big == pytest.approx((0.25, 0.5, 0.25))
+    assert "'default' || ':'" in sampling_mod._uid_cond(("t", False, True), "uid", " 'default' ")[0]
+    assert "regexp_replace" in sampling_mod._uid_cond(("t", False, True), "uid", "'a'")[0]
+    pair_sql = sampling_mod._pair_excl_sql("p", "ul", "'a'", "ur", "'z'")
+    assert "regexp_replace(LOWER('a')" in pair_sql
+    assert "regexp_replace(LOWER('z')" in pair_sql
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE sp_tbl (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO sp_tbl VALUES ('u1', 'people', 'u2', 'people', -3.5, 0.08), ('u1', 'people', 'u3', 'people', -4.5, 0.04), ('u4', 'people', 'u5', 'people', 0.5, 0.6)"
+        )
+        assert sampling_mod._source_meta(con, src="sp_tbl")[6] == "match_weight"
+        with sampling_mod._register_pair_table(con, [("a", "1", "b", "2"), ("b", "2", "a", "1")]) as ptbl:
+            assert con.execute(f'SELECT COUNT(*) FROM "{ptbl}"').fetchone() == (1,)
+        batch = sampling_mod.sample_review_batch_cte(con, "sp_tbl", seen_uids=[("default", "u1")], batch_size=5)
+        assert all(r["unique_id"] != "u1" for r in batch)
+        batch_sql = sampling_mod._build_review_batch_sql(
+            "sp_tbl",
+            '"unique_id_l"',
+            '"unique_id_r"',
+            "'default'",
+            "'default'",
+            '"match_weight"',
+            '"match_probability"',
+            "",
+            "FALSE",
+            "",
+            (2, 1, 1),
+            (0.5, 0.25, 0.25),
+            batch_size=4,
+            th=0.0,
+            sd=42,
+            dedup_pairs=True,
+        )
+        assert "stratum = 'uncertain'" in batch_sql
+
+        c_out = sampling_mod.materialize_round_candidates(con, "sp_tbl", ["u1"], output_path=tmp_path / "cands.parquet")
+        c_rows = con.execute(f"SELECT anchor_uid, match_weight FROM read_parquet('{c_out.as_posix()}')").fetchall()
+        assert c_rows == [("u1", -3.5)]
+
+        assert holdout_mod._holdout_endpoint_exprs(
+            {"unique_id_l": "unique_id_l"}, "l", None, def_src_sql="'default'"
+        ) == ("'default'", 'CAST("unique_id_l" AS VARCHAR)')
+        assert (
+            "canon_src_l"
+            in holdout_mod._holdout_norm_rel_sql(
+                con, src="sp_tbl", preferred_uid=None, default_source="default", pair_tbl=None, with_scores=False
+            )[0]
+        )
+        ho_res = holdout_mod.sample_holdout_bands(con, None, scored_src="sp_tbl", n_per_band=5)
+        assert ho_res["kind"] == "holdout_4band"
+        ho_out = holdout_mod.materialize_holdout_candidates(
+            con,
+            [
+                {
+                    "canon_src_l": "zeta",
+                    "uid_l": "1",
+                    "canon_src_r": "zeta",
+                    "uid_r": "2",
+                    "match_weight": 1.0,
+                    "match_probability": 0.7,
+                }
+            ],
+            tmp_path / "ho_zeta.parquet",
+        )
+        assert con.execute(f"SELECT anchor_uid FROM read_parquet('{ho_out.as_posix()}')").fetchall() == [("zeta:1",)]
     finally:
         con.close()

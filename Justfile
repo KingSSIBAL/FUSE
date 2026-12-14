@@ -129,6 +129,10 @@ mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $te
 mutate $modules="comparisons,blocking,normalize,cluster,review,splink_layer" $test="" $workers="4" $diff="" $shard="":
     powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tools/run_mutation.ps1; exit $LASTEXITCODE
 
+[windows]
+mutate-docker $stack="py" $modules="comparisons" $test="" $files="" $test_files="" $diff="" $shard="" $workers="0" $extra="":
+    powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tools/run_mutation_docker.ps1; exit $LASTEXITCODE
+
 mutate-ui $files="":
     if ([string]::IsNullOrWhiteSpace($env:files)) { pnpm --dir apps/desktop exec stryker run } else { $items = @($env:files -split '[,\s]+' | Where-Object { $_ } | ForEach-Object { ($_ -replace '^[.][/\\]', '') -replace '^apps[/\\]desktop[/\\]', '' -replace '\\', '/' }); foreach ($ex in @('!src/**/*.test.ts', '!src/**/*.test.tsx')) { if ($items -notcontains $ex) { $items += $ex } }; $mutateList = $items -join ','; pnpm --dir apps/desktop exec stryker run --mutate "$mutateList" }
 

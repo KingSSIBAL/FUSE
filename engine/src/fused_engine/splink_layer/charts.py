@@ -365,7 +365,9 @@ def generate_splink_match_weights_histogram(con: _Con, scored_sql: str) -> _Rec:
     te, mq, sdf = escape_identifier(unquote_identifier(rs)), escape_identifier(mwh), None
     sq = rs if rs.lower().startswith(("select", "with")) else f"SELECT match_weight FROM {te}"  # noqa: S608
     con.execute(
-        f"CREATE OR REPLACE TEMP VIEW {mq} AS WITH src AS ({sq}) SELECT CAST(match_weight AS DOUBLE) AS match_weight FROM src WHERE match_weight IS NOT NULL"  # noqa: S608
+        f"CREATE OR REPLACE TEMP VIEW {mq} AS WITH src AS ({sq}) "  # noqa: S608
+        "SELECT TRY_CAST(match_weight AS DOUBLE) AS match_weight FROM src "
+        "WHERE match_weight IS NOT NULL AND isfinite(TRY_CAST(match_weight AS DOUBLE))"
     )
     lnk = None
     try:

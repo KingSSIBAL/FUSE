@@ -17,7 +17,9 @@ import yaml
 
 import fused_engine.storage.duckdb_runtime as duckdb_rt
 import fused_engine.storage.models as mdl
+import fused_engine.storage.pair_discovery as pair_disc
 import fused_engine.storage.store as store_mod
+import fused_engine.storage.view_hydration as view_hyd
 from fused_engine.app import FuseProblemError
 from fused_engine.storage.store import ProjectLockError, ProjectStore
 
@@ -1099,3 +1101,249 @@ def test_is_env_extension_dir_empty_dir_skip_hash_oserror_and_orphan_nonrecursiv
     with ProjectStore.open_project(proj_dir, hydrate=False) as reopened:
         assert not (reopened.project_dir / ".a.tmp").exists()
         assert (reopened.project_dir / "libraries" / "keep.tmp").is_file()
+
+
+def test_pair_discovery_version_keys_bases_and_fallbacks(tmp_path: Path) -> None:
+    """Verify pair_discovery version keys, base scans, and empty-store guards."""
+    assert pair_disc._ver_key(Path("v12.parquet")) == (1, 12, "v12")
+    assert pair_disc._ver_key(Path("foo_v1_v2.parquet")) == (1, 2, "foo_v1_v2")
+    assert pair_disc.scored_version_tags("1") == ["v1", "v0001"]
+    assert pair_disc.scored_version_tags("v1") == ["v1", "v0001"]
+
+    pq_dir = tmp_path / "valid_pqs"
+    pq_dir.mkdir()
+    ok_pq = pq_dir / "ok.parquet"
+    pq.write_table(pa.table({"a": [1]}), ok_pq)
+    (pq_dir / "bad.part.parquet").write_bytes(b"corrupt")
+    (pq_dir / "sub.parquet").mkdir()
+    assert pair_disc._valid_pqs(pq_dir) == [ok_pq]
+
+    no_attr_store = type("NoAttr", (), {})()
+    assert pair_disc.find_scored_parquets(no_attr_store) == []
+    assert pair_disc.find_pool_parquets(no_attr_store) == []
+    with ProjectStore.open_project(":memory:") as mem:
+        assert pair_disc.find_scored_parquets(mem) == []
+        assert pair_disc.find_pool_parquets(mem) == []
+
+
+def test_pair_discovery_scored_and_pool_resolution(tmp_path: Path) -> None:
+    """Verify _scored_bases, _pool_bases, _latest_scored_dir_files, and fallback_any behavior."""
+    with ProjectStore.open_project(tmp_path / "pd_proj", hydrate=False) as st:
+        pdir = st.pairs_dir
+        (pdir / "stray_file.txt").write_text("x", encoding="utf-8")
+        for rel in (
+            "scored/scored",
+            "pool/pool",
+            "scored/v1",
+            "scored/v2",
+            "scored/v3/sub",
+            "h1/scored/v1",
+            "h1/pool/v1",
+            "pool/v2",
+        ):
+            (pdir / rel).mkdir(parents=True)
+
+        assert set(pair_disc._scored_bases(pdir, None)) == {pdir / "scored", pdir / "h1" / "scored"}
+        assert pair_disc._pool_bases(pdir, None) == [pdir / "pool", pdir / "h1" / "pool"]
+
+        s_v1 = pdir / "scored" / "scored_v1.parquet"
+        s_v2 = pdir / "scored" / "scored_v2.parquet"
+        s_v3 = pdir / "scored" / "v3" / "sub" / "chunk.parquet"
+        s_flat = pdir / "scored" / "flat.parquet"
+        s_extra = pdir / "scored" / "v1_extra.parquet"
+        p_v1 = pdir / "h1" / "pool" / "v1" / "custom.parquet"
+        p_stem = pdir / "pool" / "pool_v1.parquet"
+        p_v2 = pdir / "pool" / "v2" / "review_pool_v2.parquet"
+        for f in (s_v1, s_v2, s_v3, s_flat, s_extra, p_v1, p_stem, p_v2):
+            pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), f)
+
+        assert pair_disc._latest_scored_dir_files([(pdir / "scored", s_flat)]) == [s_flat]
+        assert pair_disc._latest_scored_dir_files([(pdir / "scored", s_v1), (pdir / "scored", s_v2)]) == [s_v2]
+        assert pair_disc.find_scored_parquets(st) == [s_v3]
+        assert pair_disc.find_scored_parquets(st, "v99", fallback_any=False) == []
+        assert pair_disc.find_scored_parquets(st, "v99") == [s_v3]
+        assert pair_disc.find_scored_parquets(st, "v1") == [s_v1]
+        assert pair_disc.find_pool_parquets(st) == [p_v2]
+        assert pair_disc.find_pool_parquets(st, "v99", fallback_any=False) == []
+        assert pair_disc.find_pool_parquets(st, "v99") == [p_v2]
+        assert set(pair_disc.find_pool_parquets(st, "v1")) == {p_v1, p_stem}
+        s_v1.unlink()
+        assert pair_disc.find_scored_parquets(st, "v1", fallback_any=False) == []
+
+
+def test_find_scored_source_for_con_views_tables_and_pools(tmp_path: Path) -> None:
+    """Verify find_scored_source_for_con respects active_blocking_hash, view vs base table, and pool fallback."""
+    with ProjectStore.open_project(":memory:") as mem:
+        con = mem.get_duckdb_connection()
+        con.execute("CREATE TABLE scored_v1 AS SELECT 1 AS unique_id_l, 2 AS unique_id_r")
+        con.execute("CREATE TABLE scored_pairs AS SELECT 1 AS unique_id_l, 2 AS unique_id_r")
+        con.execute("CREATE TABLE review_pool AS SELECT 1 AS unique_id_l, 2 AS unique_id_r")
+        assert pair_disc.find_scored_source_for_con(con, mem, "v1") == '"scored_v1"'
+        assert pair_disc.find_scored_source_for_con(con, mem, "v9", fallback_any=False) is None
+        assert pair_disc.find_scored_source_for_con(con, mem, "v9", fallback_any=True) == '"scored_pairs"'
+        con.execute("DROP TABLE scored_v1")
+        con.execute("DROP TABLE scored_pairs")
+        assert pair_disc.find_scored_source_for_con(con, mem, None, fallback_any=False, include_pool=True) is None
+        assert (
+            pair_disc.find_scored_source_for_con(con, mem, None, fallback_any=True, include_pool=True)
+            == '"review_pool"'
+        )
+
+    with ProjectStore.open_project(tmp_path / "src_con_proj", hydrate=False) as st:
+        con = st.get_duckdb_connection()
+        con.execute("CREATE VIEW scored_v1 AS SELECT 1 AS unique_id_l, 2 AS unique_id_r")
+        assert pair_disc.find_scored_source_for_con(con, st, "v1") == '"scored_v1"'
+        st.write_config({**st.read_config(), "active_blocking_hash": "h_none"})
+        assert pair_disc.find_scored_source_for_con(con, st, "v1") is None
+        assert pair_disc._is_duckdb_view(con, "scored_v1") is False
+        con.execute("CREATE TABLE scored_v1 AS SELECT 1 AS unique_id_l, 2 AS unique_id_r")
+        assert pair_disc.find_scored_source_for_con(con, st, "v1") == '"scored_v1"'
+        con.execute("DROP TABLE scored_v1")
+
+        pool_dir = st.pairs_dir / "h_none" / "pool"
+        pool_dir.mkdir(parents=True)
+        pool_pq = pool_dir / "review_pool_v1.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), pool_pq)
+        src_pool = pair_disc.find_scored_source_for_con(con, st, "v1", include_pool=True)
+        assert src_pool is not None
+        assert "review_pool_v1.parquet" in src_pool
+        src_no_mv = pair_disc.find_scored_source_for_con(con, st, None, include_pool=True)
+        assert src_no_mv is not None
+        assert "review_pool_v1.parquet" in src_no_mv
+
+
+def test_duckdb_runtime_platform_and_inmem_parquet(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify duckdb_platform_dir edges, _protected_temp_paths guards, and in-memory write_parquet_atomic."""
+    import platform
+    import sys
+
+    monkeypatch.setattr(platform, "machine", lambda: "x86_64")
+    for plat, expected in (
+        ("".join(["win", "32"]), "windows_amd64"),
+        ("".join(["dar", "win"]), "osx_amd64"),
+        ("zos", "linux_amd64"),
+        ("aix", "linux_amd64"),
+    ):
+        monkeypatch.setattr(sys, "platform", plat)
+        assert duckdb_rt.duckdb_platform_dir() == expected
+    monkeypatch.undo()
+
+    assert duckdb_rt._protected_temp_paths(type("NoMem", (), {})()) == set()
+    assert duckdb_rt._protected_temp_paths(type("BadSql", (), {"in_memory": False, "sqlite_path": "bad"})()) == set()
+
+    with ProjectStore.open_project(":memory:") as mem:
+        mem.clean_orphan_spills()
+        assert mem._spills_cleaned is True
+        assert mem.write_parquet_atomic("SELECT 1 AS a", "ignored.parquet", mount_view_as=None) == 0
+        assert mem.write_parquet_atomic("SELECT 1 AS a UNION ALL SELECT 2", "ignored.parquet", mount_view_as="m_t") == 2
+        assert mem.get_table_count("m_t") == 2
+        assert "m_t" in mem.hydrated_views
+
+
+def test_duckdb_runtime_protected_paths_and_governor_fallback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _protected_temp_paths, nested spill sweeps, and governor temp_dir OSError fallback."""
+    from fused_engine.storage.models import Job, JobCheckpoint
+
+    assert duckdb_rt._is_preserved_path(tmp_path, set()) is False
+    with ProjectStore.open_project(tmp_path / "rt_proj", hydrate=False) as st:
+        abs_keep = st.temp_dir / "nested" / "keep.parquet"
+        abs_keep.parent.mkdir(parents=True, exist_ok=True)
+        abs_keep.write_bytes(b"keep")
+        drop_file = st.temp_dir / "nested" / "drop.tmp"
+        drop_file.write_bytes(b"drop")
+        drop_dir = st.temp_dir / "nested" / "empty_dir"
+        drop_dir.mkdir()
+        with st.uow() as s:
+            s.add(Job(id="j_prot", kind="predict", status="running"))
+            s.add(
+                JobCheckpoint(
+                    job_id="j_prot",
+                    step="s1",
+                    chunk_key="0",
+                    status="done",
+                    output_path=":memory:",
+                    row_count=1,
+                    duration_ms=1,
+                )
+            )
+            s.add(
+                JobCheckpoint(
+                    job_id="j_prot",
+                    step="s2",
+                    chunk_key="1",
+                    status="done",
+                    output_path=str(abs_keep),
+                    row_count=1,
+                    duration_ms=1,
+                )
+            )
+
+        protected = duckdb_rt._protected_temp_paths(st)
+        assert abs_keep.resolve() in protected
+        assert all(p.name != ":memory:" for p in protected)
+        assert (st.temp_dir / "train_ckpt_j_prot.json").resolve() in protected
+        assert duckdb_rt._sweep_spill_dir(st.temp_dir, preserve=protected) is True
+        assert abs_keep.is_file()
+        assert not drop_file.exists()
+        assert not drop_dir.exists()
+
+        fb_root = tmp_path / "alt_fb"
+        fb_hashed = fb_root / duckdb_rt.hash16(str(st.project_dir.resolve()))
+        monkeypatch.setattr(st.governor, "resolve_temp_directory", lambda _d, _b: (fb_root, 4 * 1024**3))
+        con = st.get_duckdb_connection()
+        assert fb_hashed.is_dir()
+
+        orig_mkdir = Path.mkdir
+
+        def _deny_fb_mkdir(self_p: Path, *a: Any, **kw: Any) -> None:
+            if self_p == fb_hashed:
+                raise OSError("denied")
+            orig_mkdir(self_p, *a, **kw)
+
+        monkeypatch.setattr(Path, "mkdir", _deny_fb_mkdir)
+        monkeypatch.setattr(st.governor, "get_disk_free_bytes", lambda _p: 4 * 1024**3)
+        duckdb_rt.apply_governor_limits(st, con=con, estimated_spill_bytes=1)
+        max_sz = con.execute("SELECT current_setting('max_temp_directory_size')").fetchone()
+        assert max_sz is not None
+        assert "2.0" in str(max_sz[0])
+
+
+def test_view_hydration_bind_ver_clusters_stale_drop_and_config_fallback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify view_hydration _bind_ver, unversioned clusters.parquet, stale view drop, and config error fallback."""
+    bound: dict[str, str] = {}
+    view_hyd._bind_ver(bound, "clusters_", "abc", "SELECT 1")
+    assert bound == {}
+    view_hyd._bind_ver(bound, "clusters_", "02", "SELECT 2")
+    assert bound == {"clusters_v2": "SELECT 2", "clusters_v0002": "SELECT 2"}
+
+    no_db_store = ProjectStore(tmp_path / "no_db_yet")
+    assert view_hyd._read_hydration_config(no_db_store) == {}
+    no_db_store._config_cache = {"name": "CachedOnly"}
+    assert view_hyd._read_hydration_config(no_db_store) == {"name": "CachedOnly"}
+
+    class _BadCfgStore:
+        def __init__(self) -> None:
+            self._config_cache = {"x": 1}
+            self.in_memory = False
+            self.sqlite_path = tmp_path / "missing.sqlite"
+
+        def read_config(self) -> dict[str, Any]:
+            raise RuntimeError("cfg_boom")
+
+    with caplog.at_level("WARNING", logger="fused_engine.storage.view_hydration"):
+        assert view_hyd._read_hydration_config(_BadCfgStore()) == {}
+    assert "cfg_boom" in caplog.text
+
+    with ProjectStore.open_project(tmp_path / "vh_proj", hydrate=False) as st:
+        pq.write_table(pa.table({"cluster_id": ["plain"]}), st.cache_dir / "clusters.parquet")
+        pq.write_table(pa.table({"cluster_id": ["v1"]}), st.cache_dir / "clusters_v1.parquet")
+        con = st.get_duckdb_connection()
+        con.execute("CREATE VIEW scored_v9 AS SELECT 1 AS a")
+        mounted = st.hydrate_views(con)
+        assert "clusters" in mounted
+        assert "clusters_v1" in mounted
+        assert con.execute("SELECT cluster_id FROM clusters").fetchone() == ("plain",)
+        assert pair_disc._is_duckdb_view(con, "scored_v9") is False
+        assert view_hyd._try_mount_view(con, "bad_v", "SELECT * FROM does_not_exist", tmp_path, []) is False

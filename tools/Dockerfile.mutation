@@ -1,0 +1,81 @@
+# syntax=docker/dockerfile:1
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8 \
+    LC_ALL=C.UTF-8 \
+    PYTHONUTF8=1 \
+    UV_PYTHON_INSTALL_DIR=/usr/local/uv-python \
+    RUSTUP_HOME=/usr/local/rustup \
+    RUSTUP_TOOLCHAIN=1.97.0-x86_64-unknown-linux-gnu \
+    FUSE_DUCKDB_EXTENSIONS_DIR=/cache/duckdb-ext \
+    FUSE_MUTATION_CACHE_DIR=/cache/fuse-mutation \
+    UV_CACHE_DIR=/cache/uv \
+    PNPM_STORE_DIR=/cache/pnpm-store \
+    CARGO_HOME=/cache/cargo \
+    RUSTFLAGS="-C link-arg=-fuse-ld=lld" \
+    CARGO_INCREMENTAL=1 \
+    CARGO_PROFILE_DEV_DEBUG=0 \
+    TMPDIR=/tmp \
+    PATH="/usr/local/rustup/toolchains/1.97.0-x86_64-unknown-linux-gnu/bin:/usr/local/cargo/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    curl \
+    ca-certificates \
+    build-essential \
+    pkg-config \
+    lld \
+    libssl-dev \
+    libicu74 \
+    tar \
+    gzip \
+    unzip \
+    xz-utils \
+    && rm -rf /var/lib/apt/lists/* \
+    && git config --system --add safe.directory /work
+
+# uv + Python 3.12
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /uvx /usr/local/bin/
+RUN uv python install 3.12
+
+# PowerShell 7 (pinned)
+ARG PWSH_VERSION=7.7.1
+RUN curl -fsSL "https://github.com/PowerShell/PowerShell/releases/download/v${PWSH_VERSION}/powershell-${PWSH_VERSION}-linux-x64.tar.gz" -o /tmp/pwsh.tar.gz \
+    && mkdir -p /opt/microsoft/powershell/7 \
+    && tar -xzf /tmp/pwsh.tar.gz -C /opt/microsoft/powershell/7 \
+    && chmod +x /opt/microsoft/powershell/7/pwsh \
+    && ln -s /opt/microsoft/powershell/7/pwsh /usr/local/bin/pwsh \
+    && rm -f /tmp/pwsh.tar.gz
+
+# Node 24 (matching .node-version) + pnpm (matching package.json packageManager)
+ARG NODE_VERSION=24.24.0
+ARG PNPM_VERSION=12.4.1
+RUN curl -fsSL "https://nodejs.org/dist/v${NODE_VERSION}/node-v${NODE_VERSION}-linux-x64.tar.xz" -o /tmp/node.tar.xz \
+    && tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1 \
+    && rm -f /tmp/node.tar.xz \
+    && npm install -g "pnpm@${PNPM_VERSION}" \
+    && npm cache clean --force
+
+# Rust 1.97.0 (matching rust-toolchain.toml) + prebuilt just, cargo-mutants, cargo-nextest
+ARG RUST_VERSION=1.97.0
+ARG JUST_VERSION=1.59.0
+ARG CARGO_MUTANTS_VERSION=27.1.0
+ARG CARGO_NEXTEST_VERSION=0.9.152
+RUN CARGO_HOME=/usr/local/cargo curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs \
+    | CARGO_HOME=/usr/local/cargo sh -s -- -y --no-modify-path --profile minimal --default-toolchain "${RUST_VERSION}-x86_64-unknown-linux-gnu" -c clippy,rustfmt \
+    && mkdir -p /tmp/tools-dl \
+    && curl -fsSL "https://github.com/casey/just/releases/download/${JUST_VERSION}/just-${JUST_VERSION}-x86_64-unknown-linux-musl.tar.gz" \
+    | tar -xz -C /tmp/tools-dl \
+    && find /tmp/tools-dl -name just -type f -exec install -m 0755 {} /usr/local/bin/just \; \
+    && rm -rf /tmp/tools-dl/* \
+    && curl -fsSL "https://github.com/sourcefrog/cargo-mutants/releases/download/v${CARGO_MUTANTS_VERSION}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz" \
+    | tar -xz -C /tmp/tools-dl \
+    && find /tmp/tools-dl -name cargo-mutants -type f -exec install -m 0755 {} /usr/local/bin/cargo-mutants \; \
+    && rm -rf /tmp/tools-dl/* \
+    && curl -fsSL "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${CARGO_NEXTEST_VERSION}/cargo-nextest-${CARGO_NEXTEST_VERSION}-x86_64-unknown-linux-gnu.tar.gz" \
+    | tar -xz -C /tmp/tools-dl \
+    && find /tmp/tools-dl -name cargo-nextest -type f -exec install -m 0755 {} /usr/local/bin/cargo-nextest \; \
+    && rm -rf /tmp/tools-dl
+
+WORKDIR /work

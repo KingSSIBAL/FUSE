@@ -118,7 +118,7 @@ export function IncrementalMatchingView(): React.JSX.Element {
 
   const effectiveModelVer = modelVersion || activeModelVer || undefined;
   const bridgesQueryKey = useMemo(
-    () => ['outputs-bridges', selectedProject, effectiveModelVer ?? 'active'] as const,
+    () => ['outputs', 'bridges', selectedProject, effectiveModelVer ?? 'active'] as const,
     [selectedProject, effectiveModelVer],
   );
   const { data: bridgesRaw, error: bridgesQueryErr } = useQuery({
@@ -279,7 +279,6 @@ export function IncrementalMatchingView(): React.JSX.Element {
         }
       }
       for (const queryKey of [
-        bridgesQueryKey,
         queryKeys.outputs.all,
         queryKeys.dashboard.all,
         queryKeys.charts.all,
@@ -343,6 +342,7 @@ export function IncrementalMatchingView(): React.JSX.Element {
           directlyAttached: isAtt ? p.directlyAttached + 1 : p.directlyAttached,
           newSingletons: !isAtt ? p.newSingletons + 1 : p.newSingletons,
         }));
+        if (action === 'merge') skipNextStatsSyncRef.current = true;
         for (const queryKey of [
           queryKeys.outputs.all,
           queryKeys.dashboard.all,
@@ -351,10 +351,6 @@ export function IncrementalMatchingView(): React.JSX.Element {
           queryKeys.tables.all,
         ]) {
           void queryClient.invalidateQueries({ queryKey });
-        }
-        if (action === 'merge') {
-          skipNextStatsSyncRef.current = true;
-          void queryClient.invalidateQueries({ queryKey: bridgesQueryKey });
         }
         showToast.success(`Resolved bridge record ${bridgeId}.`);
       })

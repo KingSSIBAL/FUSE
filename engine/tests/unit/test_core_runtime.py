@@ -931,3 +931,562 @@ def test_f058_f113_lifespan_permanent_job_shutdown_and_closed_store_409(tmp_path
             jid = job_manager.submit_job(st, "predict", {}, lambda _c: None, job_id="j_restarted_lifespan")
             assert job_manager.wait_for_job_idle(jid, timeout=5.0)
         job_manager.reset()
+
+
+def _restore_root_logger(orig_handlers: list[logging.Handler], orig_level: int) -> None:
+    root = logging.getLogger()
+    for h in list(root.handlers):
+        if isinstance(h, logging.FileHandler) and h not in orig_handlers:
+            h.close()
+    root.handlers[:] = orig_handlers
+    root.setLevel(orig_level)
+
+
+def test_logging_runtime_defaults_and_resolve_logs_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify deferred TYPE_CHECKING symbols stay unloaded, rotating defaults, delay=True, and resolve_logs_dir fallbacks."""
+    assert "ASGIApp" not in vars(flog)
+    assert "Callable" not in vars(flog)
+
+    root = logging.getLogger()
+    orig_handlers, orig_level = list(root.handlers), root.level
+    delayed_log = tmp_path / "defaults.log"
+    try:
+        flog.configure_logging(log_path=delayed_log)
+        fhs = [h for h in root.handlers if isinstance(h, RotatingFileHandler)]
+        assert len(fhs) == 1
+        assert fhs[0].maxBytes == 50 * 1024 * 1024
+        assert fhs[0].backupCount == 5
+        assert fhs[0].stream is None
+        assert not delayed_log.exists()
+    finally:
+        _restore_root_logger(orig_handlers, orig_level)
+
+    monkeypatch.delenv("FUSE_LOG_DIR", raising=False)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    monkeypatch.setattr(flog, "_DEFAULT_HOME", str(tmp_path / "defhome"))
+    assert flog.resolve_logs_dir() == tmp_path / "appdata" / "FUSE" / "logs"
+
+    monkeypatch.delenv("APPDATA", raising=False)
+    assert flog.resolve_logs_dir() == tmp_path / "defhome" / "FUSE" / "logs"
+
+    monkeypatch.setattr(flog, "_DEFAULT_HOME", "")
+    with patch.object(Path, "home", return_value=tmp_path / "pyhome"):
+        assert flog.resolve_logs_dir() == tmp_path / "pyhome" / "FUSE" / "logs"
+
+
+def test_logging_utc_context_and_formatter_branches() -> None:
+    """Verify millisecond UTC Z formatting, bind_context_vars job_id handling, and formatter fallback/extra branches."""
+    rec_ts = logging.LogRecord("fused.t", logging.INFO, __file__, 1, "hi", (), None)
+    rec_ts.created = 1700000000.123456
+    flog.clear_context_vars()
+    assert flog.JobContextFilter().filter(rec_ts) is True
+    assert rec_ts.__dict__["utc_timestamp"] == "2023-11-14T22:13:20.123Z"
+    assert rec_ts.__dict__["job_id"] == "-"
+    assert flog._format_utc_z(None).endswith("Z")
+
+    flog.bind_context_vars(job_id=42)
+    assert flog.get_context_vars()["job_id"] == "42"
+    flog.bind_context_vars(job_id=None)
+    assert flog.get_context_vars()["job_id"] is None
+
+    flog.bind_context_vars(**{"job_" + "id": "j-dyn", "a": 1, "z": 2})
+    rec_ctx = logging.LogRecord("fused.t", logging.INFO, __file__, 2, "msg", (), None)
+    rec_ctx.structured_data = {"m": 3}
+    assert flog.JobContextFilter().filter(rec_ctx) is True
+    assert rec_ctx.__dict__["job_id"] == "j-dyn"
+
+    rec_fallback = logging.LogRecord("fused.t", logging.INFO, __file__, 3, "msg", (), None)
+    rec_fallback.structured_data = {"m": 3}
+    j_fb = json.loads(flog.JSONLogFormatter().format(rec_fallback))
+    c_fb = flog.ConsoleStderrFormatter().format(rec_fallback)
+    assert (j_fb["job_id"], j_fb["a"], j_fb["z"], j_fb["m"]) == ("j-dyn", 1, 2, 3)
+    assert "[job_id=j-dyn]" in c_fb
+    assert "a=1" in c_fb
+    assert "m=3" in c_fb
+    assert "z=2" in c_fb
+    assert "job_id=" not in c_fb.split(": msg", 1)[1]
+
+    flog.clear_context_vars()
+    rec_pre = logging.LogRecord("fused.t", logging.INFO, __file__, 4, "msg", (), None)
+    rec_pre.context_vars = {"job_id": "j-rec", "a": 1, "z": 2}
+    rec_pre.utc_timestamp = "2026-01-01T00:00:00.000Z"
+    rec_pre.structured_data = "not-a-dict"
+    j_pre = json.loads(flog.JSONLogFormatter().format(rec_pre))
+    c_pre = flog.ConsoleStderrFormatter().format(rec_pre)
+    assert (j_pre["timestamp"], j_pre["job_id"], j_pre["a"], j_pre["z"]) == ("2026-01-01T00:00:00.000Z", "j-rec", 1, 2)
+    assert c_pre.startswith("2026-01-01T00:00:00.000Z [info] [job_id=j-rec]")
+
+    rec_plain = logging.LogRecord("fused.t", logging.INFO, __file__, 5, "plain", (), None)
+    rec_plain.context_vars = {"job_id": "j1"}
+    assert not flog.ConsoleStderrFormatter().format(rec_plain).endswith(" ")
+
+
+def test_dynamic_stderr_handler_and_level_parsing(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify _DynamicStderrHandler edge streams, attached filter propagation, and log level parsing."""
+    root = logging.getLogger()
+    orig_handlers, orig_level = list(root.handlers), root.level
+
+    class _NoClosedAttrStream:
+        def __init__(self) -> None:
+            self.buf: list[str] = []
+
+        def write(self, data: str) -> int:
+            self.buf.append(data)
+            return len(data)
+
+        def flush(self) -> None:
+            return None
+
+    try:
+        dyn = flog._DynamicStderrHandler()
+        dyn.setFormatter(flog.ConsoleStderrFormatter())
+        rec = logging.LogRecord("fused.t", logging.INFO, __file__, 1, "hello", (), None)
+        ws = _NoClosedAttrStream()
+        monkeypatch.setattr(sys, "stderr", ws)
+        dyn.emit(rec)
+        assert any("hello" in chunk for chunk in ws.buf)
+
+        closed_io = io.StringIO()
+        closed_io.close()
+        monkeypatch.setattr(sys, "stderr", closed_io)
+        dyn.emit(rec)
+        monkeypatch.setattr(sys, "stderr", None)
+        dyn.emit(rec)
+        monkeypatch.undo()
+
+        flog.configure_logging(log_path=None, log_level="warning")
+        assert root.level == logging.WARNING
+        flog.bind_context_vars(job_id="j-flt")
+        logging.getLogger("fused.flt").warning("flt-msg")
+        assert "[job_id=j-flt]" in capsys.readouterr().err
+
+        flog.configure_logging(log_path=None, log_level="info")
+        assert root.level == logging.INFO
+        flog.configure_logging(log_path=None, log_level="TRACE")
+        assert root.level == 5
+    finally:
+        _restore_root_logger(orig_handlers, orig_level)
+
+
+def test_configure_logging_file_handler_lifecycle_and_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Verify FileHandler closing on reconfigure, empty-str subclass fallback, relative path parent check, and OSError."""
+    root = logging.getLogger()
+    orig_handlers, orig_level = list(root.handlers), root.level
+    try:
+        open_log = tmp_path / "open.log"
+        flog.configure_logging(log_path=open_log)
+        fh = next(h for h in root.handlers if isinstance(h, RotatingFileHandler))
+        logging.getLogger("fused.open").info("open-stream")
+        assert fh.stream is not None
+        spy_non_file = logging.NullHandler()
+        spy_close = MagicMock()
+        spy_non_file.close = spy_close  # type: ignore[method-assign]
+        root.addHandler(spy_non_file)
+        flog.configure_logging(log_path=None)
+        assert fh.stream is None
+        spy_close.assert_not_called()
+
+        class _EmptySubStr(str):
+            pass
+
+        monkeypatch.setenv("FUSE_LOG_DIR", str(tmp_path / "default_dir"))
+        flog.configure_logging(log_path=_EmptySubStr(""))
+        fh_def = next(h for h in root.handlers if isinstance(h, RotatingFileHandler))
+        assert Path(fh_def.baseFilename) == (tmp_path / "default_dir" / "fused_engine.log").resolve()
+
+        monkeypatch.chdir(tmp_path)
+        with patch.object(Path, "mkdir") as mkdir_spy:
+            flog.configure_logging(log_path="local_rel.log")
+            mkdir_spy.assert_not_called()
+
+        flog.configure_logging(log_path=tmp_path / "d1" / "d2" / "app.log")
+        assert (tmp_path / "d1" / "d2").is_dir()
+        assert any(isinstance(h, RotatingFileHandler) for h in root.handlers)
+
+        blocker = tmp_path / "blocker"
+        blocker.write_text("x", encoding="utf-8")
+        flog.configure_logging(log_path=blocker / "child.log")
+        assert "Warning: Failed to configure file logging" in capsys.readouterr().err
+    finally:
+        _restore_root_logger(orig_handlers, orig_level)
+
+
+@pytest.mark.asyncio
+async def test_log_context_middleware_headers_and_message_types() -> None:
+    """Verify LogContextMiddleware header matching, response header replacement, non-start pass-through, and scope filtering."""
+    seen: list[dict[str, object]] = []
+    sent: list[Message] = []
+
+    async def _inner(scope: Scope, receive: object, send: object) -> None:
+        del receive
+        seen.append(flog.get_context_vars())
+        if scope["type"] == "http":
+            await send(
+                {
+                    "type": "http.response." + "start",
+                    "status": 200,
+                    "headers": [(b"a-hdr", b"x-request-id"), (b"X-Request-Id", b"stale"), (b"z-hdr", b"2")],
+                }
+            )  # type: ignore[operator]
+            await send({"type": "http.response.body", "body": b"ok"})  # type: ignore[operator]
+        elif scope["type"] == "websocket":
+            await send({"type": "websocket.send", "text": "hi"})  # type: ignore[operator]
+
+    async def _recv() -> Message:
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def _snd(msg: Message) -> None:
+        sent.append(msg)
+
+    mw = flog.LogContextMiddleware(app=_inner)
+    await mw({"type": "http", "headers": [(b"z-other", b"wrong"), (b"x-request-id", b"r-99")]}, _recv, _snd)
+    assert seen[0] == {"request_id": "r-99"}
+    assert sent[0]["headers"] == [(b"a-hdr", b"x-request-id"), (b"z-hdr", b"2"), (b"x-request-id", b"r-99")]
+    assert "headers" not in sent[1]
+
+    await mw({"type": "websocket", "headers": []}, _recv, _snd)
+    assert "headers" not in sent[2]
+
+    await mw({"type": "lifespan"}, _recv, _snd)
+    assert seen[2] == {}
+
+
+def test_env_scrubber_length_sorting_and_cache_size(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _compiled_env_scrubbers LRU maxsize, >3 home threshold, >=2 user threshold, and longest-first ordering."""
+    assert flog._compiled_env_scrubbers.cache_info().maxsize == 8
+    monkeypatch.setattr(flog, "_DEFAULT_HOME", "")
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.delenv("USERNAME", raising=False)
+    monkeypatch.delenv("USER", raising=False)
+    flog._compiled_env_scrubbers.cache_clear()
+
+    monkeypatch.setenv("USERPROFILE", "/a")
+    assert flog.scrub_pii_paths_and_tokens("/a/x") == "/a/x"
+    monkeypatch.setenv("USERPROFILE", "/ab")
+    assert flog.scrub_pii_paths_and_tokens("/ab/x") == "/ab/x"
+    monkeypatch.setenv("USERPROFILE", "/abc")
+    assert flog.scrub_pii_paths_and_tokens("/abc/x") == "<REDACTED_USER_HOME>/x"
+
+    monkeypatch.setenv("USERPROFILE", r"C:\Users\alice")
+    monkeypatch.setenv("HOME", r"C:\Users\alice\sub")
+    assert flog.scrub_pii_paths_and_tokens(r"C:\Users\alice\sub\f.txt") == r"<REDACTED_USER_HOME>\f.txt"
+
+    monkeypatch.setenv("USERNAME", "a")
+    monkeypatch.setenv("USER", "a")
+    assert flog.scrub_pii_paths_and_tokens(r"Users\a\f.txt") == r"Users\a\f.txt"
+
+    monkeypatch.setenv("USERNAME", "al")
+    monkeypatch.setenv("USER", r"al\sub")
+    assert flog.scrub_pii_paths_and_tokens(r"Users\al\sub\f.txt") == r"Users\<REDACTED_USER>\f.txt"
+
+
+def test_job_file_log_context_filtering_and_cleanup(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify job_file_log_context guard cases, strict job_id filtering, and handler removal."""
+    root = logging.getLogger()
+    orig_handlers, orig_level = list(root.handlers), root.level
+    try:
+        with flog.job_file_log_context(None, "j1") as lf_none:
+            assert lf_none is None
+        with flog.job_file_log_context(Path(":memory:"), "j1") as lf_mem:
+            assert lf_mem is None
+        with flog.job_file_log_context(tmp_path, "") as lf_empty:
+            assert lf_empty is None
+
+        monkeypatch.chdir(tmp_path)
+        with flog.job_file_log_context(Path("z_logs"), "j-rel") as lf_rel:
+            assert lf_rel is not None
+            assert lf_rel.exists()
+
+        nested_dir = tmp_path / "n1" / "n2"
+        target_jid = "job-" + "mid"
+        before_count = len(root.handlers)
+        with flog.job_file_log_context(nested_dir, target_jid) as lf_target:
+            assert lf_target is not None
+            fh = next(h for h in root.handlers if isinstance(h, logging.FileHandler) and h not in orig_handlers)
+            flog.clear_context_vars()
+            logging.getLogger("fused.jctx").info("skip-unbound")
+            flog.bind_context_vars(job_id="job-aaa")
+            logging.getLogger("fused.jctx").info("skip-low")
+            flog.bind_context_vars(job_id="job-zzz")
+            logging.getLogger("fused.jctx").info("skip-high")
+
+            r_rec = logging.LogRecord("fused.jctx", logging.INFO, __file__, 1, "ok", (), None)
+            r_rec.job_id = target_jid
+            flog.clear_context_vars()
+            assert fh.filters[-1](r_rec) is True  # type: ignore[operator]
+            r_rec.job_id = "other"
+            flog.bind_context_vars(job_id=target_jid)
+            assert fh.filters[-1](r_rec) is True  # type: ignore[operator]
+            flog.bind_context_vars(job_id="other")
+            assert fh.filters[-1](r_rec) is False  # type: ignore[operator]
+
+            flog.bind_context_vars(job_id=target_jid)
+            logging.getLogger("fused.jctx").info("keep-target")
+        assert len(root.handlers) == before_count
+        log_txt = lf_target.read_text(encoding="utf-8")
+        assert "keep-target" in log_txt
+        assert all(s not in log_txt for s in ("skip-unbound", "skip-low", "skip-high"))
+    finally:
+        _restore_root_logger(orig_handlers, orig_level)
+
+
+def test_job_file_log_context_pruning(tmp_path: Path) -> None:
+    """Verify job_file_log_context retains 50 logs by default and prunes oldest mtime logs with missing_ok=True."""
+    root = logging.getLogger()
+    orig_handlers, orig_level = list(root.handlers), root.level
+    try:
+        prune_dir = tmp_path / "prune_default"
+        prune_dir.mkdir()
+        for i in range(51):
+            p = prune_dir / f"job-old-{i:02d}.log"
+            p.write_text("x", encoding="utf-8")
+            os.utime(p, (1000.0 + i, 1000.0 + i))
+        with flog.job_file_log_context(prune_dir, "new1"):
+            pass
+        assert len(list(prune_dir.glob("job-*.log"))) == 50
+
+        order_dir = tmp_path / "prune_order"
+        order_dir.mkdir()
+        for idx_f, ts in ((1, 1000.0), (2, 2000.0), (3, 3000.0)):
+            fp = order_dir / f"job-old-{idx_f}.log"
+            fp.write_text("x", encoding="utf-8")
+            os.utime(fp, (ts, ts))
+        seen_missing_ok: list[object] = []
+        orig_unlink = Path.unlink
+
+        def _spy_unlink(self: Path, missing_ok: bool = False) -> None:
+            seen_missing_ok.append(missing_ok)
+            orig_unlink(self, missing_ok=missing_ok)
+
+        with patch.object(Path, "unlink", _spy_unlink), flog.job_file_log_context(order_dir, "4", max_retained=2):
+            pass
+        assert seen_missing_ok == [True, True]
+        assert not (order_dir / "job-old-1.log").exists()
+        assert not (order_dir / "job-old-2.log").exists()
+        assert (order_dir / "job-old-3.log").exists()
+        assert (order_dir / "job-4.log").exists()
+    finally:
+        _restore_root_logger(orig_handlers, orig_level)
+
+
+def test_sql_scanner_helper_boundary_invariants() -> None:
+    """Verify internal SQL scanner helper invariants unreachable from public redact_sql_literals."""
+    assert flog._match_dollar_tag("", 0) is None
+    assert flog._match_dollar_tag("a", 0) is None
+    assert flog._match_dollar_tag("$a", 2) is None
+    assert flog._is_opening_pos_on_line("'a", 0) is True
+    assert flog._is_opening_pos_on_line("E'a", 1) is True
+    assert flog._is_opening_pos_on_line("a'a", 1) is False
+    assert flog._is_e_prefix_before("e'", 0) is False
+    assert flog._is_e_prefix_before("e'", 1) is True
+    assert flog._is_e_prefix_before("ae'", 2) is False
+
+    st = flog._SqlScanState()
+    assert st.ensure_dollar_index("$$x$$")["$$"] == [0, 3]
+    assert flog._scan_single_quote("'a'", 0, allow_backslash=False, state=st) == 3
+
+    st_eq = flog._SqlScanState()
+    st_eq.unclosed_sq_from = 1
+    assert flog._scan_single_quote("x'a\nb'c", 1, allow_backslash=False, state=st_eq) == 3
+
+    st_d1 = flog._SqlScanState()
+    assert flog._scan_dollar_quote("$$a$$ $$b$$", 0, 2, st_d1) == 5
+    assert st_d1.dollar_cursors["$$"] == 2
+
+    st_d2 = flog._SqlScanState()
+    assert flog._scan_dollar_quote("$$a\nb$$ $$c$$", 0, 2, st_d2) == 7
+    assert st_d2.dollar_cursors["$$"] == 2
+
+
+def test_sql_scanner_low_level_edge_boundaries() -> None:
+    """Verify low-level _line_end_from, tag, quote, E-prefix, and quoted-ident boundary invariants."""
+    assert flog._line_end_from("a\r", 0) == 1
+    assert flog._line_end_from("a\n\r", 0) == 1
+    assert flog._line_end_from("\n\r", 0) == 0
+    assert flog._line_end_from("a\r\n", 0) == 1
+    assert flog._match_dollar_tag("$", 5) is None
+    assert flog._match_dollar_tag("!", 0) is None
+    assert flog._read_word_lower("a", 5) == ""
+    assert flog._is_opening_pos_on_line("Ea", 1) is False
+    assert flog._is_opening_pos_on_line("aE'x", 2) is False
+    assert flog._is_e_prefix_before("  ae'x", 4) is False
+    assert flog._is_e_prefix_before("'e", 0) is False
+    assert flog._is_e_prefix_before("e'a", 1) is True
+
+    st = flog._SqlScanState()
+    assert st.ensure_dollar_index("$$x$$") == {"$$": [0, 3], "$x$": [1]}
+    assert flog._scan_single_quote("'a'", quote_pos=0, allow_backslash=False, state=st) == 3
+    with pytest.raises(TypeError):
+        flog._scan_single_quote("'a'", 0, False, st)  # type: ignore[call-arg]
+
+    st_eq = flog._SqlScanState()
+    st_eq.unclosed_sq_from = 1
+    assert flog._scan_single_quote("x'a'c", 1, allow_backslash=False, state=st_eq) == 5
+
+    st_lt = flog._SqlScanState()
+    st_lt.unclosed_sq_from = 3
+    assert flog._scan_single_quote("x'a' 'b'", 1, allow_backslash=False, state=st_lt) == 4
+
+    st_big = flog._SqlScanState()
+    st_big.unclosed_sq_from = 300
+    assert flog._scan_single_quote(("x" * 300) + "'a'c", 300, allow_backslash=False, state=st_big) == 304
+
+    st_nl = flog._SqlScanState()
+    st_nl.unclosed_sq_from = 1
+    assert flog._scan_single_quote("x'\na'", 1, allow_backslash=False, state=st_nl) == 2
+
+    assert flog._scan_quoted_ident('"a""', 0) == 4
+    assert flog._scan_quoted_ident('"abc""d"', 0) == 8
+
+
+def test_logging_non_interned_job_id_closed_stream_and_kw_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify non-interned job_id matching, closed stderr guard, and keyword-only max_retained."""
+
+    class _ClosedTrapStream:
+        closed = True
+
+        def write(self, _data: str) -> int:
+            raise AssertionError("must not write to closed stream")
+
+        def flush(self) -> None:
+            return None
+
+    pfx = "job_"
+    non_intern_key = f"{pfx}id"
+    rec = logging.LogRecord("fused.t", logging.INFO, __file__, 1, "msg", (), None)
+    rec.structured_data = {non_intern_key: "j-non", "x": 1}
+    flog.clear_context_vars()
+    formatted = flog.ConsoleStderrFormatter().format(rec)
+    assert "[job_id=j-non]" in formatted
+    assert "x=1" in formatted
+    assert "job_id=" not in formatted.split(": msg", 1)[1]
+
+    dyn = flog._DynamicStderrHandler()
+    dyn.setFormatter(flog.ConsoleStderrFormatter())
+    monkeypatch.setattr(sys, "stderr", _ClosedTrapStream())
+    dyn.emit(rec)
+    monkeypatch.undo()
+
+    with flog.job_file_log_context(logs_dir=None, job_id="j1") as lf_kw:
+        assert lf_kw is None
+    with pytest.raises(TypeError):
+        flog.job_file_log_context(None, "j1", 5)  # type: ignore[call-arg]
+
+    root = logging.getLogger()
+    orig_handlers, orig_level = list(root.handlers), root.level
+    target_jid = "".join(["job-", "mid"])
+    non_intern_jid = "".join(["job", "-mid"])
+    assert target_jid == non_intern_jid
+    assert target_jid is not non_intern_jid
+    try:
+        with flog.job_file_log_context(tmp_path / "jlogs", target_jid) as lf:
+            assert lf is not None
+            fh = next(h for h in root.handlers if isinstance(h, logging.FileHandler) and h not in orig_handlers)
+            flt: Any = fh.filters[-1]
+            r_rec = logging.LogRecord("fused.t", logging.INFO, __file__, 2, "ok", (), None)
+            r_rec.job_id = non_intern_jid
+            flog.clear_context_vars()
+            assert flt(r_rec) is True
+            r_rec.job_id = "other"
+            flog.bind_context_vars(job_id=non_intern_jid)
+            assert flt(r_rec) is True
+    finally:
+        _restore_root_logger(orig_handlers, orig_level)
+
+
+def test_app_warmup_lifecycle_and_cors(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify deferred warmup mounting, idempotent router mount, task cancel on shutdown, and dev CORS origins."""
+    monkeypatch.setenv("FUSED_FRONTEND_PORT", "5173")
+    origins_ok = app_mod._allowed_cors_origins(dev_mode=True)
+    assert "http://localhost:5173" in origins_ok
+    assert "http://127.0.0.1:5173" in origins_ok
+
+    monkeypatch.setenv("FUSED_FRONTEND_PORT", "99999")
+    origins_bad = app_mod._allowed_cors_origins(dev_mode=True)
+    assert all("99999" not in o for o in origins_bad)
+
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
+    warm_app = create_app(defer_warmup=True)
+    with TestClient(warm_app, base_url="http://127.0.0.1", headers=auth_hdrs) as client:
+        resp = client.get("/api/v1/comparisons/palette")
+        assert resp.status_code == 200
+        assert warm_app.state.routers_mounted is True
+        app_mod._mount_all_routers(warm_app)
+        assert warm_app.state.routers_mounted is True
+
+    entered = threading.Event()
+    release = threading.Event()
+
+    def _blocking_warmup() -> None:
+        entered.set()
+        release.wait(timeout=5.0)
+
+    cancel_app = create_app(defer_warmup=True)
+    try:
+        with (
+            patch.object(app_mod, "_warmup_heavy_imports", side_effect=_blocking_warmup),
+            TestClient(cancel_app, base_url="http://127.0.0.1"),
+        ):
+            assert entered.wait(timeout=5.0)
+    finally:
+        release.set()
+
+
+def test_app_host_guard_premount_auth_and_error_mapping() -> None:
+    """Verify host header allowlist, premount projects auth failure, and disk-full/reader/unhandled error mapping."""
+    import errno
+    import sqlite3
+
+    auth_hdrs = {"Authorization": f"Bearer {os.environ['FUSED_TOKEN']}"}
+    pre_app = create_app(defer_warmup=True)
+    unauth = TestClient(pre_app, base_url="http://127.0.0.1").get("/api/v1/projects")
+    assert unauth.status_code == 401
+
+    err_app = create_app(defer_warmup=False)
+
+    class IngestReaderError(Exception):
+        pass
+
+    @err_app.get("/err-enospc")
+    async def _err_enospc() -> None:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    @err_app.get("/err-sqlite-full")
+    async def _err_sqlite_full() -> None:
+        exc = sqlite3.OperationalError("disk full")
+        exc.sqlite_errorname = "SQLITE_FULL"
+        raise exc
+
+    @err_app.get("/err-ingest")
+    async def _err_ingest() -> None:
+        raise IngestReaderError("bad csv encoding")
+
+    @err_app.get("/err-unhandled")
+    async def _err_unhandled() -> None:
+        raise RuntimeError("unexpected boom")
+
+    with TestClient(err_app, base_url="http://127.0.0.1", headers=auth_hdrs, raise_server_exceptions=False) as client:
+        r_host_bracket = client.get("/health", headers={"Host": "[::1"})
+        assert r_host_bracket.status_code == 400
+        assert r_host_bracket.json()["code"] == "INVALID_HOST_HEADER"
+        assert app_mod._is_allowed_loopback_host(["127.0.0.1", "localhost"]) is False
+
+        r_disk = client.get("/err-enospc")
+        assert r_disk.status_code == 507
+        assert r_disk.json()["code"] == "DISK_FULL"
+
+        r_sq = client.get("/err-sqlite-full")
+        assert r_sq.status_code == 507
+        assert r_sq.json()["code"] == "DISK_FULL"
+
+        r_ing = client.get("/err-ingest")
+        assert r_ing.status_code == 400
+        assert r_ing.json()["code"] == "INGEST_READER_ERROR"
+
+        r_500 = client.get("/err-unhandled")
+        assert r_500.status_code == 500
+        assert r_500.json()["code"] == "FUSE_INTERNAL_ERROR"

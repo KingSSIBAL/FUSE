@@ -560,7 +560,7 @@ def _resolve_ltt_weights(
     raw = weights if weights is not None else sample_weights
     if raw is None:
         eff_mw = _validate_ltt_max_weight(max_weight, 1.0 if n_probs > 0 else None, is_uniform=True)
-        is_unif = max_weight is None or n_probs == 0 or abs(eff_mw - 1.0) <= 1e-9 * max(1.0, abs(eff_mw))
+        is_unif = max_weight is None or n_probs == 0 or math.isclose(eff_mw, 1.0, rel_tol=1e-9, abs_tol=0.0)
         return None, is_unif, eff_mw
     if len(raw) != n_probs:
         raise ValueError("weights and cal_probs must have equal length")
@@ -569,10 +569,10 @@ def _resolve_ltt_weights(
     ws = [_finite_float(w, "weights") for w in raw]
     if any(w <= 0.0 for w in ws):
         raise ValueError("weights must be strictly positive")
-    w0 = ws[0]
-    sample_uniform = all(abs(w - w0) <= 1e-9 * max(1.0, abs(w0)) for w in ws)
-    eff_mw = _validate_ltt_max_weight(max_weight, max(ws), is_uniform=sample_uniform)
-    is_uniform = sample_uniform and abs(eff_mw - w0) <= 1e-9 * max(1.0, abs(eff_mw))
+    w_min, w_max = min(ws), max(ws)
+    sample_uniform = math.isclose(w_min, w_max, rel_tol=1e-9, abs_tol=0.0)
+    eff_mw = _validate_ltt_max_weight(max_weight, w_max, is_uniform=sample_uniform)
+    is_uniform = sample_uniform and math.isclose(eff_mw, w_min, rel_tol=1e-9, abs_tol=0.0)
     return ws, is_uniform, eff_mw
 
 

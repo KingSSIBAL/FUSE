@@ -1,3 +1,4 @@
+import { createRef } from 'react';
 import type React from 'react';
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import type { Mock } from 'vitest';
@@ -5,8 +6,8 @@ import { act, fireEvent, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { renderWithMantine } from '@/test/utils';
 import { useUIStore } from '@/state/useUIStore';
-import { SltIframeBridge } from './SltIframeBridge';
-import { SltPostMessageSchema } from './labelValidator';
+import { SltIframeBridge, type SltBridgeHandle, type SltDecisionPayload } from './SltIframeBridge';
+import { SltPostMessageSchema, validateLabelPayload } from './labelValidator';
 
 const NONCE = 'f0e1d2c3b4a5968778695a4b3c2d1e0f';
 const ORIGIN = 'http://127.0.0.1:8001';
@@ -190,5 +191,118 @@ describe('SltIframeBridge listener lifecycle', () => {
     unmount();
     send(win, ack);
     expect(second).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('SltIframeBridge imperative postDecision handle & guard edges', () => {
+  beforeEach(() => {
+    useUIStore.getState().resetUIStore();
+  });
+
+  it('exposes postDecision via bridgeRef, updates nonce on prop change, and handles missing window/nonce or throw', () => {
+    const bridgeRef = createRef<SltBridgeHandle>();
+    const payload: SltDecisionPayload = {
+      uid_l: '1',
+      uid_r: '2',
+      src_l: 'a',
+      src_r: 'b',
+      decision: 'match',
+      clerical_match_score: 1.0,
+      scores_visible: true,
+    };
+    const { rerender } = renderWithMantine(
+      <SltIframeBridge bridgeRef={bridgeRef} ticketUrl={URL_A} ticketNonce={NONCE} scoresVisible />,
+    );
+    expect(() => bridgeRef.current?.postDecision(payload)).not.toThrow();
+
+    const { post } = attachChild();
+    bridgeRef.current?.postDecision(payload);
+    expect(post).toHaveBeenCalledWith({ type: 'FUSE.decision', nonce: NONCE, ...payload }, '*');
+
+    post.mockImplementationOnce(() => {
+      throw new Error('postMessage failed');
+    });
+    expect(() => bridgeRef.current?.postDecision(payload)).not.toThrow();
+
+    const nonceB = '00112233445566778899aabbccddeeff';
+    rerender(<SltIframeBridge bridgeRef={bridgeRef} ticketUrl={URL_A} ticketNonce={nonceB} scoresVisible />);
+    post.mockClear();
+    bridgeRef.current?.postDecision(payload);
+    expect(post).toHaveBeenCalledWith({ type: 'FUSE.decision', nonce: nonceB, ...payload }, '*');
+
+    rerender(<SltIframeBridge bridgeRef={bridgeRef} ticketUrl={URL_A} ticketNonce={null} scoresVisible />);
+    post.mockClear();
+    bridgeRef.current?.postDecision(payload);
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('ignores valid inbound messages from non-iframe sources, null contentWindow, callable data, or wrong 22-char nonces', () => {
+    const onLabelsValidated = vi.fn();
+    const onColumnsDiscovered = vi.fn();
+    const onMessage = vi.fn();
+    renderWithMantine(
+      <SltIframeBridge
+        ticketUrl={URL_A}
+        ticketNonce={NONCE}
+        expectedOrigin={ORIGIN}
+        scoresVisible
+        onLabelsValidated={onLabelsValidated}
+        onColumnsDiscovered={onColumnsDiscovered}
+        onMessage={onMessage}
+      />,
+    );
+    const iframe = screen.getByTitle(TITLE);
+    Object.defineProperty(iframe, 'contentWindow', { value: null, configurable: true });
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          source: null,
+          origin: ORIGIN,
+          data: { type: 'slt:ack', nonce: NONCE, scores_visible: true },
+        }),
+      );
+    });
+    expect(onMessage).not.toHaveBeenCalled();
+
+    const { win } = attachChild();
+    send(window, {
+      type: 'FUSE.labels',
+      nonce: NONCE,
+      scores_visible: true,
+      rows: [{ uid_l: '1', uid_r: '2', label: 'match' }],
+    });
+    send(window, { type: 'slt:ack', nonce: NONCE, scores_visible: true });
+    expect(onLabelsValidated).not.toHaveBeenCalled();
+    expect(onMessage).not.toHaveBeenCalled();
+
+    const fnPayload = Object.assign(() => undefined, { type: 'slt:ack', nonce: NONCE, scores_visible: true });
+    send(win, fnPayload);
+    expect(onMessage).not.toHaveBeenCalled();
+
+    let colsRead = false;
+    send(win, {
+      type: 'FUSE.columns',
+      nonce: 'wrong_nonce_over_22_chars!',
+      get all_columns(): string[] {
+        colsRead = true;
+        return ['a'];
+      },
+    });
+    expect(colsRead).toBe(false);
+    expect(onColumnsDiscovered).not.toHaveBeenCalled();
+  });
+
+  it('rejects null or callable row entries in validateLabelPayload before RowBatchSchema', () => {
+    const nullRowRes = validateLabelPayload({ type: 'FUSE.labels', nonce: NONCE, rows: [null] }, NONCE);
+    expect(nullRowRes).toEqual({ valid: false, error: 'Missing scores_visible flag' });
+
+    const fnRow = Object.assign(() => undefined, {
+      uid_l: '1',
+      uid_r: '2',
+      label: 'match',
+      scores_visible: true,
+    });
+    const fnRowRes = validateLabelPayload({ type: 'FUSE.labels', nonce: NONCE, rows: [fnRow] }, NONCE);
+    expect(fnRowRes).toEqual({ valid: false, error: 'Missing scores_visible flag' });
   });
 });

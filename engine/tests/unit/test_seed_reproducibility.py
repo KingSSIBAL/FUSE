@@ -315,3 +315,28 @@ async def test_project_create_request_seed_round_trip(
         assert bad_resp.status_code == 422
     finally:
         set_active_store(None)
+
+
+def test_profile_sampling_and_semantic_cur_deterministic_across_seeds(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Verify compute_top_frequencies, compute_histogram_buckets, and suggest_semantic_type cur sampling are seed-deterministic."""
+    from fused_engine.profile import compute_histogram_buckets, compute_top_frequencies
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE VIEW src_sem_seed AS SELECT i AS id, 'user' || (i % 50) || '@example.com' AS col_x FROM range(500) t(i)"
+    )
+    s1 = suggest_semantic_type("col_x", "VARCHAR", cur=con, source_name="sem_seed", seed=17)
+    s2 = suggest_semantic_type("col_x", "VARCHAR", cur=con, source_name="sem_seed", seed=17)
+    assert s1 == s2
+    assert s1.suggested_type == "email"
+
+    con.execute("CREATE TABLE t_seed_big AS SELECT i % 25 AS grp, (i % 100)::DOUBLE AS val FROM range(100050) t(i)")
+    f1 = compute_top_frequencies(con, "t_seed_big", "grp", limit=5, total_rows=100_050, seed=77)
+    f2 = compute_top_frequencies(con, "t_seed_big", "grp", limit=5, total_rows=100_050, seed=77)
+    assert f1 == f2
+
+    h1 = compute_histogram_buckets(con, "t_seed_big", "val", dtype="DOUBLE", num_bins=5, total_rows=100_050, seed=77)
+    h2 = compute_histogram_buckets(con, "t_seed_big", "val", dtype="DOUBLE", num_bins=5, total_rows=100_050, seed=77)
+    assert h1 == h2

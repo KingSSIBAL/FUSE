@@ -4,6 +4,7 @@ import { useJobProgressStore } from './useJobProgressStore';
 import { useJobStore } from './useJobStore';
 import {
   useReviewStore,
+  initActiveProjectWatcher,
   generatePairKey,
   derivePairsFromRecordIds,
   formatTicketRecordId,
@@ -448,5 +449,224 @@ describe('useReviewStore fast-check properties: resolveRoundStabilization', () =
       ),
       { numRuns: 150 },
     );
+  });
+});
+
+describe('useReviewStore: watcher idempotence, roundResumeByKey & clearRoundResumeState', () => {
+  beforeEach(resetStores);
+
+  it('keeps watcher singleton and ignores non-project UI store updates', () => {
+    useUIStore.getState().setSelectedProject('proj_watch');
+    expect(initActiveProjectWatcher()).toBeUndefined();
+    useReviewStore.setState({ activeProjectId: 'manual_override' });
+    useUIStore.getState().setSidebarCollapsed(true);
+    expect(useReviewStore.getState().activeProjectId).toBe('manual_override');
+  });
+
+  it('initializes, prunes, and clears roundResumeByKey entries accurately', () => {
+    const rs = useReviewStore.getState();
+    rs.setRoundResumeState(':null', { resumedIdx: 1 });
+    rs.setRoundResumeState('fresh', { resumedIdx: 4 });
+    expect(useReviewStore.getState().roundResumeByKey['fresh']).toEqual({
+      resumedIdx: 4,
+      priorLabeled: null,
+      decidedIdx: null,
+    });
+
+    rs.setActiveRound('r1', 'ls1', ['default:1:default:2']);
+    expect(useReviewStore.getState().roundResumeByKey[':null']).toEqual({
+      resumedIdx: 1,
+      priorLabeled: null,
+      decidedIdx: null,
+    });
+
+    rs.setRoundResumeState('proj:r1', { resumedIdx: 3, priorLabeled: 1, decidedIdx: [0] });
+    rs.setRoundResumeState('other_key', { resumedIdx: 2, priorLabeled: 1, decidedIdx: [1] });
+    rs.setActiveRound('r1', 'ls1', ['default:1:default:2']);
+    expect(useReviewStore.getState().roundResumeByKey['proj:r1']).toBeDefined();
+
+    rs.setActiveRound('r2', 'ls1', ['default:1:default:2']);
+    expect(useReviewStore.getState().roundResumeByKey['proj:r1']).toBeUndefined();
+    expect(useReviewStore.getState().roundResumeByKey['other_key']).toBeDefined();
+
+    const refBefore = useReviewStore.getState().roundResumeByKey;
+    rs.clearRoundResumeState('missing_key');
+    expect(useReviewStore.getState().roundResumeByKey).toBe(refBefore);
+
+    rs.clearRoundResumeState('other_key');
+    expect(useReviewStore.getState().roundResumeByKey).toEqual({
+      ':null': { resumedIdx: 1, priorLabeled: null, decidedIdx: null },
+      fresh: { resumedIdx: 4, priorLabeled: null, decidedIdx: null },
+    });
+
+    rs.clearRoundResumeState();
+    expect(useReviewStore.getState().roundResumeByKey).toEqual({});
+  });
+});
+
+describe('useReviewStore: retryFailedSubmissions stale epoch, project, status & seq guards', () => {
+  beforeEach(resetStores);
+
+  it('aborts retry on epoch bump alone without resetting activeProjectId', async () => {
+    const p1 = { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default' };
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default' };
+    const e1 = useReviewStore.getState().recordDecision(p1, 'match');
+    const e2 = useReviewStore.getState().recordDecision(p2, 'match');
+    const pk1 = generatePairKey('1', '2');
+    useReviewStore.getState().markSubmissionFailed(pk1, 'err1', e1.timestamp);
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('3', '4'), 'err2', e2.timestamp);
+
+    const seen: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      seen.push(entry.uid_l);
+      useUIStore.getState().resetUIStore();
+      throw new Error('epoch_boom');
+    });
+    expect(seen).toEqual(['1']);
+    expect(useReviewStore.getState().pendingSubmissions[pk1]?.retryCount).toBe(1);
+    expect(useReviewStore.getState().submissionErrors).toHaveLength(2);
+    expect(useReviewStore.getState().isPersisting).toBe(true);
+  });
+
+  it('aborts retry on activeProjectId change alone and skips non-failed items or stale seq', async () => {
+    const p1 = { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default' };
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default' };
+    const pk1 = generatePairKey('1', '2');
+    const pk2 = generatePairKey('3', '4');
+
+    const failBoth = (): void => {
+      const e1 = useReviewStore.getState().recordDecision(p1, 'match');
+      const e2 = useReviewStore.getState().recordDecision(p2, 'match');
+      useReviewStore.getState().markSubmissionFailed(pk1, 'e1', e1.timestamp);
+      useReviewStore.getState().markSubmissionFailed(pk2, 'e2', e2.timestamp);
+    };
+
+    failBoth();
+    const seenResolve: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      seenResolve.push(entry.uid_l);
+      useReviewStore.setState({ activeProjectId: 'proj_changed_a' });
+    });
+    expect(seenResolve).toEqual(['1']);
+    expect(useReviewStore.getState().isPersisting).toBe(true);
+
+    resetStores();
+    failBoth();
+    const seenStatus: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      seenStatus.push(entry.uid_l);
+      useReviewStore.setState((s) => ({
+        pendingSubmissions: { ...s.pendingSubmissions, [pk2]: { ...s.pendingSubmissions[pk2]!, status: 'pending' } },
+      }));
+    });
+    expect(seenStatus).toEqual(['1']);
+
+    resetStores();
+    const e1 = useReviewStore.getState().recordDecision(p1, 'match');
+    useReviewStore.getState().markSubmissionFailed(pk1, 'e1', e1.timestamp);
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const run1 = useReviewStore.getState().retryFailedSubmissions(
+      () => new Promise<void>((r) => {
+        releaseFirst = r;
+      }),
+    );
+    useReviewStore.setState({ isPersisting: false });
+    const run2 = useReviewStore.getState().retryFailedSubmissions(
+      () => new Promise<void>((r) => {
+        releaseSecond = r;
+      }),
+    );
+    releaseFirst();
+    await run1;
+    expect(useReviewStore.getState().isPersisting).toBe(true);
+    releaseSecond();
+    await run2;
+    expect(useReviewStore.getState().isPersisting).toBe(false);
+  });
+});
+
+describe('useReviewStore: fresh module initialization, toggleHideScores & edge guards', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it('initializes defaults, microtask project watcher, toggleHideScores, resume state, and submission actions on fresh import', async () => {
+    vi.resetModules();
+    const { useReviewStore: freshReview, initActiveProjectWatcher: freshInit } = await import('./useReviewStore');
+    const { useUIStore: freshUI } = await import('./useUIStore');
+
+    expect(freshReview.getState().isPersisting).toBe(false);
+    expect(freshReview.getState().hideScores).toBe(true);
+
+    await new Promise<void>((r) => {
+      queueMicrotask(r);
+    });
+    expect(freshInit()).toBeUndefined();
+    freshUI.getState().setSelectedProject('proj_micro');
+    expect(freshReview.getState().activeProjectId).toBe('proj_micro');
+
+    freshReview.getState().toggleHideScores();
+    expect(freshReview.getState().hideScores).toBe(false);
+    const staged = freshReview.getState().recordDecision({ uid_l: '10', uid_r: '20' }, 'match');
+    expect(staged.scores_visible).toBe(true);
+    freshReview.getState().toggleHideScores();
+    expect(freshReview.getState().hideScores).toBe(true);
+
+    freshReview.getState().setRoundResumeState('k1', { resumedIdx: 3 });
+    expect(freshReview.getState().roundResumeByKey['k1']?.resumedIdx).toBe(3);
+    freshReview.getState().clearRoundResumeState('k1');
+    expect(freshReview.getState().roundResumeByKey['k1']).toBeUndefined();
+
+    const pk = freshReview.getState().getPairKey('10', '20');
+    freshReview.getState().markSubmissionFailed(pk, 'err_fresh', staged.timestamp);
+    expect(freshReview.getState().pendingSubmissions[pk]?.status).toBe('failed');
+    freshReview.getState().markSubmissionPersisted(pk, 'lbl_fresh', staged.timestamp);
+    expect(freshReview.getState().pendingSubmissions[pk]).toBeUndefined();
+  });
+
+  it('skips microtask watcher setup safely when queueMicrotask is undefined', async () => {
+    vi.resetModules();
+    vi.stubGlobal('queueMicrotask', undefined);
+    const { useReviewStore: freshReview, initActiveProjectWatcher: freshInit } = await import('./useReviewStore');
+    const { useUIStore: freshUI } = await import('./useUIStore');
+
+    freshUI.getState().setSelectedProject('proj_no_micro');
+    expect(freshReview.getState().activeProjectId).toBeNull();
+
+    const unsub = freshInit();
+    expect(typeof unsub).toBe('function');
+    freshUI.getState().setSelectedProject('proj_manual_watch');
+    expect(freshReview.getState().activeProjectId).toBe('proj_manual_watch');
+    unsub?.();
+  });
+
+  it('toggles hideScores, handles localStorage errors/empty values, and checks getActivePair boundaries', () => {
+    useReviewStore.setState({ reviewerId: 'fallback_rev' });
+    expect(useReviewStore.getState().hideScores).toBe(true);
+    useReviewStore.getState().toggleHideScores();
+    expect(useReviewStore.getState().hideScores).toBe(false);
+
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+      throw new Error('storage blocked');
+    });
+    const pair = { uid_l: '1', uid_r: '2', src_l: 's', src_r: 's' };
+    const e1 = useReviewStore.getState().recordDecision(pair, 'match');
+    expect(e1.reviewer).toBe('fallback_rev');
+    expect(e1.scores_visible).toBe(true);
+
+    localStorage.setItem('fuse_reviewer_name', '');
+    const e2 = useReviewStore.getState().recordDecision(pair, 'non_match');
+    expect(e2.reviewer).toBe('fallback_rev');
+
+    useReviewStore.getState().setCandidatePairs([pair]);
+    expect(useReviewStore.getState().getActivePair()).toEqual(pair);
+    useReviewStore.setState({ activePairIndex: -1 });
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+    useReviewStore.setState({ activePairIndex: 1 });
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
   });
 });

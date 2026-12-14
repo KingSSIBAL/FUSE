@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import threading
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import duckdb
 import pytest
 
+from fused_engine import sqlutil
 from fused_engine.cluster import runner
+from fused_engine.cluster.metrics import accuracy as metrics_accuracy
 from fused_engine.jobs.context import JobContext
 from fused_engine.splink_layer import cluster as splink_cluster
 from fused_engine.splink_layer.training import extract_truth_space_metrics_at_threshold
@@ -385,3 +387,148 @@ def test_mixed_norm_and_custom_table_resolution_ignores_unrelated_tables(tmp_pat
             1,
             2,
         )
+
+
+def test_accuracy_kwonly_default_strip_and_threshold(con: duckdb.DuckDBPyConnection) -> None:
+    """Enforce kwonly guards, default strip_same_src_pfx=True, and default threshold_weight=0.0 in accuracy."""
+    with pytest.raises(TypeError):
+        metrics_accuracy._pairwise_norm_scored_sql(  # type: ignore[call-arg]
+            "sc",
+            ["unique_id_l"],
+            "unique_id_l",
+            "unique_id_r",
+            "source_dataset_l",
+            "source_dataset_r",
+            "'a'",
+            None,
+            True,
+        )
+    with pytest.raises(TypeError):
+        metrics_accuracy._bcubed_src_key_sql("u", "s", None, True)  # type: ignore[call-arg]
+
+    con.execute(
+        "CREATE TABLE sc_pfx (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sc_pfx VALUES ('a', 'a:1', 'a', 'a:2', 5.0); "
+        "CREATE TABLE tr_def (unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO tr_def VALUES ('1', 'e1'), ('2', 'e1'), ('3', 'e2'); "
+        "CREATE TABLE sc_def (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sc_def VALUES ('1', '2', 5.0), ('1', '3', -0.5);"
+    )
+    sql = metrics_accuracy._pairwise_norm_scored_sql(
+        "sc_pfx",
+        ["source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r"],
+        "unique_id_l",
+        "unique_id_r",
+        "source_dataset_l",
+        "source_dataset_r",
+        "'a'",
+        None,
+    )
+    assert con.execute(sql).fetchone() == ("a", "a:1", "a", "a:2")
+    pw = metrics_accuracy.compute_pairwise_truth_metrics(con, "sc_def", "tr_def")
+    assert (pw["precision"], pw["recall"], pw["f1"]) == (1.0, 1.0, 1.0)
+
+
+def test_accuracy_cfg_link_mode_inference(con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify compute_pairwise_truth_space infers dedupe_only vs link_and_dedupe from table/source counts."""
+    con.execute(
+        "CREATE TABLE tr_lt (unique_id VARCHAR, cluster VARCHAR); INSERT INTO tr_lt VALUES ('1', 'e1'), ('2', 'e1'); "
+        "CREATE TABLE sc_lt (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO sc_lt VALUES ('1', '2', 5.0);"
+    )
+    calls: list[tuple[int, str]] = []
+    orig_resolve = sqlutil.resolve_link_type
+
+    def _spy_resolve(cfg: Any, num_tables: int) -> str:
+        res = orig_resolve(cfg, num_tables)
+        calls.append((num_tables, res))
+        return res
+
+    resolved_tables: dict[str, str] = {}
+    monkeypatch.setattr(sqlutil, "resolve_input_tables", lambda *_a, **_kw: resolved_tables)
+    monkeypatch.setattr(sqlutil, "resolve_link_type", _spy_resolve)
+    metrics_accuracy.compute_pairwise_truth_space(con, "sc_lt", "tr_lt", cfg={"link_mode": "link_and_dedupe"})
+    metrics_accuracy.compute_pairwise_truth_space(
+        con, "sc_lt", "tr_lt", cfg={"link_mode": "link_and_dedupe", "sources": [{"name": "missing_a"}]}
+    )
+    resolved_tables["a"] = "norm_a"
+    metrics_accuracy.compute_pairwise_truth_space(con, "sc_lt", "tr_lt", cfg={"link_mode": "link_and_dedupe"})
+    assert calls == [(2, "link_and_dedupe"), (1, "dedupe_only"), (1, "dedupe_only")]
+
+
+def test_accuracy_custom_pk_r_sel_and_native_colon_strip(con: duckdb.DuckDBPyConnection) -> None:
+    """Verify s_base PK selection, r_sel when target_uid==r_col, and native colon-PK strip_pfx polarity."""
+    con.execute(
+        "CREATE TABLE tr_cpk (unique_id VARCHAR, custom_pk VARCHAR, cluster VARCHAR); "
+        "INSERT INTO tr_cpk VALUES ('x1', '1', 'e1'), ('x2', '2', 'e1'); "
+        "CREATE TABLE sc_cpk (custom_pk_l VARCHAR, custom_pk_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sc_cpk VALUES ('1', '2', 5.0); "
+        "CREATE TABLE tr_rsel (source_dataset VARCHAR, unique_id VARCHAR); INSERT INTO tr_rsel VALUES ('a', '1'), ('a', '2'); "
+        "CREATE TABLE sc_rsel (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sc_rsel VALUES ('a', '1', 'a', '2', 5.0);"
+    )
+    pw_cpk = metrics_accuracy.compute_pairwise_truth_metrics(con, "sc_cpk", "tr_cpk", threshold_weight=0.0)
+    assert (pw_cpk["precision"], pw_cpk["recall"]) == (1.0, 1.0)
+    assert len(metrics_accuracy.compute_pairwise_truth_space(con, "sc_rsel", "tr_rsel", truth_col="unique_id")) >= 1
+
+    con.execute(
+        "CREATE TABLE tr_nat2 (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO tr_nat2 VALUES ('acct', 'acct:10', 'e1'), ('acct', '10', 'e2'), ('other', '1', 'e1'), ('other', '2', 'e2'); "
+        "CREATE TABLE sc_nat2 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sc_nat2 VALUES ('acct', 'acct:10', 'other', '1', 8.0), ('acct', '10', 'other', '2', 8.0); "
+        "CREATE TABLE tr_nonnat (source_dataset VARCHAR, unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO tr_nonnat VALUES ('a', '1', 'e1'), ('a', '2', 'e1'); "
+        "CREATE TABLE sc_nonnat (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sc_nonnat VALUES ('a', 'a:1', 'a', 'a:2', 8.0);"
+    )
+    pw_nat2 = metrics_accuracy.compute_pairwise_truth_metrics(
+        con, "sc_nat2", "tr_nat2", "cluster", threshold_weight=0.0, link_type="link_and_dedupe"
+    )
+    pw_nonnat = metrics_accuracy.compute_pairwise_truth_metrics(
+        con, "sc_nonnat", "tr_nonnat", "cluster", threshold_weight=0.0, link_type="dedupe_only"
+    )
+    assert (pw_nat2["precision"], pw_nat2["recall"], pw_nat2["f1"]) == (1.0, 1.0, 1.0)
+    assert (pw_nonnat["precision"], pw_nonnat["recall"], pw_nonnat["f1"]) == (1.0, 1.0, 1.0)
+
+
+def test_accuracy_asymmetric_pair_cols_and_need_remap_guards(
+    con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify s_base requires matching _l/_r stems and need_remap checks f'{t_uid}_l' not in s_lmap."""
+    con.execute(
+        "CREATE TABLE tr_u (unique_id VARCHAR, cluster VARCHAR); INSERT INTO tr_u VALUES ('1', 'e1'), ('2', 'e1'); "
+        "CREATE TABLE sc_asym1 (id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "CREATE TABLE sc_asym2 (uid_l VARCHAR, id_r VARCHAR, match_weight DOUBLE); "
+        "CREATE TABLE sc_both (id_l VARCHAR, id_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sc_both VALUES ('99', '98', '1', '2', 5.0);"
+    )
+    seen_uids: list[str] = []
+
+    def _stub_ts(*, uid_col: str, **_: Any) -> list[dict[str, Any]]:
+        seen_uids.append(uid_col)
+        return [{"truth_threshold": 0.0, "p": 1, "tp": 1, "fp": 0, "recall": 1.0, "precision": 1.0, "f1": 1.0}]
+
+    monkeypatch.setattr(runner, "compute_splink_pairwise_truth_space", _stub_ts)
+    metrics_accuracy.compute_pairwise_truth_space(con, "sc_asym1", "tr_u")
+    metrics_accuracy.compute_pairwise_truth_space(con, "sc_asym2", "tr_u")
+    metrics_accuracy.compute_pairwise_truth_space(con, "sc_both", "tr_u", cfg={"sources": [{"unique_id_col": "id"}]})
+
+    pair_choices = iter(["unique_id_l", "right_id", "uid_a", "uid_b"])
+    monkeypatch.setattr(sqlutil, "resolve_pair_id_col", lambda *_a, **_kw: next(pair_choices))
+    metrics_accuracy.compute_pairwise_truth_space(con, "sc_asym1", "tr_u")
+    metrics_accuracy.compute_pairwise_truth_space(con, "sc_asym1", "tr_u")
+    assert seen_uids == ["unique_id", "unique_id", "unique_id", "unique_id", "unique_id"]
+
+
+def test_bcubed_low_f1_boundary_and_invalid_uid_count(con: duckdb.DuckDBPyConnection) -> None:
+    """Verify B-Cubed F1 when b3_p + b3_r <= 1.0 and invalid UID count formatting."""
+    con.execute(
+        "CREATE TABLE tr_3x3 (unique_id INT, cluster VARCHAR); "
+        "INSERT INTO tr_3x3 VALUES (1,'t1'),(2,'t1'),(3,'t1'),(4,'t2'),(5,'t2'),(6,'t2'),(7,'t3'),(8,'t3'),(9,'t3'); "
+        "CREATE TABLE cl_3x3 (unique_id INT, cluster_id VARCHAR); "
+        "INSERT INTO cl_3x3 VALUES (1,'p1'),(2,'p2'),(3,'p3'),(4,'p1'),(5,'p2'),(6,'p3'),(7,'p1'),(8,'p2'),(9,'p3'); "
+        "CREATE TABLE cl_bad (unique_id INT, cluster_id VARCHAR); INSERT INTO cl_bad VALUES (1,'p1'),(1,'p2');"
+    )
+    bm = runner.compute_bcubed_metrics(con, "cl_3x3", "tr_3x3", "cluster")
+    assert bm == {"b3_precision": 0.333333, "b3_recall": 0.333333, "b3_f1": 0.333333}
+    with pytest.raises(ValueError, match=r"found 2 invalid UID group"):
+        runner.compute_bcubed_metrics(con, "cl_bad", "tr_3x3", "cluster")

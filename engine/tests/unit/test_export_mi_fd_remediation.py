@@ -924,3 +924,521 @@ def test_survivorship_rules_overlapping_propagation_fallback_and_scale(temp_proj
     )
     prev = preview_golden_records(con, temp_project_store, surv_sql, limit=1)
     assert prev["preview"][0]["golden_record"] == {"a": "A1", "b": "B1", "c": "C1", "d": "D1", "k": "K1"}
+
+
+def test_imputation_gibbs_contract_logits_and_singletons() -> None:
+    """Verify hard-link boundary, asymmetric soft edges, Gibbs logits for su_n=3/csz=2, overflow guard, and singleton filtering."""
+    from fused_engine.export import imputation as imp_mod
+
+    sn_exact, adj_w_ex, _ = imp_mod._contract_hard_links(
+        [("c", "a", 0.8), ("a", "b", imp_mod._HARD_LINK_PROB), ("x", "y", 1.0)]
+    )
+    assert sn_exact == [["a", "b"], ["c"], ["x", "y"]]
+    assert all(i not in adj_w_ex[i] for i in range(len(sn_exact)))
+    assert adj_w_ex[1][0] == pytest.approx(math.log(0.8 / 0.2))
+
+    class _FixedRng(random.Random):
+        def __init__(self, r: float) -> None:
+            super().__init__(0)
+            self._r = r
+
+        def random(self) -> float:
+            return self._r
+
+    # su_n=3, csz=2 -> tests su_n*csz != su_n**csz and non-trivial log(csz), log(len(clist))
+    w0 = -2.0
+    adj_w: list[dict[int, float]] = [{1: 5.0}, {0: 5.0}, {}, {}]
+    adj_c: list[dict[int, int]] = [{1: 2}, {0: 2}, {}, {}]
+    cid = [0, 1, 2, 3]
+    csz = {1: 2, 2: 2, 3: 2}
+    # c=1: 5.0 + (3*2 - 2)*(-2) + ln(2) = -3 + ln(2); sz=2: 3*2*(-2) + ln(2) + ln(2) = -12 + 2*ln(2); new: 0
+    wc = math.exp(-3.0 + math.log(2.0))
+    ws = math.exp(-12.0 + 2.0 * math.log(2.0))
+    wtot = wc + ws + 1.0
+    assert imp_mod._gibbs_choose_cluster(
+        0, [3, 2, 2, 2], adj_w, adj_c, cid, csz, w0, _FixedRng((wc + 0.1 * ws) / wtot)
+    ) == ("sz", [2, 3])
+    assert imp_mod._gibbs_choose_cluster(
+        0, [3, 2, 2, 2], adj_w, adj_c, cid, csz, w0, _FixedRng((wc + 1.5 * ws) / wtot)
+    ) == ("new", -1)
+    # Positive m_log (m_log=500.0) would OverflowError if exp(x + m_log) were used instead of exp(x - m_log)
+    assert imp_mod._gibbs_choose_cluster(
+        0, [1, 1], [{1: 500.0}, {0: 500.0}], [{1: 1}, {0: 1}], [0, 1], {1: 1}, -1.0, _FixedRng(0.0)
+    ) == ("c", 1)
+
+    assert imp_mod._gibbs_sample_component_partition([("a", "b", 1.0)], 1, "a") == [("a", "a"), ("b", "a")]
+    assert imp_mod._gibbs_sample_component_partition([("u1", "u2", 0.001), ("u2", "u3", 0.001)], 7, "u1") == []
+
+
+def test_imputation_mi_estimands_k2_seed0_and_model_version(temp_project_store: Any) -> None:
+    """Verify k==2 estimand boundary, seed=0 non-degenerate imputations, source_dataset projection, and mv fallback_any=False."""
+    from fused_engine.export import imputation as imp_mod
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TEMP TABLE comp_k2 (node VARCHAR, root VARCHAR); INSERT INTO comp_k2 VALUES ('u1', 'u1'), ('u2', 'u1')"
+    )
+    dup_r, dup_v, m_sz, sz_v, k = imp_mod._mi_imputation_estimands_sql(con, "comp_k2", 3)
+    assert k == 2
+    assert m_sz == pytest.approx(1.5)
+    assert dup_r == pytest.approx(1.0 / 3.0)
+    assert sz_v == pytest.approx(0.25)
+    assert dup_v == pytest.approx(0.25 / (1.5**4))
+
+    con.execute(
+        "CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR)"
+    )
+    con.execute("INSERT INTO clusters VALUES ('c1', 'u1', 'SRC_A', 'Alice'), ('c2', 'u2', 'SRC_B', 'Alicia')")
+    con.execute(
+        "CREATE OR REPLACE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+    )
+    con.execute("INSERT INTO scored_pairs VALUES ('SRC_A', 'u1', 'SRC_B', 'u2', 0.5)")
+    cfg = temp_project_store.read_config()
+    cfg["seed"] = 0
+    cfg["sources"] = [{"name": "src_a"}, {"name": "src_b"}]
+    temp_project_store.write_config(cfg)
+
+    out_s0 = run_export_job(
+        JobContext(
+            "j_mi_s0_k2",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_s0_k2.parquet",
+                "mi_imputations": 8,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    by_imp = con.execute(
+        f"SELECT imputation_id, COUNT(DISTINCT cluster_id), MIN(source_dataset) FROM read_parquet('{out_s0.as_posix()}') GROUP BY 1 ORDER BY 1"
+    ).fetchall()
+    assert len({r[1] for r in by_imp}) == 2
+    assert all(r[2] == "SRC_A" for r in by_imp)
+    pooled_s0 = json.loads(out_s0.with_name(f"{out_s0.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled_s0["mean_cluster_size"]["df"] is not None
+
+    # Explicit model_version="v0002" must NOT fall back to v0001 parquet (q_bar==0.0), while raw_mv=None uses v0001 parquet (q_bar==0.5)
+    con.execute("DROP TABLE scored_pairs")
+    pq_v1 = temp_project_store.project_dir / "pairs" / "bh1" / "scored" / "v0001" / "scored.parquet"
+    pq_v1.parent.mkdir(parents=True, exist_ok=True)
+    con.execute(
+        f"COPY (SELECT 'SRC_A' AS source_dataset_l, 'u1' AS unique_id_l, 'SRC_B' AS source_dataset_r, 'u2' AS unique_id_r, 1.0::DOUBLE AS match_probability) TO '{pq_v1.as_posix()}' (FORMAT PARQUET)"
+    )
+    con.execute("CREATE TABLE clusters_v0002 AS SELECT cluster_id, unique_id FROM clusters")
+    out_mv = run_export_job(
+        JobContext(
+            "j_mi_mv2",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_mv2.parquet",
+                "model_version": "v0002",
+                "mi_imputations": 2,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    pooled_mv = json.loads(out_mv.with_name(f"{out_mv.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled_mv["duplicate_rate"]["q_bar"] == 0.0
+
+    con.execute("DROP TABLE clusters_v0002")
+    out_fb = run_export_job(
+        JobContext(
+            "j_mi_fb",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_fb.parquet",
+                "mi_imputations": 2,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    pooled_fb = json.loads(out_fb.with_name(f"{out_fb.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled_fb["duplicate_rate"]["q_bar"] == 0.5
+
+
+def test_survivorship_rules_medoid_ties_freeze_and_missing_col() -> None:
+    """Verify _json_safe scalars, mixed-type _freeze_hashable, medoid non_null/support ties, cnt=(1,1) vs (3,0), and missing override."""
+    from fused_engine.export import survivorship_rules as sr_mod
+
+    assert sr_mod._json_safe(float("inf")) == "Infinity"
+    assert sr_mod._json_safe(float("-inf")) == "-Infinity"
+    assert sr_mod._json_safe(float("nan")) == "NaN"
+    assert isinstance(sr_mod._freeze_hashable({1: "x", "a": "y"}), tuple)
+    assert isinstance(sr_mod._freeze_hashable({1, "a"}), tuple)
+
+    # non_null tie-break overrides better support (-3, 0) vs (-2, -2) when agree ties at 2 == 2
+    recs_nn: list[Mapping[str, Any]] = [
+        {"a": "x", "b": None},
+        {"a": "x", "b": "u1"},
+        {"a": "x", "b": "u2"},
+        {"a": "y", "b": "z"},
+        {"a": "y", "b": "z"},
+        {"a": "w", "b": "z"},
+        {"a": "v", "b": "y"},
+    ]
+    assert resolve_golden_record_fd_mpd(recs_nn, ("a", "b")) == {"a": "y", "b": "z"}
+
+    # support.append(0) vs -1 when agree=1 and non_null=2 tie
+    recs_sup: list[Mapping[str, Any]] = [
+        {"a": "x", "b": None, "c": "u1"},
+        {"a": "x", "b": None, "c": None},
+        {"a": "y", "b": "u2", "c": None},
+        {"a": "y", "b": None, "c": None},
+    ]
+    assert sr_mod._select_medoid(
+        recs_sup, ("a", "b", "c"), sr_mod._column_value_counts(recs_sup, ("a", "b", "c"))[0]
+    ) == {"a": "y", "b": "u2", "c": None}
+
+    # cnt=(1, 1) -> (1+1)*(1+1)=4 == (3+1)*(0+1)=4 (tie broken alphabetically to "a_low"), vs +=2 giving 9 > 7
+    recs_cnt = [
+        {"a": "a_low", "b": "u1"},
+        {"a": "a_low", "b": "u2"},
+        {"a": "a_low", "b": "u3"},
+        {"a": "b_high", "b": "b_high"},
+        {"a": "m1", "b": "m2"},
+        {"a": "m1", "b": "m2"},
+    ]
+    assert resolve_golden_record_fd_mpd(
+        recs_cnt, ("a", "b"), valid_fd_tuples=[("b_high", "b_high"), ("a_low", "z_zero")]
+    ) == {"a": "a_low", "b": "z_zero"}
+
+    # Non-interned medoid list value + tuple_freqs tie-breaks where alphabetic order opposes freq
+    idx_tf = sr_mod._FDGroupIndex(
+        [("x", "a_two"), ("x", "z_three")], 2, tuple_freqs={("x", "a_two"): 2, ("x", "z_three"): 3}
+    )
+    assert sr_mod._resolve_fd_group_indexed([{"a": "x", "b": None}], ("a", "b"), idx_tf) == {"a": "x", "b": "z_three"}
+    idx_tf1 = sr_mod._FDGroupIndex([("x", "a_zero"), ("x", "z_one")], 2, tuple_freqs={("x", "z_one"): 1})
+    assert sr_mod._resolve_fd_group_indexed([{"a": "x", "b": None}], ("a", "b"), idx_tf1) == {"a": "x", "b": "z_one"}
+    assert resolve_golden_record_fd_mpd(
+        [{"a": ["m", "1"], "b": None}], ("a", "b"), valid_fd_tuples=[(["m", "1"], "B1"), (["z"], "B2")]
+    ) == {"a": ["m", "1"], "b": "B1"}
+
+    with pytest.raises(ValueError, match="FD tuple length"):
+        resolve_golden_record_fd_mpd([{"a": "1", "b": None}], ("a", "b"), valid_fd_tuples=[("1", "2", "3")])
+
+    assert sr_mod._resolve_column_strategy_value([{"v": "first"}, {"v": "last"}], "v", "aaa_other", [], "m") == "last"
+    assert sr_mod._resolve_column_strategy_value([{"v": "first"}, {"v": "last"}], "v", "zzz_other", [], "m") == "last"
+
+    cfg_miss = SurvivorshipConfig(enabled=True, column_strategies={"missing_col": "source_priority"})
+    assert resolve_cluster_golden_record([{"a": "1"}], ("a",), cfg_miss)[0] == {"a": "1"}
+
+
+def test_survivorship_rules_dead_end_chain_join_cap_and_reverse_sql(temp_project_store: Any) -> None:
+    """Verify dead-end 3-hop propagation, component ordering, freq_sum ops, 4096 cap, and reverse-order SQL FD loop."""
+    from fused_engine.export import survivorship_rules as sr_mod
+
+    # Dead-end ("A1", "B1") fails sequential fallback; full propagation picks ("A1", "B2", "C2", "D2") + disjoint ("X1", "Y1")
+    fds_dead: dict[tuple[str, ...], list[tuple[Any, ...]]] = {
+        ("a", "b"): [("A1", "B1"), ("A1", "B2")],
+        ("b", "c"): [("B2", "C2")],
+        ("c", "d"): [("C2", "D2")],
+        ("x", "y"): [("X1", "Y1")],
+    }
+    cfg = SurvivorshipConfig(enabled=True, default_strategy="fd_mpd")
+    g_dead, _ = resolve_cluster_golden_record(
+        [{"a": "A1", "b": None, "c": None, "d": None, "x": "X1", "y": None}],
+        ("a", "b", "c", "d", "x", "y"),
+        cfg,
+        valid_fd_by_group=fds_dead,
+    )
+    assert g_dead == {"a": "A1", "b": "B2", "c": "C2", "d": "D2", "x": "X1", "y": "Y1"}
+
+    # Disjoint missing-hit group + subset overlap ("a","b") vs ("a","b","c")
+    fds_sub: dict[tuple[str, ...], list[tuple[Any, ...]]] = {
+        ("a", "b"): [("A1", "B2")],
+        ("a", "b", "c"): [("A1", "B2", "C2"), ("A1", "B1", "C1")],
+        ("x", "y"): [("X1", "Y1")],
+    }
+    g_sub, _ = resolve_cluster_golden_record(
+        [{"a": "A1", "b": None, "c": None, "x": None, "y": None}],
+        ("a", "b", "c", "x", "y"),
+        cfg,
+        valid_fd_by_group=fds_sub,
+    )
+    assert g_sub == {"a": "A1", "b": "B2", "c": "C2", "x": "X1", "y": "Y1"}
+
+    # _order_component_groups ordering + empty hit skipped first
+    dummy = sr_mod._FDGroupIndex([], 2)
+    assert sr_mod._order_component_groups(
+        [(c, dummy) for c in (("a", "b"), ("c", "d"), ("b", "c"))], [{0}, set(), {0}]
+    ) == [0, 2, 1]
+
+    # Overlapping pin_f + freq_sum '+' vs bitwise/mul/sub: (3+3=6) > (4+1=5)
+    idx_ab = sr_mod._FDGroupIndex([("A1", "B1"), ("A2", "B2")], 2, tuple_freqs={("A1", "B1"): 3, ("A2", "B2"): 4})
+    idx_bc = sr_mod._FDGroupIndex([("B1", "C1"), ("B2", "C2")], 2, tuple_freqs={("B1", "C1"): 3, ("B2", "C2"): 1})
+    g_freq, _ = resolve_cluster_golden_record(
+        [{"a": None, "b": None, "c": None}],
+        ("a", "b", "c"),
+        cfg,
+        valid_fd_by_group={("a", "b"): idx_ab, ("b", "c"): idx_bc},
+    )
+    assert g_freq == {"a": "A1", "b": "B1", "c": "C1"}
+
+    cfg_ov = SurvivorshipConfig(
+        enabled=True,
+        default_strategy="medoid",
+        source_priority=["hi", "lo"],
+        column_strategies={"a": "source_priority"},
+    )
+    g_pin_ov, _ = resolve_cluster_golden_record(
+        [
+            {"source_dataset": "lo", "a": "A1", "b": "B1", "c": "C1"},
+            {"source_dataset": "hi", "a": "A2", "b": "B2", "c": "C2"},
+        ],
+        ("a", "b", "c"),
+        cfg_ov,
+        valid_fd_by_group={("a", "b"): idx_ab, ("b", "c"): idx_bc},
+    )
+    assert g_pin_ov == {"a": "A2", "b": "B2", "c": "C2"}
+
+    # _join_fd_assignments cap at 2 and default 4096
+    plan_cap: list[Any] = [
+        (
+            ("a", "b"),
+            (),
+            ((0, "a"), (1, "b")),
+            {(): [(("A" + str(i), "B0"), ("A" + str(i), "B0"), 1) for i in range(65)]},
+        ),
+        (
+            ("b", "c"),
+            ("b",),
+            ((1, "c"),),
+            {("B0",): [(("B0", "C" + str(j)), ("B0", "C" + str(j)), 1) for j in range(64)]},
+        ),
+    ]
+    out_2: list[tuple[dict[str, Any], int]] = []
+    sr_mod._join_fd_assignments(0, {}, 0, plan_cap, out_2, max_solutions=2)
+    assert len(out_2) == 2
+    out_4096: list[tuple[dict[str, Any], int]] = []
+    sr_mod._join_fd_assignments(0, {}, 0, plan_cap, out_4096)
+    assert len(out_4096) == 4096
+
+    # _merge_fd_batch_rows frequency update and shared discovery
+    g_map: dict[tuple[Any, ...], tuple[tuple[Any, ...], int]] = {}
+    disc: dict[str, dict[Any, Any]] = {"a": {}}
+    assert sr_mod._merge_fd_batch_rows(
+        ("a", "b"), [(("A1", "B1"), 2), (("A1", "B1"), 5), (("A1", "B1"), 3)], g_map, {"a"}, disc
+    )
+    assert g_map[("A1", "B1")][1] == 5
+    assert disc["a"] == {"A1": "A1"}
+
+    # Reverse-topological 4-group FD chain in DuckDB requires all len(fd_tables)-1 iterations
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        """
+        CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, a VARCHAR, b VARCHAR, c VARCHAR, d VARCHAR, k VARCHAR);
+        INSERT INTO clusters VALUES
+            ('c_target', 'u1', 'A1', NULL, NULL, NULL, NULL),
+            ('c_ref1',   'u2', 'A1', 'B1', 'C1', 'D1', 'K1'),
+            ('c_ref2',   'u3', 'A2', 'B2', 'C2', 'D2', 'K2');
+        """
+    )
+    surv_rev = SurvivorshipConfig(
+        enabled=True,
+        default_strategy="fd_mpd",
+        fd_groups=[[], ["missing", "a"], ["a", "a"], ["k", "d"], ["c", "d"], ["b", "c"], ["a", "b"], ["a", "b"]],
+    )
+    prev_rev = preview_golden_records(con, temp_project_store, surv_rev, limit=1)
+    assert prev_rev["preview"][0]["golden_record"] == {"a": "A1", "b": "B1", "c": "C1", "d": "D1", "k": "K1"}
+
+
+def test_survivorship_rules_counts_nonnull_identity_and_group_kills() -> None:
+    """Kill survivorship_rules.py mutants in +=2, not non_null, is fk, 260-col !=, strategy is, not cnts, _group_overlapping_fds, _apply_shared_hit_vals, and _order_component_groups."""
+    from fused_engine.export import survivorship_rules as sr_mod
+
+    # 1. counts += 1 vs += 2 with clear medoid ('m1','m2','m3')
+    recs_cnt = [
+        {"a": "m1", "b": "m2", "c": "m3"},
+        {"a": "m1", "b": "m2", "c": "m3"},
+        {"a": "m1", "b": "m2", "c": "m3"},
+        {"a": "a_low", "b": "u1", "c": "x1"},
+        {"a": "a_low", "b": "u2", "c": "x2"},
+        {"a": "a_low", "b": "u3", "c": "x3"},
+        {"a": "b_high", "b": "b_high", "c": "x4"},
+    ]
+    assert resolve_golden_record_fd_mpd(
+        recs_cnt, ("a", "b", "c"), valid_fd_tuples=[("b_high", "b_high", "x4"), ("a_low", "z_zero", "x4")]
+    ) == {"a": "a_low", "b": "z_zero", "c": "x4"}
+
+    # 2. -non_null vs not non_null when ("x", None) has higher column support [-3, 0] than ("y", "z") [-2, -2]
+    recs_nn: list[Mapping[str, Any]] = [
+        {"a": "x", "b": None},
+        {"a": "x", "b": None},
+        {"a": "x", "b": None},
+        {"a": "y", "b": "z"},
+        {"a": "y", "b": "z"},
+    ]
+    assert sr_mod._select_medoid(recs_nn, ("a", "b"), sr_mod._column_value_counts(recs_nn, ("a", "b"))[0]) == {
+        "a": "y",
+        "b": "z",
+    }
+
+    # 3. medoid_frozen[i] == fk vs is fk (non-interned int 1000)
+    recs_id: list[Mapping[str, Any]] = [
+        {"a": 999 + 1, "b": None, "c": "m"},
+        {"a": 999 + 1, "b": None, "c": "m"},
+        {"a": 999 + 1, "b": None, "c": "m"},
+        {"a": 999 + 1, "b": None, "c": "m"},
+        *[{"a": 1001, "b": f"u{i}", "c": f"z{i}"} for i in range(6)],
+    ]
+    assert resolve_golden_record_fd_mpd(
+        recs_id, ("a", "b", "c"), valid_fd_tuples=[(1001 - 1, "B1", "Z"), (1001, "B2", "Z")]
+    ) == {"a": 1000, "b": "B1", "c": "Z"}
+
+    # 4. >256 columns != n_cols vs is not n_cols
+    cols_260 = tuple(f"c{i}" for i in range(260))
+    tup_260 = tuple("x" for _ in range(260))
+    assert resolve_golden_record_fd_mpd(
+        [dict(zip(cols_260, tup_260, strict=True))], cols_260, valid_fd_tuples=[tup_260]
+    ) == dict(zip(cols_260, tup_260, strict=True))
+
+    # 5. strategy is "most_frequent" & not cnts[col][fk]
+    assert (
+        sr_mod._resolve_column_strategy_value(
+            [{"city": "Zebra"}, {"city": "Zebra"}, {"city": "Apple"}], "city", "".join(["most_", "frequent"]), [], None
+        )
+        == "Zebra"
+    )
+
+    # 6. _group_overlapping_fds visited[i] and & vs |/-/^
+    assert len(sr_mod._group_overlapping_fds([(("a", "b"), [])])[0]) == 1
+    assert len(sr_mod._group_overlapping_fds([(("a", "b"), []), (("c", "d"), [])])) == 2
+
+    # 7. _apply_shared_hit_vals len(h) > before (>256 elements)
+    big_fds = sr_mod._FDGroupIndex([(f"A{i}", f"B{i}") for i in range(261)], 2)
+    h_big = set(range(260))
+    assert sr_mod._apply_shared_hit_vals([(("a", "b"), big_fds)], [h_big], {"a": set()}) is False
+    assert sr_mod._apply_shared_hit_vals([(("a", "b"), big_fds)], [h_big], {"a": {"A260"}}) is True
+
+    # 8. _order_component_groups remaining[0] vs remaining[-1]
+    dummy = sr_mod._FDGroupIndex([], 2)
+    assert sr_mod._order_component_groups(
+        [(c, dummy) for c in (("a", "b"), ("c", "d"), ("e", "f"))], [{0}, {0}, {0}]
+    ) == [0, 1, 2]
+
+
+def test_survivorship_rules_join_freq_fallback_and_sql_batch_kills(
+    temp_project_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill survivorship_rules.py mutants in join freq/ops, fallback indices/rshift, repaired update, col_idx==0, and batch shared loop."""
+    from fused_engine.export import survivorship_rules as sr_mod
+
+    cfg = SurvivorshipConfig(enabled=True, default_strategy="fd_mpd")
+    # 1. Missing tuple_freqs defaults to 0 (not -1): (0 + 2 == 1 + 1 -> A0 wins alphabetically)
+    idx_ab0 = sr_mod._FDGroupIndex([("A0", "B0"), ("A1", "B1")], 2, tuple_freqs={("A1", "B1"): 1})
+    idx_bc0 = sr_mod._FDGroupIndex([("B0", "C0"), ("B1", "C1")], 2, tuple_freqs={("B0", "C0"): 2, ("B1", "C1"): 1})
+    assert resolve_cluster_golden_record(
+        [{"a": None, "b": None, "c": None}], ("a", "b", "c"), cfg, {("a", "b"): idx_ab0, ("b", "c"): idx_bc0}
+    )[0] == {"a": "A0", "b": "B0", "c": "C0"}
+
+    # 2. freq_sum + freq vs <</**/& where alphabetical tie favors A0 (sum 5) but sum 6 picks A1
+    idx_ab1 = sr_mod._FDGroupIndex([("A0", "B0"), ("A1", "B1")], 2, tuple_freqs={("A0", "B0"): 4, ("A1", "B1"): 3})
+    idx_bc1 = sr_mod._FDGroupIndex([("B0", "C0"), ("B1", "C1")], 2, tuple_freqs={("B0", "C0"): 1, ("B1", "C1"): 3})
+    assert resolve_cluster_golden_record(
+        [
+            {"a": "A9", "b": "B9", "c": "C9"},
+            {"a": "A9", "b": "B9", "c": "C9"},
+            {"a": None, "b": "B0", "c": None},
+            {"a": None, "b": "B1", "c": None},
+        ],
+        ("a", "b", "c"),
+        cfg,
+        {("a", "b"): idx_ab1, ("b", "c"): idx_bc1},
+    )[0] == {"a": "A1", "b": "B1", "c": "C1"}
+
+    plan_sum: list[Any] = [(("a", "b"), (), ((0, "a"), (1, "b")), {(): [(("A1", "B1"), ("A1", "B1"), 3)]})]
+    out_sum: list[tuple[dict[str, Any], int]] = []
+    sr_mod._join_fd_assignments(0, {}, 0, plan_sum, out_sum)
+    assert out_sum[0][1] == 3
+
+    # 3. Empty indices[0] + non-empty indices[1], and 4-group chain global_min fallback (len-1 vs len>>1)
+    with pytest.raises(ValueError, match="valid_fd_tuples must not be empty"):
+        sr_mod._resolve_overlapping_fd_component(
+            [{"a": "A1", "b": "B1", "c": "C1"}],
+            [(("a", "b"), sr_mod._FDGroupIndex([], 2)), (("b", "c"), sr_mod._FDGroupIndex([("B1", "C1")], 2))],
+            {},
+        )
+    g_4 = resolve_cluster_golden_record(
+        [{"a": None, "b": None, "c": None, "d": None, "e": None}],
+        ("a", "b", "c", "d", "e"),
+        cfg,
+        {
+            ("a", "b"): [("A1", "B1")],
+            ("b", "c"): [("B1", "C1")],
+            ("c", "d"): [("C1", "D1")],
+            ("d", "e"): [("D1", "E1")],
+        },
+    )[0]
+    assert g_4 == {"a": "A1", "b": "B1", "c": "C1", "d": "D1", "e": "E1"}
+
+    # 4. Contradictory FDs where input record differs from repaired value
+    assert resolve_cluster_golden_record(
+        [{"a": "A9", "b": "B9", "c": "C1"}],
+        ("a", "b", "c"),
+        cfg,
+        {("a", "b"): [("A1", "B1")], ("b", "c"): [("B9", "C9")]},
+    )[0] == {"a": "A1", "b": "B1", "c": "C9"}
+
+    # 5. Overlapping FDs with default_strategy="source_priority" preserve repaired columns and report fd_mpd
+    g_sp, conf_sp = resolve_cluster_golden_record(
+        [
+            {"source_dataset": "lo", "zip": "10001", "city": "New York", "state": "NY"},
+            {"source_dataset": "lo", "zip": "10001", "city": "New York", "state": "NY"},
+            {"source_dataset": "hi", "zip": "90210", "city": "Beverly Hills", "state": "CA"},
+        ],
+        ("zip", "city", "state"),
+        SurvivorshipConfig(enabled=True, default_strategy="source_priority", source_priority=["hi", "lo"]),
+        {("zip", "city"): [("10001", "New York")], ("city", "state"): [("New York", "NY")]},
+    )
+    assert g_sp == {"zip": "10001", "city": "New York", "state": "NY"}
+    assert {c["column"]: c["strategy"] for c in conf_sp} == {"zip": "fd_mpd", "city": "fd_mpd", "state": "fd_mpd"}
+
+    # 6. _fetch_fd_group_batch_rows col_idx==0 vs >0 QUALIFY + _load_batch_fd_indices reverse chain with target > global_min
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE OR REPLACE TABLE fd_batch (a VARCHAR, b VARCHAR, c VARCHAR, d VARCHAR); "
+        "INSERT INTO fd_batch VALUES ('Z9', NULL, NULL, NULL), ('A0', 'B0', 'C0', 'D0'), ('Z9', 'B1', 'C1', 'D1'), ('A2', 'B1', 'C0', 'D0'), ('A2', 'B1', 'C0', 'D0');"
+    )
+    with sr_mod._fd_temp_tables(
+        con, "fd_batch", [["a", "b"], ["b", "c"], ["c", "d"]], frozenset({"a", "b", "c", "d"})
+    ) as fd_tbls:
+        ab_tbl = fd_tbls[("a", "b")][0]
+        assert sr_mod._fetch_fd_group_batch_rows(con, ("a", "b"), ab_tbl, "fd_batch", "FALSE", {"b": {"B1": "B1"}}) == [
+            (("A2", "B1"), 2)
+        ]
+        assert sr_mod._fetch_fd_group_batch_rows(con, ("a", "b"), ab_tbl, "fd_batch", "FALSE", {"a": {"Z9": "Z9"}}) == [
+            (("Z9", "B1"), 1)
+        ]
+        # Reverse order: ("c", "d"), ("b", "c"), ("a", "b") so 3-group propagation is needed
+        rev_tbls: dict[tuple[str, ...], tuple[str, tuple[Any, ...]]] = {
+            k: fd_tbls[k] for k in (("c", "d"), ("b", "c"), ("a", "b"))
+        }
+        loaded = sr_mod._load_batch_fd_indices(con, rev_tbls, "fd_batch", "a = 'Z9'")
+        assert ("C1", "D1") in loaded[("c", "d")].tuples
+
+        # Disjoint groups must NOT enter shared propagation loop
+        fetch_calls = 0
+        orig_fetch = sr_mod._fetch_fd_group_batch_rows
+
+        def _spy_fetch(*args: Any, **kwargs: Any) -> list[tuple[tuple[Any, ...], int]]:
+            nonlocal fetch_calls
+            fetch_calls += 1
+            return orig_fetch(*args, **kwargs)
+
+        monkeypatch.setattr(sr_mod, "_fetch_fd_group_batch_rows", _spy_fetch)
+        disj_tbls: dict[tuple[str, ...], tuple[str, tuple[Any, ...]]] = {
+            ("a", "b"): fd_tbls[("a", "b")],
+            ("c", "d"): fd_tbls[("c", "d")],
+        }
+        sr_mod._load_batch_fd_indices(con, disj_tbls, "fd_batch", "a = 'Z9'")
+        monkeypatch.undo()
+        assert fetch_calls == 2

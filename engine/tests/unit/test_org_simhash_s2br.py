@@ -6,7 +6,7 @@ import math
 import os
 import subprocess
 import sys
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pyarrow as pa
 import pytest
@@ -24,6 +24,7 @@ from fused_engine.normalize.org_signature import (
     branch_number_extract_sql,
     build_org_simhash_branch_comparison,
     compile_org_simhash_sql,
+    extract_org_feature_weights,
     extract_org_features,
     is_org_simhash_macro,
     plan_org_simhash_sql,
@@ -801,3 +802,56 @@ def test_pr43_97_extreme_weight_scale_invariance_and_raw_col_lo_no_alias_collisi
     assert py_sig is not None
     assert rows["ACME CORP"] == {"lo": py_sig[0], "hi": py_sig[1]}
     assert rows[None] is None
+
+
+def test_org_simhash_golden_vectors_and_generic_token_weights() -> None:
+    """Verify exact generic-token weight calibration (0.25) and pinned 128-bit golden signatures."""
+    assert extract_org_feature_weights("inc") == {"w:inc": 0.25, "g:inc": 0.25}
+    assert extract_org_feature_weights("co") == {"w:co": 0.125}
+    assert extract_org_feature_weights("in") == {"w:in": 0.5}
+    assert simhash_128_from_text("AYALA LAND COMMERCIAL HOLDINGS", seed=42) == (
+        10000759477126442885,
+        10647176661307046325,
+    )
+    assert simhash_128_from_features(["w:acme", "w:corp"], seed=42) == (8119630470955268164, 14708730776525379924)
+    assert simhash_128_from_features({"w:acme": 1.0, "w:corp": 1.0}, seed=42) == (
+        8119630470955268164,
+        14708730776525379924,
+    )
+
+
+def test_org_simhash_duck_enabled_keyword_args_and_preview_cleanup(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Verify duck-typed steps without .enabled, keyword-first-arg calls, and preview view cleanup."""
+    from types import SimpleNamespace
+
+    duck_macro: Any = SimpleNamespace(
+        id="m_duck_s2",
+        name="DuckS2",
+        input_column="company_name",
+        output_column="company_name_s2br",
+        steps=[SimpleNamespace(type="org_simhash_128", params={})],
+    )
+    assert is_org_simhash_macro(duck_macro) is True
+    assert validate_org_simhash_macro(duck_macro) == 42
+
+    expected = simhash_128_from_text("ACME CORP", seed=42)
+    assert expected is not None
+    assert simhash_128_from_text(text="ACME CORP", seed=42) == expected
+    assert simhash_128_from_features(features=["w:acme", "w:corp"], seed=42) == (
+        8119630470955268164,
+        14708730776525379924,
+    )
+    pa_kw = simhash_128_pyarrow_array(values=["ACME CORP"], seed=42)
+    assert (int(pa_kw[0].as_py()["lo"]), int(pa_kw[0].as_py()["hi"])) == expected
+    assert '"__s2br_in"' in compile_org_simhash_sql(
+        distinct_source_sql='SELECT DISTINCT "x" AS "__raw_val" FROM t', seed=42
+    )
+
+    prev = preview_org_simhash(ephemeral_duckdb_con, ["AYALA LAND"])
+    assert prev.output_values[0] is not None
+    leftovers = ephemeral_duckdb_con.execute(
+        "SELECT table_name FROM information_schema.tables WHERE starts_with(table_name, '__fuse_s2br_prev_')"
+    ).fetchall()
+    assert leftovers == []

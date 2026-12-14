@@ -353,3 +353,114 @@ def test_sbl_match_probability_only_no_score_cols_and_extreme_weights() -> None:
         assert m_ov[("a", "1")] == m_ov[("b", "2")]
     finally:
         con.close()
+
+
+def test_f013_two_source_sbl_match_probability_only_preserves_matches() -> None:
+    """F-013: 2-source SBL must compare match_probability-only edges against sigmoid(threshold_match_weight)."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE mp2_n (source_dataset VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO mp2_n VALUES ('a','1'),('a','2'),('a','3'),('b','1'),('b','2'),('b','3'); "
+            "CREATE TABLE mp2_e (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE); "
+            "INSERT INTO mp2_e VALUES ('a','1','b','1',0.95),('a','1','b','2',0.85),('a','2','b','2',0.90),('a','3','b','3',0.70);"
+        )
+        # threshold_match_weight=2.0 -> p_thr = 1 / (1 + 2^-2) = 0.8
+        cluster_single_best_links_standalone(con, "mp2_n", "mp2_e", "mp2_out", threshold_match_weight=2.0)
+        m = {
+            (str(s), str(u)): str(c)
+            for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM mp2_out").fetchall()
+        }
+        assert m[("a", "1")] == m[("b", "1")]
+        assert m[("a", "2")] == m[("b", "2")]
+        assert m[("a", "1")] != m[("a", "2")]
+        assert m[("a", "3")] != m[("b", "3")]
+    finally:
+        con.close()
+
+
+def test_cluster_edge_branches_sbl_and_graph_metrics(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover remaining cluster/sbl and cluster/gm_subtables branches via public APIs."""
+    from types import SimpleNamespace
+
+    from fused_engine.splink_layer import cluster as splink_cluster
+
+    con = duckdb.connect(":memory:")
+    try:
+        # 1) sbl_prep:114 — single colon prefix across all UIDs falls back to single-source SBL
+        con.execute(
+            "CREATE TABLE sc_n (unique_id VARCHAR); INSERT INTO sc_n VALUES ('a:1'), ('a:2'); "
+            "CREATE TABLE sc_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sc_e VALUES ('a:1', 'a:2', 5.0);"
+        )
+        cluster_single_best_links_standalone(con, "sc_n", "sc_e", "sc_out")
+        sc_m = dict(con.execute("SELECT unique_id, cluster_id FROM sc_out").fetchall())
+        assert sc_m["a:1"] == sc_m["a:2"]
+
+        # 2) sbl:297-300 — 3-source SBL where all edges are intra-source (0 cross-source edges)
+        con.execute(
+            "CREATE TABLE s3i_n (source_dataset VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO s3i_n VALUES ('a','1'),('a','2'),('b','1'),('c','1'); "
+            "CREATE TABLE s3i_e (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s3i_e VALUES ('a','1','a','2',6.0);"
+        )
+        cluster_single_best_links_standalone(con, "s3i_n", "s3i_e", "s3i_out")
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM s3i_out").fetchall()}) == 4
+
+        # 3) sbl:67 — multi-edge bipartite component where all edges overflow (w - tau) -> cedges == []
+        con.execute(
+            "CREATE TABLE ov1_n (source_dataset VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO ov1_n VALUES ('a','1'),('b','1'),('b','2'); "
+            "CREATE TABLE ov1_e (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO ov1_e VALUES ('a','1','b','1',1e308),('a','1','b','2',1e308);"
+        )
+        cluster_single_best_links_standalone(con, "ov1_n", "ov1_e", "ov1_out", threshold_match_weight=-1e308)
+        ov1_m = {
+            (str(s), str(u)): str(c)
+            for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM ov1_out").fetchall()
+        }
+        assert ov1_m[("a", "1")] != ov1_m[("b", "1")]
+
+        # 4) gm_subtables:47 — empty clusters_table (has_sng=False)
+        con.execute(
+            "CREATE TABLE gm_empty_cl (cluster_id VARCHAR, unique_id VARCHAR); "
+            "CREATE TABLE gm_empty_ed (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+        )
+        assert compute_splink_graph_metrics(con, "gm_empty_cl", "gm_empty_ed") == ({}, [], {})
+
+        # 5) gm_subtables:155->149 — hairball with include_cluster_density=False
+        con.execute(
+            "CREATE TABLE gm_hb_cl AS SELECT 'hb' AS cluster_id, i::VARCHAR AS unique_id FROM range(1, 6) t(i); "
+            "CREATE TABLE gm_hb_ed AS SELECT '1' AS unique_id_l, '2' AS unique_id_r, 5.0 AS match_weight;"
+        )
+        c_hb, b_hb, d_hb = compute_splink_graph_metrics(
+            con, "gm_hb_cl", "gm_hb_ed", include_cluster_density=False, hairball_node_cutoff=3
+        )
+        assert (c_hb, b_hb, d_hb) == ({}, [], {})
+
+        # 6) gm_subtables:212->220 — multisource edges already having match_probability
+        con.execute(
+            "CREATE TABLE gm_mp_cl (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
+            "INSERT INTO gm_mp_cl VALUES ('c1','1','s1'),('c1','2','s2'),('c1','3','s1'); "
+            "CREATE TABLE gm_mp_ed (unique_id_l VARCHAR, unique_id_r VARCHAR, source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_probability DOUBLE); "
+            "INSERT INTO gm_mp_ed VALUES ('1','2','s1','s2',0.9),('2','3','s2','s1',0.9);"
+        )
+        c_mp, b_mp, d_mp = compute_splink_graph_metrics(con, "gm_mp_cl", "gm_mp_ed")
+        assert d_mp["c1"] == pytest.approx(2.0 / 3.0, abs=1e-4)
+        assert ("s1:1", "s2:2") in b_mp
+        assert "s2:2" in c_mp
+
+        # 7) graph_metrics:90->92 — exception in compute_graph_metrics cleans up with gm=None
+        fake_lnk = SimpleNamespace(
+            _db_api=SimpleNamespace(),
+            _table_to_splink_dataframe=lambda name, alias: SimpleNamespace(physical_name=name),
+            clustering=SimpleNamespace(
+                compute_graph_metrics=lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("gm boom"))
+            ),
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(splink_cluster, "create_splink_linker", lambda *_a, **_kw: fake_lnk)
+            with pytest.raises(RuntimeError, match="gm boom"):
+                compute_splink_graph_metrics(con, "gm_mp_cl", "gm_mp_ed")
+    finally:
+        con.close()

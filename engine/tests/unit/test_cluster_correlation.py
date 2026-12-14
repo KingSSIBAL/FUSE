@@ -1363,3 +1363,388 @@ def test_leiden_partition_restores_global_igraph_rng() -> None:
     random.seed(12345)
     g2 = ig.Graph.Erdos_Renyi(n=20, p=0.3).get_edgelist()
     assert g1 == g2
+
+
+def test_signed_cpm_objective_canon_normalize_and_split_disconnected() -> None:
+    from fused_engine.cluster.correlation import constraints as cc_constraints
+
+    u_dup = "".join(["x"] * 12)
+    v_dup = "".join(["x"] * 12)
+    assert cc_constraints._canon_pair(u_dup, v_dup)[0] is u_dup
+    assert (
+        cc_constraints._normalize_constraints([(u_dup, v_dup), ("a", "missing"), ("missing", "a")], {"a", "b"}) == set()
+    )
+    assert cc_constraints._normalize_constraints([("b", "a")], {"a", "b"}) == {("a", "b")}
+
+    # Size-4 + size-2 + size-1 clusters, symmetric adj edges, cross edges (< and >), and non-interned cids
+    c0, c1, c2 = int("1000"), int("2000"), int("3000")
+    membership = [c0, c0, c0, c0, c1, c1, c2]
+    adj: list[list[tuple[int, float]]] = [[] for _ in range(7)]
+    for a, b, w in [(0, 1, 2.5), (1, 2, 2.5), (2, 3, 2.5), (4, 5, 3.0), (0, 4, 10.0), (4, 6, 10.0)]:
+        adj[a].append((b, w))
+        adj[b].append((a, w))
+    # in_sum = 10.5, pair_pen = 6 + 1 + 0 = 7, resolution = 0.4 => 10.5 - 2.8 = 7.7
+    assert cc_constraints._signed_cpm_objective(membership, adj, 0.4) == pytest.approx(7.7)
+    assert cc_constraints._signed_cpm_objective([0, 0], [[], []], 0.5) == pytest.approx(-0.5)
+
+    # _split_positive_disconnected: [0, 1] and [2, 3] disconnected; node 1 visited before 2 tests continue vs break
+    pos_adj = [[1], [0], [3], [2]]
+    assert cc_constraints._split_positive_disconnected([0, 0, 0, 0], pos_adj) == [[0, 1], [2, 3]]
+
+
+def test_best_node_move_and_refine_signed_moves_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fused_engine.cluster.correlation import constraints as cc_constraints
+
+    # sizes[cu]=4, resolution=0.5, neighbor clusters c < cu and c > cu, tie delta=0.0, and positive delta=0.5
+    adj_move: list[list[tuple[int, float]]] = [
+        [
+            (1, 0.5),
+            (2, 0.5),
+            (3, 0.5),
+            (4, 1.5),
+            (5, 1.5),
+        ],  # u=0 in c=1 (size=4): cur_gain=1.5-1.5=0.0; c=0(sz2): 3.0-1.0=2.0
+        [],
+        [],
+        [],
+        [],
+        [],
+    ]
+    sizes_move = {0: 2, 1: 4, 2: 2}
+    mem_move = [1, 1, 1, 1, 0, 0]
+    assert cc_constraints._best_node_move(0, mem_move, sizes_move, adj_move, 0.5, 9) == (0, 9)
+    # Exact tie delta=0.0 (w_sum=1.0, sizes[0]=2, res=0.5 -> 0.0 == cur_gain=0.0) stays at cu=1
+    adj_tie: list[list[tuple[int, float]]] = [[(1, 1.5), (2, 0.0), (3, 0.0), (4, 1.0)], [], [], [], []]
+    assert cc_constraints._best_node_move(0, [1, 1, 1, 1, 0], {0: 2, 1: 4}, adj_tie, 0.5, 9) == (1, 9)
+    # c > cu winning with delta=0.5 (< 1.0)
+    adj_gt: list[list[tuple[int, float]]] = [[(1, 1.5)], []]
+    assert cc_constraints._best_node_move(0, [0, 1], {0: 1, 1: 1}, adj_gt, 0.5, 9) == (1, 9)
+    # Singleton with no self-neighbor uses w_by_c.get(cu, 0.0) == 0.0 (not 1.0/-1.0), and negative self-loop stays because sizes[cu]==1
+    assert cc_constraints._best_node_move(0, [0, 1], {0: 1, 1: 1}, [[(1, 0.4)], []], 0.5, 9) == (0, 9)
+    assert cc_constraints._best_node_move(0, [0], {0: 1}, [[(0, -1.0)]], 0.5, 9) == (0, 9)
+    # Split out of sizes[cu]==2 when -cur_gain > 0 vs stay when -cur_gain == 0
+    assert cc_constraints._best_node_move(0, [0, 0], {0: 2}, [[(1, -0.5)], [(0, -0.5)]], 0.5, 7) == (7, 8)
+    assert cc_constraints._best_node_move(0, [0, 0], {0: 2}, [[(1, 0.5)], [(0, 0.5)]], 0.5, 7) == (0, 7)
+
+    # _refine_signed_moves: max_passes=0 returns unchanged; next_cid = max([3, 3]) + 1 == 4; 3-node cluster keeps sizes
+    assert cc_constraints._refine_signed_moves([0, 0], [[(1, -1.0)], [(0, -1.0)]], 0.5, 0) == [0, 0]
+    split_mem = cc_constraints._refine_signed_moves([3, 3], [[(1, -1.0)], [(0, -1.0)]], 0.5, 2)
+    assert split_mem == [4, 3]
+    adj_3 = [[(1, -1.0), (2, -1.0)], [(0, -1.0), (2, 2.0)], [(0, -1.0), (1, 2.0)]]
+    assert cc_constraints._refine_signed_moves([0, 0, 0], adj_3, 0.5, 3) == [1, 0, 0]
+
+    # Non-zero best_delta=0.5 checks all +1e-12 and -cur_gain arithmetic/comparison boundaries (lines 66 & 68)
+    adj_nz_eq: list[list[tuple[int, float]]] = [[(1, 1.0), (2, 1.0)], [], []]
+    assert cc_constraints._best_node_move(0, [0, 1, 2], {0: 1, 1: 1, 2: 1}, adj_nz_eq, 0.5, 9) == (1, 9)
+    adj_nz_gt: list[list[tuple[int, float]]] = [[(1, 1.0), (2, 1.3)], [], []]
+    assert cc_constraints._best_node_move(0, [0, 1, 2], {0: 1, 1: 1, 2: 1}, adj_nz_gt, 0.5, 9) == (2, 9)
+    adj_split_eq: list[list[tuple[int, float]]] = [[(1, 0.0), (2, 0.5)], [], []]
+    assert cc_constraints._best_node_move(0, [0, 0, 1], {0: 2, 1: 1}, adj_split_eq, 0.5, 9) == (1, 9)
+    adj_split_gt: list[list[tuple[int, float]]] = [[(1, -0.3), (2, 0.2)], [], []]
+    assert cc_constraints._best_node_move(0, [0, 0, 1], {0: 2, 1: 1}, adj_split_gt, 0.5, 9) == (9, 10)
+
+    # 2-pass convergence breaking early on pass 3 (spy counts _best_node_move calls)
+    adj_2pass: list[list[tuple[int, float]]] = [
+        [(1, 1.0), (2, 0.65), (3, 0.65)],
+        [(0, 1.0), (2, -10.0), (3, -10.0)],
+        [(0, 0.65), (1, -10.0), (3, 5.0)],
+        [(0, 0.65), (1, -10.0), (2, 5.0)],
+    ]
+    orig_bnm = cc_constraints._best_node_move
+    bnm_calls = 0
+
+    def _spy_bnm(*args: Any, **kwargs: Any) -> tuple[int, int]:
+        nonlocal bnm_calls
+        bnm_calls += 1
+        return orig_bnm(*args, **kwargs)
+
+    monkeypatch.setattr(cc_constraints, "_best_node_move", _spy_bnm)
+    res_2pass = cc_constraints._refine_signed_moves([0, 1, 2, 3], adj_2pass, 0.25, 5)
+    assert res_2pass[0] == res_2pass[2] == res_2pass[3] != res_2pass[1]
+    assert bnm_calls == 12  # 3 passes * 4 nodes (pass 1 moves, pass 2 moves node 0, pass 3 breaks)
+
+
+def test_best_cluster_merge_unit() -> None:
+    from fused_engine.cluster.correlation import constraints as cc_constraints
+
+    assert cc_constraints._MIN_CONSTRAINT_WEIGHT == 10_000.0
+    # _best_cluster_merge: len1=2, len2=3, res=0.5 => penalty=3.0 (vs +:2.5, **:4.0, <<:8.0)
+    adj_m: list[list[tuple[int, float]]] = [[] for _ in range(5)]
+    for u in (0, 1):
+        for v in (2, 3, 4):
+            adj_m[u].append((v, 2.8 / 6.0))
+            adj_m[v].append((u, 2.8 / 6.0))
+    mem_m = [0, 0, 1, 1, 1]
+    groups_m = {0: [0, 1], 1: [2, 3, 4]}
+    assert cc_constraints._best_cluster_merge(mem_m, groups_m, adj_m, 0.5) is None
+    # Exact tie at 1e-12 does not merge; 1.0 (delta=+0.5) merges into smaller cid 0
+    adj_tie_m: list[list[tuple[int, float]]] = [[(1, 0.5 + 1e-12)], [(0, 0.5 + 1e-12)]]
+    assert cc_constraints._best_cluster_merge([0, 1], {0: [0], 1: [1]}, adj_tie_m, 0.5) is None
+    adj_ok_m: list[list[tuple[int, float]]] = [[(1, 1.0)], [(0, 1.0)]]
+    assert cc_constraints._best_cluster_merge([0, 1], {0: [0], 1: [1]}, adj_ok_m, 0.5) == (0, 1)
+    assert cc_constraints._refine_signed_merges([0, 1], adj_ok_m, 0.5) == [0, 0]
+
+
+def test_leiden_partition_boundaries_unit(monkeypatch: pytest.MonkeyPatch) -> None:
+    from fused_engine.cluster.correlation import constraints as cc_constraints
+
+    # _leiden_partition edge cases: empty edges, all-negative edges, c_weight (+ vs *), cl_in near 10_000, pos_keys threshold
+    assert cc_constraints._leiden_partition(["a", "b"], [], set(), set(), resolution=0.25, n_iterations=5, seed=42) == [
+        ["a"],
+        ["b"],
+    ]
+    assert cc_constraints._leiden_partition(
+        ["a", "b"], [("a", "b", -5.0)], set(), set(), resolution=0.25, n_iterations=5, seed=42
+    ) == [["a"], ["b"]]
+    assert cc_constraints._leiden_partition(
+        ["a", "b"], [], {("a", "b")}, set(), resolution=0.25, n_iterations=5, seed=42
+    ) == [["a", "b"]]
+    assert cc_constraints._leiden_partition(
+        ["a", "b"], [("a", "b", -0.75)], set(), set(), resolution=0.25, n_iterations=5, seed=42
+    ) == [["a"], ["b"]]
+    assert cc_constraints._leiden_partition(
+        ["a", "b"], [("a", "b", -0.25)], set(), set(), resolution=0.25, n_iterations=5, seed=42
+    ) == [["a"], ["b"]]
+    assert cc_constraints._leiden_partition(
+        ["a", "b"], [("a", "b", 0.0)], set(), set(), resolution=0.25, n_iterations=5, seed=42
+    ) == [["a"], ["b"]]
+    assert cc_constraints._leiden_partition(
+        ["a", "b"], [("a", "b", 0.1)], set(), set(), resolution=0.5, n_iterations=5, seed=42
+    ) == [["a", "b"]]
+
+    # All-positive >=257-edge graph hits fast return at len(pos_keys)==len(sorted_keys) without calling _signed_cpm_objective
+    obj_calls = 0
+    orig_obj = cc_constraints._signed_cpm_objective
+
+    def _spy_obj(*args: Any, **kwargs: Any) -> float:
+        nonlocal obj_calls
+        obj_calls += 1
+        return orig_obj(*args, **kwargs)
+
+    monkeypatch.setattr(cc_constraints, "_signed_cpm_objective", _spy_obj)
+    nodes_260 = [f"n{i:03d}" for i in range(260)]
+    edges_260 = [(nodes_260[i], nodes_260[i + 1], 1.0) for i in range(259)]
+    cc_constraints._leiden_partition(nodes_260, edges_260, set(), set(), resolution=0.25, n_iterations=5, seed=42)
+    assert obj_calls == 0
+
+    # Verify _MIN_CONSTRAINT_WEIGHT == 10_000.0 boundary via igraph call spy on cl_in with empty edges
+    import igraph as ig
+
+    ig_calls = 0
+    orig_set_rng = ig.set_random_number_generator
+
+    def _spy_rng(rng: Any) -> Any:
+        nonlocal ig_calls
+        ig_calls += 1
+        return orig_set_rng(rng)
+
+    monkeypatch.setattr(ig, "set_random_number_generator", _spy_rng)
+    cc_constraints._leiden_partition(["a", "b"], [], set(), {("a", "b")}, resolution=9999.5, n_iterations=5, seed=42)
+    assert ig_calls == 0
+    cc_constraints._leiden_partition(["a", "b"], [], set(), {("a", "b")}, resolution=10000.5, n_iterations=5, seed=42)
+    assert ig_calls == 2
+
+    # Negative edge present (len(pos_keys) < len(sorted_keys)) with 0.5 clique (kills > 1.0) and cand2 beating cand1
+    cl_tri = cc_constraints._leiden_partition(
+        ["a", "b", "c", "d"],
+        [("a", "b", 0.5), ("b", "c", 0.5), ("a", "c", 0.5), ("a", "d", -5.0)],
+        set(),
+        set(),
+        resolution=0.25,
+        n_iterations=1,
+        seed=42,
+    )
+    assert sorted(cl_tri) == [["a", "b", "c"], ["d"]]
+
+    # Equal objective tie between cand1 and cand2: cand1 wins (>= vs >); verify passes = max(2, n_iterations)
+    seen_passes: list[int] = []
+
+    def _spy_moves(mem: list[int], _adj: Any, _res: float, passes: int) -> list[int]:
+        seen_passes.append(passes)
+        return mem
+
+    monkeypatch.setattr(cc_constraints, "_refine_signed_merges", lambda mem, _adj, _res: mem)
+    monkeypatch.setattr(cc_constraints, "_refine_signed_moves", _spy_moves)
+    cl_tie = cc_constraints._leiden_partition(
+        ["a", "b", "c"], [("a", "b", 1.0), ("b", "c", -5.0)], set(), set(), resolution=0.25, n_iterations=1, seed=42
+    )
+    assert sorted(cl_tie) == [["a", "b"], ["c"]]
+    cc_constraints._leiden_partition(
+        ["a", "b", "c"], [("a", "b", 1.0), ("b", "c", -5.0)], set(), set(), resolution=0.25, n_iterations=2, seed=42
+    )
+    assert seen_passes == [2, 2, 2, 2]
+
+
+def test_constraints_reverse_ml_gather_empty_and_257_nodes() -> None:
+    from fused_engine.cluster.correlation import constraints as cc_constraints
+
+    # _enforce_must_links reverse group order (iu > iv) and >= 258 groups (kills != -> is not)
+    assert cc_constraints._enforce_must_links([["c"], ["b"], ["a"]], {("a", "c")}, {}) == [["b"], ["a", "c"]]
+    groups_260 = [[f"n{i:03d}"] for i in range(260)]
+    merged_260 = cc_constraints._enforce_must_links(groups_260, {("n258", "n259")}, {})
+    assert len(merged_260) == 259
+    assert ["n258", "n259"] in merged_260
+
+    # _gather_consistent_ml_components: missing comp (kills g|comp) and len(present)==1 with extra node (kills <=1 -> <1/<=0)
+    assert cc_constraints._gather_consistent_ml_components([["a"], ["b"]], {0: {"x", "y"}}) == [["a"], ["b"]]
+    assert cc_constraints._gather_consistent_ml_components([["a"], ["b"]], {0: {"a", "missing"}}) == [["a"], ["b"]]
+
+    # Reversed (v, u) and non-interned (x, x) in _enforce_cannot_links / _apply_constraints
+    x1, x2 = "".join(["z"] * 12), "".join(["z"] * 12)
+    assert cc_constraints._enforce_cannot_links([[x1, "b"]], {(x1, x2), ("b", x1)}, [(x1, "b", 5.0)], {}) == [
+        ["b"],
+        [x1],
+    ]
+    assert sorted(cc_constraints._apply_constraints([["a", "b"]], {("b", "a"), (x1, x2)}, {(x1, x2)}, [])) == [
+        ["a", "b"]
+    ]
+
+
+def test_leiden_driver_defaults_colon_ids_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    from fused_engine.cluster.correlation import constraints as cc_constraints
+    from fused_engine.cluster.correlation import leiden as corr_leiden
+
+    assert corr_leiden._DEFAULT_ITERATIONS == 5
+    assert corr_leiden._DEFAULT_MAX_NODES == 50_000
+    assert corr_leiden._DEFAULT_MAX_EDGES == 500_000
+    assert corr_leiden._CORR_FETCH_CHUNK == 10_000
+    assert corr_leiden._CORR_BATCH_BUDGET == 250_000
+    assert corr_leiden._CORR_FLUSH_SIZE == 50_000
+
+    con = duckdb.connect(":memory:")
+    try:
+        seen_seeds: list[int] = []
+        orig_lp = cc_constraints._leiden_partition
+
+        def _spy_lp(*args: Any, **kwargs: Any) -> list[list[str]]:
+            seen_seeds.append(int(kwargs["seed"]))
+            return orig_lp(*args, **kwargs)
+
+        monkeypatch.setattr(cc_constraints, "_leiden_partition", _spy_lp)
+        _register_graph(con, ["SRC:1", "SRC:2", "SRC:3"], [("SRC:1", "SRC:2", 5.0), ("SRC:2", "SRC:3", 5.0)])
+        with caplog.at_level(logging.WARNING, logger="fused_engine.cluster.correlation.leiden"):
+            fb_zero = cluster_correlation_leiden(
+                con, "t_nodes", "t_edges", output_table="t_col_ss", cannot_link_pairs=[("SRC:1", "SRC:2")]
+            )
+        assert fb_zero == 0
+        assert seen_seeds == [42]
+        assert "oversized CC fallback" not in caplog.text
+        cm_ss = _cluster_map(con, "t_col_ss")
+        assert cm_ss["SRC:1"] != cm_ss["SRC:2"]
+        temp_names = {r[2] for r in con.execute("SHOW ALL TABLES").fetchall()}
+        assert "_fused_corr_cl" not in temp_names
+        assert "_fused_corr_cl_nodes" not in temp_names
+
+        con.register(
+            "ms_c_n",
+            pa.table(
+                {
+                    "unique_id": pa.array(["id:1:a", "id:2:b"], type=pa.string()),
+                    "source_dataset": pa.array(["SRC_A", "SRC_B"], type=pa.string()),
+                }
+            ),
+        )
+        con.register(
+            "ms_c_e",
+            pa.table(
+                {
+                    "unique_id_l": pa.array(["id:1:a"], type=pa.string()),
+                    "source_dataset_l": pa.array(["SRC_A"], type=pa.string()),
+                    "unique_id_r": pa.array(["id:2:b"], type=pa.string()),
+                    "source_dataset_r": pa.array(["SRC_B"], type=pa.string()),
+                    "match_weight": pa.array([8.0], type=pa.float64()),
+                }
+            ),
+        )
+        cluster_correlation_leiden(
+            con,
+            "ms_c_n",
+            "ms_c_e",
+            output_table="ms_c_out",
+            cannot_link_pairs=[("src_a:id:1:a", "src_b:id:2:b"), ("no_colon_a", "no_colon_b")],
+            seed=42,
+        )
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM ms_c_out").fetchall()}) == 2
+    finally:
+        con.close()
+
+
+def test_leiden_driver_windows_flush_and_edge_cap(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import logging
+
+    import fused_engine.cluster.correlation as corr_mod
+    from fused_engine.cluster.correlation import leiden as corr_leiden
+
+    con = duckdb.connect(":memory:")
+    try:
+        # cl_pairs subtraction prevents false component merge; 6-node path needs >1 CC propagation iteration
+        _register_graph(con, ["a", "b"], [("a", "b", 10.0)])
+        assert (
+            cluster_correlation_leiden(
+                con,
+                "t_nodes",
+                "t_edges",
+                output_table="t_cl_sub",
+                cannot_link_pairs=[("a", "b")],
+                max_component_nodes=1,
+            )
+            == 0
+        )
+        _register_graph(con, [f"p{i}" for i in range(6)], [(f"p{i}", f"p{i + 1}", 5.0) for i in range(5)])
+        cluster_correlation_leiden(con, "t_nodes", "t_edges", output_table="t_p6", resolution=0.01, seed=42)
+        assert len(set(_cluster_map(con, "t_p6").values())) == 1
+
+        # Edge-cap fallback with len(members) <= max_component_nodes returns 1 and logs 1 fallback
+        _register_graph(con, ["t0", "t1", "t2"], [("t0", "t1", 5.0), ("t1", "t2", 5.0), ("t0", "t2", 5.0)])
+        caplog.clear()
+        with caplog.at_level(logging.WARNING, logger="fused_engine.cluster.correlation.leiden"):
+            fb_one = cluster_correlation_leiden(
+                con, "t_nodes", "t_edges", output_table="t_fb1", max_component_nodes=10, max_component_edges=1, seed=42
+            )
+        assert fb_one == 1
+        assert "completed with 1 oversized CC fallback" in caplog.text
+
+        # Direct _plan_component_windows (empty + exact budget=5) and _flush_active_buffer exact flush boundaries
+        con.execute("CREATE OR REPLACE TEMP TABLE _fused_corr_elig_nodes (cc_rn BIGINT, n_nodes BIGINT)")
+        con.execute("CREATE OR REPLACE TEMP TABLE _fused_corr_elig_edges (cc_rn BIGINT)")
+        assert corr_leiden._plan_component_windows(con) == []
+        con.execute("INSERT INTO _fused_corr_elig_nodes VALUES (1, 2), (2, 1), (3, 3), (4, 3)")
+        con.execute("INSERT INTO _fused_corr_elig_edges VALUES (1), (2), (3), (3), (4), (4)")
+        monkeypatch.setattr(corr_mod, "_CORR_BATCH_BUDGET", 5)
+        assert corr_leiden._plan_component_windows(con) == [(1, 2), (3, 3), (4, 4)]
+
+        flush_sizes: list[int] = []
+        orig_flush = corr_leiden._flush_active_buffer
+
+        def _spy_flush(c: Any, uids: list[str], cids: list[str]) -> None:
+            if uids:
+                flush_sizes.append(len(uids))
+            orig_flush(c, uids, cids)
+
+        monkeypatch.setattr(corr_leiden, "_flush_active_buffer", _spy_flush)
+        monkeypatch.setattr(corr_mod, "_CORR_BATCH_BUDGET", 100)
+        monkeypatch.setattr(corr_mod, "_CORR_FLUSH_SIZE", 3)
+        _register_graph(
+            con,
+            ["a0", "a1", "a2", "b0", "b1", "b2", "b3", "c0", "c1", "s_other"],
+            [
+                ("a0", "a1", 8.0),
+                ("a1", "a2", 8.0),
+                ("b0", "b1", 8.0),
+                ("b1", "b2", 8.0),
+                ("b2", "b3", 8.0),
+                ("c0", "c1", 8.0),
+            ],
+        )
+        cluster_correlation_leiden(
+            con, "t_nodes", "t_edges", output_table="t_fl_exact", cannot_link_pairs=[("c0", "s_other")], seed=42
+        )
+        assert flush_sizes == [3, 4, 2]
+    finally:
+        con.close()

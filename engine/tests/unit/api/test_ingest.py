@@ -969,3 +969,97 @@ async def test_h05_unique_id_and_mapping_reject_duplicate_or_null_ids(
     assert r_map_dup.status_code == 422
     assert r_map_dup.json()["code"] == "DUPLICATE_UNIQUE_ID"
     assert temp_project_store.read_config()["sources"][0].get("mapping") is None
+
+
+@pytest.mark.asyncio
+async def test_ingest_source_endpoint_validates_ole2_xlsx_empty_and_reserved_paths(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify POST /sources exercises _validate_source_file for XLSX, 1-byte CSV, OLE2 CSV, empty, unsupported, directory, and null bytes."""
+    valid_xlsx = tmp_path / "valid.xlsx"
+    with duckdb.connect(":memory:") as con0:
+        ing_mod.ensure_excel_extension(con0)
+        con0.execute(f"COPY (SELECT 1 AS id, 'Ada' AS name) TO '{valid_xlsx.as_posix()}' (FORMAT xlsx, HEADER true)")
+
+    one_byte = tmp_path / "one.csv"
+    one_byte.write_bytes(b"a")
+
+    ole_csv = tmp_path / "ole_disguised.csv"
+    ole_csv.write_bytes(ing_mod.OLE2_MAGIC + b"trailing")
+
+    empty_csv = tmp_path / "empty.csv"
+    empty_csv.write_bytes(b"")
+
+    bad_ext = tmp_path / "notes.json"
+    bad_ext.write_text("{}", encoding="utf-8")
+
+    with patch("fused_engine.api.routers.ingest.job_manager.submit_job", return_value="job_ok"):
+        r_xlsx = await client.post(
+            "/api/v1/sources", json={"name": "xlsx_src", "file_path": str(valid_xlsx), "unique_id_col": "id"}
+        )
+        assert r_xlsx.status_code == 202
+        r_one = await client.post(
+            "/api/v1/sources", json={"name": "one_src", "file_path": str(one_byte), "unique_id_col": "a"}
+        )
+        assert r_one.status_code == 202
+
+    for bad_path, expected_code in (
+        (str(ole_csv), "LEGACY_EXCEL_FORMAT"),
+        (str(empty_csv), "EMPTY_FILE"),
+        (str(bad_ext), "UNSUPPORTED_FORMAT"),
+        (str(tmp_path), "INVALID_FILE_TYPE"),
+        ("bad\0path.csv", "PATH_TRAVERSAL_DETECTED"),
+        ("CON.csv", "INVALID_FILE_PATH"),
+    ):
+        resp = await client.post(
+            "/api/v1/sources", json={"name": "bad_src", "file_path": bad_path, "unique_id_col": "id"}
+        )
+        assert resp.status_code in (400, 422)
+        assert resp.json()["code"] == expected_code
+
+    r_prev_xlsx = await client.post("/api/v1/sources/preview", json={"file_path": str(valid_xlsx), "limit": 5})
+    assert r_prev_xlsx.status_code == 200
+    assert r_prev_xlsx.json()["rows"] == [{"id": 1, "name": "Ada"}]
+
+
+@pytest.mark.asyncio
+async def test_mapping_validates_uid_when_parquet_only_has_row_or_lacks_uid_col(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover _validate_parquet_uid returning False when parquet only has __row or omits unique_id_col."""
+    eff_dir = temp_project_store.sources_dir
+    eff_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"__row": [1, 2]}), eff_dir / "row_only.parquet")
+    pq.write_table(pa.table({"other_col": ["a", "b"]}), eff_dir / "missing_uid.parquet")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_row_only AS SELECT 1 AS __row, 'u1' AS uid UNION ALL SELECT 2, 'u2'")
+    con.execute("CREATE OR REPLACE VIEW src_missing_uid AS SELECT 1 AS __row, 'u1' AS uid UNION ALL SELECT 2, 'u2'")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [
+                {"name": "row_only", "unique_id_col": "uid", "columns": ["uid"]},
+                {"name": "missing_uid", "unique_id_col": "uid", "columns": ["uid"]},
+            ],
+        }
+    )
+
+    assert (
+        await client.put("/api/v1/sources/mapping", json={"source_name": "row_only", "mapping": {}})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/mapping", json={"source_name": "missing_uid", "mapping": {}})
+    ).status_code == 200
+
+    with temp_project_store.get_sqlite_session() as sess:
+        meta_del = sess.get(Meta, 1)
+        if meta_del is not None:
+            sess.delete(meta_del)
+            sess.commit()
+    with patch.object(temp_project_store, "update_config", return_value="pq_truth"):
+        r_no_meta = await client.put(
+            "/api/v1/sources/truth-column", json={"source_name": "pq_only", "truth_col": "pq_truth"}
+        )
+    assert r_no_meta.status_code == 200
+    assert r_no_meta.json()["truth_col"] == "pq_truth"

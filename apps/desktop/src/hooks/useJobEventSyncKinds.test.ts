@@ -329,6 +329,7 @@ describe('useJobEventSync score_full/cluster stage gates & non-active job.failed
     expect(useUIStore.getState().stageStatuses.outputs.status).toBe('locked');
 
     useUIStore.getState().updateProjectMetadata({ hasPredictions: false, hasClusters: false });
+    useUIStore.getState().setStageStatus('matching', 'stale', 'Stale matching');
     invSpy.mockClear();
     await act(async () => {
       push('job.done', { job_id: 'j_cl', kind: 'cluster' });
@@ -569,6 +570,88 @@ describe('useJobEventSync cross-tab toasts, dedup & eviction', () => {
     await send('job.done', { job_id: 't_prof', kind: 'profile' });
     await waitFor(() => expect(toasts).toHaveLength(2));
     expect(toasts[1]).toEqual(['t_prof', 'done', 'Column profiling completed.']);
+
+    ctrl.close();
+    unmount();
+  });
+});
+
+describe('useJobEventSync late SSE progress guard (F-025)', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('ignores late/out-of-order job.progress and job.step events after terminal states (F-025)', async () => {
+    vi.useFakeTimers();
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    const push = (ev: string, data: Record<string, unknown>): void => {
+      ctrl.enqueue(enc.encode(`event: ${ev}\ndata: ${JSON.stringify(data)}\n\n`));
+    };
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      getListJobsApiV1JobsGetMockHandler(() => buildPagedJobsResponse()),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({
+            start(c) {
+              ctrl = c;
+              c.enqueue(enc.encode(': ok\n\n'));
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(50);
+    });
+
+    const cases: ReadonlyArray<readonly [string, string, 'done' | 'failed' | 'cancelled' | 'interrupted']> = [
+      ['j_late_done', 'job.done', 'done'],
+      ['j_late_fail', 'job.failed', 'failed'],
+      ['j_late_cancel', 'job.cancelled', 'cancelled'],
+      ['j_late_int', 'job.interrupted', 'interrupted'],
+    ];
+
+    for (const [jobId, terminalEvent, expectedStatus] of cases) {
+      await act(async () => {
+        push('job.started', { job_id: jobId, kind: 'predict', progress: 0.1 });
+        await vi.advanceTimersByTimeAsync(260);
+      });
+      await act(async () => {
+        push(terminalEvent, { job_id: jobId, kind: 'predict', error: 'err', message: 'msg' });
+        await vi.advanceTimersByTimeAsync(260);
+      });
+      expect(useJobProgressStore.getState()).toMatchObject({ activeJobId: null, status: expectedStatus });
+
+      await act(async () => {
+        push('job.progress', { job_id: jobId, progress: 0.42, step: 'stale_step' });
+        push('job.step', { job_id: jobId, step: 'stale_step', progress: 0.5 });
+        await vi.advanceTimersByTimeAsync(300);
+      });
+      expect(useJobProgressStore.getState()).toMatchObject({ activeJobId: null, status: expectedStatus });
+    }
+
+    // Resuming a failed job via job.queued allows subsequent progress updates
+    await act(async () => {
+      push('job.queued', { job_id: 'j_late_fail', kind: 'predict' });
+      push('job.progress', { job_id: 'j_late_fail', progress: 0.35 });
+      await vi.advanceTimersByTimeAsync(300);
+    });
+    expect(useJobProgressStore.getState()).toMatchObject({
+      activeJobId: 'j_late_fail',
+      status: 'running',
+      progress: 0.35,
+    });
 
     ctrl.close();
     unmount();

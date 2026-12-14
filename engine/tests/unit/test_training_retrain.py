@@ -3648,7 +3648,7 @@ def test_retrain_threshold_shrinkage_hypothesis_invariants() -> None:
         _, thr50 = rt_mod._select_retrain_threshold_metrics(
             recs, 25, 25, anchor_thr, anchor_thr, {}, anchor_thr=anchor_thr
         )
-        exp_50 = rt_mod._clamp_shrunk_threshold(recs, raw_thr, round(raw_thr, 1))
+        exp_50 = rt_mod._clamp_shrunk_threshold(recs, raw_thr, round(raw_thr, 1)) if best["f1"] > 0.0 else anchor_thr
         assert thr50 == pytest.approx(exp_50, abs=1e-9)
         assert abs(thr2 - exp_50) <= abs(thr1 - exp_50) + 0.1 + 1e-9
         if best["f1"] > 0.0:
@@ -4191,3 +4191,756 @@ def test_cleanlab_filter_uid_column_fallbacks_and_default_settings(
         assert {p[0].get("unique_id") or p[0].get("first_pk") for p in seen_pairs} == {"u1", "p1"}
     finally:
         con.close()
+
+
+def test_label_tokens_parsing_and_quarantine_mutant_kills(tmp_path: Path) -> None:
+    """Kill surviving mutants in label_tokens.py and holdout_benchmark.py seen_pairs/quarantine helpers."""
+    from fused_engine.storage.models import ReviewRound
+
+    # parse_review_pair_token: 3-part ::: rejection, case-preserving _split_side_token, longest-source sort, colon loop
+    assert tr_mod.parse_review_pair_token("a:::b:::c") is None
+    assert tr_mod.parse_review_pair_token("Alpha:1:::Beta:2", known_sources=["alpha", "beta"]) == (
+        "Alpha",
+        "1",
+        "Beta",
+        "2",
+    )
+    assert tr_mod.parse_review_pair_token("s:long:1:s:2", known_sources=["s", "s:long"]) == ("s:long", "1", "s", "2")
+    assert tr_mod.parse_review_pair_token("srca::srcb:12:srcb:34", known_sources=["srca", "srcb"]) == (
+        "srca",
+        ":srcb:12",
+        "srcb",
+        "34",
+    )
+    assert tr_mod.parse_review_pair_token("s1:a:x:x:u2", known_sources=["s1", "x"]) == ("s1", "a", "x", "x:u2")
+    assert tr_mod.parse_review_pair_token("s1::srcb:srcb:u2", known_sources=["s1", "srcb"]) == (
+        "s1",
+        ":srcb",
+        "srcb",
+        "u2",
+    )
+
+    with ProjectStore(tmp_path / "lt_mut") as st:
+        st.initialize_layout("LTMut")
+        st.write_config({"sources": [{"name": "alpha"}, {"name": "beta"}], "link_mode": "link_and_dedupe"})
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}),
+                    LabelSet(id="ls_ho", name="HO", kind="holdout"),
+                    LabelSet(id="ls_hu", name="HU", kind="human"),
+                ]
+            )
+            s.flush()
+            s.add_all(
+                [
+                    ReviewRound(
+                        id="rr_ho",
+                        label_set_id="ls_ho",
+                        model_in_version="v1",
+                        status="completed",
+                        record_ids_json=["beta:urn:1:::beta:urn:2"],
+                    ),
+                    Label(
+                        id="l_ho_empty_src",
+                        label_set_id="ls_ho",
+                        uid_l="alpha:urn:10",
+                        src_l="",
+                        uid_r="gamma:urn:20",
+                        src_r="",
+                        clerical_match_score=1.0,
+                        reviewer="r",
+                        queue_source="holdout",
+                    ),
+                    Label(
+                        id="l_hu_leak",
+                        label_set_id="ls_hu",
+                        uid_l="BETA:urn:1",
+                        src_l="default",
+                        uid_r="".join(["def", "ault"]) + ":urn:2",
+                        src_r="beta",
+                        clerical_match_score=1.0,
+                        reviewer="r",
+                        queue_source="al",
+                    ),
+                    Label(
+                        id="l_hu_keep",
+                        label_set_id="ls_hu",
+                        uid_l="90",
+                        src_l="zzz",
+                        uid_r="91",
+                        src_r="",
+                        clerical_match_score=0.0,
+                        reviewer="r",
+                        queue_source="al",
+                    ),
+                    Label(
+                        id="l_hu_case",
+                        label_set_id="ls_hu",
+                        uid_l="SRC_Alpha:92",
+                        src_l="default",
+                        uid_r="93",
+                        src_r="Beta",
+                        clerical_match_score=0.0,
+                        reviewer="r",
+                        queue_source="al",
+                    ),
+                ]
+            )
+            s.commit()
+
+        with st.get_sqlite_session() as s:
+            kept = tr_mod._query_retrain_label_rows(s, "ls_hu")
+            assert {(r["unique_id_l"], r["unique_id_r"], r["queue_source"]) for r in kept} == {
+                ("93", "SRC_Alpha:92", "al"),
+                ("91", "90", "al"),
+            }
+
+        seen = tr_mod._collect_non_holdout_seen_pairs(st, "".join(["def", "ault"]))
+        assert ("zzz", "90", "default", "91") in seen
+        assert ("default", "SRC_Alpha:92", "Beta", "93") in seen
+        assert ("Beta", "93", "Beta", "93") not in seen
+        seen_mmm = tr_mod._collect_non_holdout_seen_pairs(st, "mmm")
+        assert ("zzz", "90", "default", "91") in seen_mmm
+        assert ("mmm", "90", "mmm", "91") not in seen_mmm
+        assert ("alpha", "92", "Beta", "93") in seen_mmm
+
+
+def test_label_tokens_and_quarantine_set_union_mutant_kills(tmp_path: Path) -> None:
+    """Kill remaining surviving mutants in label_tokens.py."""
+    import fused_engine.training.label_tokens as lt_mod
+
+    assert lt_mod.parse_review_pair_token("x:x:1:x:2") == ("x", "x:1", "x", "2")
+    assert lt_mod.parse_review_pair_token("u1:::") is None
+    assert lt_mod._strip_quarantine_side("zeta", "alpha:123", known_sources=["zeta"]) == ("zeta", "alpha:123")
+    assert lt_mod._strip_quarantine_side("zeta", "zeta:123") == ("zeta", "123")
+    assert lt_mod._strip_quarantine_side("alpha", "beta:123", known_sources=["beta"]) == ("alpha", "beta:123")
+    assert lt_mod._strip_quarantine_side("zeta", "beta:123", known_sources=["beta"]) == ("zeta", "beta:123")
+    assert lt_mod._strip_quarantine_side("DEFAULT".lower(), "people:123", known_sources=["People"]) == ("people", "123")
+
+    with ProjectStore(tmp_path / "lt_empty_meta") as st_em:
+        st_em.initialize_layout("LTEmptyMeta")
+        with st_em.get_sqlite_session() as s:
+            s.execute(text("DELETE FROM meta WHERE id = 1"))
+            s.commit()
+            assert lt_mod._session_cfg_sources(s) == {"default"}
+            s.add_all(
+                [
+                    ModelVersion(version="v1", kind="em", applied=True, settings_json={"comparisons": []}),
+                    LabelSet(id="ls_ho", name="HO", kind="holdout"),
+                    LabelSet(id="ls_hu", name="HU", kind="human"),
+                ]
+            )
+            s.flush()
+            s.add(
+                ReviewRound(
+                    id="rr_ho_p",
+                    label_set_id="ls_ho",
+                    model_in_version="v1",
+                    status="completed",
+                    record_ids_json=["people:1:people:2"],
+                )
+            )
+            s.add_all(
+                [
+                    Label(
+                        id="l_ho_ab",
+                        label_set_id="ls_ho",
+                        uid_l="1",
+                        src_l="alpha",
+                        uid_r="2",
+                        src_r="beta",
+                        clerical_match_score=1.0,
+                        reviewer="qa",
+                        queue_source="holdout",
+                    ),
+                    Label(
+                        id="l_ho_gg",
+                        label_set_id="ls_ho",
+                        uid_l="3",
+                        src_l="gamma",
+                        uid_r="4",
+                        src_r="gamma",
+                        clerical_match_score=1.0,
+                        reviewer="qa",
+                        queue_source="holdout",
+                    ),
+                    Label(
+                        id="l_hu_ab",
+                        label_set_id="ls_hu",
+                        uid_l="alpha:1",
+                        src_l="default",
+                        uid_r="beta:2",
+                        src_r="default",
+                        clerical_match_score=1.0,
+                        reviewer="qa",
+                        queue_source="al",
+                    ),
+                    Label(
+                        id="l_hu_keep",
+                        label_set_id="ls_hu",
+                        uid_l="9",
+                        src_l="alpha",
+                        uid_r="10",
+                        src_r="beta",
+                        clerical_match_score=0.0,
+                        reviewer="qa",
+                        queue_source="al",
+                    ),
+                ]
+            )
+            s.commit()
+            q_cand, _ = lt_mod._collect_holdout_quarantine_pairs(
+                s, [{"source_dataset_l": "people", "source_dataset_r": "people"}], set()
+            )
+            assert ("people", "1", "people", "2") in q_cand
+            q_cfg, _ = lt_mod._collect_holdout_quarantine_pairs(s, [], {"people"})
+            assert ("people", "1", "people", "2") in q_cfg
+            rows_no_cfg = lt_mod._query_retrain_label_rows(s, "ls_hu")
+            assert len(rows_no_cfg) == 1
+            assert rows_no_cfg[0]["queue_source"] == "al"
+
+    with ProjectStore(tmp_path / "lt_with_meta") as st_wm:
+        st_wm.initialize_layout("LTWithMeta")
+        st_wm.write_config({"sources": [{"name": "alpha"}, {"name": "beta"}]})
+        with st_wm.get_sqlite_session() as s:
+            s.add_all([LabelSet(id="ls_ho", name="HO", kind="holdout"), LabelSet(id="ls_hu", name="HU", kind="human")])
+            s.flush()
+            s.add_all(
+                [
+                    Label(
+                        id="l_ho_ab",
+                        label_set_id="ls_ho",
+                        uid_l="1",
+                        src_l="alpha",
+                        uid_r="2",
+                        src_r="beta",
+                        clerical_match_score=1.0,
+                        reviewer="qa",
+                        queue_source="holdout",
+                    ),
+                    Label(
+                        id="l_hu_ab",
+                        label_set_id="ls_hu",
+                        uid_l="alpha:1",
+                        src_l="default",
+                        uid_r="beta:2",
+                        src_r="default",
+                        clerical_match_score=1.0,
+                        reviewer="qa",
+                        queue_source="al",
+                    ),
+                    Label(
+                        id="l_hu_ok",
+                        label_set_id="ls_hu",
+                        uid_l="5",
+                        src_l="alpha",
+                        uid_r="6",
+                        src_r="beta",
+                        clerical_match_score=0.0,
+                        reviewer="qa",
+                        queue_source="al",
+                    ),
+                ]
+            )
+            s.commit()
+            rows_wm = lt_mod._query_retrain_label_rows(s, "ls_hu")
+            assert [(r["unique_id_l"], r["unique_id_r"]) for r in rows_wm] == [("5", "6")]
+
+
+def test_label_prep_and_cleanlab_filter_mutant_kills(t_store: ProjectStore) -> None:
+    """Kill surviving mutants in label_prep.py and cleanlab_filter.py."""
+    import fused_engine.training.cleanlab_filter as cf_mod
+    import fused_engine.training.label_prep as lp_mod
+
+    s_map, _ = lp_mod._populate_label_source_maps({"A": "tbl_a"}, {"sources": [{"name": "a", "alias": "alpha_al"}]})
+    assert s_map["alpha_al"] == "A"
+    assert lp_mod._is_unsure_score(-2.0) is False
+    deduped = lp_mod._dedup_canonical_label_rows(
+        [
+            {
+                "unique_id_l": "1",
+                "source_dataset_l": "s",
+                "unique_id_r": "2",
+                "source_dataset_r": "s",
+                "clerical_match_score": -1.0,
+                "_prio": 0,
+            },
+            {
+                "unique_id_l": "1",
+                "source_dataset_l": "s",
+                "unique_id_r": "2",
+                "source_dataset_r": "s",
+                "clerical_match_score": 1.0,
+                "_prio": -1,
+            },
+        ],
+        lambda u, s: (str(u), str(s)),
+    )
+    assert len(deduped) == 1
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE raw_lp (id INT, custom_id VARCHAR, fn VARCHAR); INSERT INTO raw_lp VALUES (1, 'x:1', 'Ada')"
+    )
+    con.execute("CREATE TABLE al_lp (\"RecId\" VARCHAR, fn VARCHAR); INSERT INTO al_lp VALUES ('a:1', 'Ada')")
+    _, c_al = lp_mod._probe_source_uid_meta(con, "s", "raw_lp", "recid", set(), {}, {"s": "al_lp"}, ["a:1"])
+    assert c_al == {"a:1"}
+    _, c_cust = lp_mod._probe_source_uid_meta(con, "s", "raw_lp", "custom_id", {"other_id"}, {}, None, ["x:1"])
+    assert c_cust == {"x:1"}
+
+    con.execute("CREATE TABLE t_int (rec_id INT, fn VARCHAR); INSERT INTO t_int VALUES (1, 'Ada'), (2, 'Ada')")
+    lbl_col = lp_mod._register_labels_table(
+        con,
+        {"ok": "t_int", "bad": "missing_lp"},
+        {"unique_id_column_name": "rec_id"},
+        None,
+        "ls_lp_mix",
+        pylist=[
+            {
+                "unique_id_l": "ok:a:b",
+                "source_dataset_l": "ok",
+                "unique_id_r": "2",
+                "source_dataset_r": "ok",
+                "clerical_match_score": 1.0,
+            }
+        ],
+    )
+    assert con.execute(f'SELECT rec_id_l, rec_id_r FROM "{lbl_col}"').fetchall() == [("2", "a:b")]
+    lbl_empty = lp_mod._register_labels_table(con, {}, {}, None, "ls_lp_empty", [])
+    assert con.execute(f'SELECT COUNT(*) FROM "{lbl_empty}"').fetchone() == (0,)
+
+    con.execute(
+        "CREATE TABLE cf_lbls (custom_id_l VARCHAR, unique_id_l VARCHAR, custom_id_r VARCHAR, unique_id_r VARCHAR, source_dataset_l VARCHAR, source_dataset_r VARCHAR, clerical_match_score DOUBLE); "
+        "CREATE TABLE cf_src (fn VARCHAR, custom_id INT)"
+    )
+    assert cf_mod._uid_col_from_labels(con, "cf_lbls", {"unique_id_column_name": "custom_id"})[0] == "custom_id_l"
+    assert cf_mod._lookup_record({("people", "1"): {"id": 1}}, {}, "People", "1") == {"id": 1}
+    cf_rows = (
+        [(i, 100 + i, "cf_src", "cf_src", 1.0 if i < 6 else 0.0) for i in range(6)]
+        + [(6, 106, "cf_src", "cf_src", 0.0)]
+        + [(10 + i, 200 + i, "cf_src", "cf_src", 0.0) for i in range(6)]
+    )
+    con.executemany(
+        "INSERT INTO cf_src VALUES (?, ?)",
+        [(f"N{i}", i) for i in range(7)]
+        + [(f"N{i}", 100 + i) for i in range(6)]
+        + [("N6", 106)]
+        + [(f"X{i}", 10 + i) for i in range(6)]
+        + [(f"Y{i}", 200 + i) for i in range(6)],
+    )
+    con.executemany(
+        "INSERT INTO cf_lbls (custom_id_l, unique_id_l, custom_id_r, unique_id_r, source_dataset_l, source_dataset_r, clerical_match_score) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?)",
+        [(str(a), str(a), str(b), str(b), sl, sr, sc) for a, b, sl, sr, sc in cf_rows],
+    )
+    excl = cf_mod.filter_suspected_mislabels_in_table(
+        con,
+        "cf_lbls",
+        {"cf_src": "cf_src"},
+        {"link_type": "dedupe_only", "unique_id_column_name": "custom_id", "comparisons": [_exact("fn")]},
+        {"sources": [{"name": "cf_src"}]},
+        t_store.temp_dir,
+    )
+    assert excl >= 1
+
+
+def test_retrain_and_thresholds_mutant_kills(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving mutants in retrain.py and retrain_thresholds.py."""
+    import fused_engine.training.retrain as rt_mod
+    import fused_engine.training.retrain_thresholds as rth_mod
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_rtm (unique_id INT, fn VARCHAR, sn VARCHAR); "
+        "INSERT INTO src_rtm VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Alice','Smyth'),"
+        "(4,'Bob','Jones'),(5,'Bob','Brown'),(6,'Carol','White')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "rtm"}],
+            "blocking": ["l.fn = r.fn"],
+            "comparisons": [_exact("fn"), _exact("sn")],
+        }
+    )
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn"), _exact("sn")]},
+                ),
+                LabelSet(id="ls_rt_g", name="Gold", kind="gold"),
+                Job(id="jm", kind="train_retrain_round", status="running", params_json={}),
+                Job(id="je", kind="train_retrain_round", status="running", params_json={}),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                _lbl("lg1", "ls_rt_g", "1", "2", 1.0, "rtm"),
+                _lbl("lg2", "ls_rt_g", "1", "3", 1.0, "rtm"),
+                _lbl("lg3", "ls_rt_g", "2", "3", 1.0, "rtm"),
+                _lbl("lg4", "ls_rt_g", "1", "4", 0.0, "rtm"),
+                _lbl("lg5", "ls_rt_g", "4", "5", 0.0, "rtm"),
+                _lbl("lg6", "ls_rt_g", "5", "6", 0.0, "rtm"),
+            ]
+        )
+        s.commit()
+
+    _, par_s, _, _ = rt_mod._load_retrain_state(t_store, "ls_rt_g")
+    assert par_s is not None
+    assert (
+        rt_mod._is_calibrated_threshold(
+            ModelVersion(version="v9", kind="em", threshold_weight=4.8, label_count=0, settings_json={})
+        )
+        is True
+    )
+
+    monkeypatch.setattr(
+        splink_training, "evaluate_thresholds_from_labels", lambda *_a, **kw: [{"truth_threshold": 0.0, "_kw": kw}]
+    )
+    assert (
+        rt_mod._compute_parent_baseline_f1(
+            con,
+            t_store,
+            {"rtm": "src_rtm"},
+            t_store.read_config(),
+            {"rtm": "src_rtm"},
+            {},
+            SimpleNamespace(),
+            "lbls",
+            dict(par_s),
+            dict(par_s),
+            0.0,
+        )
+        == 0.0
+    )
+
+    tf_seen: list[tuple[Any, bool]] = []
+    monkeypatch.setattr(
+        tr_mod, "materialize_tf_tables", lambda *_a, **kw: tf_seen.append((kw.get("cache_dir"), bool(kw.get("force"))))
+    )
+    eval_kws: list[dict[str, Any]] = []
+
+    def _spy_eval_thr(*_a: Any, **kw: Any) -> list[dict[str, Any]]:
+        eval_kws.append(kw)
+        return [{"truth_threshold": 0.0}]
+
+    monkeypatch.setattr(splink_training, "evaluate_thresholds_from_labels", _spy_eval_thr)
+    assert (
+        rt_mod._compute_parent_baseline_f1(
+            con,
+            t_store,
+            {"rtm": "src_rtm"},
+            t_store.read_config(),
+            {"rtm": "src_rtm"},
+            {},
+            SimpleNamespace(),
+            "lbls",
+            {"link_type": "dedupe_only", "comparisons": [_exact("fn")]},
+            dict(par_s),
+            0.0,
+        )
+        == 0.0
+    )
+    assert tf_seen[-1] == (t_store.cache_dir, False)
+    assert eval_kws[-1]["match_weight_round_to_nearest"] == pytest.approx(0.1)
+
+    saved_m: dict[str, Any] = {}
+    rt_mod._retrain_estimate_m_stage(
+        JobContext("jm", "train_retrain_round", {}, t_store, threading.Event()),
+        SimpleNamespace(_settings_obj=SimpleNamespace(as_dict=lambda: {"comparisons": []})),
+        "lbls",
+        6,
+        False,
+        "v1",
+        0.0,
+        saved_m,
+        tmp_path / "ckpt_m.json",
+    )
+    assert saved_m["baseline_f1"] == 0.0
+
+    assert rth_mod._default_retrain_settings_dict(
+        {"blocking": ["l.fn = r.fn"], "comparisons": [_exact("fn")]},
+        {"rtm": "src_rtm"},
+        {},
+        "unique_id",
+        {"blocking_rules_to_generate_predictions": []},
+    )["blocking_rules_to_generate_predictions"]
+    assert (
+        rth_mod._build_retrain_settings(
+            con,
+            {"unique_id_column_name": "rec_id", "comparisons": [_exact("fn")]},
+            {"rtm": "src_rtm"},
+            {},
+            {},
+            active_settings=None,
+        )["unique_id_column_name"]
+        == "rec_id"
+    )
+    assert (
+        rth_mod._build_retrain_settings(
+            con, {}, {"rtm": "src_rtm"}, {}, {}, {"unique_id_column_name": "custom_uid", "comparisons": [_exact("fn")]}
+        )["unique_id_column_name"]
+        == "custom_uid"
+    )
+    assert rth_mod._rec_at_threshold([{"truth_threshold": -1.0, "p": 0.4, "n": 0.6}], 0.5)["accuracy"] == pytest.approx(
+        0.6
+    )
+
+    recs_sel: list[dict[str, Any]] = [
+        {"truth_threshold": None, "precision": 1.0, "recall": 1.0},
+        {"truth_threshold": 0.0, "f1": 0.5, "accuracy": -0.5, "tn": 1.0, "tp": 1.0, "precision": 0.5, "recall": 1.0},
+        {"truth_threshold": 0.2, "f1": 0.5, "tn": 1.0, "tp": 1.0, "precision": 0.6, "recall": 0.8},
+        {"truth_threshold": 1.1, "f1": 0.9, "tp": 1.0, "tn": 1.0, "precision": 0.9, "recall": 0.9},
+    ]
+    sel_m, sel_thr = rth_mod._select_retrain_threshold_metrics(recs_sel, 12, 12, 0.0, 0.0, {}, anchor_thr=0.0)
+    assert sel_thr == pytest.approx(0.5)
+    assert sel_m["mcc"] == 0.0
+    assert sel_m["f0_5"] == 0.0
+    assert sel_m["pr_auc"] > 0.0
+    rth_mod._retrain_evaluate_thresholds_stage(
+        JobContext("je", "train_retrain_round", {}, t_store, threading.Event()),
+        SimpleNamespace(),
+        "lbls",
+        6,
+        3,
+        3,
+        0.0,
+        {"thresholds_evaluated": True},
+        ckpt_file=tmp_path / "ckpt_e.json",
+    )
+
+
+def test_retrain_job_oof_gate_and_backup_mutant_kills(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill line 424 OOF gate, backup, validate_settings, and clamp mutants in retrain.py."""
+    import fused_engine.training.retrain as rt_mod
+    from fused_engine.splink_layer.em import build_oof_scored_labels_table as orig_oof
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_rp (unique_id INT, fn VARCHAR, sn VARCHAR); "
+        "INSERT INTO src_rp VALUES (1,'Alice','Smith'),(2,'Alice','Smith'),(3,'Alice','Smyth'),"
+        "(4,'Bob','Jones'),(5,'Bob','Brown'),(6,'Carol','White')"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "rp"}],
+            "blocking": ["l.fn = r.fn"],
+            "comparisons": [_exact("fn"), _exact("sn")],
+        }
+    )
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={"link_type": "dedupe_only", "comparisons": [_exact("fn"), _exact("sn")]},
+                ),
+                LabelSet(id="ls_33", name="3x3", kind="human"),
+                LabelSet(id="ls_12", name="1x2", kind="human"),
+                LabelSet(id="ls_21", name="2x1", kind="human"),
+                LabelSet(id="ls_eq", name="Eq", kind="human"),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                _lbl("a1", "ls_33", "1", "2", 1.0),
+                _lbl("a2", "ls_33", "1", "3", 1.0),
+                _lbl("a3", "ls_33", "2", "3", 1.0),
+                _lbl("a4", "ls_33", "1", "4", 0.0),
+                _lbl("a5", "ls_33", "4", "5", 0.0),
+                _lbl("a6", "ls_33", "5", "6", 0.0),
+                _lbl("b1", "ls_12", "1", "2", 1.0),
+                _lbl("b2", "ls_12", "1", "4", 0.0),
+                _lbl("b3", "ls_12", "4", "5", 0.0),
+                _lbl("c1", "ls_21", "1", "2", 1.0),
+                _lbl("c2", "ls_21", "1", "3", 1.0),
+                _lbl("c3", "ls_21", "1", "4", 0.0),
+                _lbl("d1", "ls_eq", "1", "2", 1.0),
+                _lbl("d2", "ls_eq", "1", "3", 1.0),
+                _lbl("d3", "ls_eq", "1", "4", 0.0),
+                _lbl("d4", "ls_eq", "4", "5", 0.0),
+            ]
+        )
+        s.commit()
+
+    seen_priors: list[bool] = []
+    seen_val: list[bool] = []
+    orig_eval = rt_mod._retrain_evaluate_thresholds_stage
+
+    def _spy_create(*a: Any, **kw: Any) -> Any:
+        seen_val.append(bool(kw.get("validate_settings")))
+        return create_splink_linker(*a, **kw)
+
+    def _spy_eval(*a: Any, **kw: Any) -> tuple[dict[str, float], float]:
+        seen_priors.append(kw.get("prior_linker") is not None)
+        return orig_eval(*a, **kw)
+
+    oof_calls = {"n": 0}
+
+    def _spy_oof(*a: Any, **kw: Any) -> Any:
+        oof_calls["n"] += 1
+        return orig_oof(*a, **kw)
+
+    monkeypatch.setattr("fused_engine.training.retrain.create_splink_linker", _spy_create)
+    monkeypatch.setattr(tr_mod, "_retrain_evaluate_thresholds_stage", _spy_eval)
+    monkeypatch.setattr("fused_engine.training.retrain_thresholds.build_oof_scored_labels_table", _spy_oof)
+    _run_job(
+        t_store,
+        "j_33",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_33"},
+        rt_mod.run_retrain_round_job,
+    )
+    _run_job(
+        t_store,
+        "j_12",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_12"},
+        rt_mod.run_retrain_round_job,
+    )
+    _run_job(
+        t_store,
+        "j_21",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_21"},
+        rt_mod.run_retrain_round_job,
+    )
+    monkeypatch.setattr(tr_mod, "estimate_m_from_pairwise_labels", lambda lnk, **_kw: lnk)
+    monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _lnk: None)
+    _run_job(
+        t_store,
+        "j_eq",
+        "train_retrain_round",
+        {"kind": "retrain_round", "label_set_id": "ls_eq"},
+        rt_mod.run_retrain_round_job,
+    )
+    assert seen_priors == [True, False, False, False]
+    assert oof_calls["n"] >= 1
+    assert seen_val
+    assert all(v is False for v in seen_val)
+    assert (t_store.project_dir / "project.sqlite.bak").is_file()
+
+
+def test_retrain_pool_and_clamp_none_mutant_kills(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving mutants in retrain_pool.py and clamp-None fallback in retrain.py."""
+    import fused_engine.training.retrain as rt_mod
+    import fused_engine.training.retrain_pool as rp_mod
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_rp2 (unique_id INT, fn VARCHAR); INSERT INTO src_rp2 VALUES (1, 'Ada'), (2, 'Ada')")
+    monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _lnk: None)
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                LabelSet(id="ls_rc", name="RC", kind="human"),
+                Job(id="j_rc", kind="train_retrain_round", status="running", params_json={}),
+            ]
+        )
+        s.commit()
+    lnk_fake = SimpleNamespace(
+        _settings_obj=SimpleNamespace(
+            as_dict=lambda: {"link_type": "dedupe_only", "comparisons": [_exact("fn")]}, _link_type="dedupe_only"
+        )
+    )
+    rt_mod._retrain_save_model_stage(
+        JobContext("j_rc", "train_retrain_round", {}, t_store, threading.Event()),
+        con,
+        t_store,
+        lnk_fake,
+        {"rp2": "src_rp2"},
+        {"rp2": "src_rp2"},
+        {"sources": [{"name": "rp2"}], "blocking": ["l.fn = r.fn"]},
+        {"link_type": "dedupe_only", "comparisons": [_exact("fn")]},
+        "ls_rc",
+        2,
+        42,
+        None,
+        0.0,
+        {},
+        {},
+        tmp_path / "ckpt_rc.json",
+        cleanlab_exclusion_enabled=False,
+        cleanlab_excluded_count=0,
+    )
+
+    assert rp_mod._prev_pool_link_type(tmp_path / "missing.parquet", "link_only") == ("link_only", False)
+    pool_dir = tmp_path / "rp_dir"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    prev_p = pool_dir / "review_pool_v1.parquet"
+    nxt_p = pool_dir / "review_pool_v2.parquet"
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), prev_p)
+    ow_flags: list[bool] = []
+
+    def _spy_score_noop(_l: Any, _p: Any, _n: Path, **kw: Any) -> None:
+        ow_flags.append(bool(kw.get("overwrite")))
+
+    monkeypatch.setattr(tr_mod, "score_pool_pairs", _spy_score_noop)
+    assert rp_mod._write_rescored_pool(con, SimpleNamespace(), prev_p, nxt_p, "r1", "dedupe_only", True, 42) is False
+    assert ow_flags == [True]
+    assert not nxt_p.with_suffix(".link_type").exists()
+
+    monkeypatch.setattr(
+        tr_mod,
+        "score_pool_pairs",
+        lambda _l, _p, n, **_kw: pq.write_table(pa.table({"unique_id_l": pa.array([], type=pa.string())}), n),
+    )
+    assert rp_mod._write_rescored_pool(con, SimpleNamespace(), prev_p, nxt_p, "r1", "dedupe_only", False, 42) is True
+    assert not nxt_p.with_suffix(".link_type").exists()
+    assert rp_mod._rescore_round_pool(con, SimpleNamespace(), prev_p, nxt_p, "r1", "dedupe_only", False, thr_w=0.0) == (
+        None,
+        None,
+    )
+
+    corrupt_v1 = pool_dir / "review_pool_v1.parquet"
+    corrupt_v1.unlink()
+    corrupt_v1.mkdir(parents=True, exist_ok=True)
+    valid_v0001 = pool_dir / "review_pool_v0001.parquet"
+    pq.write_table(pa.table({"unique_id_l": ["1"]}), valid_v0001)
+    assert rp_mod._find_round_prev_pool(pool_dir, "v1") == valid_v0001
+
+    im_store: Any = SimpleNamespace(in_memory=True, pairs_dir=t_store.pairs_dir, read_config=dict)
+    assert rp_mod._rescore_round_if_eligible(
+        con, im_store, SimpleNamespace(), "r1", ("v1", "bh", "dedupe_only", 0.0), "v2", 0.0, None, 42
+    ) == (None, None)
+    assert rp_mod._rescore_round_if_eligible(
+        con, t_store, None, "r1", ("v1", "bh", "dedupe_only", 0.0), "v2", 0.0, None, 42
+    ) == (None, None)
+
+    bh_rp = "bh_rp_m"
+    rp_pdir = t_store.pairs_dir / bh_rp / "pool"
+    rp_pdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}),
+        rp_pdir / "review_pool_v1.parquet",
+    )
+    t_store.write_config({**t_store.read_config(), "active_blocking_hash": bh_rp})
+    assert rp_mod._rescore_round_if_eligible(
+        con,
+        t_store,
+        SimpleNamespace(_settings_obj=SimpleNamespace(_link_type="link_only")),
+        "r1",
+        ("v1", "", "dedupe_only", 0.0),
+        "v2",
+        0.0,
+        None,
+        42,
+    ) == (None, None)
+    rp_mod._update_round_on_retrain(con, t_store, None, "nonexistent_r", version="v2", thr_w=0.0)
+    rp_mod._persist_completed_round(t_store, "nonexistent_r", version="v2", flips=0, flip_rate=0.0)

@@ -1104,3 +1104,864 @@ async def test_f090_certify_ltt_uses_store_update_config_without_clobber(
     cfg_after = temp_project_store.read_config()
     assert cfg_after["concurrent_marker"] == "kept"
     assert cfg_after["ltt"]["enabled"] is True
+
+
+@pytest.mark.asyncio
+async def test_f009_label_csv_import_preserves_gt64bit_and_int_ids_with_canonical_order(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify F-009: CSV label import avoids DOUBLE inference and preserves arbitrary-precision canonical pair ordering."""
+    csv_path = tmp_path / "gt64_labels.csv"
+    csv_path.write_text(
+        "unique_id_l,unique_id_r,source_dataset_l,source_dataset_r,clerical_match_score\n"
+        "100000000000000000000,99999999999999999999,input_src_A,NORM_A,1.0\n"
+        "99999999999999999999,100000000000000000000,a,a,1.0\n"
+        "12345678901234567890,1,a,a,1.0\n"
+        "2,3,a,a,0.0\n"
+        "1,-12345678901234567890,a,a,1.0\n"
+        "-10000000000000000000,-20000000000000000000,a,a,0.0\n"
+        "abc,12345678901234567890,a,a,1.0\n",
+        encoding="utf-8",
+    )
+
+    resp = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(csv_path), "label_set_name": "gt64_set"}
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["imported_count"] == 6
+    assert body["skipped_count"] == 1
+
+    with temp_project_store.get_sqlite_session() as sess:
+        rows = [
+            (r.src_l, r.uid_l, r.src_r, r.uid_r, r.clerical_match_score)
+            for r in sess.query(Label).filter(Label.label_set_id == body["label_set_id"]).all()
+        ]
+    assert set(rows) == {
+        ("a", "99999999999999999999", "a", "100000000000000000000", 1.0),
+        ("a", "1", "a", "12345678901234567890", 1.0),
+        ("a", "2", "a", "3", 0.0),
+        ("a", "-12345678901234567890", "a", "1", 1.0),
+        ("a", "-20000000000000000000", "a", "-10000000000000000000", 0.0),
+        ("a", "12345678901234567890", "a", "abc", 1.0),
+    }
+
+
+@pytest.mark.asyncio
+async def test_review_labels_empty_calibration_ltt_guards_and_import_branches(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify empty noise/calibration/LTT 422s, LTT split fallbacks, and label import error/holdout branches."""
+    import fused_engine.api.routers.review_labels.calibration as cal_mod
+    import fused_engine.api.routers.review_labels.importing as imp_mod
+
+    # Empty noise, calibrate-beta, ltt-thresholds
+    r_noise_0 = await client.get("/api/v1/review/label-noise")
+    assert r_noise_0.status_code == 200
+    assert r_noise_0.json()["total_labeled"] == 0
+    assert (await client.post("/api/v1/review/calibrate-beta", json={})).json()["code"] == "INSUFFICIENT_LABELS"
+    assert (await client.post("/api/v1/review/ltt-thresholds", json={})).json()["code"] == "INSUFFICIENT_LABELS"
+
+    # Import error branches: positive_only, missing score_col, missing uid_l_col, invalid_ltt_params, orphaned round label_set
+    pos_csv = tmp_path / "pos_only.csv"
+    pos_csv.write_text("unique_id_l,unique_id_r\n1,2\n", encoding="utf-8")
+    assert (
+        await client.post("/api/v1/review/labels/import", json={"file_path": str(pos_csv), "positive_only": True})
+    ).json()["positive_count"] == 1
+    assert (await client.post("/api/v1/review/labels/import", json={"file_path": str(pos_csv)})).json()[
+        "code"
+    ] == "INVALID_LABEL_SCHEMA"
+
+    no_uid_csv = tmp_path / "no_uid.csv"
+    no_uid_csv.write_text("foo,bar\n1,2\n", encoding="utf-8")
+    assert (await client.post("/api/v1/review/labels/import", json={"file_path": str(no_uid_csv)})).json()[
+        "code"
+    ] == "INVALID_LABEL_SCHEMA"
+
+    bad_duck_csv = tmp_path / "bad_duck.csv"
+    bad_duck_csv.write_text("unique_id_l,unique_id_r,clerical_match_score\n1,2,1.0\n", encoding="utf-8")
+    with patch(
+        "fused_engine.api.routers.review_labels._prepare_deduped_import", side_effect=duckdb.BinderException("bad")
+    ):
+        assert (
+            await client.post("/api/v1/review/labels/import", json={"file_path": str(bad_duck_csv)})
+        ).status_code == 422
+
+    # Calibration helper branches
+    assert cal_mod._scored_src_match_clause(False) == ""
+    assert cal_mod._to_prob_and_weight(None, 2.0)[1] == 2.0
+    assert cal_mod._apply_saved_beta(None, [0.4])[0] == 0.4
+    assert (
+        cal_mod._apply_saved_beta(
+            ModelVersion(version="v0", kind="em", metrics_json={"beta_calibration": "bad"}), [0.4]
+        )[0]
+        == 0.4
+    )
+    assert imp_mod._parse_pair_band_key("a:::1:::b:::2") == ("a", "1", "b", "2")
+    assert imp_mod._parse_record_id_to_canon_key("1:2", "a", {"a"}, single_src=True) == (("a", "1"), ("a", "2"))
+
+
+@pytest.mark.asyncio
+async def test_review_labels_calibration_split_importance_weights_and_invalid_ltt(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify calibration split reuse/disjoint/stratified paths, importance weight guards, and invalid LTT params."""
+    import fused_engine.api.routers.review_labels as rl_mod
+    import fused_engine.api.routers.review_labels.calibration as cal_mod
+    from fused_engine.schemas import LttThresholdsRequest
+
+    assert cal_mod._infer_single_label_src({}, []) == "default"
+    assert cal_mod._infer_single_label_src(None, [("1", "src_a", "2", "a")]) == "a"
+    assert cal_mod._oof_beta_calibrated_probs([0.2, 0.8], [0, 1], max_eta=0.2, weights=None, seed=42)
+    assert cal_mod._zone_empirical_stats([0.5], [1], None, 0.2, 0.8) == (0, 1, 0, None, None)
+    assert len(rl_mod._fit_beta_compat([0.1, 0.9], [0, 1], max_eta=0.2, weights=[1.0, 1.0])) == 4
+
+    pair_rows = [
+        cal_mod._LabeledScoredPair("1", "a", "2", "a", 1.0, 1, 0.9, (0.9,), "ls", None, "uncertain"),
+        cal_mod._LabeledScoredPair("3", "a", "4", "a", 0.0, 0, 0.1, (0.1,), "ls", None, "uncertain"),
+        cal_mod._LabeledScoredPair("5", "a", "6", "a", 1.0, 1, 0.8, (0.8,), "ls", None, "uncertain"),
+        cal_mod._LabeledScoredPair("7", "a", "8", "a", 0.0, 0, 0.2, (0.2,), "ls", None, "uncertain"),
+    ]
+    assert cal_mod._compute_active_importance_weights(temp_project_store, "v_none", pair_rows) == (None, None)
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR)")
+    assert cal_mod._compute_active_importance_weights(temp_project_store, "v_none", pair_rows) == (None, None)
+    con.execute(
+        "CREATE OR REPLACE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1','2',2.0,0.9),('3','4',-2.0,0.1)"
+    )
+    mv_cal = ModelVersion(
+        version="v1",
+        kind="em",
+        applied=True,
+        metrics_json={
+            "beta_calibration": {"a": 1.0, "b": 0.0, "c": 0.0, "fitted_pair_keys": [r.pair_key for r in pair_rows]}
+        },
+    )
+    req_w_bad = LttThresholdsRequest(weights=[1.0])
+    assert len(rl_mod._prepare_ltt_calibration_split(temp_project_store, mv_cal, pair_rows, req_w_bad)[0]) == 4
+    req_split = LttThresholdsRequest(use_beta_calibration=True)
+    cert_r, _, _, _ = rl_mod._prepare_ltt_calibration_split(temp_project_store, mv_cal, pair_rows, req_split)
+    assert 0 < len(cert_r) < 4
+    mv_disj = ModelVersion(
+        version="v2",
+        kind="em",
+        applied=False,
+        metrics_json={"beta_calibration": {"a": 1.0, "b": 0.0, "c": 0.0, "fitted_pair_keys": [pair_rows[0].pair_key]}},
+    )
+    disj_r, _, _, _ = rl_mod._prepare_ltt_calibration_split(temp_project_store, mv_disj, pair_rows, req_split)
+    assert len(disj_r) == 3
+    small_r, _, _, _ = rl_mod._prepare_ltt_calibration_split(temp_project_store, mv_cal, pair_rows[:2], req_split)
+    assert len(small_r) == 2
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_inv_ltt", name="InvLtt", kind="human"))
+        s.add(ModelVersion(version="v1_ltt", kind="em", blocking_hash="h", applied=True))
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="il1",
+                    label_set_id="ls_inv_ltt",
+                    uid_l="1",
+                    src_l="default",
+                    uid_r="2",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="il2",
+                    label_set_id="ls_inv_ltt",
+                    uid_l="3",
+                    src_l="default",
+                    uid_r="4",
+                    src_r="default",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+            ]
+        )
+        s.commit()
+    r_bad_ltt = await client.post(
+        "/api/v1/review/ltt-thresholds", json={"label_set_id": "ls_inv_ltt", "weights": [1.0]}
+    )
+    assert r_bad_ltt.status_code == 422
+    assert r_bad_ltt.json()["code"] == "INVALID_LTT_PARAMS"
+    assert "remediation" in r_bad_ltt.json()
+
+
+@pytest.mark.asyncio
+async def test_submit_label_canonicalization_model_resolution_blind_locks_and_errors(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify submit_label source/uid canonicalization, model resolution, blind-lock guards, and exact 400/404 errors."""
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                LabelSet(id="ls_hum_s", name="HumS", kind="human"),
+                LabelSet(id="ls_ho_s", name="HoS", kind="holdout"),
+                ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True),
+            ]
+        )
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_hum_ho",
+                label_set_id="ls_hum_s",
+                model_in_version="v0001",
+                status="completed",
+                metrics_delta_json={"kind": "holdout_4band"},
+            )
+        )
+        s.commit()
+
+    r_self = await client.post(
+        "/api/v1/review/labels",
+        json={"label_set_id": "ls_hum_s", "uid_l": "5", "src_l": "src_", "uid_r": "5", "src_r": "NORM_"},
+    )
+    assert (r_self.status_code, r_self.json()["detail"]) == (400, "Cannot label a record against itself")
+
+    r_no_ls = await client.post(
+        "/api/v1/review/labels",
+        json={"label_set_id": "missing_ls", "uid_l": "1", "src_l": "a", "uid_r": "2", "src_r": "a"},
+    )
+    assert (r_no_ls.status_code, r_no_ls.json()["code"]) == (404, "LABEL_SET_NOT_FOUND")
+    assert "missing_ls" in r_no_ls.json()["detail"]
+    assert r_no_ls.json()["remediation"]
+
+    r_no_rr = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_hum_s",
+            "round_id": "missing_rr",
+            "uid_l": "1",
+            "src_l": "a",
+            "uid_r": "2",
+            "src_r": "a",
+        },
+    )
+    assert (r_no_rr.status_code, r_no_rr.json()["code"]) == (404, "ROUND_NOT_FOUND")
+    assert "missing_rr" in r_no_rr.json()["detail"]
+    assert r_no_rr.json()["remediation"]
+
+    with patch("fused_engine.api.routers.review_labels.invalidate_cache_sync") as spy_inv:
+        r_ok = await client.post(
+            "/api/v1/review/labels",
+            json={
+                "label_set_id": "ls_hum_s",
+                "uid_l": "10",
+                "src_l": "src_",
+                "uid_r": "2",
+                "src_r": "NORM_",
+                "clerical_match_score": 1.0,
+                "model_version": "v1",
+                "scores_visible": True,
+                "reviewer": "alice",
+                "queue_source": "uncertain",
+                "note": "exact match",
+            },
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.json()["status"] == "saved"
+        spy_inv.assert_called_with("charts")
+
+    r_swap_src = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_hum_s",
+            "uid_l": "1",
+            "src_l": "src_b",
+            "uid_r": "2",
+            "src_r": "norm_a",
+            "clerical_match_score": 0.0,
+            "model_version": "   ",
+            "scores_visible": False,
+        },
+    )
+    assert r_swap_src.status_code == 200
+
+    r_ho_ls = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_ho_s",
+            "uid_l": "3",
+            "src_l": "a",
+            "uid_r": "4",
+            "src_r": "a",
+            "clerical_match_score": 1.0,
+            "scores_visible": True,
+        },
+    )
+    r_ho_rr = await client.post(
+        "/api/v1/review/labels",
+        json={
+            "label_set_id": "ls_hum_s",
+            "round_id": "rr_hum_ho",
+            "uid_l": "5",
+            "src_l": "a",
+            "uid_r": "6",
+            "src_r": "a",
+            "clerical_match_score": 0.0,
+            "scores_visible": True,
+        },
+    )
+    assert (r_ho_ls.status_code, r_ho_rr.status_code) == (200, 200)
+
+    with temp_project_store.get_sqlite_session() as s:
+        l_ok = s.get(Label, r_ok.json()["label_id"])
+        l_sw = s.get(Label, r_swap_src.json()["label_id"])
+        l_ho1 = s.get(Label, r_ho_ls.json()["label_id"])
+        l_ho2 = s.get(Label, r_ho_rr.json()["label_id"])
+        assert l_ok is not None
+        assert l_sw is not None
+        assert l_ho1 is not None
+        assert l_ho2 is not None
+        assert (l_ok.src_l, l_ok.uid_l, l_ok.src_r, l_ok.uid_r) == ("default", "2", "default", "10")
+        assert (l_ok.model_version, l_ok.scores_visible, l_ok.reviewer, l_ok.note) == (
+            "v0001",
+            True,
+            "alice",
+            "exact match",
+        )
+        assert (l_sw.src_l, l_sw.uid_l, l_sw.src_r, l_sw.uid_r, l_sw.model_version, l_sw.scores_visible) == (
+            "a",
+            "2",
+            "b",
+            "1",
+            None,
+            False,
+        )
+        assert l_ho1.scores_visible is False
+        assert l_ho2.scores_visible is False
+        assert temp_project_store.get_table_counts().get("labels") == 4
+
+
+@pytest.mark.asyncio
+async def test_import_labels_scores_interrupt_notes_and_large_batch_flush(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify score bounds/synonyms, InterruptException re-raise, 0-row dedup, dedupe_only defaults, and >=10k batch flush."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    for bad_score in ("-0.01", "1.01", "inf"):
+        bad_csv = tmp_path / f"bad_{bad_score}.csv"
+        bad_csv.write_text(f"unique_id_l,unique_id_r,clerical_match_score\n1,2,{bad_score}\n", encoding="utf-8")
+        r_bad = await client.post("/api/v1/review/labels/import", json={"file_path": str(bad_csv)})
+        assert (r_bad.status_code, r_bad.json()["code"]) == (422, "INVALID_LABEL_SCORE")
+        assert "between 0.0 and 1.0" in r_bad.json()["detail"]
+        assert r_bad.json()["remediation"]
+
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "src_"}, {"name": "secondary"}],
+        }
+    )
+    syn_csv = tmp_path / "synonyms_notes.csv"
+    syn_csv.write_text(
+        "unique_id_l,unique_id_r,source_dataset_l,source_dataset_r,clerical_match_score,note\n"
+        "1,2, , ,yes,kept note\n"
+        "3,4,a,a,non-match,   \n"
+        "5,6,a,a,matched,\n"
+        "7,8,a,a,neg,neg note\n"
+        "9,10,a,a,unsure,skip me\n",
+        encoding="utf-8",
+    )
+    r_syn = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(syn_csv), "label_set_name": "syn_set"}
+    )
+    assert r_syn.status_code == 200
+    assert (r_syn.json()["imported_count"], r_syn.json()["skipped_count"]) == (4, 1)
+    assert (r_syn.json()["positive_count"], r_syn.json()["negative_count"]) == (2, 2)
+    with temp_project_store.get_sqlite_session() as s:
+        lbls = {
+            (r.uid_l, r.uid_r): (r.src_l, r.src_r, r.clerical_match_score, r.note)
+            for r in s.query(Label).filter(Label.label_set_id == r_syn.json()["label_set_id"]).all()
+        }
+        assert lbls[("1", "2")] == ("default", "default", 1.0, "kept note")
+        assert lbls[("3", "4")] == ("a", "a", 0.0, "Imported from synonyms_notes.csv")
+        assert lbls[("5", "6")] == ("a", "a", 1.0, "Imported from synonyms_notes.csv")
+        assert lbls[("7", "8")] == ("a", "a", 0.0, "neg note")
+
+    only_self = tmp_path / "only_self.csv"
+    only_self.write_text("unique_id_l,unique_id_r,clerical_match_score\n1,1,1.0\n", encoding="utf-8")
+    r_zero = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(only_self), "label_set_name": "syn_set"}
+    )
+    assert r_zero.status_code == 200
+    assert (r_zero.json()["imported_count"], r_zero.json()["skipped_count"]) == (0, 1)
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True))
+        s.commit()
+
+    n_rows = 10_005
+    big_pq = tmp_path / "big_labels.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id_l": [str(i) for i in range(n_rows)],
+                "unique_id_r": [str(i + n_rows) for i in range(n_rows)],
+                "clerical_match_score": [1.0] * n_rows,
+            }
+        ),
+        big_pq,
+    )
+    with patch.object(temp_project_store, "backup_sqlite") as spy_bak:
+        r_big = await client.post(
+            "/api/v1/review/labels/import", json={"file_path": str(big_pq), "label_set_name": "big_set"}
+        )
+        assert r_big.status_code == 200
+        assert (r_big.json()["imported_count"], r_big.json()["positive_count"], r_big.json()["negative_count"]) == (
+            n_rows,
+            n_rows,
+            0,
+        )
+        spy_bak.assert_not_called()
+
+    from fused_engine.api.routers.review import import_labels
+    from fused_engine.schemas import LabelImportRequest
+
+    with (
+        patch(
+            "fused_engine.api.routers.review_labels._prepare_deduped_import", side_effect=duckdb.InterruptException()
+        ),
+        pytest.raises(duckdb.InterruptException),
+    ):
+        import_labels(LabelImportRequest(file_path=str(only_self)), store=temp_project_store)
+
+
+@pytest.mark.asyncio
+async def test_import_labels_holdout_targets_alignment_and_round_sync(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify holdout import lookup (skipping aborted rounds, fallback set, Excel alignment, partial/complete sync)."""
+    from datetime import UTC, datetime, timedelta
+
+    t0 = datetime(2026, 5, 1, tzinfo=UTC)
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add_all(
+            [
+                LabelSet(id="ls_ho_active", name="ActiveHoldout", kind="holdout", created_at=t0),
+                LabelSet(id="ls_ho_aborted", name="AbortedHoldout", kind="holdout", created_at=t0 + timedelta(days=1)),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ho_aborted",
+                    label_set_id="ls_ho_aborted",
+                    model_in_version="v1",
+                    status="aborted",
+                    started_at=t0 + timedelta(days=1),
+                ),
+                ReviewRound(
+                    id="rr_ho_live",
+                    label_set_id="ls_ho_active",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["nocolon", "a:::1:::b:::2", "a:::3:::b:::4"],
+                    metrics_delta_json={"kind": "holdout_4band", "pair_band": {"bad_key": 1, "a:::1:::b:::2": 1}},
+                    started_at=t0,
+                ),
+            ]
+        )
+        s.commit()
+
+    part_csv = tmp_path / "ho_partial.csv"
+    part_csv.write_text(
+        "source_dataset_l,unique_id_l,source_dataset_r,unique_id_r,clerical_match_score\n'src_a,'1,'b,'2,1.0\n",
+        encoding="utf-8",
+    )
+    with patch.object(temp_project_store, "backup_sqlite") as spy_bak:
+        r_part = await client.post(
+            "/api/v1/review/labels/import",
+            json={"file_path": str(part_csv), "kind": "holdout", "label_set_name": "MissingHoldoutName"},
+        )
+        assert r_part.status_code == 200
+        assert r_part.json()["label_set_id"] == "ls_ho_active"
+        assert r_part.json()["imported_count"] == 1
+        spy_bak.assert_not_called()
+
+    with temp_project_store.get_sqlite_session() as s:
+        rr = s.get(ReviewRound, "rr_ho_live")
+        assert rr is not None
+        assert rr.status == "in_progress"
+        assert rr.current_index == 0
+        assert (rr.metrics_delta_json or {})["decided_indices"] == [1]
+        lbl = s.query(Label).filter(Label.round_id == "rr_ho_live").one()
+        assert (lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r, lbl.queue_source, lbl.model_version) == (
+            "a",
+            "1",
+            "b",
+            "2",
+            "holdout",
+            "v1",
+        )
+
+    rest_csv = tmp_path / "ho_rest.csv"
+    rest_csv.write_text(
+        "source_dataset_l,unique_id_l,source_dataset_r,unique_id_r,clerical_match_score\na,3,b,4,0.0\n",
+        encoding="utf-8",
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        rr = s.get(ReviewRound, "rr_ho_live")
+        assert rr is not None
+        rr.record_ids_json = ["a:::1:::b:::2", "a:::3:::b:::4"]
+        s.commit()
+    with patch.object(temp_project_store, "backup_sqlite") as spy_bak:
+        r_done = await client.post(
+            "/api/v1/review/labels/import",
+            json={"file_path": str(rest_csv), "kind": "holdout", "round_id": "rr_ho_live"},
+        )
+        assert r_done.status_code == 200
+        spy_bak.assert_called_once()
+        r_reimport = await client.post(
+            "/api/v1/review/labels/import",
+            json={"file_path": str(rest_csv), "kind": "holdout", "label_set_name": "ActiveHoldout"},
+        )
+        assert r_reimport.status_code == 200
+        assert r_reimport.json()["label_set_id"] == "ls_ho_active"
+        assert spy_bak.call_count == 1
+
+    with temp_project_store.get_sqlite_session() as s:
+        rr_done = s.get(ReviewRound, "rr_ho_live")
+        assert rr_done is not None
+        assert rr_done.status == "completed"
+        assert rr_done.current_index == 2
+        assert rr_done.finished_at is not None
+
+
+@pytest.mark.asyncio
+async def test_import_labels_sequential_append_kind_conflict_and_orphaned_round(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify sequential append to imported set, round kind conflict 409, orphaned round 404, and holdout missing pair_band."""
+    from sqlalchemy import text
+
+    b1 = tmp_path / "b1.csv"
+    b2 = tmp_path / "b2.csv"
+    b1.write_text("unique_id_l,unique_id_r,clerical_match_score\n1,2,1.0\n", encoding="utf-8")
+    b2.write_text("unique_id_l,unique_id_r,clerical_match_score\n3,4,0.0\n", encoding="utf-8")
+
+    r1 = await client.post("/api/v1/review/labels/import", json={"file_path": str(b1)})
+    r2 = await client.post("/api/v1/review/labels/import", json={"file_path": str(b2)})
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r1.json()["label_set_id"] == r2.json()["label_set_id"]
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add(LabelSet(id="ls_hum_imp", name="HumImp", kind="human"))
+        s.add(LabelSet(id="ls_ho_nopb", name="NoPbHo", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_hum_imp",
+                label_set_id="ls_hum_imp",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=[],
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_ho_nopb",
+                label_set_id="ls_ho_nopb",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=[],
+                metrics_delta_json={"kind": "holdout_4band"},
+            )
+        )
+        s.commit()
+
+    r_conf = await client.post("/api/v1/review/labels/import", json={"file_path": str(b1), "round_id": "rr_hum_imp"})
+    assert (r_conf.status_code, r_conf.json()["code"]) == (409, "LABEL_SET_KIND_CONFLICT")
+    assert r_conf.json()["remediation"]
+
+    r_nopb = await client.post(
+        "/api/v1/review/labels/import", json={"file_path": str(b1), "kind": "holdout", "round_id": "rr_ho_nopb"}
+    )
+    assert r_nopb.status_code == 200
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.execute(text("PRAGMA foreign_keys = OFF"))
+        s.execute(text("DELETE FROM label_sets WHERE id = 'ls_hum_imp'"))
+        s.commit()
+
+    r_orph = await client.post("/api/v1/review/labels/import", json={"file_path": str(b1), "round_id": "rr_hum_imp"})
+    assert (r_orph.status_code, r_orph.json()["code"]) == (404, "LABEL_SET_NOT_FOUND")
+    assert r_orph.json()["remediation"]
+
+
+@pytest.mark.asyncio
+async def test_label_noise_and_beta_calibration_error_and_weight_branches(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify missing scored_pairs, pop_tot<=0 active weight fallback, all-mislabel 422, hook compat, and no-MV calibration."""
+    import fused_engine.api.routers.review_labels as rl_mod
+
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}], "link_mode": "dedupe_only"}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_cal_e", name="CalEdge", kind="human"))
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="lce_1",
+                    label_set_id="ls_cal_e",
+                    uid_l="1",
+                    src_l="a",
+                    uid_r="2",
+                    src_r="a",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="uncertain",
+                ),
+                Label(
+                    id="lce_2",
+                    label_set_id="ls_cal_e",
+                    uid_l="3",
+                    src_l="a",
+                    uid_r="4",
+                    src_r="a",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="uncertain",
+                ),
+                Label(
+                    id="lce_3",
+                    label_set_id="ls_cal_e",
+                    uid_l="5",
+                    src_l="a",
+                    uid_r="6",
+                    src_r="a",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="suspicious",
+                ),
+                Label(
+                    id="lce_4",
+                    label_set_id="ls_cal_e",
+                    uid_l="7",
+                    src_l="a",
+                    uid_r="8",
+                    src_r="a",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="bridge",
+                ),
+            ]
+        )
+        s.commit()
+
+    # No scored_pairs -> label-noise returns empty 200; calibrate-beta/ltt return 422
+    r_no_sp = await client.get("/api/v1/review/label-noise", params={"label_set_id": "ls_cal_e"})
+    assert r_no_sp.status_code == 200
+    assert (r_no_sp.json()["total_labeled"], r_no_sp.json()["suspected_count"], r_no_sp.json()["items"]) == (0, 0, [])
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES (1, 2, 4.0, NULL), (3, 4, -4.0, NULL), (5, 6, 3.0, NULL), (7, 8, -3.0, NULL)"
+    )
+
+    # Active queue labels with all-NULL match_probability -> pop_tot <= 0 -> importance_weighted=False, mv=None -> persisted=False
+    r_null_p = await client.post(
+        "/api/v1/review/calibrate-beta", json={"label_set_id": "ls_cal_e", "exclude_suspected_mislabels": False}
+    )
+    assert r_null_p.status_code == 200
+    assert (r_null_p.json()["persisted"], r_null_p.json()["model_version"], r_null_p.json()["sample_count"]) == (
+        False,
+        None,
+        4,
+    )
+
+    # All labels flagged as mislabels -> 422 INSUFFICIENT_LABELS
+    monkeypatch.setattr(
+        rl_mod,
+        "detect_noisy_labels_confident_learning",
+        lambda _f, _y, **_kw: ([False, False, False, False], [0.1] * 4),
+    )
+    r_all_noisy = await client.post(
+        "/api/v1/review/calibrate-beta", json={"label_set_id": "ls_cal_e", "exclude_suspected_mislabels": True}
+    )
+    assert (r_all_noisy.status_code, r_all_noisy.json()["code"]) == (422, "INSUFFICIENT_LABELS")
+
+    # Replace scored_pairs with non-uniform valid match_probability + ModelVersion + patched fit_noise_aware_beta_calibration
+    con.execute(
+        "CREATE OR REPLACE TABLE scored_pairs (unique_id_l BIGINT, unique_id_r BIGINT, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES "
+        "(1, 2, 4.0, 0.95), (3, 4, -4.0, 0.05), (5, 6, 1.0, 0.65), (7, 8, -4.0, 0.05), "
+        "(10, 11, -5.0, 0.02), (12, 13, -5.0, 0.02), (14, 15, -5.0, 0.02)"
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v0001", kind="em", blocking_hash="h", applied=True, metrics_json={"existing": "keep_me"}
+            )
+        )
+        s.commit()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(rl_mod, "fit_noise_aware_beta_calibration", lambda _p, _y, **_kw: (1.1, 0.9, -0.05, 0.65))
+        r_hook = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_cal_e", "bins": 4})
+        assert r_hook.status_code == 200
+        body_hook = r_hook.json()
+        assert (body_hook["persisted"], body_hook["model_version"], body_hook["eta"]) == (True, "v0001", 0.499999)
+        assert body_hook["sample_count"] == 4
+    with temp_project_store.get_sqlite_session() as s:
+        mv = s.get(ModelVersion, "v0001")
+        assert mv is not None
+        assert mv.metrics_json is not None
+        assert mv.metrics_json["existing"] == "keep_me"
+        bc = mv.metrics_json["beta_calibration"]
+        assert (bc["importance_weighted"], bc["sample_count"], bc["eta"]) == (True, 4, 0.499999)
+    r_asym_w = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_cal_e", "bins": 4})
+    assert r_asym_w.status_code == 200
+    assert r_asym_w.json()["persisted"] is True
+
+
+@pytest.mark.asyncio
+async def test_ltt_thresholds_no_model_disjoint_beta_and_uncertified_paths(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify LTT without ModelVersion, matching weights list, uncertified alpha=max, and disjoint saved beta reuse."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE)"
+    )
+    rows = [
+        (f"{i * 2}", "a", f"{i * 2 + 1}", "a", 8.0 if i < 20 else -8.0, 0.99 if i < 20 else 0.01) for i in range(40)
+    ]
+    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?, ?, ?)", rows)
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}], "link_mode": "dedupe_only"}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_ltt_b", name="LttB", kind="human"))
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id=f"lb_{i}",
+                    label_set_id="ls_ltt_b",
+                    uid_l=f"{i * 2}",
+                    src_l="a",
+                    uid_r=f"{i * 2 + 1}",
+                    src_r="a",
+                    clerical_match_score=1.0 if i < 20 else 0.0,
+                    reviewer="u",
+                    queue_source="manual",
+                )
+                for i in range(40)
+            ]
+        )
+        s.commit()
+
+    # 1) Uncertified path checks alpha = max(alpha_fdr, alpha_fnr), persisted=False, clerical_count == sample_count
+    r_uncert = await client.post(
+        "/api/v1/review/ltt-thresholds",
+        json={
+            "label_set_id": "ls_ltt_b",
+            "use_beta_calibration": False,
+            "alpha_fdr": 0.001,
+            "alpha_fnr": 0.003,
+            "delta": 0.001,
+        },
+    )
+    assert r_uncert.status_code == 200
+    bu = r_uncert.json()
+    assert (bu["certified"], bu["persisted"], bu["alpha"], bu["clerical_count"], bu["tau_lo"], bu["tau_hi"]) == (
+        False,
+        False,
+        0.003,
+        40,
+        None,
+        None,
+    )
+
+    # 2) Certified with mv=None and explicit matching weights + max_weight
+    r_nomv = await client.post(
+        "/api/v1/review/ltt-thresholds",
+        json={
+            "label_set_id": "ls_ltt_b",
+            "use_beta_calibration": False,
+            "alpha_fdr": 0.25,
+            "alpha_fnr": 0.20,
+            "delta": 0.25,
+            "upper_grid": [0.9],
+            "lower_grid": [0.1],
+            "weights": [1.0] * 40,
+            "max_weight": 1.0,
+        },
+    )
+    assert r_nomv.status_code == 200
+    bn = r_nomv.json()
+    assert (bn["certified"], bn["persisted"], bn["model_version"], bn["alpha"], bn["sample_count"]) == (
+        True,
+        True,
+        None,
+        0.25,
+        40,
+    )
+    assert bn["auto_accept_count"] + bn["clerical_count"] + bn["auto_reject_count"] == 40
+    assert temp_project_store.read_config()["ltt"]["enabled"] is True
+
+    # 3) Disjoint saved beta_calibration applies saved beta without splitting (sample_count == 40)
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="h",
+                applied=True,
+                metrics_json={"beta_calibration": {"a": 1.0, "b": 1.0, "c": 0.0, "fitted_pair_keys": ["a:999:a:998"]}},
+            )
+        )
+        s.commit()
+    r_disj = await client.post(
+        "/api/v1/review/ltt-thresholds",
+        json={
+            "label_set_id": "ls_ltt_b",
+            "use_beta_calibration": True,
+            "alpha_fdr": 0.25,
+            "alpha_fnr": 0.25,
+            "delta": 0.25,
+            "upper_grid": [0.9],
+            "lower_grid": [0.1],
+        },
+    )
+    assert r_disj.status_code == 200
+    assert (r_disj.json()["certified"], r_disj.json()["sample_count"]) == (True, 40)
+
+    # 4) Full-overlap beta_calibration without active weights exercises _fit_beta_compat(weights=None)
+    r_ov_cal = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_ltt_b"})
+    assert r_ov_cal.status_code == 200
+    r_ov_ltt = await client.post(
+        "/api/v1/review/ltt-thresholds",
+        json={
+            "label_set_id": "ls_ltt_b",
+            "use_beta_calibration": True,
+            "alpha_fdr": 0.25,
+            "alpha_fnr": 0.25,
+            "delta": 0.25,
+            "upper_grid": [0.9],
+            "lower_grid": [0.1],
+        },
+    )
+    assert r_ov_ltt.status_code == 200
+    assert 0 < r_ov_ltt.json()["sample_count"] < 40

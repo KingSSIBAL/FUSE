@@ -12,10 +12,10 @@ from sqlalchemy import insert, select, text
 from sqlalchemy.orm.attributes import flag_modified
 
 from fused_engine.api.deps import prob
-from fused_engine.api.routers.review_common import known_sources_from_cfg, split_pair_id, strip_src_norm_ci
+from fused_engine.api.routers.review_common import known_sources_from_cfg, split_pair_id
 from fused_engine.ingest import EmptyFileError, _validate_source_file, open_source_sql, validate_local_file_path
 from fused_engine.review import canonical_holdout_pair_key
-from fused_engine.sqlutil import canonical_source_name, escape_identifier, resolve_link_type, sql_str
+from fused_engine.sqlutil import canon_src_sql, canonical_source_name, escape_identifier, resolve_link_type, sql_str
 from fused_engine.storage.models import Label, LabelSet, ReviewRound, _uuid7_str
 
 if TYPE_CHECKING:
@@ -29,7 +29,7 @@ if TYPE_CHECKING:
 
 
 def _canon_cfg_src_sql(raw: Any) -> str:
-    clean = strip_src_norm_ci(str(raw)) if raw else ""
+    clean = canonical_source_name(raw, lower=True) if raw else ""
     return sql_str(clean if clean else "default")
 
 
@@ -64,8 +64,8 @@ def _resolve_import_source_and_note_exprs(
         if sr_col
         else def_sr_sql
     )
-    norm_sl = f"COALESCE(NULLIF(regexp_replace(regexp_replace(LOWER(TRIM({sl_expr})), '^norm_', ''), '^src_', ''), ''), {def_sl_sql})"
-    norm_sr = f"COALESCE(NULLIF(regexp_replace(regexp_replace(LOWER(TRIM({sr_expr})), '^norm_', ''), '^src_', ''), ''), {def_sr_sql})"
+    norm_sl = f"COALESCE(NULLIF({canon_src_sql(sl_expr, default_empty=None)}, ''), {def_sl_sql})"
+    norm_sr = f"COALESCE(NULLIF({canon_src_sql(sr_expr, default_empty=None)}, ''), {def_sr_sql})"
     note_col = col_map.get("note")
     note_expr = f"NULLIF(TRIM(CAST({escape_identifier(note_col)} AS VARCHAR)), '')" if note_col else "NULL::VARCHAR"
     return norm_sl, norm_sr, note_expr
@@ -102,6 +102,35 @@ def _resolve_import_score_expr(con: DuckCon, reader_sql: str, col_map: dict[str,
     )
 
 
+def _with_csv_all_varchar(reader_sql: str) -> str:
+    if reader_sql.startswith("read_csv(") and reader_sql.endswith(")") and "all_varchar" not in reader_sql:
+        return f"{reader_sql[:-1]}, all_varchar=true)"
+    return reader_sql
+
+
+def _uid_gt_sql(lhs: str, rhs: str) -> str:
+    l_int = f"regexp_matches({lhs}, '^-?[0-9]+$')"
+    r_int = f"regexp_matches({rhs}, '^-?[0-9]+$')"
+    l_mag = (
+        f"COALESCE(NULLIF(ltrim(CASE WHEN starts_with({lhs}, '-') THEN substr({lhs}, 2) ELSE {lhs} END, '0'), ''), '0')"
+    )
+    r_mag = (
+        f"COALESCE(NULLIF(ltrim(CASE WHEN starts_with({rhs}, '-') THEN substr({rhs}, 2) ELSE {rhs} END, '0'), ''), '0')"
+    )
+    l_neg = f"(starts_with({lhs}, '-') AND {l_mag} != '0')"
+    r_neg = f"(starts_with({rhs}, '-') AND {r_mag} != '0')"
+    mag_gt = f"(length({l_mag}) > length({r_mag}) OR (length({l_mag}) = length({r_mag}) AND {l_mag} > {r_mag}))"
+    mag_lt = f"(length({l_mag}) < length({r_mag}) OR (length({l_mag}) = length({r_mag}) AND {l_mag} < {r_mag}))"
+    return (
+        f"CASE WHEN raw_src_l > raw_src_r THEN TRUE WHEN raw_src_l < raw_src_r THEN FALSE "
+        f"WHEN {l_int} AND {r_int} THEN "
+        f"CASE WHEN {l_neg} AND NOT {r_neg} THEN FALSE WHEN NOT {l_neg} AND {r_neg} THEN TRUE "
+        f"WHEN {l_neg} AND {r_neg} THEN {mag_lt} ELSE {mag_gt} END "
+        f"WHEN {l_int} AND NOT {r_int} THEN FALSE WHEN NOT {l_int} AND {r_int} THEN TRUE "
+        f"ELSE {lhs} > {rhs} END"
+    )
+
+
 def _prepare_deduped_import(con: DuckCon, req: LabelImportRequest, path: Path, store: ProjectStore) -> int:
     is_json = path.suffix.lower() in {".json", ".jsonl", ".ndjson"}
     src_ctx = (
@@ -109,7 +138,8 @@ def _prepare_deduped_import(con: DuckCon, req: LabelImportRequest, path: Path, s
         if is_json
         else open_source_sql(con, path, store)
     )
-    with src_ctx as (_, reader_sql):
+    with src_ctx as (_, raw_reader_sql):
+        reader_sql = _with_csv_all_varchar(raw_reader_sql)
         col_map = {str(r[0]).lower(): str(r[0]) for r in con.execute(f"DESCRIBE FROM {reader_sql}").fetchall()}
         uid_l_col, uid_r_col = col_map.get(req.uid_l_col.lower()), col_map.get(req.uid_r_col.lower())
         if not uid_l_col or not uid_r_col:
@@ -123,6 +153,7 @@ def _prepare_deduped_import(con: DuckCon, req: LabelImportRequest, path: Path, s
         norm_sl, norm_sr, note_expr = _resolve_import_source_and_note_exprs(col_map, req, store)
         total_raw = int((con.execute(f"SELECT COUNT(*) FROM {reader_sql}").fetchone() or (0,))[0])  # noqa: S608
         q_ul, q_ur = escape_identifier(uid_l_col), escape_identifier(uid_r_col)
+        sw_expr = _uid_gt_sql("raw_uid_l", "raw_uid_r")
         con.execute(
             f"CREATE OR REPLACE TEMP TABLE _fused_raw_labels AS "  # noqa: S608
             f"SELECT TRIM(CAST({q_ul} AS VARCHAR)) AS raw_uid_l, TRIM(CAST({q_ur} AS VARCHAR)) AS raw_uid_r, "
@@ -133,13 +164,7 @@ def _prepare_deduped_import(con: DuckCon, req: LabelImportRequest, path: Path, s
             f"CASE WHEN sw THEN raw_uid_r ELSE raw_uid_l END AS uid_l, "
             f"CASE WHEN sw THEN raw_src_l ELSE raw_src_r END AS src_r, "
             f"CASE WHEN sw THEN raw_uid_l ELSE raw_uid_r END AS uid_r, raw_score AS score, raw_note "
-            f"FROM (SELECT raw_src_l, raw_uid_l, raw_src_r, raw_uid_r, raw_score, raw_note, "
-            f"CASE WHEN raw_src_l > raw_src_r THEN TRUE WHEN raw_src_l < raw_src_r THEN FALSE "
-            f"WHEN TRY_CAST(raw_uid_l AS BIGINT) IS NOT NULL AND TRY_CAST(raw_uid_r AS BIGINT) IS NOT NULL "
-            f"THEN TRY_CAST(raw_uid_l AS BIGINT) > TRY_CAST(raw_uid_r AS BIGINT) "
-            f"WHEN TRY_CAST(raw_uid_l AS BIGINT) IS NOT NULL AND TRY_CAST(raw_uid_r AS BIGINT) IS NULL THEN FALSE "
-            f"WHEN TRY_CAST(raw_uid_l AS BIGINT) IS NULL AND TRY_CAST(raw_uid_r AS BIGINT) IS NOT NULL THEN TRUE "
-            f"ELSE raw_uid_l > raw_uid_r END AS sw "
+            f"FROM (SELECT raw_src_l, raw_uid_l, raw_src_r, raw_uid_r, raw_score, raw_note, {sw_expr} AS sw "
             f"FROM _fused_raw_labels WHERE raw_uid_l != '' AND raw_uid_r != '' AND NOT (raw_uid_l = raw_uid_r AND raw_src_l = raw_src_r))"
         )
         if conflict := con.execute(

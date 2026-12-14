@@ -178,3 +178,78 @@ describe('useJobProgressStore setStatus pending handling & activeJobId retention
     expect(progress()).toMatchObject({ status: 'queued', activeJobId: 'j_q', eta_s: 5, unitsDone: 2, unitsTotal: 4 });
   });
 });
+
+describe('useJobProgressStore timer cleanup & mergePending overwrite semantics', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(T0);
+    useJobProgressStore.getState().resetProgress();
+  });
+  afterEach(() => {
+    useJobProgressStore.getState().resetProgress();
+    vi.useRealTimers();
+  });
+
+  it('cancels active coalescing timer on clearPending and does not overwrite timer in same window', () => {
+    progress().updateProgress({ jobId: 'j1', progress: 0.1, status: 'running' });
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({ jobId: 'j1', progress: 0.2, status: 'running' });
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({ jobId: 'j1', progress: 0.3, status: 'done' });
+    expect(vi.getTimerCount()).toBe(0);
+
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({ jobId: 'j2', progress: 0.4, status: 'running' });
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({ jobId: 'j2', progress: 0.8, status: 'running' });
+    progress().updateProgress({ jobId: 'j2', progress: 0.85, status: 'running' });
+    expect(vi.getTimerCount()).toBe(1);
+
+    vi.advanceTimersByTime(220);
+    expect(progress().percentage).toBe(40);
+    vi.advanceTimersByTime(20);
+    expect(progress().percentage).toBe(85);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('keeps lower progress for done/queued and overwrites defined telemetry across two pending updates', () => {
+    progress().updateProgress({ jobId: 'j_keep_done', progress: 0.1, status: 'running' });
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({ jobId: 'j_keep_done', progress: 0.6, status: 'running' });
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({ jobId: 'j_keep_done', progress: 0.4, status: 'done' });
+    expect(progress()).toMatchObject({ status: 'done', percentage: 40 });
+
+    progress().updateProgress({ jobId: 'j_keep_q', progress: 0.1, status: 'running' });
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({
+      jobId: 'j_keep_q',
+      progress: 0.6,
+      status: 'running',
+      eta_s: 100,
+      step: 's1',
+      unitsDone: 1,
+      unitsTotal: 10,
+    });
+    vi.advanceTimersByTime(10);
+    progress().updateProgress({
+      jobId: 'j_keep_q',
+      progress: 0.1,
+      status: 'queued',
+      eta_s: 50,
+      step: 's2',
+      unitsDone: 4,
+      unitsTotal: 20,
+    });
+    vi.advanceTimersByTime(250);
+    expect(progress()).toMatchObject({
+      status: 'queued',
+      percentage: 10,
+      eta_s: 50,
+      step: 's2',
+      unitsDone: 4,
+      unitsTotal: 20,
+    });
+  });
+});

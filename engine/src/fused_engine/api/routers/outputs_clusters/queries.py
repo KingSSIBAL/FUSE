@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import math
 from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
@@ -70,18 +71,31 @@ def _build_scored_clusters_query(
     return f"{base_ctes} {select_body} ORDER BY tc.size DESC, tc.cluster_id", [threshold]
 
 
+def _finite_mw_sql(expr: str) -> str:
+    return f"CASE WHEN {expr} IS NULL THEN 0.0 WHEN isfinite(CAST({expr} AS DOUBLE)) THEN CAST({expr} AS DOUBLE) ELSE NULL END"
+
+
 def _page_edge_prob_sql(p_cols: Sequence[str]) -> tuple[str | None, str]:
     col_low = {c.lower(): c for c in p_cols}
     mw_col, mp_col = col_low.get("match_weight"), col_low.get("match_probability")
-    if mp_col and mw_col:
-        return (
-            mw_col,
-            f"LEAST(1.0, GREATEST(0.0, COALESCE(CAST(s.{escape_identifier(mp_col)} AS DOUBLE), 1.0 / (1.0 + POW(2.0, -COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0))))))",
-        )
-    if mp_col:
-        return None, f"LEAST(1.0, GREATEST(0.0, COALESCE(CAST(s.{escape_identifier(mp_col)} AS DOUBLE), 0.5)))"
-    if mw_col:
-        return mw_col, f"1.0 / (1.0 + POW(2.0, -COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0)))"
+    mp_fin = (
+        f"CASE WHEN isfinite(CAST(s.{escape_identifier(mp_col)} AS DOUBLE)) "
+        f"THEN LEAST(1.0, GREATEST(0.0, CAST(s.{escape_identifier(mp_col)} AS DOUBLE))) ELSE NULL END"
+        if mp_col
+        else None
+    )
+    mw_fin = (
+        f"CASE WHEN isfinite(CAST(s.{escape_identifier(mw_col)} AS DOUBLE)) "
+        f"THEN 1.0 / (1.0 + POW(2.0, -LEAST(60.0, GREATEST(-60.0, CAST(s.{escape_identifier(mw_col)} AS DOUBLE))))) ELSE NULL END"
+        if mw_col
+        else None
+    )
+    if mp_fin and mw_fin:
+        return mw_col, f"COALESCE({mp_fin}, {mw_fin}, 0.5::DOUBLE)"
+    if mp_fin:
+        return None, f"COALESCE({mp_fin}, 0.5::DOUBLE)"
+    if mw_fin:
+        return mw_col, f"COALESCE({mw_fin}, 0.5::DOUBLE)"
     return None, "1.0::DOUBLE"
 
 
@@ -103,7 +117,7 @@ def _page_edge_sql_parts(
 ) -> tuple[str | None, str, str, str]:
     p_cols, sp_ref, sp_l, sp_r = sp_info
     mw_col, mp_sql = _page_edge_prob_sql(p_cols)
-    mw_where = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) >= ? AND " if mw_col else ""
+    mw_where = f"{_finite_mw_sql(f's.{escape_identifier(mw_col)}')} >= ? AND " if mw_col else ""
     cte = (
         f"WITH page_members AS (SELECT CAST(c.cluster_id AS VARCHAR) AS cid, {m_uid} AS uid "  # noqa: S608
         f"FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) IN (SELECT UNNEST(?::VARCHAR[]))) "
@@ -228,11 +242,13 @@ def _build_cluster_edges_cte(
     tie_sql = _cluster_edge_tie_sql(p_cols, preferred_uid)
     if mw_col is not None:
         q_mw = escape_identifier(mw_col)
-        mw_ord = f"COALESCE(CAST(s.{q_mw} AS DOUBLE), 0.0) DESC, "
-        mw_where = f"COALESCE(CAST(s.{q_mw} AS DOUBLE), 0.0) >= ? AND "
+        s_mw_fin = _finite_mw_sql(f"s.{q_mw}")
+        e_mw_fin = f"CASE WHEN isfinite(CAST({q_mw} AS DOUBLE)) THEN CAST({q_mw} AS DOUBLE) ELSE NULL END"
+        mw_ord = f"{s_mw_fin} DESC NULLS LAST, "
+        mw_where = f"{s_mw_fin} >= ? AND "
         params: list[Any] = [cluster_id, threshold]
-        win_sql = f"COUNT(*) OVER ()::INT AS __fuse_cnt, ROUND(MIN(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_min_w, ROUND(MAX(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_max_w, ROUND(AVG(CAST({q_mw} AS DOUBLE)) OVER (), 4) AS __fuse_mean_w"
-        ord_cols = f"COALESCE(CAST({q_mw} AS DOUBLE), 0.0) ASC" + (f", {tie_sql}" if tie_sql else "")
+        win_sql = f"COUNT(*) OVER ()::INT AS __fuse_cnt, ROUND(MIN({e_mw_fin}) OVER (), 4) AS __fuse_min_w, ROUND(MAX({e_mw_fin}) OVER (), 4) AS __fuse_max_w, ROUND(AVG({e_mw_fin}) OVER (), 4) AS __fuse_mean_w"
+        ord_cols = f"COALESCE({e_mw_fin}, 0.0) ASC" + (f", {tie_sql}" if tie_sql else "")
         ord_sql = f" ORDER BY {ord_cols}"
     else:
         mw_ord, mw_where, params = "", "", [cluster_id]
@@ -282,9 +298,9 @@ def _query_cluster_edges_and_stats(
     n_p = len(p_cols)
     total_edges = int(arrow_tbl.column(n_p)[0].as_py() or 0)
     min_raw, max_raw, mean_raw = (arrow_tbl.column(n_p + i)[0].as_py() for i in (1, 2, 3))
-    min_w = float(min_raw) if min_raw is not None else None
-    max_w = float(max_raw) if max_raw is not None else None
-    mean_w = float(mean_raw) if mean_raw is not None else None
+    min_w = float(min_raw) if min_raw is not None and math.isfinite(float(min_raw)) else None
+    max_w = float(max_raw) if max_raw is not None and math.isfinite(float(max_raw)) else None
+    mean_w = float(mean_raw) if mean_raw is not None and math.isfinite(float(mean_raw)) else None
     edges = pa.Table.from_arrays(arrow_tbl.columns[:n_p], schema=pa.schema(list(arrow_tbl.schema)[:n_p])).to_pylist()
     return edges, total_edges, total_edges > 1000, min_w, max_w, mean_w
 
@@ -311,8 +327,8 @@ def _query_cluster_topology_edges(
         uid_col=c_uid_col,
     )
     mw_col, mp_sql = _page_edge_prob_sql(p_cols)
-    mw_ord = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) DESC, " if mw_col else ""
-    mw_where = f"COALESCE(CAST(s.{escape_identifier(mw_col)} AS DOUBLE), 0.0) >= ? AND " if mw_col else ""
+    mw_ord = f"{_finite_mw_sql(f's.{escape_identifier(mw_col)}')} DESC NULLS LAST, " if mw_col else ""
+    mw_where = f"{_finite_mw_sql(f's.{escape_identifier(mw_col)}')} >= ? AND " if mw_col else ""
     params: list[Any] = [cluster_id, threshold] if mw_col else [cluster_id]
     q = (
         f"WITH uid_set AS (SELECT DISTINCT {m_uid} AS uid FROM {q_tbl} c WHERE CAST(c.cluster_id AS VARCHAR) = ?) "  # noqa: S608

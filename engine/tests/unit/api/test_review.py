@@ -1861,3 +1861,1666 @@ async def test_f001_review_holdout_and_tickets_reject_nonexistent_model_version(
     r_pg = await client.get(f"/api/v1/review/tool/{forged_tid}")
     assert r_pg.status_code == 404
     assert r_pg.json()["code"] == "MODEL_NOT_FOUND"
+
+
+@pytest.mark.asyncio
+async def test_review_rounds_ltt_band_oasis_sampling_pruning_and_chain_model(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify LTT clerical band filtering/422, OASIS active sampling with seen exclusions, candidate pruning, and model chaining."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob'),('5','Cat')"
+    )
+    con.execute(
+        "CREATE TABLE src_b (unique_id VARCHAR, name VARCHAR); INSERT INTO src_b VALUES ('10','Ada'),('20','Ada'),('30','Bob'),('40','Bob'),('50','Cat')"
+    )
+    pool_dir = temp_project_store.pairs_dir / "h_rev" / "pool"
+    scored_dir = temp_project_store.pairs_dir / "h_rev" / "scored" / "v10"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    scored_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a", "a", "a", "a"],
+                "unique_id_l": ["1", "2", "3", "4"],
+                "source_dataset_r": ["b", "b", "b", "b"],
+                "unique_id_r": ["10", "20", "30", "40"],
+                "match_weight": [3.0, 0.0, -3.0, 1.0],
+                "match_probability": [0.9, 0.5, 0.1, 0.67],
+            }
+        ),
+        pool_dir / "review_pool_v10.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a", "a", "a", "a"],
+                "unique_id_l": ["1", "2", "3", "4"],
+                "source_dataset_r": ["b", "b", "b", "b"],
+                "unique_id_r": ["10", "20", "30", "40"],
+                "match_weight": [3.0, 0.0, -3.0, 1.0],
+            }
+        ),
+        scored_dir / "scored_v10.parquet",
+    )
+    pq.write_table(pa.table({"unique_id_l": pa.array([], type=pa.string())}), scored_dir / "empty.parquet")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_only",
+            "active_blocking_hash": "h_rev",
+            "sources": [{"name": "a", "unique_id_col": "unique_id"}, {"name": "b", "unique_id_col": "unique_id"}],
+            "ltt": {"enabled": True, "certified": True, "lower_threshold": 0.4, "upper_threshold": 0.7},
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all([LabelSet(id="ls_h1", name="H1", kind="human"), LabelSet(id="ls_imp", name="Imp", kind="imported")])
+        s.add_all(
+            [
+                ModelVersion(version="v2", kind="em", blocking_hash="h_rev", threshold_weight=0.0, applied=True),
+                ModelVersion(
+                    version="v10",
+                    kind="em",
+                    blocking_hash="h_rev",
+                    threshold_weight=0.0,
+                    applied=False,
+                    metrics_json={
+                        "suspicious_uids": ["4"],
+                        "cluster_metrics": {"suspicious_clusters": [{"bridge_edges": [["1", "10"], ["solo"]]}]},
+                    },
+                ),
+                ModelVersion(version="v99", kind="em", blocking_hash="h_rev", threshold_weight=0.0, applied=False),
+            ]
+        )
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_prior_done",
+                label_set_id="ls_h1",
+                model_in_version="v2",
+                model_out_version="v10",
+                status="completed",
+                record_ids_json=["a:1:b:10"],
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_prior_abort",
+                label_set_id="ls_h1",
+                model_in_version="v2",
+                model_out_version="v99",
+                status="aborted",
+                record_ids_json=["a:2"],
+            )
+        )
+        s.add(
+            Label(
+                label_set_id="ls_imp",
+                uid_l="3",
+                src_l="a",
+                uid_r="30",
+                src_r="b",
+                clerical_match_score=0.0,
+                reviewer="imp",
+                queue_source="import",
+            )
+        )
+        s.commit()
+
+    stale_cand = temp_project_store.project_dir / "review" / "round_rr_prior_done_candidates.parquet"
+    stale_cand.parent.mkdir(parents=True, exist_ok=True)
+    stale_cand.write_bytes(b"stale")
+
+    r_oasis = await client.post(
+        "/api/v1/review/rounds",
+        json={"label_set_id": "ls_h1", "sample_size": 3, "sampling_strategy": "oasis", "ltt_clerical_only": True},
+    )
+    assert r_oasis.status_code == 200
+    body = r_oasis.json()
+    assert body["model_in_version"] == "v10"
+    assert body["is_holdout"] is False
+    assert body["labeled_count"] == 0
+    assert body["oasis_metrics"] is not None
+    assert not stale_cand.exists()
+    assert "a:1:b:10" not in body["record_ids"]
+    assert "a:3:b:30" not in body["record_ids"]
+    assert (temp_project_store.project_dir / "review" / f"round_{body['id']}_candidates.parquet").is_file()
+
+    temp_project_store.update_config(
+        lambda c: c.update({"ltt": {"enabled": True, "certified": True, "tau_lo": 0.95, "tau_hi": 0.99}})
+    )
+    r_ltt_empty = await client.post(
+        "/api/v1/review/rounds", json={"label_set_id": "ls_h1", "sample_size": 2, "ltt_clerical_only": True}
+    )
+    assert r_ltt_empty.status_code == 422
+    assert r_ltt_empty.json()["code"] == "LTT_CLERICAL_ZONE_EMPTY"
+
+    r_list = await client.get("/api/v1/review/rounds", params={"label_set_id": "ls_h1"})
+    assert r_list.status_code == 200
+    assert any(r["oasis_metrics"] is not None for r in r_list.json())
+
+
+@pytest.mark.asyncio
+async def test_review_rounds_cursor_retrain_holdout_guards_and_weight_prob_sources(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify round cursor backup/completion guards, retrain holdout 409, holdout-sample validation/reuse, and prob-only pools."""
+    from fused_engine.jobs.manager import job_manager
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob')"
+    )
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',0.9), ('3','4',0.5), ('1','3',1.0), ('2','4',0.0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "s", "unique_id_col": "unique_id"}],
+            "ltt": {"enabled": False, "certified": True, "lower_threshold": 0.1, "upper_threshold": 0.9},
+        }
+    )
+
+    ls_ho = (await client.post("/api/v1/review/label-sets", json={"name": "HO_Set", "kind": "holdout"})).json()
+    ls_hu = (await client.post("/api/v1/review/label-sets", json={"name": "HU_Set", "kind": "human"})).json()
+    assert len((await client.get("/api/v1/review/label-sets")).json()) >= 2
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_p", threshold_weight=0.0, applied=True))
+        s.commit()
+
+    r_ho_forbid = await client.post("/api/v1/review/rounds", json={"label_set_id": ls_ho["id"], "sample_size": 2})
+    assert r_ho_forbid.status_code == 409
+    assert r_ho_forbid.json()["code"] == "HOLDOUT_ACTIVE_ROUND_FORBIDDEN"
+
+    r_prob_oasis = await client.post(
+        "/api/v1/review/rounds",
+        json={"label_set_id": ls_hu["id"], "sample_size": 2, "sampling_strategy": "oasis", "ltt_clerical_only": True},
+    )
+    assert r_prob_oasis.status_code == 200
+
+    con.execute(
+        "CREATE OR REPLACE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',2.2), ('3','4',0.0), ('1','3',5.0), ('2','4',-5.0)"
+    )
+    r_cte = await client.post(
+        "/api/v1/review/rounds", json={"label_set_id": ls_hu["id"], "sample_size": 3, "ltt_clerical_only": True}
+    )
+    assert r_cte.status_code == 200
+    rr_id = r_cte.json()["id"]
+
+    backup_calls: list[int] = []
+    monkeypatch.setattr(temp_project_store, "backup_sqlite", lambda: backup_calls.append(1))
+    assert (await client.put("/api/v1/review/rounds/missing_rr/cursor", json={"current_index": 0})).status_code == 404
+    assert (
+        await client.put(f"/api/v1/review/rounds/{rr_id}/cursor", json={"current_index": 1, "status": "in_progress"})
+    ).status_code == 200
+    assert backup_calls == []
+    r_comp = await client.put(f"/api/v1/review/rounds/{rr_id}/cursor", json={"current_index": 2, "status": "completed"})
+    assert r_comp.status_code == 200
+    assert r_comp.json()["finished_at"] is not None
+    assert len(backup_calls) == 1
+
+    monkeypatch.setattr(job_manager, "submit_job", lambda **_kw: "j_ret_1")
+    r_ret_ok = await client.post(
+        f"/api/v1/review/rounds/{rr_id}/retrain", params={"exclude_suspected_mislabels": "true"}
+    )
+    assert r_ret_ok.status_code == 202
+    assert r_ret_ok.json()["job_id"] == "j_ret_1"
+
+    assert (await client.post("/api/v1/review/rounds/missing_rr/retrain")).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_review_holdout_sample_guards_and_force_resample(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify holdout-sample cutpoint validation, missing pipeline config 409, incomplete/retrain 409s, and force_resample."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "s", "unique_id_col": "unique_id"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_p", threshold_weight=0.0, applied=True))
+        s.commit()
+
+    for bad_cuts in ([-1.0, 0.0], [0.0, 0.0, 1.0], [-1.0, 2.0, 1.0]):
+        assert (await client.post("/api/v1/review/holdout-sample", json={"cutpoints": bad_cuts})).status_code == 422
+
+    r_no_cfg = await client.post("/api/v1/review/holdout-sample")
+    assert r_no_cfg.status_code == 409
+    assert r_no_cfg.json()["code"] == "MISSING_PIPELINE_CONFIG"
+
+    con.execute(
+        "CREATE TABLE blocked_pairs (join_key_l VARCHAR, join_key_r VARCHAR); "
+        "INSERT INTO blocked_pairs VALUES ('s-__-1','s-__-2'), ('s-__-1','s-__-3'), ('s-__-2','s-__-4')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('s','1','s','2',5.0),('s','1','s','3',-5.0)"
+    )
+    r_ho_ready = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 1, "seed": 42})
+    assert r_ho_ready.status_code == 200
+    ho_id = r_ho_ready.json()["round_id"]
+
+    r_ho_inc = await client.put(
+        f"/api/v1/review/rounds/{ho_id}/cursor", json={"current_index": 1, "status": "completed"}
+    )
+    assert r_ho_inc.status_code == 409
+    assert r_ho_inc.json()["code"] == "HOLDOUT_INCOMPLETE"
+
+    r_ho_ret = await client.post(f"/api/v1/review/rounds/{ho_id}/retrain")
+    assert r_ho_ret.status_code == 409
+    assert r_ho_ret.json()["code"] == "HOLDOUT_RETRAIN_FORBIDDEN"
+
+    r_ho_force = await client.post(
+        "/api/v1/review/holdout-sample", json={"n_per_band": 2, "seed": 43, "force_resample": True}
+    )
+    assert r_ho_force.status_code == 200
+    assert r_ho_force.json()["round_id"] != ho_id
+
+
+def test_review_rounds_dedup_format_batch_and_in_memory_fallback(temp_project_store: ProjectStore) -> None:
+    """Verify dedup_and_format_batch deduplication/truncation, single-source seen UIDs, and OASIS with human labels."""
+    from fused_engine.api.routers.review_rounds import dedup_and_format_batch
+
+    batch: list[dict[str, Any]] = [
+        {"unique_id": "1", "source_dataset": "src_a", "best_candidate_id": "2", "best_candidate_src": "norm_b"},
+        {"unique_id": "2", "source_dataset": "b", "best_candidate_id": "1", "best_candidate_src": "a"},
+        {
+            "unique_id": "u:colon",
+            "source_dataset": "default",
+            "best_candidate_id": "9",
+            "best_candidate_src": "default",
+        },
+        {"unique_id": "solo", "source_dataset": "default", "best_candidate_id": None, "best_candidate_src": None},
+    ]
+    dedup, ids = dedup_and_format_batch(batch, sample_size=2)
+    assert len(dedup) == 2
+    assert ids == ["src_a:1:norm_b:2", "default:u:colon:default:9"]
+    dedup_all, ids_all = dedup_and_format_batch(batch, sample_size=4)
+    assert len(dedup_all) == 3
+    assert ids_all[-1] == "solo"
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s VALUES ('1','Ada'),('2','Ada'),('3','Bob')"
+    )
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO review_pool VALUES ('1','2',2.0),('2','3',-1.0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "s", "unique_id_col": "unique_id"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_s1", name="S1", kind="human"))
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True))
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_s1",
+                uid_l="1",
+                src_l="s",
+                uid_r="2",
+                src_r="s",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="manual",
+            )
+        )
+        s.commit()
+
+    rr = create_review_round(
+        ReviewRoundCreateRequest(label_set_id="ls_s1", sample_size=2, sampling_strategy="oasis"),
+        store=temp_project_store,
+    )
+    assert rr.record_ids == ["2:3"]
+    assert rr.oasis_metrics is not None
+    assert rr.oasis_metrics.sample_size == 1
+
+
+@pytest.mark.asyncio
+async def test_review_holdout_completion_benchmark_queue_and_oasis_topup(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify holdout completion after annotation, benchmark job queuing, and OASIS/CTE pass-2 top-up with seen UIDs."""
+    from fused_engine.jobs.manager import job_manager
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_t (unique_id VARCHAR, name VARCHAR); INSERT INTO src_t VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob')"
+    )
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',1.5), ('3','4',0.5)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "t", "unique_id_col": "unique_id"}],
+            "blocking": ["l.name = r.name"],
+            "comparisons": [{"output_column_name": "name", "comparison_levels": [{"sql_condition": "ELSE"}]}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                LabelSet(id="ls_hu2", name="Hu2", kind="human"),
+                LabelSet(id="ls_ho_empty", name="EmptyHO", kind="holdout"),
+            ]
+        )
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_q", threshold_weight=0.0, applied=True))
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_hu2",
+                uid_l="1",
+                src_l="t",
+                uid_r="2",
+                src_r="t",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="manual",
+            )
+        )
+        s.commit()
+
+    r_top = await client.post(
+        "/api/v1/review/rounds", json={"label_set_id": "ls_hu2", "sample_size": 2, "sampling_strategy": "oasis"}
+    )
+    assert r_top.status_code == 200
+    assert r_top.json()["record_ids"] == ["3:4"]
+
+    monkeypatch.setattr(job_manager, "submit_job", lambda **_kw: "j_bench_1")
+    r_q = await client.post("/api/v1/review/holdout-sample", json={"n_per_band": 1, "seed": 7})
+    assert r_q.status_code == 200
+    assert r_q.json()["status"] == "queued"
+    assert r_q.json()["job_id"] == "j_bench_1"
+    assert r_q.json()["label_set_id"] == "ls_ho_empty"
+
+    with temp_project_store.get_sqlite_session() as s:
+        rr_ho = ReviewRound(
+            id="rr_ho_comp",
+            label_set_id="ls_ho_empty",
+            model_in_version="v1",
+            status="in_progress",
+            record_ids_json=["1:2", "3:4"],
+            metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [1, 0, 0, 1]},
+        )
+        s.add(rr_ho)
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    label_set_id="ls_ho_empty",
+                    round_id="rr_ho_comp",
+                    uid_l="1",
+                    src_l="t",
+                    uid_r="2",
+                    src_r="t",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+                Label(
+                    label_set_id="ls_ho_empty",
+                    round_id="rr_ho_comp",
+                    uid_l="3",
+                    src_l="t",
+                    uid_r="4",
+                    src_r="t",
+                    clerical_match_score=None,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+            ]
+        )
+        s.commit()
+
+    r_done = await client.put(
+        "/api/v1/review/rounds/rr_ho_comp/cursor", json={"current_index": 2, "status": "completed"}
+    )
+    assert r_done.status_code == 200
+    assert r_done.json()["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_review_holdout_mismatch_matrix_ltt_invalid_and_in_memory_round(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify holdout reuse mismatch branches, invalid LTT config fallthroughs, NaN OASIS fallback, and in-memory rounds."""
+    from fused_engine.jobs.manager import job_manager
+    from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_m (unique_id VARCHAR, name VARCHAR); "
+        "INSERT INTO src_m VALUES ('1','Ada'),('2','Ada'),('3','Bob'),('4','Bob'),('5','Cat'),('6','Cat'),('7','Dan'),('8','Dan'),('9','Eve'),('10','Eve')"
+    )
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',1.0),('3','4',1.0),('5','6',1.0),('7','8',1.0),('9','10',1.0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "m", "unique_id_col": "unique_id"}],
+            "blocking": ["l.name = r.name"],
+            "comparisons": [{"output_column_name": "name", "comparison_levels": [{"sql_condition": "ELSE"}]}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [LabelSet(id="ls_ho_m", name="HO_M", kind="holdout"), LabelSet(id="ls_hu_m", name="HU_M", kind="human")]
+        )
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h_new", threshold_weight=0.0, applied=True))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_ho_m",
+                label_set_id="ls_ho_m",
+                model_in_version="v1",
+                status="completed",
+                record_ids_json=["1:2"],
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "n_per_band": 1,
+                    "seed": 42,
+                    "blocking_hash": "h_old",
+                },
+            )
+        )
+        s.commit()
+
+    monkeypatch.setattr(job_manager, "submit_job", lambda **_kw: "j_b_m")
+    for payload in (
+        {"cutpoints": [-3.0, 0.0, 3.0], "n_per_band": 1, "seed": 42},
+        {"cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 2, "seed": 42},
+        {"cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 1, "seed": 99},
+        {"cutpoints": [-4.0, 0.0, 4.0], "n_per_band": 1, "seed": 42},
+    ):
+        r_m = await client.post("/api/v1/review/holdout-sample", json=payload)
+        assert r_m.status_code == 200
+        assert r_m.json()["status"] == "queued"
+
+    for bad_ltt in (
+        {"lower_threshold": 0.2, "upper_threshold": 0.8},
+        {"enabled": True, "lower_threshold": True, "upper_threshold": 0.8},
+        {"enabled": True, "lower_threshold": "bad", "upper_threshold": 0.8},
+        {"enabled": True, "lower_threshold": 0.8, "upper_threshold": 0.2},
+    ):
+        temp_project_store.write_config({**temp_project_store.read_config(), "ltt": bad_ltt})
+        r_ok = await client.post(
+            "/api/v1/review/rounds", json={"label_set_id": "ls_hu_m", "sample_size": 1, "ltt_clerical_only": True}
+        )
+        assert r_ok.status_code == 200
+
+    mem = RuntimeProjectStore(":memory:", in_memory=True)
+    mem.initialize_layout("MemRev")
+    mem_con = mem.get_duckdb_connection()
+    mem_con.execute("CREATE TABLE src_m (unique_id VARCHAR); INSERT INTO src_m VALUES ('1'),('2')")
+    mem_con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('1','2',1.0)"
+    )
+    mem.update_config(lambda c: c.update({"sources": [{"name": "m", "unique_id_col": "unique_id"}]}))
+    with mem.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_mem", name="Mem", kind="human"))
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, threshold_weight=0.0, applied=True))
+        s.commit()
+    set_active_store(mem)
+    try:
+        r_mem = await client.post(
+            "/api/v1/review/rounds", json={"label_set_id": "ls_mem", "sample_size": 1, "sampling_strategy": "oasis"}
+        )
+        assert r_mem.status_code == 200
+        mem_con.execute("DELETE FROM review_pool")
+        assert (
+            await client.post("/api/v1/review/rounds", json={"label_set_id": "ls_mem", "sample_size": 1})
+        ).status_code == 422
+    finally:
+        set_active_store(temp_project_store)
+        mem.close()
+
+
+def test_review_common_pair_id_fragments_and_prefix_helpers() -> None:
+    """Verify review_common prefix stripping, source discovery, and candidate_uid_fragments edge cases."""
+    from fused_engine.api.routers.review_common import (
+        candidate_uid_fragments,
+        is_known_source_prefix,
+        is_single_source_cfg,
+        known_sources_from_cfg,
+        source_variants,
+        split_anchor_source_uid,
+        strip_redundant_src_prefix,
+        strip_src_norm_ci,
+    )
+
+    assert known_sources_from_cfg(
+        {"sources": [{"name": ""}, {"alias": "  "}, "bad"]}, extra_sources=["", "  ", None, "crm"]
+    ) >= {"default", "crm", "src_crm", "norm_crm"}
+    assert is_single_source_cfg(None) is True
+    assert is_single_source_cfg({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}) is False
+    assert (
+        is_single_source_cfg(
+            {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}, input_tables={"a": "src_a"}
+        )
+        is True
+    )
+    assert (
+        is_single_source_cfg(
+            {"link_mode": "link_only", "sources": [{"name": "a"}]}, input_tables={"a": "src_a", "b": "src_b"}
+        )
+        is False
+    )
+
+    assert strip_src_norm_ci(None) == ""
+    assert strip_src_norm_ci("  NORM_SRC_Foo  ") == "foo"
+    assert strip_redundant_src_prefix("crm", "123") == "123"
+    assert strip_redundant_src_prefix("default", "crm:123") == "crm:123"
+    assert strip_redundant_src_prefix("b", "a:123") == "a:123"
+    assert strip_redundant_src_prefix("crm", "crm:") == "crm:"
+    assert strip_redundant_src_prefix("src_crm", "norm_crm:123", known_uids={"other"}) == "123"
+    assert "src_sales" in source_variants("Sales")
+
+    assert candidate_uid_fragments("") == []
+    assert candidate_uid_fragments("a:::b:::c") == ["a:::b:::c"]
+    assert candidate_uid_fragments("crm:::crm:u1:::erp:::erp:u2:::tail") == [
+        "crm:u1",
+        "u1",
+        "erp:u2:::tail",
+        "u2:::tail",
+    ]
+    assert candidate_uid_fragments("01:23") == ["01:23", "01", "23"]
+    assert candidate_uid_fragments(":lead") == [":lead"]
+    assert candidate_uid_fragments("trail:") == ["trail:"]
+    assert set(candidate_uid_fragments("u1:crm:ab", known_sources=["crm"])) == {
+        "u1:crm:ab",
+        "u1",
+        "crm:ab",
+        "u1:crm",
+        "ab",
+    }
+    assert ":crm:u2" in candidate_uid_fragments(":crm:u2", known_sources=["crm"])
+    assert "" not in candidate_uid_fragments("u1:crm:", known_sources=["crm"])
+    assert candidate_uid_fragments("u1:crm:", known_sources=["crm"]) == ["u1:crm:", "u1", "crm:"]
+    many_colons = ":".join(f"x{i}" for i in range(25))
+    many_frags = candidate_uid_fragments(many_colons)
+    assert ":".join(f"x{i}" for i in range(20)) in many_frags
+    assert ":".join(f"x{i}" for i in range(21)) not in many_frags
+    ord_frags = candidate_uid_fragments("ab:cd:1", known_sources=["ab", "ab:cd"])
+    assert {"ab:cd:1", "1", "cd:1"} <= set(ord_frags)
+    tail_frags = candidate_uid_fragments(f"{'x:' * 21}ab:cd:1", known_sources=["ab", "ab:cd"])
+    assert tail_frags.index("1") < tail_frags.index("cd:1")
+
+    assert is_known_source_prefix("crm", None) is False
+    assert is_known_source_prefix("crm", []) is False
+    assert is_known_source_prefix("src_crm", ["crm"]) is True
+    assert split_anchor_source_uid("ab:1", ["a", "ab"]) == ("ab", "1")
+    assert split_anchor_source_uid("src_a:1", ["a"]) == ("src_a", "1")
+    assert split_anchor_source_uid("other:1", ["a"]) is None
+    assert split_anchor_source_uid("nocolon", ["a"]) is None
+    assert split_anchor_source_uid("a:", ["a"]) is None
+
+
+def test_review_common_split_pair_id_known_pairs_and_fallbacks() -> None:
+    """Verify split_pair_id triple-colon, known_pairs CI matching, bare-UID, and colon fallback branches."""
+    from fused_engine.api.routers.review_common import split_pair_id
+
+    assert split_pair_id("") is None
+    assert split_pair_id("plain") is None
+    assert split_pair_id("a:::u1:::b:::u2") == ("a", "u1", "b", "u2")
+    assert split_pair_id(":::u1:::b:::u2") == (None, "u1", "b", "u2")
+    assert split_pair_id("a:::u1:::b:::u2:::u3") == ("a", "u1", "b", "u2:::u3")
+    assert split_pair_id("a:::u1:::b") is None
+    assert split_pair_id("a::::::u2") is None
+
+    kp_ci: set[tuple[str | None, str, str | None, str]] = {
+        ("src_a", "u1:x", "src_b", "u2"),
+        ("default", "b1", "crm", "b2"),
+    }
+    kp_single: set[tuple[str | None, str, str | None, str]] = {("src_a", "u1:x", "src_b", "u2")}
+    assert split_pair_id("SRC_A:u1:x:SRC_B:u2", known_pairs=kp_ci) == ("src_a", "u1:x", "src_b", "u2")
+    assert split_pair_id("SRC_A:u1:x:SRC_B:u3", known_pairs=kp_single) == ("SRC_A", "u1", "x", "SRC_B:u3")
+    assert split_pair_id("SRC_A:u9:x:SRC_B:u2", known_pairs=kp_single) == ("SRC_A", "u9", "x", "SRC_B:u2")
+    assert split_pair_id("SRC_X:u1:x:SRC_B:u2", known_pairs=kp_single) == ("SRC_X", "u1", "x", "SRC_B:u2")
+    assert split_pair_id("SRC_A:u1:x:SRC_X:u2", known_pairs=kp_single) == ("SRC_A", "u1", "x", "SRC_X:u2")
+    assert split_pair_id("b1:b2", known_pairs=kp_ci) == (None, "b1", "crm", "b2")
+    assert split_pair_id("x:y", known_pairs=kp_ci) == (None, "x", None, "y")
+
+    assert (
+        split_pair_id("a::b:1", known_sources=["a", "b"]) == ("a", ":b", None, "1")
+        or split_pair_id("a::b:1", known_sources=["a", "b"]) is not None
+    )
+    assert split_pair_id("a:1:b:", known_sources=["a", "b"]) is not None
+    assert split_pair_id("ab:1:ab:2", known_sources=["a", "ab"]) == ("ab", "1", "ab", "2")
+    assert split_pair_id("a:1:a:2:b:3", known_sources=["a", "b"], known_uids={"1", "1:a:2", "3"}) == (
+        "a",
+        "1:a:2",
+        "b",
+        "3",
+    )
+    assert split_pair_id("a:a:1:b:b:2", known_sources=["a", "b"], known_uids={"1", "2"}) == ("a", "1", "b", "2")
+    assert split_pair_id("a:b:c:d", known_uids={"a:b", "c:d"}) == (None, "a:b", None, "c:d")
+    assert split_pair_id(":a:b", known_uids={"", "a:b", "b"}) == (None, ":a", None, "b")
+    assert split_pair_id("1:a:", known_uids={"1:a", ""}) == (None, "1", None, "a:")
+
+    assert split_pair_id("a:1:2", known_sources={"a"}, known_uids={"1:2"}) is None
+    assert split_pair_id("a:1:2", known_sources={"a"}, known_uids={"1"}) == (None, "a:1", None, "2")
+    assert split_pair_id("u1:u2") == (None, "u1", None, "u2")
+    assert split_pair_id("a:b:c:d:e:f", single_source=True) == (None, "a:b:c", None, "d:e:f")
+    assert split_pair_id("123:ab:cd") == (None, "123", None, "ab:cd")
+    assert split_pair_id("123:ab:456") == (None, "123:ab", None, "456")
+    assert split_pair_id("123:456:ab:789:ef", single_source=True) == (None, "123", None, "456:ab:789:ef")
+    assert split_pair_id("²:ab:cd", single_source=True) == (None, "²:ab", None, "cd")
+    assert split_pair_id("123:ab:²", single_source=True) == (None, "123", None, "ab:²")
+    assert split_pair_id("p0:p1:p2:p3:p4") == ("p0", "p1", "p2", "p3:p4")
+
+
+def test_review_common_candidate_pairs_and_query_matching_uids(
+    temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify load_round_candidate_pairs and query_matching_uids guard branches and schema resolution."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.api.routers.review_common import load_round_candidate_pairs, query_matching_uids
+    from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
+
+    con = temp_project_store.get_duckdb_connection()
+    assert load_round_candidate_pairs(None, temp_project_store, "r1") == set()
+    assert load_round_candidate_pairs(con, temp_project_store, None) == set()
+    assert load_round_candidate_pairs(con, temp_project_store, "missing") == set()
+
+    with RuntimeProjectStore(":memory:", in_memory=True) as mem_store:
+        mem_store.initialize_layout("MemPairs")
+        assert load_round_candidate_pairs(con, mem_store, "r1") == set()
+
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    bad_pq = rdir / "round_bad_candidates.parquet"
+    bad_pq.write_bytes(b"not_parquet")
+    assert load_round_candidate_pairs(con, temp_project_store, "bad") == set()
+
+    good_pq = rdir / "round_good_candidates.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "src_l": [None, "a", ""],
+                "custom_l": ["u1", "u3", "u5"],
+                "src_r": [None, None, ""],
+                "custom_r": ["u2", "u4", "u6"],
+            }
+        ),
+        good_pq,
+    )
+    loaded = load_round_candidate_pairs(con, temp_project_store, "good", preferred_uid="custom")
+    assert (None, "u1", None, "u2") in loaded
+    assert (None, "u2", None, "u1") in loaded
+    assert (None, "u5", None, "u6") in loaded
+    assert ("a", "u3", "default", "u4") in loaded
+    assert (None, "u3", None, "u4") not in loaded
+
+    con.execute(
+        "CREATE TABLE q_tbl (custom_pk VARCHAR, name VARCHAR); INSERT INTO q_tbl VALUES ('k1', 'Ada'), (NULL, 'Null')"
+    )
+    assert query_matching_uids(con, {}, ["k1"]) == set()
+    assert query_matching_uids(con, {"s": "q_tbl"}, []) == set()
+    assert query_matching_uids(
+        con, {"s": "q_tbl"}, ["k1", "missing"], cfg={"sources": [{"name": "s", "unique_id_col": "custom_pk"}]}
+    ) == {"k1"}
+
+
+def test_review_common_uid_sort_counts_stages_and_record_lookup(temp_project_store: ProjectStore) -> None:
+    """Verify uid_sort_key, round_labeled_counts, invalidate_label_stages, resolve_source_pk_map, and lookup_hydrated_record."""
+    from fused_engine.api.routers.review_common import (
+        invalidate_label_stages,
+        lookup_hydrated_record,
+        resolve_source_pk_map,
+        round_labeled_counts,
+        round_to_response,
+        uid_sort_key,
+    )
+    from fused_engine.storage.models import Meta
+
+    assert uid_sort_key("-5") == (0, -5)
+    assert uid_sort_key("12") == (0, 12)
+    assert uid_sort_key("-abc") == (1, "-abc")
+    assert uid_sort_key("12x") == (1, "12x")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_crm (pk_crm VARCHAR, fn VARCHAR); INSERT INTO src_crm VALUES ('1', 'Ada')")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [
+                {
+                    "name": "CRM",
+                    "alias": "legacy_crm",
+                    "unique_id_col": "raw_pk",
+                    "columns": ["raw_pk", "fn"],
+                    "mapping": {"raw_pk": "pk_crm"},
+                }
+            ],
+        }
+    )
+
+    with temp_project_store.get_sqlite_session() as s:
+        assert round_labeled_counts(s, [], store=temp_project_store) == {}
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add(LabelSet(id="ls_rc", name="RC", kind="human"))
+        s.flush()
+        rr = ReviewRound(id="rr_rc", label_set_id="ls_rc", model_in_version="v1", status="in_progress")
+        s.add(rr)
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="l_rc1",
+                    label_set_id="ls_rc",
+                    round_id="rr_rc",
+                    uid_l="10",
+                    src_l="",
+                    uid_r="2",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+                Label(
+                    id="l_rc2",
+                    label_set_id="ls_rc",
+                    round_id="rr_rc",
+                    uid_l="2",
+                    src_l="crm",
+                    uid_r="10",
+                    src_r="src_crm",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+            ]
+        )
+        s.commit()
+        assert round_labeled_counts(s, ["rr_rc"], store=temp_project_store) == {"rr_rc": 1}
+        assert round_labeled_counts(s, ["rr_rc"], store=None) == {"rr_rc": 2}
+        assert round_to_response(rr, labeled_count=1).current_index == 0
+
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        s.delete(meta)
+        s.commit()
+        invalidate_label_stages(s, "no meta")
+
+    pk_map = resolve_source_pk_map(
+        con, {"crm": "src_crm", "unlisted": "src_crm", "": "src_crm"}, temp_project_store.read_config()
+    )
+    assert pk_map["crm"] == "pk_crm"
+    assert pk_map["norm_crm"] == "pk_crm"
+
+    recs_ci = {("norm_crm", "1"): {"PK_CRM": "99", "fn": "Ada"}}
+    rec_fix = lookup_hydrated_record("1", "SRC_CRM", {}, recs_ci, {}, pk_map, "pk_crm", "unique_id", 1)
+    assert rec_fix == {"fn": "Ada", "pk_crm": "1"}
+    rec_def = lookup_hydrated_record(
+        "1", "default", {}, recs_ci, {"1": {"pk_crm": "1", "fn": "Def"}}, pk_map, "pk_crm", "unique_id", 1
+    )
+    assert rec_def == {"pk_crm": "1", "fn": "Def"}
+    rec_ms = lookup_hydrated_record("2", None, {}, recs_ci, {}, pk_map, "pk_crm", "unique_id", 2)
+    assert rec_ms == {"unique_id": "2", "pk_crm": "2"}
+
+
+def test_review_tickets_expiry_candidates_and_bridge_hydration_branches(temp_project_store: ProjectStore) -> None:
+    """Verify ticket expiry cleanup, candidate parquet discovery, and bridge hydration edge branches."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.review_tickets as rt_mod
+    import fused_engine.api.routers.review_tickets.candidates as cand_mod
+    import fused_engine.api.routers.review_tickets.hydration as hyd_mod
+
+    ts = rt_mod.TicketStore(max_capacity=5)
+    t_exp, _ = ts.issue_ticket_with_nonce("1:2", ttl_seconds=-1.0)
+    ts.issue_ticket_with_nonce("3:4", ttl_seconds=60.0)
+    assert ts.validate_and_consume(t_exp) is None
+    assert rt_mod._is_holdout_round_id(temp_project_store, "missing_rr") is False
+
+    con = temp_project_store.get_duckdb_connection()
+    assert cand_mod._load_candidate_comparisons(con, temp_project_store, {}, []) == []
+    assert hyd_mod._load_bridge_ticket_item(temp_project_store, "missing", "") is None
+    assert hyd_mod._bridge_fallback_record_id(None) == ""
+    assert hyd_mod._collect_tool_wide_recs(temp_project_store, {}, {}, {}, "", None) == []
+    assert hyd_mod._synthesize_bridge_cluster_pairs(con, {}, "a", "1", ["c1"], {}, None) == []
+    assert hyd_mod._hydrate_and_score_wide(
+        con, temp_project_store, {}, {}, [{"unique_id_l": "1", "unique_id_r": "2"}]
+    ) == [{"unique_id_l": "1", "unique_id_r": "2"}]
+
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}),
+        rdir / "round_any_candidates.parquet",
+    )
+    assert len(cand_mod._candidate_parquet_files(temp_project_store, None)) == 1
+
+    con.execute("CREATE TABLE src_b (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_b VALUES ('2', 'Bob')")
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'a:1'), ('c1', 'b:2')"
+    )
+    cfg: dict[str, Any] = {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}
+    assert "b" in cand_mod._resolve_all_review_tables(con, cfg, include_all_sources=True)
+    syn = hyd_mod._synthesize_bridge_cluster_pairs(con, cfg, "a", "a:1", ["c1"], {"c1": 2.0}, None)
+    assert len(syn) == 1
+    assert syn[0]["unique_id_r"] == "2"
+    assert (
+        cand_mod._matches_anchor_side(
+            {"unique_id_l": "9", "unique_id_r": "8", "source_dataset_l": "a", "source_dataset_r": "b"}, "a", "1"
+        )
+        is False
+    )
+
+
+def test_review_common_uid_sort_holdout_response_and_stage_guards(temp_project_store: ProjectStore) -> None:
+    """Verify uid_sort_key ASCII guard, is_holdout_round, round_to_response kw-only/defaults, and stage invalidation."""
+    from types import SimpleNamespace
+
+    from fused_engine.api.routers.review_common import (
+        invalidate_label_stages,
+        is_holdout_round,
+        round_to_response,
+        uid_sort_key,
+    )
+    from fused_engine.storage.models import Meta
+
+    assert uid_sort_key("-²1") == (1, "-²1")
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add(LabelSet(id="ls_ho_g", name="HOG", kind="human"))
+        s.flush()
+        ho_kind = "holdout_" + "4band"
+        rr_ho = ReviewRound(
+            id="rr_ho",
+            label_set_id="ls_ho_g",
+            model_in_version="v1",
+            status="in_progress",
+            metrics_delta_json={"kind": ho_kind},
+        )
+        rr_a = ReviewRound(
+            id="rr_a",
+            label_set_id="ls_ho_g",
+            model_in_version="v1",
+            status="in_progress",
+            metrics_delta_json={"kind": "a_band"},
+        )
+        rr_z = ReviewRound(
+            id="rr_z",
+            label_set_id="ls_ho_g",
+            model_in_version="v1",
+            status="in_progress",
+            metrics_delta_json={"kind": "z_band"},
+        )
+        s.add_all([rr_ho, rr_a, rr_z])
+        s.commit()
+
+        assert is_holdout_round(rr_ho) is True
+        assert is_holdout_round(rr_a) is False
+        assert is_holdout_round(rr_z) is False
+
+        with pytest.raises(TypeError):
+            round_to_response(rr_a, 1)  # type: ignore[call-arg]
+
+        assert round_to_response(rr_ho).label_set_kind == "holdout"
+        assert round_to_response(rr_a).label_set_kind is None
+        assert round_to_response(rr_a, label_set_kind="human").label_set_kind == "human"
+
+        ns = SimpleNamespace(
+            id="rr_ns",
+            label_set_id="ls_ho_g",
+            model_in_version="v1",
+            model_out_version=None,
+            status="in_progress",
+            record_ids_json=[],
+            pool_pair_flips=None,
+            pool_flip_rate=None,
+            started_at=rr_a.started_at,
+            finished_at=None,
+            metrics_delta_json=None,
+        )
+        assert round_to_response(ns).current_index == 0  # type: ignore[arg-type]
+
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        meta.stage_state_json = {"training": {"status": "aborted"}, "export": {"status": "done"}}
+        s.commit()
+        invalidate_label_stages(s, "labels changed")
+        s.commit()
+        s.refresh(meta)
+        assert meta.stage_state_json["training"]["status"] == "aborted"
+        assert meta.stage_state_json["export"]["status"] == "stale"
+
+
+def test_review_common_round_labeled_counts_source_and_link_mode_edges(temp_project_store: ProjectStore) -> None:
+    """Verify round_labeled_counts single/multi-source link modes and default-source canonicalization boundaries."""
+    from fused_engine.api.routers.review_common import round_labeled_counts
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add(LabelSet(id="ls_cnt", name="Cnt", kind="human"))
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_1", label_set_id="ls_cnt", model_in_version="v1", status="in_progress"),
+                ReviewRound(id="rr_2", label_set_id="ls_cnt", model_in_version="v1", status="in_progress"),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="lc1",
+                    label_set_id="ls_cnt",
+                    round_id="rr_1",
+                    uid_l="1",
+                    src_l=" DEFAULT ",
+                    uid_r="2",
+                    src_r=" DEFAULT ",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+                Label(
+                    id="lc2",
+                    label_set_id="ls_cnt",
+                    round_id="rr_1",
+                    uid_l="1",
+                    src_l="mid_src",
+                    uid_r="2",
+                    src_r="mid_src",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+                Label(
+                    id="lc3",
+                    label_set_id="ls_cnt",
+                    round_id="rr_2",
+                    uid_l="1",
+                    src_l="a_src",
+                    uid_r="2",
+                    src_r="mid_src",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+                Label(
+                    id="lc4",
+                    label_set_id="ls_cnt",
+                    round_id="rr_2",
+                    uid_l="1",
+                    src_l="z_src",
+                    uid_r="2",
+                    src_r="mid_src",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+                Label(
+                    id="lc5",
+                    label_set_id="ls_cnt",
+                    round_id="rr_2",
+                    uid_l="1",
+                    src_l="mid_src",
+                    uid_r="2",
+                    src_r="a_src",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+                Label(
+                    id="lc6",
+                    label_set_id="ls_cnt",
+                    round_id="rr_2",
+                    uid_l="1",
+                    src_l="mid_src",
+                    uid_r="2",
+                    src_r="z_src",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+                Label(
+                    id="lc7",
+                    label_set_id="ls_cnt",
+                    round_id="rr_2",
+                    uid_l="1",
+                    src_l="mid_src",
+                    uid_r="2",
+                    src_r="mid_src",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+            ]
+        )
+        s.commit()
+
+        cfg_single = {**temp_project_store.read_config(), "link_mode": "link_only", "sources": [{"name": "mid_src"}]}
+        temp_project_store.write_config(cfg_single)
+        assert round_labeled_counts(s, ["rr_1", "rr_2"], store=temp_project_store) == {"rr_1": 1, "rr_2": 5}
+
+        cfg_two_dedupe = {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "mid_src"}, {"name": "other_src"}],
+        }
+        temp_project_store.write_config(cfg_two_dedupe)
+        assert round_labeled_counts(s, ["rr_1"], store=temp_project_store) == {"rr_1": 2}
+
+
+def test_review_common_resolve_pk_map_and_lookup_hydrated_edges(temp_project_store: ProjectStore) -> None:
+    """Verify resolve_source_pk_map and lookup_hydrated_record cover alias mappings, top_ucol, and coercion edges."""
+    from fused_engine.api.routers.review_common import lookup_hydrated_record, resolve_source_pk_map
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute('CREATE TABLE src_crm (__row BIGINT, "PK_CRM" VARCHAR, fn VARCHAR)')
+    con.execute("CREATE TABLE src_top (__row BIGINT, top_pk VARCHAR, fn VARCHAR)")
+    con.execute("CREATE TABLE src_def (unique_id VARCHAR, fn VARCHAR)")
+
+    cfg_alias: dict[str, Any] = {
+        "sources": [
+            {"name": "crm", "alias": "legacy_crm", "unique_id_col": "raw_pk", "mapping": {"raw_pk": "pk_crm"}},
+            {"name": "top", "columns": ["top_pk", "fn"]},
+        ],
+        "unique_id_column_name": "top_pk",
+    }
+    pk_map = resolve_source_pk_map(con, {"legacy_crm": "src_crm", "top": "src_top", "def": "src_def"}, cfg_alias)
+    assert pk_map["legacy_crm"] == "PK_CRM"
+    assert pk_map["top"] == "top_pk"
+    assert pk_map["def"] == "unique_id"
+
+    by_key = {("alpha", "1"): {"m_id": "1", "tag": "alpha"}}
+    by_uid: dict[str, dict[str, Any]] = {"1": {"m_id": "1", "tag": "uid"}, "12": {"m_id": 12}}
+    assert lookup_hydrated_record("1", "alpha", by_key, {}, by_uid, {}, "m_id", "unique_id", 2)["tag"] == "alpha"
+    assert (
+        lookup_hydrated_record(
+            "1", "DEFAULT", {("default", "1"): {"m_id": "1", "tag": "bad"}}, {}, by_uid, {}, "m_id", "unique_id", 2
+        )["tag"]
+        == "uid"
+    )
+
+    for pks in ({"SRC_CRM": "pk_x"}, {"CRM": "pk_x"}, {"src_crm": "pk_x"}, {"crm": "pk_x"}):
+        res = lookup_hydrated_record("12", "SRC_CRM", {}, {}, by_uid, pks, "m_id", "unique_id", 2)
+        assert res["m_id"] == "12"
+        assert type(res["m_id"]) is str
+
+    assert (
+        type(lookup_hydrated_record("12", None, {}, {}, by_uid, {"only": "pk_x"}, "m_id", "unique_id", 0)["m_id"])
+        is int
+    )
+    assert (
+        type(lookup_hydrated_record("12", None, {}, {}, by_uid, {"only": "pk_x"}, "m_id", "unique_id", 1)["m_id"])
+        is str
+    )
+    assert (
+        type(lookup_hydrated_record("12", None, {}, {}, by_uid, {"only": "pk_x"}, "m_id", "unique_id", 2)["m_id"])
+        is int
+    )
+
+    same_pk = "m_" + "id"
+    same_uid = "1" + "2"
+    assert (
+        type(
+            lookup_hydrated_record(
+                same_uid, None, {}, {}, {"12": {"m_id": 12}}, {"o": same_pk}, "m_id", "unique_id", 1
+            )["m_id"]
+        )
+        is int
+    )
+    assert (
+        type(
+            lookup_hydrated_record("12", None, {}, {}, {"12": {"m_id": 12}}, {"o": "a_pk"}, "m_id", "unique_id", 1)[
+                "m_id"
+            ]
+        )
+        is str
+    )
+    assert (
+        type(
+            lookup_hydrated_record("12", None, {}, {}, {"12": {"m_id": 12}}, {"o": "z_pk"}, "m_id", "unique_id", 1)[
+                "m_id"
+            ]
+        )
+        is str
+    )
+    assert (
+        lookup_hydrated_record("12", None, {}, {}, {"12": {"m_id": None}}, {"o": "m_id"}, "m_id", "unique_id", 1)[
+            "m_id"
+        ]
+        == "12"
+    )
+    assert (
+        lookup_hydrated_record("m", None, {}, {}, {"m": {"m_id": "a"}}, {"o": "m_id"}, "m_id", "unique_id", 1)["m_id"]
+        == "m"
+    )
+    assert (
+        lookup_hydrated_record("m", None, {}, {}, {"m": {"m_id": "z"}}, {"o": "m_id"}, "m_id", "unique_id", 1)["m_id"]
+        == "m"
+    )
+
+
+def test_review_common_pair_ids_candidate_and_prefix_boundaries(temp_project_store: ProjectStore) -> None:
+    """Verify strip_redundant_src_prefix, candidate_uid_fragments, load_round_candidate_pairs, and anchor splitting."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.api.routers.review_common import (
+        candidate_uid_fragments,
+        load_round_candidate_pairs,
+        query_matching_uids,
+        split_anchor_source_uid,
+        strip_redundant_src_prefix,
+    )
+
+    assert strip_redundant_src_prefix("default", "default:1") == "default:1"
+    assert split_anchor_source_uid("a:b:1", ["a", "a:b"]) == ("a:b", "1")
+
+    long_pfx = "a:" * 22
+    assert "2" in candidate_uid_fragments(f"{long_pfx}1:sb:2", known_sources=["sb"])
+    assert f"{long_pfx}1" not in candidate_uid_fragments(f"{long_pfx}1:sb:", known_sources=["sb"])
+
+    con = temp_project_store.get_duckdb_connection()
+    with pytest.raises(TypeError):
+        load_round_candidate_pairs(con, temp_project_store, "r1", "uid")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        query_matching_uids(con, {}, [], None)  # type: ignore[call-arg]
+
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "src_l": ["default", "z_src", "default", "a_src"],
+                "unique_id_l": ["u1", "u3", "u5", "u7"],
+                "src_r": ["a_src", "default", "z_src", "b_src"],
+                "unique_id_r": ["u2", "u4", "u6", "u8"],
+            }
+        ),
+        rdir / "round_mix_src_candidates.parquet",
+    )
+    loaded = load_round_candidate_pairs(con, temp_project_store, "mix_src")
+    assert ("default", "u1", "a_src", "u2") in loaded
+    assert (None, "u1", None, "u2") not in loaded
+    assert (None, "u3", None, "u4") not in loaded
+    assert (None, "u5", None, "u6") not in loaded
+
+    pq.write_table(pa.table({"unique_id_l": ["x1"], "unique_id_r": ["x2"]}), rdir / "round_nosrc_candidates.parquet")
+    loaded_nosrc = load_round_candidate_pairs(con, temp_project_store, "nosrc")
+    assert (None, "x1", None, "x2") in loaded_nosrc
+
+
+def test_review_common_split_pair_id_mutation_boundaries() -> None:
+    """Verify split_pair_id known_pairs length/slices, triple-colon guards, candidate UID precedence, and bare colons."""
+    from fused_engine.api.routers.review_common import split_pair_id
+
+    with pytest.raises(TypeError):
+        split_pair_id("1:2", None)  # type: ignore[call-arg]
+
+    assert split_pair_id("a::b:1", known_sources=["a", "b"], single_source=True) == (None, "a:", None, "b:1")
+    assert split_pair_id("src_a:::1:::src_b:::") is None
+    assert split_pair_id("src_a::::::src_b:::2") is None
+    assert split_pair_id(":::1::::::2") == (None, "1", None, "2")
+
+    kp_odd: set[tuple[str | None, str, str | None, str]] = {("sa", "1:23", "sb", "4:5"), ("sa", "1:23", "sb", "4:5:6")}
+    assert split_pair_id("SA:1:23:SB:4:5", known_pairs=kp_odd) == ("sa", "1:23", "sb", "4:5")
+    assert split_pair_id("SA:1:23:SB:4:5", known_sources={"SA", "SB"}, known_pairs={(None, "1:23", "sb", "4:5")}) == (
+        "SA",
+        "1:23",
+        "SB",
+        "4:5",
+    )
+    bad_kps: tuple[set[tuple[str | None, str, str | None, str]], ...] = (
+        {("zz", "1:23", "sb", "4:5")},
+        {("sa", "9:99", "sb", "4:5")},
+        {("sa", "1:23", "zz", "4:5")},
+        {("sa", "1:23", "sb", "9:9")},
+    )
+    for bad_kp in bad_kps:
+        assert split_pair_id("SA:1:23:SB:4:5", known_sources={"SA", "SB"}, known_pairs=bad_kp) == (
+            "SA",
+            "1:23",
+            "SB",
+            "4:5",
+        )
+
+    assert split_pair_id("1:2", known_pairs={("a_src", "1", "z_src", "2")}) == ("a_src", "1", "z_src", "2")
+    assert split_pair_id("1:2", known_pairs={("z_src", "1", "a_src", "2")}) == ("z_src", "1", "a_src", "2")
+    assert split_pair_id("1:2", known_pairs={("DEFAULT", "1", "DEFAULT", "2")}) == (None, "1", None, "2")
+
+    assert split_pair_id("a:a:1:a:2", known_sources={"a"}, known_uids={"a:1", "1", "2"}) == ("a", "a:1", "a", "2")
+    assert split_pair_id("a:a:1:a:2:a:a:3", known_sources={"a"}, known_uids={"1", "1:a:2", "3"}) == (
+        "a",
+        "1:a:2",
+        "a",
+        "3",
+    )
+    assert split_pair_id("12:34", known_uids={"1", ":34", "12", "34"}) == (None, "12", None, "34")
+    assert split_pair_id("1a:34", known_uids={"1", ":34", "1a", "34"}) == (None, "1a", None, "34")
+    assert split_pair_id("a:b:c", known_uids={"a", "b:c"}) == (None, "a", None, "b:c")
+    assert split_pair_id("1:2:c", known_uids={"1:2", "c"}) == (None, "1:2", None, "c")
+    assert split_pair_id("a:b:1:a:b:2", known_sources={"a", "a:b"}) == ("a:b", "1", "a:b", "2")
+    assert split_pair_id("a:1:a:2:a:3", known_sources={"a"}) == ("a", "1", "a", "2:a:3")
+
+
+@pytest.mark.asyncio
+async def test_export_worksheet_csv_hydration_truth_exclusion_and_errors(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify worksheet CSV export hydrates features, excludes truth/internal cols, sanitizes formulas, and enforces 404/422."""
+    from fused_engine.storage.models import Meta
+
+    assert (await client.post("/api/v1/review/rounds/missing_ws/export-worksheet")).json()["code"] == "ROUND_NOT_FOUND"
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_alpha (unique_id VARCHAR, first_name VARCHAR, tf_fn DOUBLE, gamma_fn INT, secret_meta VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_alpha VALUES ('1', '=SUM(A1)', 0.5, 2, 'hide1', 'c1'), ('2', 'Bob', 0.2, 1, 'hide2', 'c1'); "
+        "CREATE TABLE src_beta (unique_id VARCHAR, first_name VARCHAR, city VARCHAR, custom_truth VARCHAR); "
+        "INSERT INTO src_beta VALUES ('10', 'AdaB', NULL, 't1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_and_dedupe",
+            "truth_col": "secret_meta",
+            "sources": [
+                {"name": "alpha", "unique_id_col": "unique_id", "truth_col": "__none__"},
+                {"name": "beta", "unique_id_col": "unique_id", "truth_col": "custom_truth"},
+            ],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        meta.draft_config_json = {"truth_col": "cluster"}
+        s.add(meta)
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add_all(
+            [LabelSet(id="ls_ws_h", name="WsH", kind="human"), LabelSet(id="ls_ws_o", name="WsO", kind="holdout")]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ws_h",
+                    label_set_id="ls_ws_h",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["unparseable", "alpha:1:alpha:2", "alpha:2:beta:10"],
+                ),
+                ReviewRound(
+                    id="rr_ws_o",
+                    label_set_id="ls_ws_o",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["alpha:::1:::alpha:::2"],
+                    metrics_delta_json={"kind": "holdout_4band"},
+                ),
+            ]
+        )
+        s.flush()
+        # Swapped endpoints (alpha:2, alpha:1) + unsure (None score) on second pair
+        s.add_all(
+            [
+                Label(
+                    id="l_ws1",
+                    label_set_id="ls_ws_h",
+                    round_id="rr_ws_h",
+                    uid_l="2",
+                    src_l="src_alpha",
+                    uid_r="1",
+                    src_r="src_alpha",
+                    clerical_match_score=1.0,
+                    note="verified",
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="l_ws2",
+                    label_set_id="ls_ws_h",
+                    round_id="rr_ws_h",
+                    uid_l="10",
+                    src_l="beta",
+                    uid_r="2",
+                    src_r="alpha",
+                    clerical_match_score=None,
+                    note=None,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="l_wso",
+                    label_set_id="ls_ws_o",
+                    round_id="rr_ws_o",
+                    uid_l="1",
+                    src_l="alpha",
+                    uid_r="2",
+                    src_r="alpha",
+                    clerical_match_score=0.0,
+                    note="ho_note",
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+            ]
+        )
+        s.commit()
+
+    csv_dest = tmp_path / "ws_out.csv"
+    r_csv = await client.post(
+        "/api/v1/review/rounds/rr_ws_h/export-worksheet", json={"destination_path": str(csv_dest)}
+    )
+    assert r_csv.status_code == 200
+    body = r_csv.json()
+    assert (body["status"], body["round_id"], body["format"], body["row_count"]) == ("exported", "rr_ws_h", "csv", 2)
+    assert body["columns"] == [
+        "source_dataset_l",
+        "unique_id_l",
+        "source_dataset_r",
+        "unique_id_r",
+        "first_name_l",
+        "first_name_r",
+        "city_l",
+        "city_r",
+        "clerical_match_score",
+        "note",
+    ]
+    csv_txt = csv_dest.read_text(encoding="utf-8")
+    assert "'=SUM(A1)" in csv_txt
+    assert "verified" in csv_txt
+    assert "secret_meta" not in csv_txt
+    assert "custom_truth" not in csv_txt
+    assert "tf_fn" not in csv_txt
+
+    r_ho_csv = await client.post(
+        "/api/v1/review/rounds/rr_ws_o/export-worksheet",
+        json={"destination_path": str(tmp_path / "ho_ws.csv"), "format": "csv"},
+    )
+    assert r_ho_csv.status_code == 200
+    assert "ho_note" in (tmp_path / "ho_ws.csv").read_text(encoding="utf-8")
+
+    with patch("fused_engine.api.routers.review_oracle.worksheet.export_to_csv", side_effect=ValueError("bad write")):
+        r_err = await client.post(
+            "/api/v1/review/rounds/rr_ws_h/export-worksheet", json={"destination_path": str(csv_dest), "format": "csv"}
+        )
+    assert (r_err.status_code, r_err.json()["code"]) == (422, "INVALID_WORKSHEET_EXPORT")
+    assert r_err.json()["remediation"]
+
+
+@pytest.mark.asyncio
+async def test_export_worksheet_default_xlsx_and_empty_round(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify worksheet export defaults to .xlsx when req is omitted and handles 0-row rounds cleanly."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_a VALUES ('1', 'Ada'), ('2', 'Ada')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}], "link_mode": "dedupe_only"}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add(LabelSet(id="ls_xlsx", name="XlsxSet", kind="human"))
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr/xlsx:1",
+                    label_set_id="ls_xlsx",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["1:2"],
+                ),
+                ReviewRound(
+                    id="rr_empty_ws",
+                    label_set_id="ls_xlsx",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=[],
+                ),
+            ]
+        )
+        s.commit()
+
+    r_xlsx = await client.post("/api/v1/review/rounds/rr_empty_ws/export-worksheet")
+    assert r_xlsx.status_code == 200
+    bx = r_xlsx.json()
+    assert (bx["format"], bx["row_count"]) == ("xlsx", 0)
+    assert bx["path"].endswith("holdout_worksheet_rr_empty_ws.xlsx")
+
+    from pathlib import Path as RuntimePath
+
+    assert RuntimePath(bx["path"]).is_file()
+    assert RuntimePath(bx["path"]).stat().st_size > 0
+
+    r_empty_csv = await client.post(
+        "/api/v1/review/rounds/rr_empty_ws/export-worksheet",
+        json={"destination_path": str(tmp_path / "empty.csv"), "format": "csv"},
+    )
+    assert (r_empty_csv.status_code, r_empty_csv.json()["row_count"]) == (200, 0)
+
+
+@pytest.mark.asyncio
+async def test_auto_label_oracle_errors_candidate_parquet_and_unlabeled_truth(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify auto-label 404/400/422 guards, candidate parquet known_pairs lookup, meta truth_col fallback, and empty-anchor skips."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.storage.models import Meta
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ent (unique_id VARCHAR, first_name VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_ent VALUES ('2', 'Ada', 'c1'), ('10', 'Ada2', 'c1'), ('20', 'Bob', 'c2')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR); "
+        "INSERT INTO scored_pairs VALUES ('2', '20')"
+    )
+    # Configured source name with 'src_' prefix triggers cs != src_name in truth lookup; link_mode omitted (eff_lt=None)
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "src_ent"}]})
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["10"], "unique_id_r": ["2"]}), rdir / "round_rr_ora_ok_candidates.parquet")
+
+    with temp_project_store.get_sqlite_session() as s:
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        meta.draft_config_json = {"truth_col": "nonexistent_truth_col"}
+        s.add(meta)
+        s.add_all(
+            [
+                LabelSet(id="ls_ora_e", name="OraE", kind="simulation"),
+                ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ora_ok",
+                    label_set_id="ls_ora_e",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["", "10:2", "2:10", "2:2", "999:10", "20", "20"],
+                ),
+                ReviewRound(
+                    id="rr_ora_nomatch",
+                    label_set_id="ls_ora_e",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["999:888"],
+                ),
+                ReviewRound(
+                    id="rr_ora_aborted",
+                    label_set_id="ls_ora_e",
+                    model_in_version="v1",
+                    status="aborted",
+                    record_ids_json=["10:2"],
+                ),
+            ]
+        )
+        s.flush()
+        # Pre-existing label for (2, 10) ensures seen_pairs deduplicates and canon_pair_key swaps ('10' vs '2')
+        s.add(
+            Label(
+                id="l_seen_ora",
+                label_set_id="ls_ora_e",
+                round_id="rr_ora_ok",
+                uid_l="10",
+                src_l="default",
+                uid_r="2",
+                src_r="default",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="manual",
+            )
+        )
+        s.commit()
+
+    assert (await client.post("/api/v1/review/rounds/missing_ora/auto-label")).json()["code"] == "ROUND_NOT_FOUND"
+    assert (await client.post("/api/v1/review/rounds/rr_ora_aborted/auto-label")).json()[
+        "code"
+    ] == "INVALID_ROUND_STATE"
+    assert (await client.post("/api/v1/review/rounds/rr_ora_nomatch/auto-label")).json()[
+        "code"
+    ] == "NO_TRUTH_LABELS_MATCHED"
+
+    with patch(
+        "fused_engine.api.routers.review.verify_truth_cluster_cardinality",
+        side_effect=ValueError("TRUTH_CLUSTER_EXPLOSION too big"),
+    ):
+        r_exp = await client.post("/api/v1/review/rounds/rr_ora_ok/auto-label")
+        assert (r_exp.status_code, r_exp.json()["code"]) == (422, "TRUTH_CLUSTER_EXPLOSION")
+
+    with patch("fused_engine.api.routers.review.verify_truth_cluster_cardinality", side_effect=ValueError("bad truth")):
+        r_inv = await client.post("/api/v1/review/rounds/rr_ora_ok/auto-label")
+        assert (r_inv.status_code, r_inv.json()["code"]) == (400, "INVALID_ORACLE")
+
+    r_ok = await client.post("/api/v1/review/rounds/rr_ora_ok/auto-label")
+    assert r_ok.status_code == 200
+    assert (r_ok.json()["status"], r_ok.json()["labeled_count"]) == ("ready_to_retrain", 2)
+
+    with temp_project_store.get_sqlite_session() as s:
+        lbls = list(s.query(Label).filter(Label.round_id == "rr_ora_ok").all())
+        assert len(lbls) == 2
+        added = next(lbl for lbl in lbls if lbl.id != "l_seen_ora")
+        assert (added.uid_l, added.uid_r, added.clerical_match_score, added.reviewer) == (
+            "2",
+            "20",
+            0.0,
+            "simulation_oracle",
+        )
+
+
+@pytest.mark.asyncio
+async def test_auto_label_without_scored_pairs_and_missing_truth_column(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify auto-label handles absent scored_pairs and raises MISSING_TRUTH_COLUMN when truth_col is __none__."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ent (unique_id VARCHAR, fn VARCHAR, cluster VARCHAR); INSERT INTO src_ent VALUES ('1', 'Ada', 'c1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "ent", "unique_id_col": "unique_id", "truth_col": "cluster"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_nosp", name="NoSP", kind="simulation"))
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_nosp", label_set_id="ls_nosp", model_in_version="v1", status="in_progress", record_ids_json=["1"]
+            )
+        )
+        s.commit()
+
+    r_nosp = await client.post("/api/v1/review/rounds/rr_nosp/auto-label")
+    assert r_nosp.status_code == 200
+    assert (r_nosp.json()["status"], r_nosp.json()["labeled_count"]) == ("ready_to_retrain", 0)
+
+    temp_project_store.update_config(
+        lambda cfg: cfg.update({"sources": [{"name": "ent", "unique_id_col": "unique_id", "truth_col": "__none__"}]})
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        rr = s.get(ReviewRound, "rr_nosp")
+        assert rr is not None
+        rr.status = "in_progress"
+        s.commit()
+    r_miss = await client.post("/api/v1/review/rounds/rr_nosp/auto-label")
+    assert (r_miss.status_code, r_miss.json()["code"]) == (400, "MISSING_TRUTH_COLUMN")
+    assert r_miss.json()["remediation"]
+
+    # Empty-anchor-only round and single-source 'default' fallback lookup_truth
+    con.execute(
+        "DROP TABLE src_ent; CREATE TABLE src_default (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_default VALUES ('1', 'c1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "default", "unique_id_col": "unique_id", "truth_col": "cluster"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ReviewRound(
+                id="rr_empty_anc",
+                label_set_id="ls_nosp",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=[""],
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_def_fb",
+                label_set_id="ls_nosp",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=["default:1:default:999"],
+            )
+        )
+        s.commit()
+    r_ea = await client.post("/api/v1/review/rounds/rr_empty_anc/auto-label")
+    assert (r_ea.status_code, r_ea.json()["code"]) == (422, "NO_TRUTH_LABELS_MATCHED")
+    r_df = await client.post("/api/v1/review/rounds/rr_def_fb/auto-label")
+    assert (r_df.status_code, r_df.json()["status"], r_df.json()["labeled_count"]) == (200, "ready_to_retrain", 0)

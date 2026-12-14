@@ -115,6 +115,21 @@ def test_builtin_templates_exact_specification() -> None:
     )
 
 
+def test_builtin_templates_dob_null_and_company_reg_thresholds() -> None:
+    """Kill comparisons.py mutants on DateOfBirthComparison invalid_dates_as_null=True and company registration_number thresholds."""
+    templates = list_builtin_templates()
+    dob_null_sql = templates[0].comparisons[1].comparison_levels[0].sql_condition
+    assert "try_strptime" in dob_null_sql
+
+    reg_sqls = [lv.sql_condition for lv in templates[1].comparisons[3].comparison_levels]
+    assert reg_sqls[1:] == [
+        '"registration_number_l" = "registration_number_r"',
+        'levenshtein("registration_number_l", "registration_number_r") <= 1',
+        'levenshtein("registration_number_l", "registration_number_r") <= 2',
+        "ELSE",
+    ]
+
+
 def test_comparison_palette_and_linker_predict(
     ephemeral_duckdb_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore
 ) -> None:

@@ -327,3 +327,111 @@ describe('useJobStore: clamping & terminal immutability', () => {
     expect(useJobStore.getState().selectedJobId).toBe('j_live');
   });
 });
+
+describe('useJobStore: eviction invariants, selectedJobId cleanup & watcher clearing', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('deduplicates recentJobIds, guards activeJobIds during eviction, and updates selectedJobId', () => {
+    const js = useJobStore.getState();
+    js.handleJobEvent({ event_type: 'job.started', job_id: 'j_base', kind: 'profile', progress: 0.2 });
+    const baseJob = useJobStore.getState().jobs['j_base']!;
+
+    useJobStore.setState({
+      jobs: {
+        j_rdup: { ...baseJob, id: 'j_rdup', status: 'running' },
+        j_other: { ...baseJob, id: 'j_other', status: 'completed' },
+      },
+      activeJobIds: ['j_rdup'],
+      recentJobIds: ['j_rdup', 'j_other'],
+    });
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_rdup', kind: 'profile', progress: 1 });
+    expect(useJobStore.getState().recentJobIds).toEqual(['j_rdup', 'j_other']);
+
+    useJobStore.setState({
+      jobs: { j_dup_restart: { ...baseJob, id: 'j_dup_restart', status: 'running' } },
+      activeJobIds: ['j_dup_restart'],
+      recentJobIds: ['j_dup_restart'],
+    });
+    js.handleJobEvent({ event_type: 'engine.restarted' });
+    expect(useJobStore.getState().recentJobIds).toEqual(['j_dup_restart']);
+
+    const fillerIds = Array.from({ length: 49 }, (_, i) => `j_fill_${i}`);
+    const fillerJobs = Object.fromEntries(
+      fillerIds.map((id) => [id, { ...baseJob, id, status: 'completed' as const }]),
+    );
+    useJobStore.setState({
+      jobs: {
+        ...fillerJobs,
+        j_ev_active: { ...baseJob, id: 'j_ev_active', status: 'running' },
+        j_sel_evict: { ...baseJob, id: 'j_sel_evict', status: 'completed' },
+      },
+      activeJobIds: ['j_ev_active'],
+      recentJobIds: [...fillerIds.slice(0, 48), 'j_ev_active', 'j_sel_evict'],
+      selectedJobId: 'j_sel_evict',
+    });
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_new_1', kind: 'profile', progress: 1 });
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_new_2', kind: 'profile', progress: 1 });
+    expect(useJobStore.getState().jobs['j_ev_active']).toBeDefined();
+    expect(useJobStore.getState().jobs['j_sel_evict']).toBeUndefined();
+    expect(useJobStore.getState().selectedJobId).toBeNull();
+
+    js.selectJob('j_new_2');
+    js.handleJobEvent({ event_type: 'job.done', job_id: 'j_new_3', kind: 'profile', progress: 1 });
+    expect(useJobStore.getState().selectedJobId).toBe('j_new_2');
+  });
+
+  it('resolves waitForJob on clearJobs for unseen jobs and on hydrateJobs drop after seen', async () => {
+    let pollCount = 0;
+    let resolveTwoPolls!: () => void;
+    const twoPolls = new Promise<void>((r) => {
+      resolveTwoPolls = r;
+    });
+    server.use(
+      getGetJobApiV1JobsJobIdGetMockHandler(() => {
+        pollCount += 1;
+        if (pollCount >= 2) resolveTwoPolls();
+        return buildJobResponse({ id: 'j_poll', status: 'running' });
+      }),
+    );
+    const client = new ApiClient({
+      port: 8001,
+      token: 't',
+      baseUrl: 'http://127.0.0.1:8001/api/v1',
+      version: '0.1.0',
+    });
+    let cancelUnseen = false;
+    let settledUnseen = false;
+    let unseenVal: unknown = 'pending';
+    const waitUnseen = waitForJob(client, 'j_unseen_clr', () => cancelUnseen).then((v) => {
+      settledUnseen = true;
+      unseenVal = v;
+      return v;
+    });
+    useJobStore.getState().clearJobs();
+    await Promise.resolve();
+    expect(settledUnseen).toBe(true);
+    expect(unseenVal).toBeUndefined();
+    cancelUnseen = true;
+    await waitUnseen;
+
+    let cancelDrop = false;
+    let settledDrop = false;
+    let dropVal: unknown = 'pending';
+    const waitDrop = waitForJob(client, 'j_drop_hyd', () => cancelDrop).then((v) => {
+      settledDrop = true;
+      dropVal = v;
+      return v;
+    });
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_drop_hyd', kind: 'profile' });
+    useJobStore.getState().hydrateJobs([]);
+    await Promise.resolve();
+    expect(settledDrop).toBe(true);
+    expect(dropVal).toBeUndefined();
+    cancelDrop = true;
+    await waitDrop;
+    await twoPolls;
+  });
+});

@@ -693,3 +693,164 @@ def test_pr43_60_rare_token_link_only_without_corpus_retains_singleton_cross_sou
         assert "quantum" in prev[1]
     finally:
         con.close()
+
+
+def test_f008_rare_token_idf_link_only_with_pyarrow_pre_step_retains_1to1_tokens(temp_project_store: Any) -> None:
+    """Verify F-008: rare_token_idf paired with a PyArrow pre-step retains 1:1 tokens in link_only projects."""
+    from fused_engine.normalize.runner import materialize_source_norm
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        """
+        CREATE TABLE "src_alpha" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_alpha" VALUES
+            ('a1', 'Quartz Holdings LLC'),
+            ('a2', 'Beryllium Holdings LLC'),
+            ('a3', 'Obsidian Holdings LLC');
+        CREATE TABLE "src_beta" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_beta" VALUES
+            ('b1', 'Quartz Holdings Inc'),
+            ('b2', 'Beryllium Holdings Inc'),
+            ('b3', 'Obsidian Holdings Inc');
+        """
+    )
+    macro_pa = _rt_macro(
+        mid="m_f008_pa",
+        inp="company_name",
+        out="company_rt",
+        pre_steps=[MacroStep(type="nfkc"), MacroStep(type="lower")],
+        params={"min_df": 2, "max_df": 200, "top_k": 2},
+    )
+    cfg = temp_project_store.read_config()
+    cfg["link_mode"] = "link_only"
+    cfg["sources"] = [{"name": "alpha"}, {"name": "beta"}]
+    cfg["macros"] = [macro_pa.model_dump()]
+    temp_project_store.write_config(cfg)
+
+    materialize_source_norm(temp_project_store, con, "alpha", [macro_pa])
+    materialize_source_norm(temp_project_store, con, "beta", [macro_pa])
+    rows_a = dict(con.execute('SELECT unique_id, company_rt FROM "norm_alpha"').fetchall())
+    rows_b = dict(con.execute('SELECT unique_id, company_rt FROM "norm_beta"').fetchall())
+    assert rows_a["a1"][0] == rows_b["b1"][0] == "quartz"
+    assert rows_a["a2"][0] == rows_b["b2"][0] == "beryllium"
+    assert rows_a["a3"][0] == rows_b["b3"][0] == "obsidian"
+
+    # dedupe_only must still enforce min_df=2 (local df=1 dropped)
+    cfg["link_mode"] = "dedupe_only"
+    temp_project_store.write_config(cfg)
+    materialize_source_norm(temp_project_store, con, "alpha", [macro_pa])
+    rows_dedupe = dict(con.execute('SELECT unique_id, company_rt FROM "norm_alpha"').fetchall())
+    assert "quartz" not in rows_dedupe["a1"]
+    assert "holdings" in rows_dedupe["a1"]
+
+
+def test_rare_token_corpus_single_source_and_sql_only_pyarrow_prestep() -> None:
+    """Verify corpus_sources < 2 or < 2 valid branches skips shared DF, SQL-only PyArrow prestep compiles, and non-interned link_type matches."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            'CREATE TABLE "src_a" ("__row" BIGINT, "org" VARCHAR); '
+            "INSERT INTO \"src_a\" VALUES (1, 'Quartz Alpha'), (2, 'Beryl Beta'); "
+            'CREATE TABLE "src_no_col" ("__row" BIGINT, "other" VARCHAR); '
+            "INSERT INTO \"src_no_col\" VALUES (1, 'Quartz Alpha');"
+        )
+        m_plain = _rt_macro(inp="org", out="org_rt", params={"min_df": 2, "max_df": 200, "top_k": 2})
+        materialize_table_macros(con, "a", [m_plain], ["__row", "org"], corpus_sources=["a"])
+        assert dict(con.execute('SELECT "__row", org_rt FROM "norm_a"').fetchall()) == {1: [], 2: []}
+
+        materialize_table_macros(con, "a", [m_plain], ["__row", "org"], corpus_sources=["a", "src_no_col"])
+        assert dict(con.execute('SELECT "__row", org_rt FROM "norm_a"').fetchall()) == {1: [], 2: []}
+
+        m_pa_pre = _rt_macro(
+            mid="m_pa_sql",
+            inp="org",
+            out="org_rt_pa",
+            pre_steps=[MacroStep(type="nfkc"), MacroStep(type="lower")],
+            params={"min_df": 1, "max_df": 200, "top_k": 2},
+        )
+        sql_only = MacroCompiler.compile_table_materialization_sql("a", [m_pa_pre], ["__row", "org"])
+        assert "norm_a" in sql_only
+        con.execute(sql_only)
+        assert con.execute('SELECT COUNT(*) FROM "norm_a"').fetchone() == (2,)
+
+        ddl_non_interned, _, _, _ = plan_rare_token_idf_sql(
+            "__rt_ni",
+            '"src_a" AS "src"',
+            '"src"."__row"',
+            '"src"."org"',
+            {"min_df": 2, "max_df": 200, "top_k": 2},
+            link_type="".join(["link", "_only"]),
+        )
+        ddl_dedupe, _, _, _ = plan_rare_token_idf_sql(
+            "__rt_dd",
+            '"src_a" AS "src"',
+            '"src"."__row"',
+            '"src"."org"',
+            {"min_df": 2, "max_df": 200, "top_k": 2},
+            link_type="dedupe_only",
+        )
+        assert ddl_non_interned.replace("__rt_ni", "__rt_x") != ddl_dedupe.replace("__rt_dd", "__rt_x")
+    finally:
+        con.close()
+
+
+def test_rare_token_duck_enabled_keyword_args_and_min_df_sql() -> None:
+    """Verify duck-typed steps without .enabled, keyword-first-arg preview, and link_only BETWEEN 1 AND SQL."""
+    from types import SimpleNamespace
+
+    duck_macro: Any = SimpleNamespace(
+        id="m_duck_rt",
+        name="DuckRT",
+        input_column="org_name",
+        output_column="org_name_rt",
+        steps=[SimpleNamespace(type="rare_token_idf", params={})],
+    )
+    assert is_rare_token_idf_macro(duck_macro) is True
+    pre_steps, rt_step = validate_rare_token_idf_macro(duck_macro)
+    assert pre_steps == []
+    assert rt_step.type == "rare_token_idf"
+
+    ddl_lo, _, _, _ = plan_rare_token_idf_sql(
+        "__rt_lo_sql",
+        '"src_a" AS "src"',
+        '"src"."__row"',
+        '"src"."org"',
+        {"min_df": 2, "max_df": 200, "top_k": 2},
+        link_type="link_only",
+    )
+    assert "BETWEEN 1 AND 200" in ddl_lo
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert preview_rare_token_idf(con, sample_values=["Alpha Beta", "Alpha Beta"], params={"min_df": 2}) == [
+            ["alpha", "beta"],
+            ["alpha", "beta"],
+        ]
+    finally:
+        con.close()
+
+
+def test_rare_token_two_source_corpus_and_single_valid_branch_fallback() -> None:
+    """Verify 2-source corpus_sources retains df=2 tokens without link_only, and 1 valid branch falls back to None."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            'CREATE TABLE "src_t1" ("__row" BIGINT, "org" VARCHAR); '
+            "INSERT INTO \"src_t1\" VALUES (1, 'SharedA OnlyOne'), (2, 'Other'); "
+            'CREATE TABLE "src_t2" ("__row" BIGINT, "org" VARCHAR); '
+            "INSERT INTO \"src_t2\" VALUES (1, 'SharedA OnlyTwo');"
+        )
+        m_rt = _rt_macro(inp="org", out="org_rt", params={"min_df": 2, "max_df": 200, "top_k": 2})
+        materialize_table_macros(con, "t1", [m_rt], ["__row", "org"], corpus_sources=["t1", "t2"])
+        assert dict(con.execute('SELECT "__row", org_rt FROM "norm_t1"').fetchall()) == {1: ["shareda"], 2: []}
+
+        m_rt2 = _rt_macro(mid="m_rt2", inp="org", out="org_rt2", params={"min_df": 2, "max_df": 200, "top_k": 2})
+        materialize_table_macros(
+            con, "t1", [m_rt2], ["__row", "org"], corpus_sources=["t1", "missing_t"], link_type="link_only"
+        )
+        assert dict(con.execute('SELECT "__row", org_rt2 FROM "norm_t1"').fetchall()) == {
+            1: ["onlyone", "shareda"],
+            2: ["other"],
+        }
+    finally:
+        con.close()

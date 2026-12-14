@@ -99,4 +99,44 @@ describe('org_simhash_branch opt-in preset and SQL builders', () => {
       ]),
     ).toBe(ORG_SIMHASH_BRANCH_SCOPE_NOTE);
   });
+
+  it('escapes double-quote characters in column identifiers exactly once across all presets (F-002)', () => {
+    const col = 'org"name';
+    const other = 'alt"name';
+    const presets = [
+      'exact',
+      'levenshtein',
+      'damerau_levenshtein',
+      'dob',
+      'forename_surname',
+      'name_phonetic',
+      'name',
+      'jaro_winkler',
+      'email',
+      'array_intersect',
+      'org_simhash_branch',
+    ] as const;
+
+    for (const preset of presets) {
+      const levels = buildPresetComparisonLevels(preset, col, other);
+      const sqls = levels.map((l) => l.sqlCondition);
+      for (const sql of sqls) {
+        expect(sql).not.toContain('""""');
+      }
+      expect(sqls.some((sql) => sql.includes('"org""name_l"'))).toBe(true);
+    }
+
+    const namePhonetic = buildPresetComparisonLevels('name_phonetic', col);
+    expect(namePhonetic[0]?.sqlCondition).toContain('jaro_winkler_similarity("org""name_l", "org""name_r") = -100');
+    expect(namePhonetic[4]?.sqlCondition).toContain('double_metaphone(CAST("org""name_l" AS VARCHAR))');
+
+    const namePreset = buildPresetComparisonLevels('name', col, other);
+    expect(namePreset[2]?.sqlCondition).toBe('"org""name_l" = "alt""name_r" AND "alt""name_l" = "org""name_r"');
+
+    const forename = buildPresetComparisonLevels('forename_surname', col, other);
+    expect(forename[2]?.sqlCondition).toBe('"org""name_l" = "alt""name_r" AND "alt""name_l" = "org""name_r"');
+
+    const dobPreset = buildPresetComparisonLevels('dob', col);
+    expect(dobPreset[2]?.sqlCondition).toContain('TRY_CAST("org""name_l" AS DATE)');
+  });
 });

@@ -21,7 +21,7 @@ from starlette.responses import Response
 
 from fused_engine.api import deps
 from fused_engine.app import create_app
-from fused_engine.cache import cache, fused_key_builder, get_cache_size, invalidate_cache_sync
+from fused_engine.cache import cache, fused_key_builder, get_cache_generation, get_cache_size, invalidate_cache_sync
 from fused_engine.jobs.context import CancellableCursor, get_recent_sql_traces
 from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import job_manager
@@ -778,3 +778,288 @@ def test_cache_pure_frozen_zero_copy_fast_path_and_nested_thaw_isolation() -> No
     assert m_hit1._needs_thaw is True
     assert isinstance(m_hit1[0], cache_mod._FrozenDict)
     assert m_hit1[0]._needs_thaw is True
+
+
+def test_f007_and_f027_token_redaction_and_linear_sql_scanner(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify F-007 (JSON-quoted/escaped/dict-keyed FUSED_TOKEN) and F-027 (parity-inversion, apostrophes, linear $tag$)."""
+    monkeypatch.delenv("FUSED_TOKEN", raising=False)
+
+    # F-007: JSON-quoted, JSON-escaped, single-quoted, unterminated, and dict-keyed FUSED_TOKEN (even with env unset)
+    for raw, secret in (
+        ('{"FUSED_TOKEN": "tok_json_secret_1", "ok": 1}', "tok_json_secret_1"),
+        (r"{\"FUSED_TOKEN\": \"tok_esc_\"secret_2\"}", "tok_esc_"),
+        ("{'fused_token': 'tok_sq_secret_3'}", "tok_sq_secret_3"),
+        ('FUSED_TOKEN="tok_unterm_4\nkeep_next_line', "tok_unterm_4"),
+        ("Bearer token.secret_5", "token.secret_5"),
+    ):
+        scrubbed = scrub_pii_paths_and_tokens(raw)
+        assert secret not in scrubbed
+        assert "[REDACTED_TOKEN]" in scrubbed
+    assert "keep_next_line" in scrub_pii_paths_and_tokens('FUSED_TOKEN="tok_unterm_4\nkeep_next_line')
+
+    dict_scrubbed = scrub_value(
+        {
+            "FUSED_TOKEN": "plain_secret_6",
+            " fused_token ": {"nested": [1, "secret_7"]},
+            "Fused_Token": 987654321,
+            "alice@example.com": "ok_val",
+        }
+    )
+    assert dict_scrubbed["FUSED_TOKEN"] == "[REDACTED_TOKEN]"
+    assert dict_scrubbed[" fused_token "] == "[REDACTED_TOKEN]"
+    assert dict_scrubbed["Fused_Token"] == "[REDACTED_TOKEN]"
+    assert "alice@example.com" not in dict_scrubbed
+    assert dict_scrubbed["[REDACTED_EMAIL]"] == "ok_val"
+
+    # F-027: apostrophe guard, cross-newline parity inversion, and dollar-quote parity inversion
+    sql_cases = [
+        ("Error: don't fail on 'AliceSecret'", "Error: don't fail on '?'"),
+        ("a 'unclosed\nb 'AliceSecret'\nc", "a '?'\nb '?'\nc"),
+        ("a 'unclosed\nb ' secret PII", "a '?'\nb '?'"),
+        ("a 'unclosed\nb 'AS secret", "a '?'\nb '?'"),
+        ("WHERE a = 'line1\nline2' AND b = 'ok'", "WHERE a = '?' AND b = '?'"),
+        ("WHERE a = 'line1\n' AND b = 'ok'", "WHERE a = '?' AND b = '?'"),
+        ("WHERE a = 'line1\nline2'AS full_name", "WHERE a = '?'AS full_name"),
+        ("a 'unclosed\nb 'secret PII' c 'unclosed2", "a '?'\nb '?' c '?'"),
+        ("a 'unclosed\nb ' secret PII' c 'unclosed2", "a '?'\nb '?' c '?'"),
+        ("a $$unclosed\nb $$secret PII$$ c $$unclosed2", "a '?'\nb '?' c '?'"),
+        ("a 'unclosed\nINFO: 'secret PII' and users' data", "a '?'\nINFO: '?' and users' data"),
+        ("a 'unclosed\nINFO: don't touch 'secret'", "a '?'\nINFO: don't touch '?'"),
+        ("a E'unclosed\nb ' AND secret\\' AND x = 'ok'", "a '?'\nb '?' AND x = '?'"),
+        ("a 'unclosed\nb 'secret'AS alias", "a '?'\nb '?'AS alias"),
+        ("SELECT $foo$secret$a$foo$, keep_col", "SELECT '?', keep_col"),
+        ("SELECT $$$secret$$, keep_col", "SELECT '?', keep_col"),
+        ("SELECT $$line1\nx$$ my_alias", "SELECT '?' my_alias"),
+        ("a $$unclosed\nb $$$$ c", "a '?'\nb '?' c"),
+        ("a $$unclosed\nb $$closed$$ c", "a '?'\nb '?' c"),
+        ("a $$unclosed\nb $$also_unclosed", "a '?'\nb '?'"),
+        ("a 'abc\n''\nKEEP", "a '?'\n'?'\nKEEP"),
+        ("WHERE n = 'O\\'Brien' AND m = 'O''Brien'", "WHERE n = '?' AND m = '?'"),
+    ]
+    for raw_sql, expected_sql in sql_cases:
+        assert redact_sql_literals(raw_sql) == expected_sql, f"raw={raw_sql!r}"
+
+    # F-027: O(N) performance on 5,000 distinct unclosed $tag$ tokens
+    many_tags = "\n".join(f"a $t{i}$secret_{i}" for i in range(5000))
+    t0 = time.perf_counter()
+    redacted_many = redact_sql_literals(many_tags)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0
+    assert "secret_0" not in redacted_many
+    assert "secret_4999" not in redacted_many
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected_sql"),
+    [
+        ("{'secret'}", "{'?'}"),
+        ("|'secret'", "|'?'"),
+        ("--\ny\r'secret'", "y\r'?'"),
+        ("'\ny\rkeep", "'?'\ny\rkeep"),
+        ("--\r\n'secret'", "'?'"),
+        ("SELECT $ 'secret'", "SELECT $ '?'"),
+        ("SELECT $a 'secret'", "SELECT $a '?'"),
+        ("SELECT $a~ 'secret'", "SELECT $a~ '?'"),
+        ("SELECT $_$secret$_$", "SELECT '?'"),
+        ("SELECT $1$'secret'$1$", "SELECT $?$'?'$?$"),
+        ("SELECT $~$'secret'$~$", "SELECT $~$'?'$~$"),
+        ("SELECT $ä$ 'secret'", "SELECT $ä$ '?'"),
+        ("a 'unclosed\nv ' FROM x", "a '?' FROM x"),
+        ("a 'unclosed\nv '  FROM x", "a '?'  FROM x"),
+        ("aa 'unclosed\nv ' FROM x", "aa '?' FROM x"),
+        ("a 'unclosed\nv ')", "a '?')"),
+        ("a 'unclosed\nv '  )", "a '?'  )"),
+        ("a 'unclosed\nv '", "a '?'"),
+        ("a 'unclosed\nv '   ", "a '?'"),
+        ("a 'unclosed\nv' 'secret", "a '?'\nv' '?'"),
+        ("a 'unclosed\nv'", "a '?'"),
+        ("a 'unclosed\n E' foo", "a '?'\n '?'"),
+        ("a 'unclosed\n xE'  foo", "a '?'  foo"),
+        ("aa 'unclosed\nv 'AS secret", "aa '?'\nv '?'"),
+        ("a 'unclosed\nE', \\' 'ok'", "a '?', \\'?'ok'"),
+        ("a 'unclosed\nxE', \\' 'ok'", "a '?'\nxE', \\'?'ok'"),
+        ("a 'unclosed\nE', \\'' 'ok'", "a '?'\n'?' '?'"),
+        ("a 'unclosed\nE', x' 'ok'", "a '?'\n'?' '?'"),
+        ("a 'unclosed\n' 's", "a '?'\n'?'s"),
+        ("aa 'unclosed\n' 's\n'x", "aa '?'\n'?'s\n'?'"),
+        ("a 'unclosed\nv'\n'secret", "a '?'\n'?'"),
+        ("a 'unclosed\nv'\\'a 'ok'", "a '?'\\'?'ok'"),
+        ("a 'unclosed\nv' O\\'Brien 'ok'", "a '?' O\\'?'ok'"),
+        ("aa 'unclosed\nv' O\\'Brien 'ok'", "aa '?' O\\'?'ok'"),
+        ("a 'unclosed\nv' O\\'", "a '?'\nv' O\\'?'"),
+        ("a 'unclosed\nv' O\\'x", "a '?' O\\'?'"),
+        ("a 'unclosed\nv' O\\' 'ok'", "a '?'\nv' O\\'?'ok'"),
+        ("a 'unclosed\nv' '' 'ok'", "a '?' '?' '?'"),
+        ("a 'unclosed\nv' ''", "a '?' '?'"),
+        ("a 'unclosed\nv' ''''", "a '?' '?'"),
+        ("a 'unclosed\nv' '''x", "a '?'\nv' '?'"),
+        ("a 'unclosed\nv' don't", "a '?' don't"),
+        ("aa 'unclosed\nv' don't", "aa '?' don't"),
+        ("a 'unclosed\nv' don't 'x", "a '?'\nv' don't '?'"),
+        ("a 'unclosed\nv' don'AS", "a '?'\nv' don'AS"),
+        ("a 'unclosed\nv' x'bas", "a '?' '?'"),
+        ("a 'unclosed\nv' x'", "a '?'\nv' '?'"),
+        ("a 'unclosed\nv' x' 'y", "a '?' '?'y"),
+        ("a 'unclosed\nv' ' 't", "a '?' '?'t"),
+        ("a 'unclosed\nv' 't", "a '?'\nv' '?'"),
+        ("a 'unclosed\nv' 'x E' \\'", "a '?' '?' \\'?'"),
+        ("a 'unclosed\nv' E' \\'", "a '?' '?'"),
+        ("a 'unclosed\nv' 'x yE' \\'", "a '?'\nv' '?' \\'?'"),
+        ("a 'unclosed\nv' 'x' 'y' E' \\'", "a '?' '?' '?' '?'"),
+    ],
+)
+def test_redact_sql_literals_cross_line_and_apostrophe_guards(raw_sql: str, expected_sql: str) -> None:
+    """Verify cross-line quote closing, apostrophe guards, E-prefix escaping, and dollar-tag boundaries."""
+    assert redact_sql_literals(raw_sql) == expected_sql
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected_sql"),
+    [
+        ("SELECT 'a''", "SELECT '?'"),
+        ("a 'unclosed1\n''secret\nkeep", "a '?'\n'?'\nkeep"),
+        ("a 'unclosed1\nv 'line2\nline3' keep", "a '?'\nv '?' keep"),
+        ("SELECT '', keep", "SELECT '?', keep"),
+        ("SELECT 'a''', keep", "SELECT '?', keep"),
+        ("SELECT 'O\\'Brien', keep", "SELECT '?', keep"),
+        ("SELECT 'O\\'", "SELECT '?'"),
+        ("SELECT 'O\\'x", "SELECT '?'"),
+        ("SELECT 'O\\' 'ok'", "SELECT '?' '?'"),
+        ("SELECT 'O\\\\' 'ok'", "SELECT '?' '?'"),
+        ("SELECT E'O\\' 'ok'", "SELECT '?'ok'"),
+        ("SELECT  'O\\'Brien', keep", "SELECT  '?', keep"),
+        ("a $$secret$$, keep", "a '?', keep"),
+        ("a $$unclosed\nb\r\n$$ c", "a '?'\nb\r\n'?'"),
+        ("a $$unclosed\r\nb $$ c", "a '?'\r\nb '?'"),
+        ("a $$\r\n$$ c", "a '?'\r\n'?'"),
+        ("$$a$$ $$b$$ $$c$$ $$d$$", "'?' '?' '?' '?'"),
+        ("a $$unclosed\nb$$ $$c$$ $$d$$ $$e$$", "a '?' '?' '?' '?'"),
+        ("a $$unclos\ned\n$$ x", "a '?'\ned\n'?'"),
+        ("a $$unclosed\nb$$ $$secret$$", "a '?' '?'"),
+        ("$$x$$ a $$unclosed\nb$$ $$s$$", "'?' a '?' '?'"),
+        ("a $$unclosed\nb$$ $$s$$\n$$tail$$", "a '?' '?'\n'?'"),
+        ("a $$unclosed\nb$$$$ c", "a '?'\nb'?' c"),
+        ("a $$unclosed\nb$$ $$c", "a '?'\nb'?'c"),
+        ("a $$unclosed\nb$$ $$$$ c", "a '?' '?' c"),
+        ("a $$unclosed\nb$$ $$$$$ c", "a '?' '?'$ c"),
+        ("'secret'x", "'?'x"),
+        ("a'secret'", "a'secret'"),
+        ("SELECT E'", "SELECT '?'"),
+        ("SELECT E", "SELECT E"),
+        (" E", "E"),
+        ("  E", "E"),
+        ("SELECT E'', keep", "SELECT '?', keep"),
+        ('"a""b" \'secret\'', '"a""b" \'?\''),
+        ("\"unclosed'secret'", "\"unclosed'secret'"),
+        ("\"\" 'secret'", "\"\" '?'"),
+        (" \"x\" 'secret'", "\"x\" '?'"),
+        ('"a""" \'secret\'', '"a""" \'?\''),
+        ('"a""', '"a""'),
+        ('"a"', '"a"'),
+        ('"a" "b" \'secret\'', '"a" "b" \'?\''),
+        ('"abc""d" \'s\'', '"abc""d" \'?\''),
+        ("\"a\"'s'", "\"a\"'?'"),
+        ("\"ab\"'s'", "\"ab\"'?'"),
+        ("\"a\" 's'", "\"a\" '?'"),
+        ("SELECT -1", "SELECT -?"),
+        ("SELECT /-1", "SELECT /-?"),
+        ("SELECT 1 -", "SELECT ? -"),
+        ("SELECT --", "SELECT"),
+        ("--", ""),
+        (" --", ""),
+        ("SELECT 1 - 2", "SELECT ? - ?"),
+        ("--\n'secret'", "'?'"),
+        ("\n--\n'secret'", "'?'"),
+        ("x\n--\n'secret'", "x\n \n'?'"),
+        ("xx\n--\n'secret'", "xx\n \n'?'"),
+        ("SELECT * FROM t", "SELECT * FROM t"),
+        ("SELECT 0*1", "SELECT ?*?"),
+        ("SELECT 1/", "SELECT ?/"),
+        ("SELECT /*", "SELECT"),
+        ("/*a*/'s'", "'?'"),
+        (" /*a*/'s'", "'?'"),
+        ("SELECT 1/2", "SELECT ?/?"),
+        ("SELECT /*/ 'secret'", "SELECT"),
+        ("/**/ 'secret'", "'?'"),
+        ("*/ /*x*/ 's'", "*/   '?'"),
+        (" */ /*x*/ 's'", "*/   '?'"),
+        ("  */ /*x*/ 's'", "*/   '?'"),
+        ("/*ab*/'s'", "'?'"),
+        ("/*unclosed", ""),
+        ("123", "?"),
+        ("a1", "a1"),
+        (" 123", "?"),
+        ("x  a1", "x  a1"),
+        ("123a", "123a"),
+    ],
+)
+def test_redact_sql_literals_quotes_comments_numbers_and_idents(raw_sql: str, expected_sql: str) -> None:
+    """Verify single/dollar quotes, quoted identifiers, comments, and numeric boundary redaction."""
+    assert redact_sql_literals(raw_sql) == expected_sql
+
+
+def test_redact_sql_literals_long_eof_boundaries_and_jl_diag() -> None:
+    """Verify >256 integer-identity boundaries at EOF and _jl token/backslash/CR behavior."""
+    pad = "x" * 260
+    assert redact_sql_literals(f"a {pad}$") == f"a {pad}$"
+    assert redact_sql_literals(f"a 'unclosed\n{'b' * 260} '") == "a '?'"
+    assert redact_sql_literals(f"a 'unclosed\n{'b' * 260} '   ") == "a '?'"
+    assert redact_sql_literals(f"a 'unclosed\n{' ' * 260}' from") == "a '?' from"
+    assert redact_sql_literals(f"a 'unclosed\n{pad}b'") == "a '?'"
+    assert redact_sql_literals(f"a 'unclosed\nv' {pad} 'ok'") == f"a '?' {pad} '?'"
+    assert redact_sql_literals("$$x$$ " * 130 + "$$tail") == "'?' " * 130 + "'?'"
+    assert redact_sql_literals(f"a $$unclosed\n{pad}b$$$$ c") == f"a '?'\n{pad}b'?' c"
+    assert redact_sql_literals(f"{pad} 123") == f"{pad} ?"
+
+    assert _jl("'secret'") == "'?'"
+    assert _jl('{"message": "ok"}', "") == '{"message":"ok"}'
+    assert _jl('{"message": "ok"}\r') == '{"message":"ok"}\r'
+    assert _jl(r"err C:\Users\Alice\a.csv") == r"err C:\Users\<REDACTED_USER>\a.csv"
+    assert _jl(r"err C:\\Users\\Alice\\a.csv") == r"err C:\\Users\\<REDACTED_USER>\\a.csv"
+
+
+@pytest.mark.parametrize(
+    ("raw_sql", "expected_sql"),
+    [
+        ("a 'unclosed\n ' order by x", "a '?' order by x"),
+        ("x--\r\n'secret'", "x \r\n'?'"),
+        (" '\nae' \\' 'ok'", "'?'\nae' \\'?'ok'"),
+        ("a 'unclosed\n' AND 's", "a '?'\n'?'s"),
+        ("aa 'unclosed\n' AND 's", "aa '?'\n'?'s"),
+        ("a 'unclosed\nv ' \\", "a '?'\nv '?'"),
+        ("'uu\nv'    'ok'", "'?'    '?'"),
+        ("a 'u\nE'    '' \\' 's", "a '?'\n'?'s"),
+        ("a 'u\nv'  don'as 'x", "a '?'  don'as '?'"),
+        ("a 'u\nv' '1' 'x E' \\' 's", "a '?'\nv' '?' '?' \\'?'s"),
+        ("a 'u\nv' 'a E'\\' ", "a '?' '?'\\'?'"),
+        ("SELECT 'secret\\", "SELECT '?'"),
+        ("'a\\'", "'?'"),
+        ("$$a$$ $$b\n$$ AND $$c", "'?' '?'\n'?'c"),
+        ("$$a$$ $$b\n$$ AND $$c$$ keep", "'?' '?' AND '?' keep"),
+    ],
+)
+def test_redact_sql_literals_closing_keywords_escapes_and_dollar_cursors(raw_sql: str, expected_sql: str) -> None:
+    """Verify closing SQL keywords, CR comments, backslash/apostrophe/E-prefix edges, and multi-tag dollar cursors."""
+    assert redact_sql_literals(raw_sql) == expected_sql
+
+
+def test_cache_generation_and_problem_unknown_status() -> None:
+    """Verify get_cache_generation counters and FuseProblemError fallback title for unknown HTTP status codes."""
+    from fused_engine.errors import FuseProblemError
+
+    invalidate_cache_sync()
+    g0, ns0 = get_cache_generation()
+    assert ns0 == 0
+    invalidate_cache_sync("obs_gen_ns")
+    g1, ns1 = get_cache_generation()
+    assert g1 == g0
+    assert ns1 == 1
+    invalidate_cache_sync()
+    g2, ns2 = get_cache_generation()
+    assert g2 == g0 + 1
+    assert ns2 == 0
+
+    err = FuseProblemError(599, "custom non-standard status")
+    assert err.status_code == 599
+    assert err.title == "HTTP Error"
+    assert err.code == "FUSE_ERROR"

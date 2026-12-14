@@ -208,6 +208,8 @@ def _assign_subgraph_sbl(
     node_to_orig_cid: dict[str, str],
     new_node_ids: set[str],
     *,
+    active_cl: Sequence[tuple[str, str]] = (),
+    active_ml: Sequence[tuple[str, str]] = (),
     seed: int = 42,
     ties_method: str = "lowest_id",
     is_ms: bool = True,
@@ -267,6 +269,14 @@ def _assign_subgraph_sbl(
     finally:
         for t in ("_fused_inc_sg_nodes", "_fused_inc_sg_edges", "_fused_inc_cc_out"):
             su.drop_rel(con, t)
+    if active_cl:
+        cc_rows = _enforce_cc_cl_splits(
+            cc_rows,
+            active_cl,
+            active_ml,
+            eff_edges,
+            threshold_weight=0.0 if threshold_weight is None else float(threshold_weight),
+        )
     return _finalize_subgraph_assignments(
         cc_rows,
         subgraph_records,
@@ -492,6 +502,8 @@ def _recluster_induced_subgraph(
             subgraph_records,
             node_to_orig_cid,
             new_ids,
+            active_cl=active_cl,
+            active_ml=active_ml,
             seed=su.resolve_project_seed(cfg),
             ties_method=ties,
             is_ms=is_ms,

@@ -1900,3 +1900,283 @@ def test_pr43_106_generate_review_pool_custom_source_dataset_column(
     )
     score_pool_pairs(lnk, pool_v1, pool_v2, threshold_match_weight=None)
     assert compute_pool_flip_rate(con, pool_v1, pool_v2, threshold_weight=0.0) == (0, 0.0)
+
+
+def test_f029_pool_mode_bypasses_fast_path_when_floor_lowered(tmp_path: Path) -> None:
+    """F-029: Default mode='pool' must bypass fast-path when requested floor is below prior scored_floor."""
+    with ProjectStore(tmp_path / "proj_f029") as st:
+        st.initialize_layout("F029PoolFloor")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); "
+            "INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones')"
+        )
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        st.write_config({"blocking": rl, "comparisons": [cmp]})
+        mvc = {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.5,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        }
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_hi", kind="score_pool", status="running"),
+                    Job(id="j_v2_hi", kind="score_pool", status="running"),
+                    Job(id="j_v3_lo", kind="score_pool", status="running"),
+                    Job(id="j_lo", kind="score_pool", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=False,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
+                    ModelVersion(
+                        version="v3",
+                        parent_version="v2",
+                        kind="labels",
+                        applied=False,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
+                ]
+            )
+            s.commit()
+
+        # First run at an artificially high floor traps v1 scored_pairs and review_pool_v1 empty
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_hi",
+                "score_pool",
+                {"mode": "pool", "model_version": "v1", "num_chunks": 1, "score_floor": 100.0},
+                st,
+                threading.Event(),
+            )
+        )
+        bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
+        pdir = st.project_dir / "pairs" / bhash / "pool"
+        sdir_v1 = st.project_dir / "pairs" / bhash / "scored" / "v1"
+        assert pq.read_metadata(pdir / "review_pool_v1.parquet").num_rows == 0
+        assert pred_mod.read_scored_floor(sdir_v1) == pytest.approx(100.0)
+
+        # Child v2 at same high floor (100.0) takes fast-path without creating scored/v2/
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_v2_hi",
+                "score_pool",
+                {"mode": "pool", "model_version": "v2", "num_chunks": 1, "score_floor": 100.0},
+                st,
+                threading.Event(),
+            )
+        )
+        assert pq.read_metadata(pdir / "review_pool_v2.parquet").num_rows == 0
+        assert not (st.project_dir / "pairs" / bhash / "scored" / "v2").exists()
+
+        # Grandchild v3 in default mode='pool' with lowered floor (-8.0) must bypass chained empty v2 pool
+        pred_mod.run_predict_job(
+            JobContext("j_v3_lo", "score_pool", {"model_version": "v3", "num_chunks": 1}, st, threading.Event())
+        )
+        assert pq.read_metadata(pdir / "review_pool_v3.parquet").num_rows == 1
+        assert pred_mod.read_scored_floor(st.project_dir / "pairs" / bhash / "scored" / "v3") == pytest.approx(-8.0)
+
+        # Same model v1 re-run in default mode='pool' with lowered threshold/floor must rebuild scored_pairs & pool
+        pred_mod.run_predict_job(
+            JobContext("j_lo", "score_pool", {"model_version": "v1", "num_chunks": 1}, st, threading.Event())
+        )
+        assert pq.read_metadata(pdir / "review_pool_v1.parquet").num_rows == 1
+        assert pred_mod.read_scored_floor(sdir_v1) == pytest.approx(-8.0)
+        assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)
+
+
+def test_score_chunk_cached_size_progress_and_timing(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _is_score_chunk_cached 0/1-byte size bounds, cached chunk progress=900, and duration_ms timing."""
+    import time
+
+    from sqlalchemy import select
+
+    from fused_engine import sqlutil as su
+    from fused_engine.storage.models import JobCheckpoint
+
+    con = ephemeral_duckdb_con
+    b1 = tmp_path / "blocked_slice_1_part_1.parquet"
+    b2 = tmp_path / "blocked_slice_2_part_1.parquet"
+    tbl = pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1.0]})
+    pq.write_table(tbl, b1)
+    pq.write_table(tbl, b2)
+
+    with ProjectStore(tmp_path / "proj_sc_timing") as st:
+        st.initialize_layout("ScTiming")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_sct", kind="score_full", status="running"))
+            s.commit()
+        ctx = JobContext("j_sct", "score_full", {}, st, threading.Event())
+        sdir = tmp_path / "s_timing"
+        sdir.mkdir()
+        s1 = sdir / "scored_slice_1_part_1.parquet"
+        s2 = sdir / "scored_slice_2_part_1.parquet"
+
+        fake_ctx: Any = type(
+            "_FakeCtx", (), {"check_cancelled": lambda _s: None, "is_checkpoint_done": lambda _s, *_a: True}
+        )()
+        ns = max(b1.stat().st_mtime_ns, b2.stat().st_mtime_ns) + 10_000_000
+        with monkeypatch.context() as mp:
+            mp.setattr(su, "is_valid_parquet", lambda _p: True)
+            s1.write_bytes(b"")
+            os.utime(s1, ns=(ns, ns))
+            assert pred_mod._is_score_chunk_cached(fake_ctx, s1, "slice_1_part_1", b1) is False
+            s1.write_bytes(b"x")
+            os.utime(s1, ns=(ns, ns))
+            assert pred_mod._is_score_chunk_cached(fake_ctx, s1, "slice_1_part_1", b1) is True
+
+        pq.write_table(tbl, s1)
+        pq.write_table(tbl, s2)
+        os.utime(s1, ns=(ns, ns))
+        os.utime(s2, ns=(ns, ns))
+        ctx.record_checkpoint("score_chunk", s1.name, str(s1), 1, 1)
+        ctx.record_checkpoint("score_chunk", s2.name, str(s2), 1, 1)
+        prog: list[tuple[int, int]] = []
+        monkeypatch.setattr(ctx, "report_progress", lambda u, t, **_kw: prog.append((u, t)))
+        pred_mod.score_pairs_chunked(con, tmp_path, sdir, linker=MagicMock(), ctx=ctx, blocked_files=[b1, b2])
+        assert prog == [(700, 1000), (900, 1000)]
+
+        s3_dir = tmp_path / "s_timing_uncached"
+        with monkeypatch.context() as mp:
+            mp.setattr(
+                splink_predict_mod,
+                "score_blocked_pairs_chunk",
+                lambda *_a, **kw: pq.write_table(tbl, kw["output_path"]),
+            )
+            mp.setattr(time, "perf_counter", iter([10.0, 11.5]).__next__)
+            pred_mod.score_pairs_chunked(con, tmp_path, s3_dir, linker=MagicMock(), ctx=ctx, blocked_files=[b1])
+        with st.get_sqlite_session() as s:
+            ck = s.scalar(
+                select(JobCheckpoint).where(
+                    JobCheckpoint.job_id == "j_sct",
+                    JobCheckpoint.step == "score_chunk",
+                    JobCheckpoint.chunk_key == "scored_slice_1_part_1.parquet",
+                )
+            )
+            assert ck is not None
+            assert ck.duration_ms == 1500
+
+
+def test_pool_src_cols_resolution_edge_cases() -> None:
+    """Verify _resolve_pool_src_cols handles source_dataset, uid exclusion, non-_l continue, skinny vs wide, and pair counts."""
+    import fused_engine.predict.pool as pool_mod
+
+    def _cmap(cols: list[str]) -> dict[str, str]:
+        return {c.lower(): c for c in cols}
+
+    c_sd = ["source_dataset_l", "source_dataset_r"]
+    assert pool_mod._resolve_pool_src_cols(c_sd, _cmap(c_sd), "unique_id_l", "unique_id_r") == (
+        "source_dataset_l",
+        "source_dataset_r",
+    )
+    c_pid = ["person_id_l", "person_id_r", "match_key"]
+    assert pool_mod._resolve_pool_src_cols(c_pid, _cmap(c_pid), "person_id_l", "person_id_r") == (None, None)
+
+    c_cont = ["match_key", "tf_a_l", "unique_id_l", "unique_id_r", "origin_l", "origin_r"]
+    assert pool_mod._resolve_pool_src_cols(c_cont, _cmap(c_cont), "unique_id_l", "unique_id_r") == (
+        "origin_l",
+        "origin_r",
+    )
+
+    c_nomk = ["unique_id_l", "unique_id_r", "custom_val_l", "custom_val_r"]
+    assert pool_mod._resolve_pool_src_cols(c_nomk, _cmap(c_nomk), "unique_id_l", "unique_id_r") == (None, None)
+
+    c_wide = ["match_key", "gamma_fn", "unique_id_l", "unique_id_r", "fn_l", "fn_r"]
+    assert pool_mod._resolve_pool_src_cols(c_wide, _cmap(c_wide), "unique_id_l", "unique_id_r") == (None, None)
+
+    c_one = ["match_key", "unique_id_l", "unique_id_r", "batch_l", "batch_r"]
+    assert pool_mod._resolve_pool_src_cols(c_one, _cmap(c_one), "unique_id_l", "unique_id_r") == ("batch_l", "batch_r")
+
+    c_two = ["match_key", "unique_id_l", "unique_id_r", "batch_l", "batch_r", "tag_l", "tag_r"]
+    assert pool_mod._resolve_pool_src_cols(c_two, _cmap(c_two), "unique_id_l", "unique_id_r") == (None, None)
+
+
+def test_pool_defaults_empty_schema_single_src_and_finalize(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify pool defaults (200k/42), pool_size=0 empty schema, single-side src, meta parsing, and 1e9 boundary."""
+    import fused_engine.predict.pool as pool_mod
+    from fused_engine import sqlutil as su
+
+    con = ephemeral_duckdb_con
+    jk_in = tmp_path / "jk_only.parquet"
+    pq.write_table(pa.table({"join_key_l": [1], "join_key_r": [2], "match_weight": [0.5]}), jk_in)
+
+    assert pool_mod._infer_pool_multi_source(con, [jk_in], {}, None, src_l="sl", src_r="sr") is False
+
+    seen_sql: list[str] = []
+    orig_copy = su.copy_parquet_atomic
+
+    def _spy_copy(c: Any, q: str, p: Path) -> None:
+        seen_sql.append(q)
+        orig_copy(c, q, p)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(su, "copy_parquet_atomic", _spy_copy)
+        pred_mod.generate_review_pool(con, jk_in, tmp_path / "pool_def.parquet")
+    assert "reservoir(200000 ROWS) REPEATABLE (42)" in seen_sql[0]
+
+    p0_out = tmp_path / "pool_sz0.parquet"
+    pred_mod.generate_review_pool(con, jk_in, p0_out, pool_size=0)
+    assert "unique_id_l" not in pq.read_schema(p0_out).names
+
+    one_src = tmp_path / "one_src_only_r.parquet"
+    one_out = tmp_path / "one_src_out.parquet"
+    pq.write_table(
+        pa.table({"source_dataset_r": ["b"], "unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), one_src
+    )
+    pred_mod.generate_review_pool(con, one_src, one_out, threshold_weight=0.0, pool_size=5)
+    assert "source_dataset_l" not in pq.read_schema(one_out).names
+
+    assert pool_mod._parse_pool_meta_value(" |42") is None
+    pool_mod.write_pool_link_type(tmp_path / "nonexistent_pool.parquet", "dedupe_only")
+    pq_lt = tmp_path / "review_pool_v1.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [0.0]}), pq_lt)
+    pool_mod.write_pool_link_type(pq_lt, "dedupe_only", seed=42)
+    assert pool_mod._pool_link_type_matches(pq_lt, "dedupe_only", seed=42) is True
+    assert pool_mod._find_prior_pool(tmp_path, None, pq_lt, link_type="dedupe_only", seed=42) == pq_lt
+
+    # _finalize_review_pool cfg fallback for preferred_src and exact boundary_width=1e9 fallback
+    with ProjectStore(tmp_path / "proj_fin") as st:
+        st.initialize_layout("FinPool")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_fin", kind="score_pool", status="running"))
+            s.commit()
+        ctx = JobContext("j_fin", "score_pool", {}, st, threading.Event())
+        seen_pref_src: list[str | None] = []
+        orig_gen = pool_mod.generate_review_pool
+
+        def _spy_gen(*a: Any, **kw: Any) -> Path:
+            seen_pref_src.append(kw.get("preferred_src"))
+            return orig_gen(*a, **kw)
+
+        sf_1e9 = tmp_path / "scored_1e9.parquet"
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1e9]}), sf_1e9)
+        p_fin = tmp_path / "fin_pool.parquet"
+        with monkeypatch.context() as mp:
+            mp.setattr(pred_mod, "generate_review_pool", _spy_gen)
+            pool_mod._finalize_review_pool(
+                con,
+                ctx,
+                {"source_dataset_column_name": "origin", "seed": 42},
+                {},
+                [sf_1e9],
+                p_fin,
+                0.0,
+                10,
+                "dedupe_only",
+                {},
+                "pool",
+            )
+        assert seen_pref_src == ["origin", "origin"]
+        assert pq.read_metadata(p_fin).num_rows == 1

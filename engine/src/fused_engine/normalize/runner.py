@@ -197,6 +197,7 @@ def _plan_rare_token_macro(
     check_cancelled: Callable[[], None] | None = None,
     corpus_sources: Sequence[str] | None = None,
     upstream_macros: Sequence[MacroDefinition] = (),
+    link_type: str | None = None,
 ) -> str:
     _validate_macro_steps(m)
     pre_steps, rt_step = validate_rare_token_idf_macro(m)
@@ -220,6 +221,7 @@ def _plan_rare_token_macro(
         in_expr,
         rt_step.params,
         df_corpus_from_sql=df_corpus_sql,
+        link_type=link_type,
     )
     drops.append(drop_sql)
     if cur is not None:
@@ -341,6 +343,7 @@ def _plan_one_macro(
     check_cancelled: Callable[[], None] | None = None,
     corpus_sources: Sequence[str] | None = None,
     upstream_macros: Sequence[MacroDefinition] = (),
+    link_type: str | None = None,
 ) -> str:
     if is_rare_token_idf_macro(m):
         return _plan_rare_token_macro(
@@ -358,6 +361,7 @@ def _plan_one_macro(
             check_cancelled=check_cancelled,
             corpus_sources=corpus_sources,
             upstream_macros=upstream_macros,
+            link_type=link_type,
         )
     if is_org_simhash_macro(m):
         return _plan_org_simhash_macro(
@@ -389,6 +393,7 @@ def _run_norm_plan(
     store: Any = None,
     check_cancelled: Callable[[], None] | None = None,
     corpus_sources: Sequence[str] | None = None,
+    link_type: str | None = None,
 ) -> tuple[str, int | None]:
     if not raw_columns:
         raise ValueError("raw_columns must be provided")
@@ -431,6 +436,7 @@ def _run_norm_plan(
                 check_cancelled=check_cancelled,
                 corpus_sources=corpus_sources,
                 upstream_macros=resolved_upstream,
+                link_type=link_type,
             )
             resolved_upstream.append(m)
             drv[oc_low], c_main[oc_low] = f"    {ome} AS {oce}", ome
@@ -459,7 +465,14 @@ def materialize_table_macros(
     store: Any = None,
     check_cancelled: Callable[[], None] | None = None,
     corpus_sources: Sequence[str] | None = None,
+    link_type: str | None = None,
 ) -> int | None:
+    eff_link_type = link_type
+    if eff_link_type is None and callable(read_cfg := getattr(store, "read_config", None)):
+        cfg = read_cfg()
+        if isinstance(cfg, Mapping):
+            ts = _resolve_normalize_targets(source_name, cfg)
+            eff_link_type = resolve_link_type(cfg, len(ts))
     return _run_norm_plan(
         cur,
         source_name,
@@ -471,6 +484,7 @@ def materialize_table_macros(
         store=store,
         check_cancelled=check_cancelled,
         corpus_sources=corpus_sources,
+        link_type=eff_link_type,
     )[1]
 
 
@@ -486,13 +500,13 @@ def _eval_preview_pre_steps(
 
 
 def _preview_rare_token_macro(
-    c: Any, m_res: MacroDefinition, sample_values: Sequence[str | None]
+    c: Any, m_res: MacroDefinition, sample_values: Sequence[str | None], *, link_type: str | None = None
 ) -> MacroPreviewResponse:
     pre_steps, rt_step = validate_rare_token_idf_macro(m_res)
     pre_vals: Sequence[str | None] = (
         _eval_preview_pre_steps(c, m_res, pre_steps, sample_values) if pre_steps else sample_values
     )
-    rt_outs = preview_rare_token_idf(c, pre_vals, rt_step.params)
+    rt_outs = preview_rare_token_idf(c, pre_vals, rt_step.params, link_type=link_type)
     outs, rows = list[str | None](), list[MacroPreviewRow]()
     for iv, ov in zip(sample_values, rt_outs, strict=True):
         si = None if iv is None else str(iv)
@@ -534,7 +548,7 @@ def preview_macro_transformations(
             register_sql_macros(c)
     try:
         if is_rare_token_idf_macro(m_res):
-            return _preview_rare_token_macro(c, m_res, sample_values)
+            return _preview_rare_token_macro(c, m_res, sample_values, link_type=kw.get("link_type"))
         if is_org_simhash_macro(m_res):
             return _preview_org_simhash_macro(c, m_res, sample_values)
         uniq = list(dict.fromkeys(sample_values))
@@ -605,6 +619,7 @@ def _exec_source_norm_sql(
     *,
     check_cancelled: Callable[[], None] | None = None,
     corpus_sources: Sequence[str] | None = None,
+    link_type: str | None = None,
 ) -> int:
     nt, nte = f"norm_{src}", escape_identifier(f"norm_{src}")
     if not _can_stream_norm_parquet(store):
@@ -612,7 +627,16 @@ def _exec_source_norm_sql(
             cur.execute(f"DROP VIEW IF EXISTS {nte};")
     try:
         streamed_rows = materialize_table_macros(
-            cur, src, eff, rcols, syn, rts, store=store, check_cancelled=check_cancelled, corpus_sources=corpus_sources
+            cur,
+            src,
+            eff,
+            rcols,
+            syn,
+            rts,
+            store=store,
+            check_cancelled=check_cancelled,
+            corpus_sources=corpus_sources,
+            link_type=link_type,
         )
     except Exception:
         with suppress(Exception):
@@ -643,17 +667,23 @@ def materialize_source_norm(
     syn: Any = None,
     *,
     corpus_sources: Sequence[str] | None = None,
+    link_type: str | None = None,
 ) -> int:
     rcols, eff, rts = _resolve_norm_inputs(cur, src, macros)
-    eff_corpus = corpus_sources
-    if eff_corpus is None and callable(read_cfg := getattr(store, "read_config", None)):
+    eff_corpus, eff_link_type = corpus_sources, link_type
+    if (eff_corpus is None or eff_link_type is None) and callable(read_cfg := getattr(store, "read_config", None)):
         cfg = read_cfg()
         if isinstance(cfg, Mapping):
             ts = _resolve_normalize_targets(src, cfg)
-            if len(ts) > 1 and resolve_link_type(cfg, len(ts)) != "dedupe_only":
+            resolved_lt = resolve_link_type(cfg, len(ts))
+            if eff_link_type is None:
+                eff_link_type = resolved_lt
+            if eff_corpus is None and len(ts) > 1 and resolved_lt != "dedupe_only":
                 avail = [s for s in ts if table_exists(cur, f"src_{s}")]
                 eff_corpus = avail if len(avail) > 1 else None
-    return _exec_source_norm_sql(store, cur, src, eff, rcols, syn, rts, corpus_sources=eff_corpus)
+    return _exec_source_norm_sql(
+        store, cur, src, eff, rcols, syn, rts, corpus_sources=eff_corpus, link_type=eff_link_type
+    )
 
 
 def _norm_one(
@@ -666,6 +696,7 @@ def _norm_one(
     tot: int,
     *,
     corpus_sources: Sequence[str] | None = None,
+    link_type: str | None = None,
 ) -> int:
     t0, st, nt = time.monotonic(), f"src_{src}", f"norm_{src}"
     ste, nte = escape_identifier(st), escape_identifier(nt)
@@ -690,7 +721,16 @@ def _norm_one(
                 return nc
     t2 = time.monotonic()
     nc = _exec_source_norm_sql(
-        ctx.store, cur, src, eff, rcols, syn, rts, check_cancelled=ctx.check_cancelled, corpus_sources=corpus_sources
+        ctx.store,
+        cur,
+        src,
+        eff,
+        rcols,
+        syn,
+        rts,
+        check_cancelled=ctx.check_cancelled,
+        corpus_sources=corpus_sources,
+        link_type=link_type,
     )
     ctx.check_cancelled()
     _cp(ctx, "materialize", src, nt, nc, t2, b + 3, tot)
@@ -721,11 +761,12 @@ def run_normalize_job(ctx: JobContext) -> None:
     ms = [MacroDefinition(**m) if isinstance(m, dict) else m for m in mr]
     tot = 3 * len(ts)
     rows = 0
-    corpus_sources = ts if (len(ts) > 1 and resolve_link_type(cfg, len(ts)) != "dedupe_only") else None
+    link_type = resolve_link_type(cfg, len(ts))
+    corpus_sources = ts if (len(ts) > 1 and link_type != "dedupe_only") else None
     with ctx.get_duckdb_cursor() as cur:
         syn = SynonymStore(ctx.store)
         for i, s in enumerate(ts):
-            rows += _norm_one(ctx, cur, s, ms, syn, i * 3, tot, corpus_sources=corpus_sources)
+            rows += _norm_one(ctx, cur, s, ms, syn, i * 3, tot, corpus_sources=corpus_sources, link_type=link_type)
         with suppress(Exception):
             rsn = f"Normalized {', '.join(ts)} materialized ({rows} rows)"
             ctx.store.mark_stage_done("normalize", invalidate_downstream=True, reason=rsn)

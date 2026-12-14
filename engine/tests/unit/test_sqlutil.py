@@ -44,9 +44,11 @@ def test_identifier_escaping_unquoting_and_sql_literals() -> None:
     assert su.canonical_source_name('"norm_src_people"') == "people"
     assert su.canonical_source_name("src_orders") == "orders"
     assert su.canonical_source_name("norm_orders") == "orders"
-    assert su.canonical_source_name("src_src_people") == "src_people"
-    assert su.canonical_source_name("src_norm_orders") == "norm_orders"
-    assert su.canonical_source_name("norm_norm_orders") == "norm_orders"
+    assert su.canonical_source_name("src_src_people") == "people"
+    assert su.canonical_source_name("src_norm_orders") == "orders"
+    assert su.canonical_source_name("norm_norm_orders") == "orders"
+    assert su.canonical_source_name("input_orders") == "orders"
+    assert su.canonical_source_name("NORM_SRC_input_People") == "People"
     assert su.canonical_source_name("NORM_SRC_People") == "People"
     assert su.canonical_source_name("NORM_SRC_People", lower=True) == "people"
     with duckdb.connect(":memory:") as con:
@@ -67,6 +69,7 @@ def test_identifier_escaping_unquoting_and_sql_literals() -> None:
         ):
             sql_res = con.execute(f"SELECT {su.canon_src_sql(su.sql_str(sample))}").fetchone()
             assert sql_res == (expected,)
+            assert (su.canonical_source_name(sample, lower=True) or "default") == expected
         assert con.execute(f"SELECT {su.canon_src_sql('NULL')}").fetchone() == ("default",)
         assert con.execute(f"SELECT {su.canon_src_sql(su.sql_str('default'))}").fetchone() == ("default",)
         assert con.execute(f"SELECT {su.canon_src_sql(su.sql_str('SRC_sa'), {'sa': 'Sales_A'})}").fetchone() == (
@@ -1368,3 +1371,533 @@ def test_pr43_64_safe_identifier_and_ingest_schema_length_cap() -> None:
             SourceUniqueIdUpdateResponse(source_name="src", unique_id_col=bad_id)
         with pytest.raises(ValidationError):
             ProjectConfigDetailResponse(name="p", unique_id_column_name=bad_id)
+
+
+def test_coercion_mutation_edge_cases() -> None:
+    import hashlib
+    import math
+    from unittest.mock import MagicMock, patch
+
+    import pyarrow as pa
+
+    from fused_engine.sqlutil.coercion import derive_table_sample_seed, fetch_arrow_page, iter_rows, sigmoid
+
+    # sigmoid negative branch + exact clamping at +/-500
+    assert math.isclose(sigmoid(-2.0), math.exp(-2.0) / (1.0 + math.exp(-2.0)), rel_tol=1e-12)
+    assert math.isclose(sigmoid(0.0), 0.5, rel_tol=1e-12)
+    assert math.isclose(sigmoid(-1000.0, clamp=10.0), math.exp(-10.0) / (1.0 + math.exp(-10.0)), rel_tol=1e-12)
+    assert math.isclose(sigmoid(1000.0, clamp=10.0), 1.0 / (1.0 + math.exp(-10.0)), rel_tol=1e-12)
+    assert math.isclose(sigmoid(500.0), 1.0 / (1.0 + math.exp(-500.0)), rel_tol=1e-12)
+
+    # iter_rows default chunk_size=10_000
+    cur = MagicMock()
+    cur.fetchmany.side_effect = [[(1,)], []]
+    con = MagicMock()
+    con.execute.return_value = cur
+    assert list(iter_rows(con, "SELECT 1")) == [(1,)]
+    cur.fetchmany.assert_called_with(10_000)
+
+    # interval formatting via public fetch_arrow_page: 2-tuple, negative months/ns, singular vs plural
+    iv_col = MagicMock()
+    iv_col.to_pylist.return_value = [(1, 500), (-13, -1, -1_000_000_000), (-26, -2, 0), (0, 0, 0)]
+    iv_tbl = MagicMock()
+    iv_tbl.schema = pa.schema([pa.field("iv", pa.month_day_nano_interval())])
+    iv_tbl.column.return_value = iv_col
+    iv_tbl.set_column.side_effect = lambda _i, name, col: pa.table({name: col})
+    iv_cur = MagicMock()
+    iv_cur.execute.return_value.to_arrow_table.return_value = iv_tbl
+    _, iv_rows = fetch_arrow_page(iv_cur, "SELECT iv")
+    assert [r["iv"] for r in iv_rows] == [
+        "1 day 00:00:00.5",
+        "-1 year -1 month -1 day -00:00:01",
+        "-2 years -2 months -2 days",
+        "00:00:00",
+    ]
+
+    # derive_table_sample_seed: index <= 0 returns base, index > 0 matches exact blake2b little-endian 31-bit
+    assert derive_table_sample_seed(42, 0) == 42
+    assert derive_table_sample_seed(42, -3) == 42
+    expected_1 = int.from_bytes(hashlib.blake2b(b"42:1", digest_size=4).digest(), "little") & 0x7FFFFFFF
+    assert derive_table_sample_seed(42, 1) == expected_1
+    assert 0 <= expected_1 <= 0x7FFFFFFF
+
+    # Collision branch: when derived == base, increments by 1 masked to 31-bit
+    fake_digest = MagicMock()
+    fake_digest.digest.return_value = (0x7FFFFFFF).to_bytes(4, "little")
+    with patch("fused_engine.sqlutil.coercion.hashlib.blake2b", return_value=fake_digest):
+        assert derive_table_sample_seed(0x7FFFFFFF, 1) == 0
+    fake_digest2 = MagicMock()
+    fake_digest2.digest.return_value = (123).to_bytes(4, "little")
+    with patch("fused_engine.sqlutil.coercion.hashlib.blake2b", return_value=fake_digest2):
+        assert derive_table_sample_seed(123, 1) == 124
+
+
+def test_identifiers_mutation_edge_cases() -> None:
+    from fused_engine.sqlutil.identifiers import (
+        canon_src_sql,
+        format_join_key_expr,
+        preferred_uid_from_cfg,
+        reconcile_link_type,
+        unquote_identifier,
+    )
+
+    # unquote_identifier edge cases (L31)
+    assert unquote_identifier("a") == "a"
+    assert unquote_identifier('""') == ""
+    assert unquote_identifier("[col]") == "col"
+    assert unquote_identifier('"a""b"') == 'a"b'
+
+    # canon_src_sql fast-path vs non-fast-path (L72)
+    assert canon_src_sql("'default'") == "'default'"
+    assert canon_src_sql("'default'", lower=False) != "'default'"
+    assert canon_src_sql("'default'", default_empty="other") != "'default'"
+    assert canon_src_sql("'default'", source_canon_map={"default": "x"}) != "'default'"
+
+    # reconcile_link_type (L128-L131)
+    assert reconcile_link_type({"link_type": "dedupe_only"}, {"link_mode": "link_only"}, 2) == "link_only"
+    assert reconcile_link_type({"link_type": "dedupe_only"}, {"link_mode": "link_only"}, 1) == "dedupe_only"
+    assert reconcile_link_type("link_only", {"link_mode": "dedupe_only"}, 2) == "link_only"
+    assert reconcile_link_type({"link_type": None}, {"link_mode": "link_and_dedupe"}, 2) == "link_and_dedupe"
+    assert reconcile_link_type({}, {}, 2) == "dedupe_only"
+
+    # preferred_uid_from_cfg (L281-L289)
+    assert preferred_uid_from_cfg({"unique_id_column_name": "custom_id"}) == "custom_id"
+    assert (
+        preferred_uid_from_cfg({"unique_id_column_name": "unique_id", "sources": [{"unique_id_col": "rec_no"}]})
+        == "rec_no"
+    )
+    assert (
+        preferred_uid_from_cfg(
+            {"unique_id_column_name": "unique_id", "sources": [{"unique_id_col": "a"}, {"unique_id_col": "b"}]}
+        )
+        == "unique_id"
+    )
+    assert preferred_uid_from_cfg({"sources": [{"unique_id_col": "  "}, {"unique_id_col": "only_one"}]}) == "only_one"
+    assert preferred_uid_from_cfg({"sources": []}) is None
+
+    # format_join_key_expr (L297-L307)
+    assert (
+        format_join_key_expr("uid", "src", "jk", "l", multi_source=True, quoted_alias=True)
+        == 'concat(CAST("src" AS VARCHAR), \'-__-\', CAST("uid" AS VARCHAR)) AS "join_key_l"'
+    )
+    assert (
+        format_join_key_expr("uid", "src", "jk", "r", multi_source=True, quoted_alias=False)
+        == 'concat(CAST("src" AS VARCHAR), \'-__-\', CAST("uid" AS VARCHAR)) AS join_key_r'
+    )
+    assert format_join_key_expr("join_key_l", "src", "jk", "l", multi_source=True) == '"jk"'
+    assert format_join_key_expr("uid", None, "jk", "l", multi_source=True) == '"jk"'
+    assert format_join_key_expr("uid", None, None, "l", multi_source=True) == '"uid" AS "join_key_l"'
+    assert format_join_key_expr("uid", None, "jk", "l", multi_source=False) == '"uid" AS "join_key_l"'
+    assert format_join_key_expr("join_key_l", None, "jk", "l", multi_source=False) == '"jk"'
+    assert format_join_key_expr(None, None, None, "l", multi_source=False) is None
+
+
+def test_f026_source_canonicalization_parity_across_python_duckdb_and_sqlite(tmp_path: Path) -> None:
+    """Verify F-026: canonical_source_name, canon_src_sql, and SQLite labels_current view agree on all prefix chains."""
+    from sqlalchemy import text
+
+    from fused_engine.storage.database import create_sqlite_engine, run_migrations
+    from fused_engine.storage.models import Label, LabelSet
+    from fused_engine.storage.store import ProjectStore
+
+    samples = [
+        ("people", "people"),
+        ("src_people", "people"),
+        ("norm_people", "people"),
+        ("input_people", "people"),
+        ("src_src_people", "people"),
+        ("src_norm_orders", "orders"),
+        ("norm_norm_orders", "orders"),
+        ("input_src_norm_Orders", "orders"),
+        ("NORM_SRC_input_People", "people"),
+        ("src_", "default"),
+        ("   ", "default"),
+    ]
+    with duckdb.connect(":memory:") as dcon, ProjectStore.open_project(tmp_path / "f026_parity") as store:
+        with store.get_sqlite_session() as sess:
+            sess.add(LabelSet(id="ls_f026", name="F026", kind="human"))
+            sess.flush()
+            for idx, (raw, _) in enumerate(samples):
+                sess.add(
+                    Label(
+                        id=f"lbl_f026_{idx:02d}",
+                        label_set_id="ls_f026",
+                        uid_l=f"u{idx}",
+                        src_l=raw,
+                        uid_r=f"v{idx}",
+                        src_r="zzz_peer",
+                        clerical_match_score=1.0,
+                        reviewer="u",
+                        queue_source="manual",
+                    )
+                )
+            sess.commit()
+            lc_map: dict[str, str] = {
+                str(u): str(s)
+                for u, s in sess.execute(
+                    text("SELECT uid_l, src_l FROM labels_current WHERE label_set_id = 'ls_f026'")
+                ).fetchall()
+            }
+        for idx, (raw, expected) in enumerate(samples):
+            py_val = su.canonical_source_name(raw, lower=True) or "default"
+            duck_row = dcon.execute(f"SELECT {su.canon_src_sql(su.sql_str(raw))}").fetchone()
+            assert py_val == expected
+            assert duck_row == (expected,)
+            assert lc_map[f"u{idx}"] == expected
+
+        # Verify run_migrations refreshes a stale 1.3.0 labels_current view automatically
+        db_path = store.sqlite_path
+        with store.get_sqlite_session() as sess:
+            sess.execute(text("DROP VIEW IF EXISTS labels_current"))
+            sess.execute(text("CREATE VIEW labels_current AS SELECT * FROM labels"))
+            sess.commit()
+    eng = create_sqlite_engine(db_path)
+    try:
+        run_migrations(eng, db_path)
+        with eng.connect() as conn:
+            refreshed = conn.execute(
+                text("SELECT src_l FROM labels_current WHERE label_set_id = 'ls_f026' AND uid_l = 'u7'")
+            ).scalar()
+        assert refreshed == "orders"
+    finally:
+        eng.dispose()
+
+
+def test_expressions_explain_comments_and_quotes_mutant_kills() -> None:
+    """Kill surviving mutants in explain_prefix, is_explain_analyze, comment scanners, and quote masking."""
+    assert su.explain_prefix("EXPLAIN (FORMAT JSON) SELECT 1") == 22
+    assert su.explain_prefix("EXPLAIN (FORMAT 'JSON', ANALYZE FALSE) SELECT 1") == 39
+    assert su.explain_prefix("EXPLAIN (ANALYZE /* ) */) SELECT 1") == 26
+    assert su.explain_prefix("EXPLAIN ('(ANALYZE)') SELECT 1") == 22
+    assert su.explain_prefix("EXPLAIN(ANALYZE) SELECT 1") == 17
+    assert su.explain_prefix("EXPLAIN (ANALYZE)") is None
+    assert su.explain_prefix("EXPLAIN (ANALYZE") is None
+    assert su.explain_prefix("EXPLAIN ANALYZE(SELECT 1)") is None
+    assert su.explain_prefix("EXPLAIN /* c */ SELECT 1") == 16
+
+    assert su.is_explain_analyze("EXPLAIN (ANALYZE) SELECT 1") is True
+    assert su.is_explain_analyze("EXPLAIN (ANALYZE TRUE) SELECT 1") is True
+    assert su.is_explain_analyze("EXPLAIN (ANALYZE FALSE) SELECT 1") is False
+    assert su.is_explain_analyze("EXPLAIN (ANALYZE 0) SELECT 1") is False
+    assert su.is_explain_analyze("EXPLAIN (FORMAT JSON) SELECT 1") is False
+    assert su.is_explain_analyze("EXPLAIN (FORMAT 'ANALYZE') SELECT 1") is False
+
+    assert su.validate_read_only_sql("SELECT 1 --") is not None
+    assert su.validate_read_only_sql("SELECT 1 --\nFROM t") is not None
+    assert su.validate_read_only_sql("SELECT date'2024-01-01' FROM t") is not None
+    assert su.validate_read_only_sql("SELECT time'12:00:00' FROM t") is not None
+    assert su.validate_read_only_sql("SELECT e FROM t") is not None
+    assert su.validate_read_only_sql("SELECT 'a''' FROM t") is not None
+    assert su.validate_read_only_sql('SELECT "a""" FROM t') is not None
+
+    for bad_sql in (
+        "SELECT 1 --\n; DROP TABLE t",
+        "SELECT /*/",
+        "SELECT /*/**/ 1",
+        "SELECT 1 /* a /* b */",
+        "EXPLAIN (ANALYZE",
+        "EXPLAIN (ANALYZE)",
+        r"SELECT E'\\' ; DROP TABLE t",
+        "SELECT $tag$unclosed",
+    ):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_read_only_sql(bad_sql)
+
+    for bad_wc in ("1=1 GROUP BY a", "1=1 HAVING 1=1", "1=1 UNION SELECT 1"):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_where_clause(bad_wc)
+
+
+def test_expressions_ast_lr_prob_and_view_select_mutant_kills(tmp_path: Path) -> None:
+    """Kill surviving mutants in split_top_level_or_rules, explode, normalize_lr_suffix_ast, match_weight_to_probability, and build_source_view_select_sql."""
+    import sqlglot
+
+    assert su.split_top_level_or_rules("-- only comment") == ["-- only comment"]
+    assert su.split_top_level_or_rules("l.a = r.a") == ["l.a = r.a"]
+
+    assert su.validate_arrays_to_explode(['"', '"x"', '"a(b)"']) == ['""""', "x", '"a(b)"']
+    with pytest.raises(ValueError, match="arrays_to_explode"):
+        su.validate_arrays_to_explode(["x'y"])
+
+    ast_pref = su.normalize_lr_suffix_ast("l.first_name_l = r.first_name_r AND first_name_l = first_name_r")
+    assert ast_pref is not None
+    assert ast_pref.sql(dialect="duckdb") == "l.first_name_l = r.first_name_r AND l.first_name = r.first_name"
+    ast_expr = sqlglot.parse_one("email_l = email_r", read="duckdb")
+    ast_obj = su.normalize_lr_suffix_ast(ast_expr)
+    assert ast_obj is not None
+    assert ast_obj.sql(dialect="duckdb") == "l.email = r.email"
+    assert su.normalize_lr_suffix_ast("SELECT (((") is None
+
+    assert su.match_weight_to_probability(-1000.0) == pytest.approx(2.0 ** (-500.0))
+    assert su.match_weight_to_probability(100.0, clamp=10.0) == pytest.approx(1.0 / (1.0 + 2.0 ** (-10.0)))
+    assert su.match_weight_to_probability(-100.0, clamp=10.0) == pytest.approx(1.0 / (1.0 + 2.0**10.0))
+    assert su.match_weight_to_probability(float("inf")) == 0.0
+    assert su.match_weight_to_probability(float("-inf")) == 0.0
+
+    pq_path = tmp_path / "view_src.parquet"
+    sql_row = su.build_source_view_select_sql(pq_path, ["__row", "AAA", "zzz"])
+    assert sql_row.startswith('SELECT "__row", "AAA", "zzz" FROM read_parquet(')
+    sql_frn = su.build_source_view_select_sql(pq_path, ["a_col", "id"])
+    assert "file_row_number + 1 AS __row" in sql_frn
+    assert "ORDER BY" not in sql_frn
+
+
+def test_paths_unc_confinement_and_local_abs_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in sqlutil.paths UNC/device, drive, within_dir, confine, and resolve_local_abs_path."""
+    assert su.is_unc_or_device_path("\\") is False
+    assert su.is_unc_or_device_path("//") is True
+    assert su.is_unc_or_device_path("/a") is False
+    assert su.is_unc_or_device_path(r"\??") is False
+    assert su.is_unc_or_device_path("\\??\\") is True
+    assert su.is_unc_or_device_path(r"\??a") is False
+
+    assert su.has_relative_drive("C:\\abs\\file.parquet") is False
+    assert su.has_relative_drive("C:rel.parquet") is True
+    assert su.has_relative_drive("C:") is True
+
+    root = tmp_path / "root"
+    root.mkdir()
+    assert su.is_within_dir(root, root) is True
+    assert su.is_within_dir(root.parent, root) is False
+    assert su.is_within_dir(root / "sub", root, strict_inside=True) is True
+    assert su.confine_path_to_root(root / "sub", root, strict_inside=False) == (root / "sub").resolve()
+    with pytest.raises(ValueError, match="allowed directory"):
+        su.confine_path_to_root(root, root)
+
+    tilde_res = su.resolve_local_abs_path("~/rel.csv", expand_user=False)
+    assert tilde_res == (Path.cwd() / "~" / "rel.csv").resolve()
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "posix")
+        mp.setattr(os, "sep", "/")
+        mp.setattr(os.path, "realpath", lambda p: str(p))
+        mp.setattr(os.path, "normpath", lambda p: str(p))
+        assert su.resolve_local_abs_path("/posix/path") == Path("/posix/path")
+        with pytest.raises(ValueError, match="local filesystem root"):
+            su.resolve_local_abs_path("relative/path")
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        mp.setattr(os.path, "realpath", lambda _p: "bad_no_drive")
+        mp.setattr(os.path, "normpath", lambda p: str(p))
+        with pytest.raises(ValueError, match="local drive root"):
+            su.resolve_local_abs_path("local.csv")
+
+
+def test_paths_resources_atomic_and_rel_posix_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in sqlutil.paths resource discovery, retry, atomic Parquet I/O, and rel_posix."""
+    shallow_pkg = tmp_path / "pkg_root" / "sqlutil.py"
+    shallow_pkg.parent.mkdir(parents=True)
+    monkeypatch.setattr(su, "__file__", str(shallow_pkg))
+    monkeypatch.setattr(sys, "executable", "")
+    assert su.resolve_resources_dir().name == "resources"
+
+    retry_cfg: Any = su.replace_atomic.retry
+    assert retry_cfg.stop.max_attempt_number == 5
+    assert retry_cfg.reraise is True
+    assert retry_cfg.wait.multiplier == pytest.approx(0.05)
+    assert retry_cfg.wait.min == pytest.approx(0.05)
+    assert retry_cfg.wait.max == pytest.approx(0.5)
+    monkeypatch.setattr(su.replace_atomic.retry, "wait", tenacity.wait_none())
+    monkeypatch.setattr(Path, "replace", lambda *_a: (_ for _ in ()).throw(PermissionError("always_locked")))
+    p_src = tmp_path / "perm_src.txt"
+    p_src.write_text("x", encoding="utf-8")
+    with pytest.raises(PermissionError, match="always_locked"):
+        su.replace_atomic(p_src, tmp_path / "perm_dst.txt")
+
+    monkeypatch.undo()
+    with duckdb.connect(":memory:") as con:
+        empty_pq = tmp_path / "empty_rows.parquet"
+        assert su.copy_parquet_atomic(con, "SELECT 1 AS id WHERE 1 = 0", empty_pq) == 0
+        monkeypatch.setattr(pq, "read_metadata", lambda _p: (_ for _ in ()).throw(RuntimeError("no_meta")))
+        assert su.copy_parquet_atomic(con, "SELECT 1 AS id WHERE 1 = 0", empty_pq) == 0
+
+    proj = tmp_path / "proj_rel"
+    custom_pq = proj / "custom_dir" / "data.parquet"
+    custom_pq.parent.mkdir(parents=True)
+    custom_pq.write_bytes(b"PAR1")
+    assert su.normalize_project_rel_posix(str(custom_pq), proj) == "custom_dir/data.parquet"
+    assert su.normalize_project_rel_posix("sub/noext", proj) == "sub/noext"
+
+
+def test_sqlutil_expressions_long_sql_and_edge_mutant_kills() -> None:
+    """Kill surviving expressions.py mutants in comment/quote/explain scanners, AST checks, and match_weight_to_probability."""
+    pad = " " * 300
+    assert su.validate_read_only_sql(f"SELECT 1 {pad} -- long eof comment") is not None
+    assert su.validate_read_only_sql(f"SELECT /* {pad} */ 1") is not None
+    assert su.validate_read_only_sql(f"SELECT '{pad}''' FROM t") is not None
+    assert su.explain_prefix(f"EXPLAIN (FORMAT JSON) {pad} SELECT 1") == len(f"EXPLAIN (FORMAT JSON) {pad} ")
+    assert su.explain_prefix(f"EXPLAIN {pad} SELECT 1") == len(f"EXPLAIN {pad} ")
+
+    with pytest.raises(su.ReadOnlySQLViolationError):
+        su.validate_read_only_sql("SELECT /*/* */ 1")
+    with pytest.raises(su.ReadOnlySQLViolationError):
+        su.validate_read_only_sql("SELECT 'a b' FROM t'extra")
+    assert su.validate_read_only_sql("SELECT 'a b' FROM t") is not None
+    assert su.validate_read_only_sql("SELECT '' FROM t") is not None
+    assert su.validate_read_only_sql("SELECT 'a''b'") is not None
+    assert su.validate_read_only_sql("SELECT ''") is not None
+
+    assert su.explain_prefix("EXPLAIN (FORMAT $) SELECT 1") == 19
+    assert su.explain_prefix("EXPLAIN ((ANALYZE)) SELECT 1") == 20
+    assert su.explain_prefix("EXPLAIN $a") == 8
+    assert su.explain_prefix(" EXPLAIN ANALYZE(SELECT 1)") is None
+    assert su.is_explain_analyze("/* ANALYZE */ EXPLAIN (FORMAT JSON) SELECT 1") is False
+    assert su.is_explain_analyze("EXPLAIN (FORMAT JSON) SELECT analyze") is False
+    assert su.is_explain_analyze('EXPLAIN (FORMAT JSON)"analyze"') is False
+    assert su.is_explain_analyze('EXPLAIN (FORMAT JSON1)"analyze"') is False
+    assert su.is_explain_analyze(r"EXPLAIN (_e'\' ANALYZE) SELECT 1") is True
+    assert su.is_explain_analyze(r"EXPLAIN ({e'\'') SELECT 1") is False
+
+    assert su.PROHIBITED_FILE_FUNC_PATTERN.search("SELECT read_csv('a')") is not None
+    assert su.PROHIBITED_FILE_FUNC_PATTERN.search("SELECT query_table('a')") is not None
+    with pytest.raises(su.ReadOnlySQLViolationError):
+        su.validate_read_only_sql("SELECT * FROM read_parquet")
+    with pytest.raises(su.ReadOnlySQLViolationError):
+        su.validate_read_only_sql("SELECT 1; /* c */")
+
+    with pytest.raises(TypeError):
+        su.match_weight_to_probability(1.0, 10.0)  # type: ignore[call-arg]
+    assert su.match_weight_to_probability(-500.0) == pytest.approx(2.0 ** (-500.0), rel=1e-12)
+
+
+def test_sqlutil_identifiers_and_coercion_mutant_kills() -> None:
+    """Kill surviving identifiers.py and coercion.py mutants including injective SQL keys and sigmoid/seed bounds."""
+    import hashlib
+    import math
+    from unittest.mock import patch
+
+    from fused_engine.sqlutil.identifiers import injective_pair_key_sql, injective_uid_sql
+
+    with pytest.raises(TypeError):
+        su.canonical_source_name("src", True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        su.resolve_unique_id_col(None, "tbl", None, "src")  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        su.format_join_key_expr("uid", "src", "jk", "l", True)  # type: ignore[call-arg]
+    with pytest.raises(TypeError):
+        list(su.iter_rows(MagicMock(), "SELECT 1", 10))  # type: ignore[call-arg]
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert con.execute(
+            f"SELECT {su.canon_src_sql(su.sql_str('SRC_SA'), {'sa': 'Sales_A'}, lower=False)}"
+        ).fetchone() == ("Sales_A",)
+        assert con.execute(
+            f"SELECT {injective_uid_sql('uid', 'src')} FROM (VALUES (1, 'People'), (2, NULL)) AS t(uid, src)"
+        ).fetchall() == [("S6:people:1",), ("N:2",)]
+        assert con.execute(
+            f"SELECT {injective_uid_sql('uid', 'src', lower_src=False)} FROM (VALUES (1, 'People'), (NULL, 'People')) AS t(uid, src)"
+        ).fetchall() == [("S6:People:1",), (None,)]
+        assert con.execute(
+            f"SELECT {injective_pair_key_sql('b', 'a')} FROM (VALUES ('2', '10')) AS t(a, b)"
+        ).fetchone() == ("2:10:2",)
+    finally:
+        con.close()
+
+    assert su.resolve_link_type({"link_mode": "aaa"}, 2) == "aaa"
+    assert su.reconcile_link_type({"link_type": "aaa"}, {"link_mode": "link_only"}, 2) == "aaa"
+    assert su.reconcile_link_type({"link_type": "dedupe_only"}, {"link_mode": "link_only"}, 3) == "link_only"
+
+    dyn_eq = "".join(["eq", "_col"])
+    dyn_uid = "".join(["unique", "_id"])
+    assert su.resolve_source_column_mapping(
+        [{"name": "p", "mapping": {"eq_col": dyn_eq, "a": "b"}}], "p", ["eq_col", "a"]
+    ) == {"a": "b"}
+    assert (
+        su.resolve_source_column_mapping(
+            [{"name": "p", "mapping": {}}, {"name": "s", "mapping": {"x_col": "".join(["x", "_col"])}}], "s", ["x_col"]
+        )
+        == {}
+    )
+    assert (
+        su.resolve_source_column_mapping(
+            [{"name": "p", "mapping": {}}, {"name": "z_other", "mapping": {"x": "y"}}], "a_missing", ["x"]
+        )
+        == {}
+    )
+    assert su.format_mapped_select_cols(["eq_col", "b"], {"eq_col": dyn_eq}) == ['"eq_col"', '"b"']
+    assert su.preferred_uid_from_cfg({"unique_id_column_name": dyn_uid, "sources": [{"unique_id_col": "rec"}]}) == "rec"
+
+    assert su.sigmoid(-600.0) == pytest.approx(math.exp(-500.0), rel=1e-12)
+    assert su.sigmoid(0.5, clamp=0.2) == pytest.approx(1.0 / (1.0 + math.exp(-0.2)), rel=1e-12)
+    assert su.sigmoid(0.0, clamp=-1.0) == pytest.approx(1.0 / (1.0 + math.exp(1.0)), rel=1e-12)
+
+    fake_digest = MagicMock()
+    fake_digest.digest.return_value = (2).to_bytes(4, "little")
+    with patch.object(hashlib, "blake2b", return_value=fake_digest):
+        assert su.derive_table_sample_seed(2, 1) == 3
+
+
+def test_sqlutil_paths_and_duckdb_ops_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving paths.py and duckdb_ops.py mutants."""
+    assert su.is_unc_or_device_path("/00/foo") is False
+    assert su.is_unc_or_device_path("/ZZ/foo") is False
+    with pytest.raises(TypeError):
+        su.is_within_dir(tmp_path, tmp_path, False)  # type: ignore[call-arg]
+    assert su.is_within_dir(tmp_path / "zzz_out", tmp_path / "aaa_root", strict_inside=False) is False
+    assert su.resolve_local_abs_path("~/rel_default.csv") == (Path.cwd() / "~" / "rel_default.csv").resolve()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "".join(["n", "t"]))
+        mp.setattr(os.path, "realpath", lambda _p: "bad_no_drive")
+        mp.setattr(os.path, "normpath", lambda p: str(p))
+        with pytest.raises(ValueError, match="local drive root"):
+            su.resolve_local_abs_path("local.csv")
+
+    anchor_root = Path(tmp_path.anchor).resolve()
+    with monkeypatch.context() as mp:
+        mp.delenv("FUSE_RESOURCES_DIR", raising=False)
+        mp.setattr(su, "__file__", str(anchor_root / "a" / "sqlutil.py"))
+        mp.setattr(sys, "executable", "")
+        mp.setattr(Path, "is_dir", lambda _self: False)
+        assert su.resolve_resources_dir() == anchor_root / "resources"
+
+    src_at = tmp_path / "at_src.txt"
+    src_at.write_text("hi", encoding="utf-8")
+    deep_dst = tmp_path / "new_p1" / "new_p2" / "at_dst.txt"
+    su.replace_atomic(src_at, deep_dst)
+    assert deep_dst.read_text(encoding="utf-8") == "hi"
+
+
+def test_sqlutil_duckdb_ops_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving duckdb_ops.py and copy_parquet_atomic mutants."""
+    recorded_sqls: list[str] = []
+    with duckdb.connect(":memory:") as con:
+        orig_exec = con.execute
+
+        class _SpyCon:
+            def execute(self, sql: str, *a: Any, **kw: Any) -> Any:
+                recorded_sqls.append(sql)
+                return orig_exec(sql, *a, **kw)
+
+        su.copy_parquet_atomic(_SpyCon(), "SELECT 1 AS id", tmp_path / "spy.parquet")
+        tmp_name = recorded_sqls[0].split(".tmp_", 1)[1].split(".parquet", 1)[0]
+        assert len(tmp_name) == 8
+
+        fake_cur = SimpleNamespace(execute=lambda *_a: SimpleNamespace(fetchone=lambda: (3, 99)))
+        assert su.count_table_rows(fake_cur, "t") == 3
+
+        con.execute("CREATE TABLE norm_a (id INT); INSERT INTO norm_a VALUES (1)")
+        con.execute("CREATE TABLE src_b (id INT); INSERT INTO src_b VALUES (2)")
+        cfg_first_inc = {
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "a", "incremental_delta": True}, {"name": "b", "incremental_delta": True}],
+        }
+        assert su.resolve_input_tables(con, cfg_first_inc) == {"a": "_fuse_dedupe_all"}
+        assert con.execute('SELECT COUNT(*) FROM "_fuse_dedupe_all"').fetchone() == (2,)
+
+    cache_dir = tmp_path / "tf_cache"
+    cache_dir.mkdir()
+    tf_pq = cache_dir / "tf_col.parquet"
+    tf_pq.write_bytes(b"tf")
+    unlink_flags: list[bool] = []
+    orig_unlink = Path.unlink
+
+    def _spy_unlink(self_p: Path, *, missing_ok: bool = False) -> None:
+        if self_p == tf_pq:
+            unlink_flags.append(missing_ok)
+        orig_unlink(self_p, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", _spy_unlink)
+    with duckdb.connect(":memory:") as con:
+        su.invalidate_tf_cache(con, cache_dir)
+    assert unlink_flags == [True]

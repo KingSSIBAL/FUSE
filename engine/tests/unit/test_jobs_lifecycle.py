@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import queue
 import threading
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -771,3 +773,331 @@ def test_f108_cancel_job_returns_true_when_worker_commits_cancel_before_db_check
     finally:
         worker_cancelled.set()
         jm.shutdown()
+
+
+def test_job_manager_active_isolation_pending_store_and_timeouts(temp_project_store: ProjectStore) -> None:
+    """Verify active job ID isolation, _pending_stores/_active_ctx store checks, timeout defaults, and cancel status guards."""
+    st = temp_project_store
+    jm = JobManager()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _hold(_ctx: JobContext) -> None:
+        started.set()
+        release.wait(timeout=5.0)
+
+    try:
+        assert jm._effective_wait_timeout() == 2.0
+        assert JobManager(active_wait_timeout_s=0.15)._effective_wait_timeout() == 0.15
+        assert jm.signal_cancel_flag("missing_job") is False
+
+        jm.submit_job(st, "predict", {}, _hold, job_id="j_mid")
+        assert started.wait(timeout=5.0)
+        assert jm.wait_for_store_idle(st, timeout=0.02) is False
+        assert jm.is_job_id_free("aaa") is True
+        assert jm.is_job_id_free("zzz") is True
+        assert jm.is_job_id_free("j_mid") is False
+        assert jm.is_job_tracked("aaa") is False
+        assert jm.is_job_tracked("zzz") is False
+        assert jm.is_job_tracked("j_mid") is True
+        assert jm.cancel_job("aaa") is False
+        assert jm.cancel_job("zzz") is False
+
+        jm._cleanup_active("aaa")
+        jm._cleanup_active("zzz")
+        jm._cleanup_active("j_mid", threading.Event())
+        assert jm.is_job_tracked("j_mid") is True
+        assert jm.has_store_jobs(st) is True
+
+        release.set()
+        assert jm.wait_for_job_idle("j_mid", timeout=5.0)
+
+        with jm._reserve_id("j_pend_only", st):
+            assert jm.has_store_jobs(st) is True
+        assert jm.has_store_jobs(st) is False
+
+        fake_ctx = SimpleNamespace(job_id="j_ctx_only", store=st, cancel=lambda: None)
+        jm._active_context = fake_ctx
+        assert jm.has_store_jobs(st) is True
+        assert jm.cancel_store_jobs(st, timeout=0.02) is False
+        jm._active_context = None
+
+        jm._job_stores["j_failed_db"] = st
+        jm._cancel_events["j_failed_db"] = threading.Event()
+        with (
+            patch.object(manager_mod, "_cancel_in_db", return_value=(False, "predict", 0.5, False)),
+            patch.object(manager_mod, "_job_status_in_db", return_value="failed"),
+        ):
+            assert jm.cancel_job("j_failed_db") is False
+    finally:
+        release.set()
+        jm.shutdown()
+
+
+def test_job_manager_permanent_shutdown_reset_worker_empty_timeout_and_duck_store(
+    temp_project_store: ProjectStore,
+) -> None:
+    """Verify shutdown(permanent=True)/reset(), _worker_loop Empty continue + empty-jid break, resume progress reset, and duck-typed store."""
+    work_q: queue.Queue[Any] = queue.Queue()
+    jm = JobManager(work_queue=work_q)
+    st = temp_project_store
+    st_duck = SimpleNamespace(
+        project_dir=st.project_dir,
+        in_memory=False,
+        logs_dir=st.logs_dir,
+        governor=st.governor,
+        get_sqlite_session=st.get_sqlite_session,
+        apply_governor_limits=st.apply_governor_limits,
+        clean_orphan_spills=st.clean_orphan_spills,
+    )
+    try:
+        jm.submit_job(st_duck, "predict", {}, lambda _c: None, job_id="j_duck")  # type: ignore[arg-type]
+        assert jm.wait_for_job_idle("j_duck", timeout=5.0)
+
+        with st.get_sqlite_session() as s:
+            j = s.get(Job, "j_duck")
+            assert j is not None
+            j.status = "failed"
+            j.progress = 0.65
+            s.commit()
+
+        with (
+            patch("fused_engine.jobs.manager._resolve_runner", return_value=lambda _c: None),
+            patch.object(jm, "_enqueue", return_value="j_duck"),
+        ):
+            jm.resume_job(st, "j_duck")
+        with st.get_sqlite_session() as s:
+            j_res = s.get(Job, "j_duck")
+            assert j_res is not None
+            assert j_res.progress == 0.0
+
+        jm.shutdown(permanent=True)
+        with pytest.raises(FuseProblemError) as exc_perm:
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_perm_blocked")
+        assert exc_perm.value.status_code == 409
+        assert exc_perm.value.code == "JOB_WORKER_SHUTTING_DOWN"
+
+        jm.reset()
+        ran: list[str] = []
+        stop_ev = threading.Event()
+        calls = [0]
+
+        def _q_get(timeout: float = 0.2) -> Any:
+            calls[0] += 1
+            if calls[0] == 1:
+                raise queue.Empty
+            if calls[0] == 2:
+                return ("j_loop_ok", lambda _c: ran.append("ok"), st, threading.Event())
+            return ("", lambda _c: None, st, threading.Event())
+
+        with (
+            patch.object(work_q, "get", side_effect=_q_get),
+            patch.object(jm, "_run_worker_item", side_effect=lambda jid, _r, _s, _e: ran.append(jid)),
+        ):
+            jm._worker_loop(stop_ev)
+        assert ran == ["j_loop_ok"]
+
+        ev_null = threading.Event()
+        work_q.put(("", lambda _c: None, st, threading.Event()))
+        work_q.put(("j_null_store", lambda _c: None, None, ev_null))
+        drained: list[Any] = jm._drain_pending_queue()
+        assert drained == [("j_null_store", None, ev_null)]
+        work_q.put(("j_null_store2", lambda _c: None, None, ev_null))
+        jm._cancel_drained_queue()
+        assert ev_null.is_set() is True
+    finally:
+        jm.shutdown()
+
+
+def test_events_norm_project_id_engine_event_and_replay_boundaries() -> None:
+    """Cover jobs/events.py EngineEvent, _norm_project_id, clear_buffer=False, and replay gap boundaries."""
+    import json
+
+    ev_dup = EngineEvent("job.done", {"project_id": "inner_p"}, seq=1, project_id="outer_p")
+    sse_dup = ev_dup.to_sse_event()
+    assert sse_dup.id == "1"
+    assert sse_dup.data is not None
+    assert json.loads(sse_dup.data)["project_id"] == "inner_p"
+    assert EngineEvent("job.step", {}, seq=0).to_sse_event().id is None
+
+    bus_def = EventBus()
+    assert bus_def._queue_maxsize == 256
+    assert bus_def._ring_buffer.maxlen == 256
+
+    bus = EventBus(replay_buffer_size=3)
+    bus.set_active_project("  /Work/ProjA/  ")
+    e1 = bus.publish_sync("job.step", {"job_id": "j1"}, project_id="/work/proja")
+    e2 = bus.publish_sync("job.step", {}, project_id="   ")
+    assert e2.project_id is None
+    bus.set_active_project("/work/projb", clear_buffer=False)
+    assert len(bus._ring_buffer) == 2
+
+    e3 = bus.publish_sync("job.step", {"job_id": "j2"}, project_id="/work/projb")
+    assert bus.get_replay_window(None) == ([], False)
+    assert bus.get_replay_window(" 1 ") == ([e2, e3], False)
+    replayed_no_gap, gap0 = bus.get_replay_window(0, job_id="j1", project_id="/work/proja")
+    assert gap0 is False
+    assert [ev.seq for ev in replayed_no_gap] == [e1.seq, e2.seq]
+
+    e4 = bus.publish_sync("job.step", {"job_id": "j1"}, project_id="/work/projb")
+    replayed_gap, gap1 = bus.get_replay_window(0)
+    assert gap1 is True
+    assert [ev.seq for ev in replayed_gap] == [e2.seq, e3.seq, e4.seq]
+    assert bus.get_replay_window(1) == ([e2, e3, e4], False)
+
+    bus.set_active_project("/work/projc", clear_buffer=True)
+    assert bus.get_replay_window(0) == ([], True)
+    assert bus.get_replay_window(e4.seq) == ([], False)
+
+
+@pytest.mark.asyncio
+async def test_events_subscribe_empty_resync_nonrunning_loop_and_publish_job_extra() -> None:
+    """Cover subscribe_events empty-buffer resync, loop exit on _shutting_down, non-running loop, and publish_job_event extras."""
+    import fused_engine.jobs.events as events_mod
+
+    bus = EventBus(replay_buffer_size=2)
+    bus.publish_sync("job.progress", {"job_id": "j1"})
+    bus.publish_sync("job.progress", {"job_id": "j2"})
+    bus.publish_sync("job.progress", {"job_id": "j3"})
+    bus.set_active_project("proj_x", clear_buffer=True)
+
+    seen_resync: list[EngineEvent] = []
+    async for ev in bus.subscribe_events(last_event_id=0):
+        seen_resync.append(ev)
+        bus._shutting_down = True
+    assert len(seen_resync) == 1
+    assert seen_resync[0].event_type == "engine.resync"
+    assert seen_resync[0].data["oldest_available_seq"] is None
+    bus.reset()
+
+    stopped_calls: list[Any] = []
+    fake_loop = SimpleNamespace(
+        is_running=lambda: False, is_closed=lambda: False, call_soon_threadsafe=lambda *a: stopped_calls.append(a)
+    )
+    sub = events_mod._Subscriber(asyncio.Queue(), fake_loop, None, None)  # type: ignore[arg-type]
+    bus._subscribers.add(sub)
+    bus.publish_sync("job.step", {"job_id": "j_skip"})
+    bus.shutdown()
+    assert stopped_calls == []
+
+    bus.reset()
+    ev_job = bus.publish_job_event(
+        "job.progress", "j_ex", "predict", 0.5, "half", project_id="p_kw", units_done=5, custom_tag="t1"
+    )
+    assert ev_job.data["units_done"] == 5
+    assert ev_job.data["custom_tag"] == "t1"
+    assert ev_job.data["project_id"] == "p_kw"
+
+
+def test_events_bus_project_scoping_replay_gaps_and_job_defaults() -> None:
+    """Kill surviving EventBus mutants in project scoping, empty-buffer replay gap math, keyword args, and payload defaults."""
+    import json
+
+    ev_default = EngineEvent("job.step", {})
+    assert ev_default.seq == 0
+    assert ev_default.to_sse_event().id is None
+    assert EngineEvent("job.step", {}, seq=-1).to_sse_event().id is None
+
+    sse_pid = EngineEvent("job.step", {"a": 1}, seq=1, project_id="proj_p").to_sse_event()
+    assert sse_pid.data is not None
+    assert json.loads(sse_pid.data)["project_id"] == "proj_p"
+
+    bus = EventBus(replay_buffer_size=4)
+    bus.set_active_project(project_id="proj_a")
+    assert bus.active_project_id == "proj_a"
+
+    e1 = bus.publish_sync(event_type="job.step", data={"job_id": "j1"}, project_id="proj_a")
+    assert e1.data["project_id"] == "proj_a"
+    e_no_pid = bus.publish_sync("job.step", {"job_id": "j1"}, project_id=None)
+    assert "project_id" not in e_no_pid.data
+
+    assert bus.get_replay_events(0) == [e1, e_no_pid]
+    assert bus.get_replay_window("not-an-int") == ([], False)
+    assert bus.get_replay_window(-1) == ([], False)
+
+    # Empty buffer after clear_buffer=True default with seq_head=3 (odd) and min_seq=2
+    bus.publish_sync("job.step", {"job_id": "j1"})
+    bus.set_active_project("proj_b")
+    assert bus.get_replay_window(2) == ([], True)
+    assert bus.get_replay_window(3) == ([], False)
+
+    # Event for proj_z (> proj_b) must be treated as stale and excluded from replay
+    stale_ev = bus.publish_sync("job.step", {"job_id": "j2"}, project_id="proj_z")
+    assert bus.get_replay_window(0, project_id="proj_b") == ([], True)
+    assert stale_ev.seq == 4
+
+    ev_job_def = bus.publish_job_event("job.started", job_id="j_def")
+    assert ev_job_def.data["progress"] == 0.0
+    assert "units_done" not in ev_job_def.data
+    assert "project_id" not in ev_job_def.data
+
+
+@pytest.mark.asyncio
+async def test_events_subscribe_live_resync_sentinel_and_backpressure_eviction() -> None:
+    """Cover subscribe_events live stream, project resync metadata, _should_deliver, sentinel break, and progress eviction."""
+    import fused_engine.jobs.events as events_mod
+
+    bus = EventBus(replay_buffer_size=2)
+    bus.shutdown()
+    assert [ev async for ev in bus.subscribe_events()] == []
+    bus.reset()
+
+    bus.set_active_project("act_p")
+    for idx in range(3):
+        bus.publish_sync("job.progress", {"job_id": f"j{idx}"}, project_id="sub_p")
+
+    seen: list[EngineEvent] = []
+
+    async def _consume() -> None:
+        async for ev in bus.subscribe_events(job_id="j_target", last_event_id=0, project_id="sub_p"):
+            seen.append(ev)
+            if ev.event_type == "job.done":
+                break
+
+    task = asyncio.create_task(_consume())
+    await asyncio.sleep(0)
+    assert seen
+    assert seen[0].event_type == "engine.resync"
+    assert seen[0].project_id == "sub_p"
+    assert seen[0].data["last_event_id"] == "0"
+
+    bus.publish_sync("job.progress", {"job_id": "j_other"}, project_id="sub_p")
+    bus.publish_sync("job.progress", {"job_id": "j_target"}, project_id="other_p")
+    bus.publish_sync("job.done", {"job_id": "j_target"}, project_id="sub_p")
+    await asyncio.wait_for(task, timeout=2.0)
+    assert [e.event_type for e in seen] == ["engine.resync", "job.done"]
+
+    # Sentinel None breaks out of subscribe_events even if trailing event exists, and shutdown wakes running loop
+    bus2 = EventBus()
+    gen = bus2.subscribe_events()
+    t2 = asyncio.create_task(gen.__anext__())
+    await asyncio.sleep(0)
+    sub_obj = next(iter(bus2._subscribers))
+    sub_obj.queue.put_nowait(None)
+    sub_obj.queue.put_nowait(EngineEvent("job.done", {"job_id": "after_none"}, seq=99))
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(t2, timeout=2.0)
+
+    broken_loop = SimpleNamespace(
+        is_running=lambda: True,
+        is_closed=lambda: False,
+        call_soon_threadsafe=lambda *_a: (_ for _ in ()).throw(RuntimeError("loop closed")),
+    )
+    bus2._subscribers.add(events_mod._Subscriber(asyncio.Queue(), broken_loop, None, None))  # type: ignore[arg-type]
+    bus2.publish_sync("job.step", {"job_id": "j_err"})
+
+    gen_shut = bus2.subscribe_events()
+    t_shut = asyncio.create_task(gen_shut.__anext__())
+    await asyncio.sleep(0)
+    bus2.shutdown()
+    with pytest.raises(StopAsyncIteration):
+        await asyncio.wait_for(t_shut, timeout=2.0)
+
+    # Backpressure evicts job.progress (even non-interned) before job.step (> "job.progress")
+    q: asyncio.Queue[EngineEvent | None] = asyncio.Queue(maxsize=2)
+    prog_str = "".join(["job", ".", "progress"])
+    EventBus.put_subscriber_event(q, EngineEvent("job.step", {"job_id": "j1"}))
+    EventBus.put_subscriber_event(q, EngineEvent(prog_str, {"job_id": "j2"}))
+    EventBus.put_subscriber_event(q, EngineEvent("job.step", {"job_id": "j3"}))
+    kept = [it.data["job_id"] for it in (q.get_nowait(), q.get_nowait()) if it]
+    assert kept == ["j1", "j3"]

@@ -280,10 +280,23 @@ class Synonym(Base):
     updated_at: Mapped[datetime] = mapped_column(default=_utc_now, onupdate=_utc_now)
 
 
+def _has_src_pfx_sql(expr: str) -> str:
+    return f"substr({expr}, 1, 6) = 'input_' OR substr({expr}, 1, 5) = 'norm_' OR substr({expr}, 1, 4) = 'src_'"
+
+
 def _lc_norm_src_sql(col: str) -> str:
     low = f"LOWER(TRIM(COALESCE({col}, '')))"
-    stripped = f"CASE WHEN substr({low}, 1, 9) IN ('norm_src_', 'src_norm_') THEN substr({low}, 10) WHEN substr({low}, 1, 5) = 'norm_' THEN substr({low}, 6) WHEN substr({low}, 1, 4) = 'src_' THEN substr({low}, 5) ELSE {low} END"
-    return f"COALESCE(NULLIF({stripped}, ''), 'default')"
+    step = (
+        "CASE WHEN substr(v, 1, 6) = 'input_' THEN substr(v, 7) "
+        "WHEN substr(v, 1, 5) = 'norm_' THEN substr(v, 6) "
+        "WHEN substr(v, 1, 4) = 'src_' THEN substr(v, 5) END"
+    )
+    cond = _has_src_pfx_sql("v")
+    rec = (
+        f"(WITH RECURSIVE _s(v) AS (SELECT {low} UNION ALL SELECT {step} FROM _s WHERE {cond}) "  # noqa: S608
+        f"SELECT COALESCE(NULLIF(v, ''), 'default') FROM _s WHERE NOT ({cond}) LIMIT 1)"
+    )
+    return f"CASE WHEN {_has_src_pfx_sql(low)} THEN {rec} ELSE COALESCE(NULLIF({low}, ''), 'default') END"
 
 
 _LC_COLS = "id, label_set_id, uid_l, src_l, uid_r, src_r, clerical_match_score, reviewer, model_version, queue_source, scores_visible, round_id, note, created_at"

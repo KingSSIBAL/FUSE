@@ -14,7 +14,6 @@ const REDACTED_WIN_PATH: &str = r"C:\Users\<REDACTED_USER>";
 const REDACTED_WIN_PATH_ESC: &str = r"C:\\Users\\<REDACTED_USER>";
 const REDACTED_UNC_PATH: &str = r"\\<REDACTED_HOST>\Users\<REDACTED_USER>";
 const REDACTED_UNC_PATH_ESC: &str = r"\\\\<REDACTED_HOST>\\Users\\<REDACTED_USER>";
-const BEARER_TOKEN_SENTINEL: &str = "\x00BT\x00";
 
 const JSON_LOG_ALLOWLIST: &[&str] = &[
     "timestamp",
@@ -30,14 +29,12 @@ const JSON_LOG_ALLOWLIST: &[&str] = &[
 
 static FUSED_TOKEN_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r#"(?i)fused_token\s*[:=]\s*(?:\\"(?:[^"\\\r\n]|\\[^"\r\n])*(?:\\")?|"[^"\r\n]*"?|'[^'\r\n]*'?|[^\s"',;)\]}\\]*)"#,
+        r#"(?i)(?:\\"|["'])?\bfused_token(?:\\"|["'])?\s*[:=]\s*(?:\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n])*(?:\\")?|"(?:[^"\\\r\n]|\\[^\r\n])*"?|'(?:[^'\\\r\n]|\\[^\r\n])*'?|[^\s"',;)\]}\\]*)"#,
     )
     .expect("valid FUSED_TOKEN_RE")
 });
-static BEARER_LITERAL_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?i)\bbearer +token\b").expect("valid BEARER_LITERAL_RE"));
 static BEARER_ANY_RE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]+").expect("valid BEARER_ANY_RE")
+    Regex::new(r"(?i)\bBearer\s+([A-Za-z0-9._\-~+/=]+)").expect("valid BEARER_ANY_RE")
 });
 static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b").expect("valid EMAIL_RE")
@@ -285,12 +282,19 @@ impl ScrubContext {
             out = out.replace(tok, REDACTED_TOKEN);
         }
         out = self.scrub_paths(out);
-        let out = BEARER_LITERAL_RE.replace_all(&out, BEARER_TOKEN_SENTINEL);
-        let out = BEARER_ANY_RE.replace_all(&out, "Bearer [REDACTED_TOKEN]");
+        let out = BEARER_ANY_RE.replace_all(&out, |caps: &regex::Captures<'_>| {
+            if caps
+                .get(1)
+                .is_some_and(|m| m.as_str().eq_ignore_ascii_case("token"))
+            {
+                caps.get(0).map_or("", |m| m.as_str()).to_string()
+            } else {
+                "Bearer [REDACTED_TOKEN]".to_string()
+            }
+        });
         let out = EMAIL_RE.replace_all(&out, "[REDACTED_EMAIL]");
         let out = SSN_RE.replace_all(&out, "[REDACTED_PII]");
-        let restored = out.replace(BEARER_TOKEN_SENTINEL, "Bearer token");
-        scrub_sql_string_literals(&restored)
+        scrub_sql_string_literals(&out)
     }
 
     pub(super) fn scrub_json_value(&self, value: Value) -> Value {
@@ -305,7 +309,13 @@ impl ScrubContext {
             ),
             Value::Object(map) => Value::Object(
                 map.into_iter()
-                    .map(|(k, v)| (self.scrub_text(&k), self.scrub_json_value(v)))
+                    .map(|(k, v)| {
+                        if k.trim().eq_ignore_ascii_case("fused_token") {
+                            (k, Value::String(REDACTED_TOKEN.to_string()))
+                        } else {
+                            (self.scrub_text(&k), self.scrub_json_value(v))
+                        }
+                    })
                     .collect(),
             ),
         }
@@ -418,5 +428,137 @@ mod tests {
             assert!(once.contains("<REDACTED_USER>"), "missing marker in {once}");
             assert_eq!(scrub_windows_users_paths(&once), once, "not idempotent");
         }
+    }
+
+    #[test]
+    fn f003_scrubs_json_quoted_escaped_and_object_keyed_fused_token() {
+        let cases = [
+            (
+                r#"{"FUSED_TOKEN": "super_secret_1", "keep": "ok"}"#,
+                "super_secret_1",
+                r#""keep": "ok""#,
+            ),
+            (
+                r#"{"fused_token":"sec\"ret_2","keep":"ok"}"#,
+                "ret_2",
+                r#","keep":"ok""#,
+            ),
+            (
+                r#"{\"FUSED_TOKEN\": \"esc_secret_3\", \"keep\": \"ok\"}"#,
+                "esc_secret_3",
+                r#"\"keep\": \"ok\""#,
+            ),
+            (
+                r#"{\"FUSED_TOKEN\": \"esc\\\"mid_4\", \"keep\": \"ok\"}"#,
+                "mid_4",
+                r#"\"keep\": \"ok\""#,
+            ),
+            (
+                r#"{\"FUSED_TOKEN\":\"tail_bs_5\\\\\",\"keep\":\"ok\"}"#,
+                "tail_bs_5",
+                r#",\"keep\":\"ok\""#,
+            ),
+            (
+                r"{'FUSED_TOKEN': 'single_sec\'6', keep: ok}",
+                "single_sec",
+                ", keep: ok}",
+            ),
+            (
+                "\"FUSED_TOKEN\": \"unterminated_7\nKEEP_LINE",
+                "unterminated_7",
+                "\nKEEP_LINE",
+            ),
+        ];
+        for (idx, (raw, needle, expected_preserved)) in cases.into_iter().enumerate() {
+            let scrubbed = scrub_sensitive_text(raw, None);
+            assert!(
+                !scrubbed.contains(needle),
+                "redaction failed for case #{idx}"
+            );
+            assert!(
+                scrubbed.contains(REDACTED_TOKEN),
+                "missing redaction marker for case #{idx}"
+            );
+            assert!(
+                scrubbed.contains(expected_preserved),
+                "over-consumed {expected_preserved:?} for case #{idx}"
+            );
+        }
+
+        // Structured JSON traversal must redact all value types under FUSED_TOKEN even with no env token.
+        let ctx = ScrubContext {
+            tokens: Vec::new(),
+            userprofile_variants: Vec::new(),
+            home_variants: Vec::new(),
+            user_res: Vec::new(),
+        };
+        let val = serde_json::json!({
+            "FUSED_TOKEN": "rotated_tok_alpha",
+            " fused_token ": {"nested": "rotated_tok_beta", "n": 42},
+            "Fused_Token": ["rotated_tok_gamma", 99, true],
+            "nested": {
+                "FUSED_TOKEN": 987_654,
+                "other": "keep_me"
+            }
+        });
+        let scrubbed = ctx.scrub_json_value(val);
+        assert_eq!(
+            scrubbed["FUSED_TOKEN"],
+            Value::String(REDACTED_TOKEN.to_string())
+        );
+        assert_eq!(
+            scrubbed[" fused_token "],
+            Value::String(REDACTED_TOKEN.to_string())
+        );
+        assert_eq!(
+            scrubbed["Fused_Token"],
+            Value::String(REDACTED_TOKEN.to_string())
+        );
+        assert_eq!(
+            scrubbed["nested"]["FUSED_TOKEN"],
+            Value::String(REDACTED_TOKEN.to_string())
+        );
+        assert_eq!(
+            scrubbed["nested"]["other"],
+            Value::String("keep_me".to_string())
+        );
+    }
+
+    #[test]
+    fn f005_redacts_bearer_token_prefixed_credentials_and_preserves_prose() {
+        for (idx, cred) in [
+            "Bearer token.secret",
+            "Bearer token-abc",
+            "Bearer token_123",
+            "Bearer token+1",
+            "Bearer token/a",
+            "Bearer token=1",
+            "Bearer token~x",
+            "bearer TOKEN.jwt.payload",
+            "Bearer token.",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let scrubbed = scrub_sensitive_text(cred, None);
+            assert_eq!(
+                scrubbed, "Bearer [REDACTED_TOKEN]",
+                "bearer case #{idx} was not redacted"
+            );
+        }
+
+        assert_eq!(
+            scrub_sensitive_text("Missing Bearer token in Authorization header", None),
+            "Missing Bearer token in Authorization header"
+        );
+        assert_eq!(
+            scrub_sensitive_text("Expected Bearer token, got Bearer token.secret", None),
+            "Expected Bearer token, got Bearer [REDACTED_TOKEN]"
+        );
+        // Raw sentinel bytes must never be rewritten into "Bearer token".
+        assert_eq!(
+            scrub_sensitive_text("raw \x00BT\x00 marker", None),
+            "raw \x00BT\x00 marker"
+        );
     }
 }

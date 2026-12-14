@@ -202,3 +202,97 @@ async def test_pr43_84_98_compile_uppercase_similarity_and_hoist_cast_text_nonze
     null_cond = hoisted.comparison_levels[1].sql_condition
     assert 'jaro_winkler_similarity(CAST("zip_l" AS TEXT), CAST("zip_r" AS TEXT)) = -100' in null_cond
     assert 'length(CAST("zip_l" AS TEXT)) = 0' in null_cond
+
+
+def test_hoist_sentinel_null_level_edge_cases_and_field_preservation() -> None:
+    """Kill comparisons.py mutants on CAST jaccard, damerau_levenshtein, labels, TF defaults, null wrapping, and description."""
+    c_jac = hoist_sentinel_null_level(
+        {
+            "output_column_name": "bio",
+            "comparison_description": "Bio Jaccard",
+            "comparison_levels": [
+                {
+                    "sql_condition": 'jaccard("bio_l", "bio_r") = -100',
+                    "is_null_level": True,
+                    "label_for_charts": "Null",
+                },
+                {
+                    "sql_condition": 'jaccard(CAST("bio_l" AS VARCHAR), CAST("bio_r" AS VARCHAR)) >= 0.8',
+                    "label_for_charts": "OnlyCharts",
+                    "tf_adjustment_column": '"bio"',
+                },
+                {"sql_condition": '"bio_l" = "bio_r"', "label": "OnlyLabel", "tf_adjustment_column": ""},
+                {
+                    "sql_condition": '"bio_l" != "bio_r" AND length("bio_l") = length("bio_r")',
+                    "label": "MyLabel",
+                    "label_for_charts": "MyCharts",
+                    "tf_adjustment": True,
+                },
+                {"sql_condition": "ELSE", "label": "Else"},
+            ],
+        }
+    )
+    assert c_jac.comparison_description == "Bio Jaccard"
+    assert c_jac.comparison_levels[0].sql_condition == (
+        '"bio_l" IS NULL OR "bio_r" IS NULL OR length(CAST("bio_l" AS VARCHAR)) = 0 OR length(CAST("bio_r" AS VARCHAR)) = 0'
+    )
+    lv_charts, lv_lbl, lv_both = c_jac.comparison_levels[1:4]
+    assert lv_charts.label_for_charts == "OnlyCharts"
+    assert lv_charts.label == "OnlyCharts"
+    assert lv_charts.tf_adjustment is True
+    assert lv_charts.tf_adjustment_column == "bio"
+    assert lv_charts.disable_tf_exact_match_detection is False
+    assert lv_charts.fix_m_probability is False
+    assert lv_charts.fix_u_probability is False
+    assert lv_lbl.label_for_charts == "OnlyLabel"
+    assert lv_lbl.label == "OnlyLabel"
+    assert lv_lbl.tf_adjustment_column is None
+    assert lv_lbl.tf_adjustment is False
+    assert lv_both.label == "MyLabel"
+    assert lv_both.label_for_charts == "MyCharts"
+    assert lv_both.tf_adjustment is True
+
+    c_dlev = hoist_sentinel_null_level(
+        {
+            "output_column_name": "name",
+            "comparison_levels": [
+                {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+                {"sql_condition": 'damerau_levenshtein("name_l", "name_r") <= 1'},
+                {"sql_condition": "ELSE"},
+            ],
+        }
+    )
+    assert c_dlev.comparison_levels[0].sql_condition == (
+        'damerau_levenshtein("name_l", "name_r") = -100 OR length("name_l") = 0 OR length("name_r") = 0 '
+        'OR "name_l" IS NULL OR "name_r" IS NULL'
+    )
+
+    c_and = hoist_sentinel_null_level(
+        {
+            "output_column_name": "zip",
+            "comparison_levels": [
+                {"sql_condition": '"zip_l" IS NULL AND "zip_r" IS NULL', "is_null_level": True},
+                {"sql_condition": 'jaro_winkler_similarity("zip_l", "zip_r") >= 0.9'},
+                {"sql_condition": "ELSE"},
+            ],
+        }
+    )
+    assert c_and.comparison_levels[0].sql_condition == (
+        'jaro_winkler_similarity("zip_l", "zip_r") = -100 OR length("zip_l") = 0 OR length("zip_r") = 0 '
+        'OR ("zip_l" IS NULL AND "zip_r" IS NULL)'
+    )
+
+    c_or = hoist_sentinel_null_level(
+        {
+            "output_column_name": "zip",
+            "comparison_levels": [
+                {"sql_condition": '"zip_l" IS NULL OR "zip_r" IS NULL', "is_null_level": True},
+                {"sql_condition": 'jaro_winkler_similarity("zip_l", "zip_r") >= 0.9'},
+                {"sql_condition": "ELSE"},
+            ],
+        }
+    )
+    assert c_or.comparison_levels[0].sql_condition == (
+        'jaro_winkler_similarity("zip_l", "zip_r") = -100 OR length("zip_l") = 0 OR length("zip_r") = 0 '
+        'OR "zip_l" IS NULL OR "zip_r" IS NULL'
+    )

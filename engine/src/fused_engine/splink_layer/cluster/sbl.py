@@ -229,6 +229,13 @@ def _stream_nontrivial_bipartite_components(con: _Con, raw: Any, ties: str, tau:
     _flush_bipartite_pairs(con, raw, out_buf)
 
 
+def _bipartite_effective_threshold(ec: set[str], threshold_match_weight: float | None) -> float | None:
+    if threshold_match_weight is None or "match_weight" in ec or "match_probability" not in ec:
+        return threshold_match_weight
+    tw = float(threshold_match_weight)
+    return 0.0 if tw <= -1000.0 else (1.0 if tw >= 1000.0 else 1.0 / (1.0 + math.pow(2.0, -tw)))
+
+
 def _cluster_sbl_bipartite_exact(
     con: _Con,
     raw: Any,
@@ -386,7 +393,8 @@ def cluster_single_best_links_standalone(
             _cluster_sbl_single_source(con, raw, out_q, nt_q, uj, cs_u, edge_ord_sql)
             return
         if is_two_src:
-            _cluster_sbl_bipartite_exact(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs[0], ties, thr_val)
+            bipartite_thr = _bipartite_effective_threshold(ec, thr_val)
+            _cluster_sbl_bipartite_exact(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs[0], ties, bipartite_thr)
             return
         _cluster_sbl_multisource_splink(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs, ties)
     finally:

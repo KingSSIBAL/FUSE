@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
@@ -16,8 +17,6 @@ from fused_engine.sqlutil import sql_str, table_exists
 from fused_engine.storage.models import ModelVersion
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     import duckdb
     from httpx import AsyncClient
 
@@ -1039,3 +1038,627 @@ async def test_charts_persisted_session_spec_em_select_params_and_error_guards(
     assert (
         await client.get("/api/v1/charts/tf_adjustment", params={"model_version": "v1", "column": "fn"})
     ).status_code == 422
+
+
+def test_score_pair_chart_holdout_and_missing_guards(temp_project_store: ProjectStore) -> None:
+    """Cover score_pair_chart holdout lock, missing-model, empty-tables, missing-side, and 422 guards."""
+    from fused_engine.errors import FuseProblemError
+    from fused_engine.storage.models import LabelSet, ReviewRound
+
+    req = ScorePairRequest(uid_l="10", uid_r="10", src_l="s1", src_r="s1")
+
+    comp = {
+        "output_column_name": "name",
+        "comparison_levels": [{"sql_condition": '"name_l" = "name_r"'}, {"sql_condition": "ELSE"}],
+    }
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={}, applied=True))
+        s.add(LabelSet(id="ls_h", name="holdout", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_h", label_set_id="ls_h", model_in_version="v1", status="in_progress", record_ids_json=["10"]
+            )
+        )
+        s.commit()
+    with pytest.raises(FuseProblemError) as exc_ho:
+        score_pair_chart(req, store=temp_project_store)
+    assert (exc_ho.value.status_code, exc_ho.value.code) == (409, "HOLDOUT_BLIND_LOCKED")
+
+    with temp_project_store.get_sqlite_session() as s:
+        rr = s.get(ReviewRound, "rr_h")
+        assert rr is not None
+        rr.status = "aborted"
+        s.commit()
+    with pytest.raises(HTTPException) as exc_nomv:
+        score_pair_chart(req, store=temp_project_store)
+    assert exc_nomv.value.status_code == 409
+
+    with temp_project_store.get_sqlite_session() as s:
+        mv = s.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.settings_json = {"link_type": "dedupe_only", "comparisons": [comp]}
+        s.commit()
+    with pytest.raises(HTTPException) as exc_notbl:
+        score_pair_chart(req, store=temp_project_store)
+    assert exc_notbl.value.status_code == 409
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_s1 (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s1 VALUES ('10', 'Alice')")
+    temp_project_store.write_config({"link_mode": "dedupe_only", "sources": [{"name": "s1"}]})
+
+    with (
+        patch(
+            "fused_engine.api.routers.charts.score_pair_waterfall_from_settings", side_effect=RuntimeError("wf boom")
+        ),
+        pytest.raises(HTTPException) as exc_422,
+    ):
+        score_pair_chart(req, store=temp_project_store)
+    assert exc_422.value.status_code == 422
+
+
+def test_score_pair_chart_prefix_and_explicit_source_lookup(temp_project_store: ProjectStore) -> None:
+    """Kill _find_record prefix/source mutants across dedupe_only, multi-source, and in-memory stores."""
+    import tempfile
+
+    from fused_engine.storage.store import ProjectStore
+
+    comp = {
+        "output_column_name": "name",
+        "comparison_levels": [{"sql_condition": '"name_l" = "name_r"'}, {"sql_condition": "ELSE"}],
+    }
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={"link_type": "dedupe_only", "comparisons": [comp]},
+                applied=True,
+            )
+        )
+        s.commit()
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s1 (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s1 VALUES ('10', 'Alice'), ('99', 'Bob'), ('a:b', 'Colon')"
+    )
+    temp_project_store.write_config({"link_mode": "dedupe_only", "sources": [{"name": "s1"}]})
+
+    with pytest.raises(HTTPException) as exc_nosplit:
+        score_pair_chart(
+            ScorePairRequest(uid_l="s1:10", uid_r="99", src_l="default", src_r="default"), store=temp_project_store
+        )
+    assert exc_nosplit.value.status_code == 404
+    assert "left record" in str(exc_nosplit.value.detail)
+    assert "right record" not in str(exc_nosplit.value.detail)
+
+    with patch(
+        "fused_engine.api.routers.charts.score_pair_waterfall_from_settings", return_value={"mark": "bar"}
+    ) as spy_wf:
+        score_pair_chart(
+            ScorePairRequest(uid_l="s1:10", uid_r="s1:a:b", src_l="s1", src_r="s1"), store=temp_project_store
+        )
+        assert spy_wf.call_args.kwargs["record_l"]["name"] == "Alice"
+        assert spy_wf.call_args.kwargs["record_r"]["name"] == "Colon"
+
+    with pytest.raises(HTTPException) as exc_unk:
+        score_pair_chart(
+            ScorePairRequest(uid_l="10", uid_r="99", src_l="unknown_src", src_r="s1"), store=temp_project_store
+        )
+    assert exc_unk.value.status_code == 404
+
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, name VARCHAR); INSERT INTO src_a VALUES ('10', 'A10'), ('only_a', 'OnlyA')"
+    )
+    con.execute(
+        "CREATE TABLE src_s2 (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s2 VALUES ('10', 'S2_10'), ('only_b', 'OnlyB')"
+    )
+    temp_project_store.write_config({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "s2"}]})
+
+    for bad_req in (
+        ScorePairRequest(uid_l="only_b", uid_r="10", src_l="a", src_r="s2"),
+        ScorePairRequest(uid_l="only_a", uid_r="10", src_l="s2", src_r="a"),
+    ):
+        with pytest.raises(HTTPException) as exc_ms:
+            score_pair_chart(bad_req, store=temp_project_store)
+        assert exc_ms.value.status_code == 404
+
+    with patch(
+        "fused_engine.api.routers.charts.score_pair_waterfall_from_settings", return_value={"mark": "bar"}
+    ) as spy_ms:
+        score_pair_chart(
+            ScorePairRequest(uid_l="s2:10", uid_r="only_b", src_l="DEFAULT", src_r="default"), store=temp_project_store
+        )
+        assert spy_ms.call_args.kwargs["record_l"]["name"] == "S2_10"
+        assert spy_ms.call_args.kwargs["record_r"]["name"] == "OnlyB"
+
+    with ProjectStore(":memory:", in_memory=True) as mem_st:
+        mem_st.initialize_layout("MemWF")
+        mcon = mem_st.get_duckdb_connection()
+        mcon.execute(
+            "CREATE TABLE src_m (unique_id VARCHAR, name VARCHAR); INSERT INTO src_m VALUES ('1', 'Ada'), ('2', 'Bob')"
+        )
+        mem_st.write_config({"link_mode": "dedupe_only", "sources": [{"name": "m"}]})
+        with mem_st.get_sqlite_session() as ms:
+            ms.add(
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    settings_json={"link_type": "dedupe_only", "comparisons": [comp]},
+                    applied=True,
+                )
+            )
+            ms.commit()
+        with patch(
+            "fused_engine.api.routers.charts.score_pair_waterfall_from_settings", return_value={"mark": "bar"}
+        ) as spy_mem:
+            score_pair_chart(ScorePairRequest(uid_l="1", uid_r="2", src_l="m", src_r="m"), store=mem_st)
+            assert spy_mem.call_args.kwargs["temp_dir"] == Path(tempfile.gettempdir())
+
+
+@pytest.mark.asyncio
+async def test_completeness_and_profile_column_edge_cases_and_error_guards(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Kill completeness and profile_column mutants for empty/multi/all sources and 404/409/422 error branches."""
+    invalidate_cache_sync("charts")
+    r_none_comp = await client.get("/api/v1/charts/completeness")
+    assert r_none_comp.status_code == 404
+    assert "No source table specified" in r_none_comp.json()["detail"]
+
+    r_none_prof = await client.get("/api/v1/charts/profile_column", params={"column": "name"})
+    assert r_none_prof.status_code == 404
+    assert "No source table specified" in r_none_prof.json()["detail"]
+
+    r_ws_prof = await client.get("/api/v1/charts/profile_column", params={"column": "   "})
+    assert (r_ws_prof.status_code, r_ws_prof.json()["code"]) == (422, "INVALID_PROFILE_COLUMN")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_empty_a (unique_id VARCHAR, name VARCHAR)")
+    con.execute("CREATE TABLE src_empty_b (unique_id VARCHAR, name VARCHAR)")
+    temp_project_store.write_config({"link_mode": "link_only", "sources": [{"name": "empty_a"}, {"name": "empty_b"}]})
+    assert (await client.get("/api/v1/charts/completeness", params={"source_name": "__all__"})).status_code == 409
+
+    con.execute("CREATE TABLE src_Z_src (unique_id VARCHAR, z_col VARCHAR); INSERT INTO src_Z_src VALUES ('1', 'z')")
+    con.execute("CREATE TABLE src_a_src (unique_id VARCHAR, a_col VARCHAR); INSERT INTO src_a_src VALUES ('2', 'a')")
+    con.execute("CREATE TABLE src_b_src (unique_id VARCHAR, b_col VARCHAR); INSERT INTO src_b_src VALUES ('3', 'b')")
+    temp_project_store.write_config(
+        {
+            "link_mode": "link_only",
+            "sources": [{"name": "Z_src"}, {"name": "a_src"}, {"name": "b_src"}, {"name": "empty_a"}],
+        }
+    )
+    invalidate_cache_sync("charts")
+    r_3 = await client.get("/api/v1/charts/completeness", params={"source_name": "".join(["__a", "ll__"])})
+    assert r_3.status_code == 200
+    assert {row.get("source_dataset") for row in r_3.json()["spec"]["data"]["values"]} == {"Z_src", "a_src", "b_src"}
+
+    temp_project_store.write_config({"link_mode": "dedupe_only", "sources": [{"name": "Z_src"}, {"name": "a_src"}]})
+    con.execute("CREATE OR REPLACE TABLE _fuse_dedupe_all AS SELECT '1' AS unique_id, 'z' AS z_col")
+    invalidate_cache_sync("charts")
+    r_z = await client.get("/api/v1/charts/completeness", params={"source_name": "Z_src"})
+    assert r_z.status_code == 200
+    assert {row.get("column_name") for row in r_z.json()["spec"]["data"]["values"]} <= {"unique_id", "z_col"}
+
+    temp_project_store.write_config({"link_mode": "link_only", "sources": [{"name": "Z_src"}]})
+    with patch(
+        "fused_engine.api.routers.charts.builders.generate_splink_completeness_chart", return_value={"mark": "bar"}
+    ) as spy_s:
+        invalidate_cache_sync("charts")
+        assert (await client.get("/api/v1/charts/completeness", params={"source_name": "__all__"})).status_code == 200
+        assert "display_names" not in spy_s.call_args.kwargs
+
+    with patch(
+        "fused_engine.api.routers.charts.builders.generate_splink_completeness_chart", side_effect=RuntimeError("c1")
+    ):
+        invalidate_cache_sync("charts")
+        assert (await client.get("/api/v1/charts/completeness", params={"source_name": "Z_src"})).status_code == 422
+
+    temp_project_store.write_config({"link_mode": "link_only", "sources": [{"name": "Z_src"}, {"name": "a_src"}]})
+    with patch(
+        "fused_engine.api.routers.charts.builders.generate_splink_completeness_chart", side_effect=RuntimeError("cm")
+    ):
+        invalidate_cache_sync("charts")
+        assert (await client.get("/api/v1/charts/completeness", params={"source_name": "__all__"})).status_code == 422
+
+    with patch(
+        "fused_engine.api.routers.charts.builders.generate_splink_profile_column_chart", side_effect=RuntimeError("pb")
+    ):
+        invalidate_cache_sync("charts")
+        r_pb = await client.get("/api/v1/charts/profile_column", params={"source_name": "Z_src", "column": "z_col"})
+        assert r_pb.status_code == 422
+        assert "Column profiling failed" in r_pb.json()["detail"]
+
+
+def test_persisted_em_history_var_hoist(temp_project_store: ProjectStore, tmp_path: Path) -> None:
+    """Kill persisted session chart, EM var-hoisting, and in-memory isolation mutants."""
+    import tempfile
+
+    from fused_engine.errors import FuseProblemError
+    from fused_engine.storage.store import ProjectStore
+
+    comp = {
+        "output_column_name": "name",
+        "comparison_levels": [
+            {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={"link_type": "dedupe_only", "comparisons": [comp]},
+                applied=True,
+            )
+        )
+        s.commit()
+
+    v4_dir = temp_project_store.models_dir / "v0001"
+    v4_dir.mkdir(parents=True, exist_ok=True)
+    c0 = {
+        "$schema": "",
+        "params": [{"name": "iteration_number", "value": 1, "bind": {"input": "range", "min": 0, "max": 2, "step": 1}}],
+        "a_expr": "iteration_number",
+        "mark": "line",
+        "data": {"values": [{"label": "iteration_number"}]},
+    }
+    c1 = {
+        "$schema": "https://vega.github.io/schema/vega-lite/v5.json",
+        "params": [{"name": "iteration_number", "value": 2, "bind": {"input": "range", "min": 0, "max": 2, "step": 1}}],
+        "mark": "bar",
+        "data": {"values": [{"label": "iteration_number"}]},
+    }
+    (v4_dir / "session_charts.json").write_text(
+        json.dumps(
+            {
+                "parameter_estimate_comparisons_chart": {"mark": "point", "persisted": True},
+                "sessions": [
+                    "non_dict_skip",
+                    {"match_weights_interactive_history_chart": {}},
+                    {"match_weights_interactive_history_chart": c0, "m_u_values_interactive_history_chart": c1},
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    pe_kind = "".join(["parameter_estimate_", "comparisons"])
+    invalidate_cache_sync("charts")
+    assert get_chart_spec(pe_kind, model_version="v1", store=temp_project_store).spec == {
+        "mark": "point",
+        "persisted": True,
+    }
+    assert "persisted" not in get_chart_spec("m_u_parameters", model_version="v1", store=temp_project_store).spec
+
+    em_spec = get_chart_spec("em_history", model_version="v1", store=temp_project_store).spec
+    assert em_spec["$schema"] == "https://vega.github.io/schema/vega-lite/v5.json"
+    vconcat = cast("list[dict[str, Any]]", em_spec["vconcat"])
+    assert len(vconcat) == 2
+    assert vconcat[0]["a_expr"] == "iteration_number_0"
+    assert vconcat[0]["mark"] == "line"
+    assert cast("dict[str, list[dict[str, str]]]", vconcat[0]["data"])["values"][0]["label"] == "iteration_number"
+
+    with ProjectStore(":memory:", in_memory=True) as mem_st:
+        mem_st.initialize_layout("MemChart")
+        with patch.object(mem_st, "models_dir", tmp_path / "mem_models"):
+            mem_v1 = mem_st.models_dir / "v1"
+            mem_v1.mkdir(parents=True, exist_ok=True)
+            (mem_v1 / "session_charts.json").write_text(
+                json.dumps(
+                    {
+                        "parameter_estimate_comparisons_chart": {"persisted": True},
+                        "sessions": [{"match_weights_interactive_history_chart": c1}],
+                    }
+                ),
+                encoding="utf-8",
+            )
+            with mem_st.get_sqlite_session() as ms:
+                ms.add(
+                    ModelVersion(
+                        version="v1",
+                        kind="em",
+                        blocking_hash="0" * 16,
+                        settings_json={"link_type": "dedupe_only", "comparisons": [comp]},
+                        applied=True,
+                    )
+                )
+                ms.commit()
+            with patch(
+                "fused_engine.api.routers.charts.builders.generate_charts_for_settings",
+                return_value={"parameter_estimate_comparisons_chart": {"fresh": True}},
+            ) as spy_g:
+                invalidate_cache_sync("charts")
+                assert get_chart_spec("parameter_estimate_comparisons", model_version="v1", store=mem_st).spec == {
+                    "fresh": True
+                }
+                assert spy_g.call_args.kwargs["temp_dir"] == Path(tempfile.gettempdir())
+            with pytest.raises(FuseProblemError, match="EM iteration history"):
+                get_chart_spec("em_history", model_version="v1", store=mem_st)
+
+
+def test_model_vis_errors_and_charts_cache_ttl(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill _resolve_chart_model detail, _build_model_vis_chart 422, and @cache(expire=300) TTL boundary mutants."""
+    import time
+
+    invalidate_cache_sync("charts")
+    with pytest.raises(HTTPException) as exc_act:
+        get_chart_spec("m_u_parameters", model_version=None, store=temp_project_store)
+    assert exc_act.value.status_code == 404
+    assert "'active'" in str(exc_act.value.detail)
+
+    with pytest.raises(HTTPException) as exc_v9:
+        get_chart_spec("m_u_parameters", model_version="v999", store=temp_project_store)
+    assert exc_v9.value.status_code == 404
+    assert "'v999'" in str(exc_v9.value.detail)
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="0" * 16,
+                settings_json={"link_type": "dedupe_only", "comparisons": []},
+                applied=True,
+            )
+        )
+        s.commit()
+
+    invalidate_cache_sync("charts")
+    with (
+        patch(
+            "fused_engine.api.routers.charts.builders.generate_charts_for_settings",
+            side_effect=RuntimeError("vis fail"),
+        ),
+        pytest.raises(HTTPException) as exc_vis,
+    ):
+        get_chart_spec("m_u_parameters", model_version="v1", store=temp_project_store)
+    assert exc_vis.value.status_code == 422
+
+    invalidate_cache_sync("charts")
+    with (
+        patch("fused_engine.api.routers.charts.builders.generate_charts_for_settings", return_value={}),
+        pytest.raises(HTTPException) as exc_nokey,
+    ):
+        get_chart_spec("m_u_parameters", model_version="v1", store=temp_project_store)
+    assert exc_nokey.value.status_code == 422
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_t (unique_id VARCHAR, name VARCHAR); INSERT INTO src_t VALUES ('1', 'Ada')")
+    temp_project_store.write_config({"link_mode": "dedupe_only", "sources": [{"name": "t"}]})
+    now = 100.0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    invalidate_cache_sync("charts")
+    with patch(
+        "fused_engine.api.routers.charts.builders.generate_splink_completeness_chart", return_value={"mark": "bar"}
+    ) as spy_c:
+        get_chart_spec("completeness", source_name="t", store=temp_project_store)
+        now = 399.5
+        get_chart_spec("completeness", source_name="t", store=temp_project_store)
+        assert spy_c.call_count == 1
+        now = 400.5
+        get_chart_spec("completeness", source_name="t", store=temp_project_store)
+        assert spy_c.call_count == 2
+
+
+def test_histogram_pool_fallback_and_errors(temp_project_store: ProjectStore) -> None:
+    """Kill histogram include_pool/fallback_any mutants and missing/error 409/422 branches."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.errors import FuseProblemError
+
+    bhash = "a" * 16
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash=bhash,
+                settings_json={"link_type": "dedupe_only", "comparisons": []},
+                applied=True,
+            )
+        )
+        s.add(
+            ModelVersion(
+                version="v0002",
+                kind="em",
+                blocking_hash=bhash,
+                settings_json={"link_type": "dedupe_only", "comparisons": []},
+                applied=False,
+            )
+        )
+        s.commit()
+
+    pool_dir = temp_project_store.project_dir / "pairs" / bhash / "pool"
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.5]}),
+        pool_dir / "review_pool_v0001.parquet",
+    )
+    temp_project_store.write_config({"link_mode": "dedupe_only", "active_blocking_hash": bhash, "sources": []})
+    invalidate_cache_sync("charts")
+    assert (
+        get_chart_spec("match_weights_histogram", model_version="v0001", store=temp_project_store).kind
+        == "match_weights_histogram"
+    )
+
+    with pytest.raises(FuseProblemError) as exc_v2_hist:
+        get_chart_spec("match_weights_histogram", model_version="v0002", store=temp_project_store)
+    assert exc_v2_hist.value.code == "SCORED_PAIRS_MISSING"
+
+    invalidate_cache_sync("charts")
+    with (
+        patch(
+            "fused_engine.api.routers.charts.builders.generate_splink_match_weights_histogram",
+            side_effect=RuntimeError("hist fail"),
+        ),
+        pytest.raises(HTTPException) as exc_hist_err,
+    ):
+        get_chart_spec("match_weights_histogram", model_version="v0001", store=temp_project_store)
+    assert exc_hist_err.value.status_code == 422
+
+    with pytest.raises(HTTPException) as exc_no_in:
+        get_chart_spec("unlinkables", model_version="v0001", store=temp_project_store)
+    assert exc_no_in.value.status_code == 409
+
+    with pytest.raises(FuseProblemError) as exc_no_tf:
+        get_chart_spec("tf_adjustment", model_version="v0001", store=temp_project_store)
+    assert exc_no_tf.value.code == "NO_TF_COMPARISONS"
+
+
+def test_linker_chart_cleanup_and_multi_source_tf(temp_project_store: ProjectStore) -> None:
+    """Kill _build_linker_chart, _resolve_tf_column, and _cleanup_linker_chart mutants."""
+    con = temp_project_store.get_duckdb_connection()
+    for nm, pk in (("s1", "pk_1"), ("s2", "pk_2"), ("s3", "pk_3")):
+        con.execute(
+            f"CREATE TABLE src_{nm} ({pk} VARCHAR, first_name VARCHAR, surname VARCHAR, city VARCHAR); INSERT INTO src_{nm} VALUES ('1', 'Ada', 'Lovelace', 'London')"
+        )
+    temp_project_store.write_config(
+        {
+            "link_mode": "link_only",
+            "unique_id_column_name": "shared_pk",
+            "sources": [
+                "non_mapping_entry",
+                {"name": "s1", "unique_id_col": "pk_1"},
+                {"name": "s2", "unique_id_col": "pk_2"},
+                {"name": "s3", "unique_id_col": "pk_3", "incremental_delta": True},
+            ],
+        }
+    )
+    comp_tf_ordered = [
+        {
+            "output_column_name": "first_name",
+            "comparison_levels": [
+                {"sql_condition": '"first_name_l" = "first_name_r"', "tf_adjustment_column": "first_name_tf"},
+                {"sql_condition": "ELSE"},
+            ],
+        },
+        {
+            "column_name": "surname",
+            "term_frequency_adjustments": True,
+            "comparison_levels": [{"sql_condition": '"surname_l" = "surname_r"'}, {"sql_condition": "ELSE"}],
+        },
+        {
+            "output_column_name": "city",
+            "comparison_levels": [
+                {"sql_condition": '"city_l" = "city_r"', "tf_adjustment": True},
+                {"sql_condition": "ELSE"},
+            ],
+        },
+    ]
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v0001",
+                kind="em",
+                blocking_hash="a" * 16,
+                settings_json={"link_type": "link_only", "comparisons": comp_tf_ordered},
+                applied=True,
+            )
+        )
+        s.commit()
+
+    invalidate_cache_sync("charts")
+    with (
+        patch("fused_engine.api.routers.charts.create_splink_linker", side_effect=RuntimeError("init boom")),
+        pytest.raises(HTTPException) as exc_init,
+    ):
+        get_chart_spec("unlinkables", model_version="v0001", store=temp_project_store)
+    assert exc_init.value.status_code == 422
+    assert [
+        r[0]
+        for r in con.execute("SELECT view_name FROM duckdb_views() WHERE schema_name='main'").fetchall()
+        if str(r[0]).startswith("_fuse_widen")
+    ] == []
+
+    invalidate_cache_sync("charts")
+    with (
+        patch(
+            "fused_engine.api.routers.charts.generate_unlinkables_chart",
+            side_effect=HTTPException(status_code=418, detail="teapot"),
+        ),
+        pytest.raises(HTTPException) as exc_http,
+    ):
+        get_chart_spec("unlinkables", model_version="v0001", store=temp_project_store)
+    assert exc_http.value.status_code == 418
+
+    with (
+        patch("fused_engine.api.routers.charts.create_splink_linker", return_value=object()) as spy_lnk,
+        patch("fused_engine.api.routers.charts.materialize_tf_tables") as spy_mat,
+        patch("fused_engine.api.routers.charts.generate_unlinkables_chart", return_value={"chart": "unl"}),
+        patch("fused_engine.api.routers.charts.generate_tf_adjustment_chart", return_value={"chart": "tf"}) as spy_tf,
+    ):
+        invalidate_cache_sync("charts")
+        assert get_chart_spec("unlinkables", model_version="v0001", store=temp_project_store).spec == {"chart": "unl"}
+        assert spy_lnk.call_args.kwargs["validate_settings"] is False
+        assert set(spy_lnk.call_args.kwargs["input_tables"].keys()) == {"s1", "s2", "s3"}
+        assert spy_mat.call_args.kwargs["cache_dir"] == temp_project_store.cache_dir
+        assert spy_mat.call_args.kwargs["register"] is True
+
+        tf_kind = "".join(["tf_", "adjustment"])
+        invalidate_cache_sync("charts")
+        assert get_chart_spec(tf_kind, model_version="v0001", column="   ", store=temp_project_store).spec == {
+            "chart": "tf"
+        }
+        assert spy_tf.call_args.kwargs["column"] == "first_name"
+        assert set(spy_lnk.call_args.kwargs["input_tables"].keys()) == {"src_s1", "src_s2", "src_s3"}
+
+        with temp_project_store.get_sqlite_session() as s:
+            m = s.get(ModelVersion, "v0001")
+            assert m is not None
+            m.settings_json = {"link_type": "dedupe_only", "comparisons": comp_tf_ordered}
+            s.commit()
+        invalidate_cache_sync("charts")
+        get_chart_spec("tf_adjustment", model_version="v0001", column="city", store=temp_project_store)
+        assert spy_lnk.call_args.kwargs["settings"]["unique_id_column_name"] == "pk_1"
+
+
+def test_linker_chart_in_memory_cache_and_uid_fallback() -> None:
+    """Verify in-memory store passes cache_dir=None, falls back to unique_id, and calls drop_sdfs(force=True)."""
+    from fused_engine.storage.store import ProjectStore
+
+    comp_tf = [
+        {
+            "column_name": "surname",
+            "term_frequency_adjustments": True,
+            "comparison_levels": [{"sql_condition": '"surname_l" = "surname_r"'}, {"sql_condition": "ELSE"}],
+        }
+    ]
+    with ProjectStore(":memory:", in_memory=True) as mem_st:
+        mem_st.initialize_layout("MemTF")
+        mem_st.get_duckdb_connection().execute("CREATE TABLE src_m (col1 VARCHAR); INSERT INTO src_m VALUES ('x')")
+        mem_st.write_config({"link_mode": "dedupe_only", "sources": [{"name": "m", "unique_id_col": ""}]})
+        with mem_st.get_sqlite_session() as ms:
+            ms.add(
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    blocking_hash="0" * 16,
+                    settings_json={"link_type": "dedupe_only", "comparisons": comp_tf},
+                    applied=True,
+                )
+            )
+            ms.commit()
+        with (
+            patch(
+                "fused_engine.api.routers.charts.create_splink_linker",
+                return_value=type("FakeLnk", (), {"_input_tables_dict": {"m": object()}})(),
+            ) as spy_ml,
+            patch("fused_engine.api.routers.charts.resolve_unique_id_col", return_value=""),
+            patch("fused_engine.api.routers.charts.materialize_tf_tables") as spy_mmat,
+            patch("fused_engine.api.routers.charts.builders.drop_sdfs") as spy_drop,
+            patch("fused_engine.api.routers.charts.generate_tf_adjustment_chart", return_value={"chart": "tf_mem"}),
+        ):
+            invalidate_cache_sync("charts")
+            get_chart_spec("tf_adjustment", model_version="v1", column="surname", store=mem_st)
+            assert spy_ml.call_args.kwargs["settings"]["unique_id_column_name"] == "unique_id"
+            assert spy_mmat.call_args.kwargs["cache_dir"] is None
+            assert spy_drop.call_args.kwargs["force"] is True

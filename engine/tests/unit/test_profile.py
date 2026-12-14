@@ -6,7 +6,7 @@ import math
 import threading
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import duckdb
 import pytest
@@ -16,8 +16,10 @@ from fused_engine.jobs.context import JobContext
 from fused_engine.normalize import MacroCompiler
 from fused_engine.profile import (
     COMPILED_PATTERNS,
+    DEFAULT_JUNK_PLACEHOLDERS,
     ColumnMetricsResult,
     ColumnProfile,
+    DatasetProfile,
     _batch_profile_metrics_and_junk,
     _build_junk_stats,
     _fetch_batched_profile_slices,
@@ -27,8 +29,10 @@ from fused_engine.profile import (
     compute_histogram_buckets,
     compute_top_frequencies,
     ensure_profile_table,
+    evaluate_column_name_heuristics,
     get_column_profile_cache,
     get_profile_cache,
+    get_recommended_normalizations,
     invalidate_profile_cache,
     is_float_type,
     is_numeric_type,
@@ -36,9 +40,10 @@ from fused_engine.profile import (
     profile_column_metrics_and_junk,
     run_profile_job,
     save_column_profile,
+    submit_profile_job,
     suggest_semantic_type,
 )
-from fused_engine.schemas import JunkStats, MacroDefinition, MacroStep
+from fused_engine.schemas import FrequencyItem, HistogramBucket, JunkStats, MacroDefinition, MacroStep
 from fused_engine.storage.models import Job, JobCheckpoint
 from fused_engine.storage.store import ProjectStore
 
@@ -800,3 +805,1276 @@ def test_pr43_99_five_digit_us_zip_codes_classify_as_postal_code_not_phone() -> 
         "col_y", "VARCHAR", sample_values=phones, total_count=len(phones), distinct_count=len(phones)
     )
     assert sug_ph.suggested_type == "phone"
+
+
+@pytest.mark.parametrize(
+    ("sem_type", "expected"),
+    [
+        ("email", ["trim", "lower"]),
+        ("phone", ["trim", "phone_e164"]),
+        ("person_name", ["trim", "strip_accents", "title", "double_metaphone"]),
+        ("date", ["trim", "date_iso"]),
+        ("datetime", ["trim", "date_iso"]),
+        ("url", ["trim", "lower"]),
+        ("ip_address", ["trim", "lower"]),
+        ("postal_code", ["trim", "upper"]),
+        ("numeric_id", ["trim"]),
+        ("uuid", ["trim", "lower"]),
+        ("boolean", ["trim", "lower"]),
+        ("categorical", ["trim", "upper"]),
+        ("free_text", ["trim", "collapse_spaces"]),
+        ("address", ["trim", "title", "collapse_spaces"]),
+        ("company_name", ["trim", "strip_accents", "upper"]),
+        ("numeric", ["trim"]),
+        ("unknown", []),
+        ("unregistered_type", []),
+    ],
+)
+def test_get_recommended_normalizations_all_types(sem_type: str, expected: list[str]) -> None:
+    """Verify get_recommended_normalizations returns exact normalized pipelines for every semantic type."""
+    res = get_recommended_normalizations(sem_type)
+    assert res == expected
+    res.append("mutated")
+    assert get_recommended_normalizations(sem_type) == expected
+
+
+@pytest.mark.parametrize(
+    ("col_name", "expected_scores"),
+    [
+        ("email", {"email": 1.0}),
+        ("my_e_mail", {"email": 0.75}),
+        ("email_verified", {"email": 0.0}),
+        ("phone_verified", {"phone": 0.0}),
+        ("file_name", {"person_name": 0.0}),
+        ("company_name", {"person_name": 0.0, "company_name": 1.0}),
+        ("zz_arbitrary_col", {}),
+    ],
+)
+def test_evaluate_column_name_heuristics_exact_contains_and_negatives(
+    col_name: str, expected_scores: dict[str, float]
+) -> None:
+    """Verify exact (1.0), contains (0.75), and negative (0.0) name heuristic scoring."""
+    assert evaluate_column_name_heuristics(col_name) == expected_scores
+
+
+@pytest.mark.parametrize(
+    ("col_name", "expected_winner"),
+    [
+        ("uuid_email", "uuid"),
+        ("email_ip_addr", "email"),
+        ("ip_addr_website", "ip_address"),
+        ("website_postal", "url"),
+        ("postal_dob", "postal_code"),
+        ("dob_telephone", "date"),
+        ("telephone_flag_", "phone"),
+        ("has_first_name", "boolean"),
+        ("first_name_company", "person_name"),
+        ("company_street", "company_name"),
+        ("street_identifier", "address"),
+        ("identifier_category", "numeric_id"),
+        ("category_notes", "categorical"),
+    ],
+)
+def test_semantic_tie_priority_all_adjacent_pairs(col_name: str, expected_winner: str) -> None:
+    """Verify _SEMANTIC_TIE_PRIORITY breaks equal-confidence ties deterministically across all pairs."""
+    sug = suggest_semantic_type(col_name, "VARCHAR")
+    assert sug.suggested_type == expected_winner
+    assert sug.confidence == 0.375
+
+
+def test_semantic_tie_numeric_vs_categorical_and_numeric_id() -> None:
+    """Verify _SEMANTIC_TIE_PRIORITY between numeric_id, numeric, and categorical."""
+    num_sug = suggest_semantic_type("val", "DOUBLE", sample_values=[-1.5, 2.5, 3.5], total_count=3, distinct_count=3)
+    assert num_sug.suggested_type == "numeric"
+    assert num_sug.confidence == 0.7225
+    assert num_sug.scores["numeric"] == 0.7225
+    assert num_sug.scores["categorical"] == 0.525
+
+    nid_sug = suggest_semantic_type(
+        "val", "BIGINT", sample_values=["100", "101", "102", "103", "104"], total_count=5, distinct_count=5
+    )
+    assert nid_sug.suggested_type == "numeric_id"
+    assert nid_sug.scores["numeric_id"] == 0.68
+    assert nid_sug.scores["numeric"] == 0.525
+
+
+@pytest.mark.parametrize(
+    ("col", "dtype", "samples", "tot", "dist", "avg_len", "exp_type", "exp_conf", "exp_rule"),
+    [
+        ("x", "DATE", ["2024-01-01"], 1, 1, None, "date", 0.8075, "value_pattern_dominant(date)"),
+        ("x", "TIME", ["12:30:00"], 1, 1, None, "date", 0.8075, "value_pattern_dominant(date)"),
+        ("x", "BOOLEAN", ["true", "false"], 2, 2, None, "boolean", 0.8075, "value_pattern_dominant(boolean)"),
+        (
+            "x",
+            "VARCHAR",
+            ["2024-01-01T12:30:00Z", "03/15/2024", "15.03.2024"],
+            30,
+            30,
+            None,
+            "date",
+            0.85,
+            "value_pattern_dominant(date)",
+        ),
+        (
+            "x",
+            "VARCHAR",
+            ["192.168.0.1", "10.0.0.255"],
+            30,
+            30,
+            None,
+            "ip_address",
+            0.85,
+            "value_pattern_dominant(ip_address)",
+        ),
+        ("x", "VARCHAR", ["https://a.com/x", "www.b.org"], 30, 30, None, "url", 0.85, "value_pattern_dominant(url)"),
+        (
+            "x",
+            "VARCHAR",
+            ["SW1A 1AA", "K1A 0B1", "10001-1234"],
+            30,
+            30,
+            None,
+            "postal_code",
+            0.85,
+            "value_pattern_dominant(postal_code)",
+        ),
+        (
+            "x",
+            "VARCHAR",
+            ["123 Main St.", "456 Oak Ave"],
+            30,
+            30,
+            None,
+            "address",
+            0.85,
+            "value_pattern_dominant(address)",
+        ),
+        (
+            "x",
+            "VARCHAR",
+            ["Acme Inc.", "Globex LLC"],
+            30,
+            30,
+            None,
+            "company_name",
+            0.85,
+            "value_pattern_dominant(company_name)",
+        ),
+        (
+            "x",
+            "VARCHAR",
+            ["Alice Smith", "Bob Jones"],
+            30,
+            30,
+            None,
+            "person_name",
+            0.4275,
+            "value_pattern_dominant(person_name)",
+        ),
+        ("x", "VARCHAR", ["Alice", "Bob"], 30, 30, None, "unknown", 0.0, ""),
+        (
+            "x",
+            "VARCHAR",
+            ["Alice", "Bob", "Alice"],
+            30,
+            30,
+            None,
+            "categorical",
+            0.525,
+            "value_pattern_weak(categorical)",
+        ),
+        (
+            "x",
+            "VARCHAR",
+            ["yes", "no", "true", "false"],
+            4,
+            2,
+            None,
+            "boolean",
+            0.85,
+            "value_pattern_dominant(boolean)",
+        ),
+        ("x", "VARCHAR", ["yes", "no", "maybe"], 3, 3, None, "categorical", 0.525, "value_pattern_weak(categorical)"),
+        (
+            "x",
+            "VARCHAR",
+            ["a " * 20] * 4 + ["nospace" * 5],
+            30,
+            30,
+            None,
+            "free_text",
+            0.7225,
+            "value_pattern_dominant(free_text)",
+        ),
+        (
+            "x",
+            "VARCHAR",
+            ["a " * 20] * 3 + ["nospace" * 5] * 2,
+            5,
+            5,
+            40.0,
+            "categorical",
+            0.525,
+            "value_pattern_weak(categorical)",
+        ),
+        ("x", "VARCHAR", ["short a b"] * 4, 4, 4, 35.0, "categorical", 0.525, "value_pattern_weak(categorical)"),
+        ("x", "VARCHAR", ["short a b"] * 4, 4, 4, 35.1, "free_text", 0.7225, "value_pattern_dominant(free_text)"),
+        ("email", "VARCHAR", ["a@b.com", "not_email"], 2, 2, None, "dual_test", 0.0, ""),
+        ("email", "VARCHAR", ["not_an_email"], 30, 30, None, "unknown", 0.0, ""),
+        ("email", "VARCHAR", ["a@b.com"] + ["bad"] * 9, 30, 30, None, "email", 0.0, ""),
+        ("email", "VARCHAR", None, 0, 0, None, "email", 0.75, "name_heuristic_dominant(email)"),
+        ("phone", "BIGINT", ["5551234", "5555678"], 2, 2, None, "phone", 1.0, "dual_evidence(phone)"),
+        ("x", "BIGINT", ["5551234", "5555678"], 2, 2, None, "numeric_id", 0.68, "value_pattern_dominant(numeric_id)"),
+        (
+            "x",
+            "VARCHAR",
+            ["1", "2", "3", "4", "5", "6"],
+            200,
+            26,
+            None,
+            "categorical",
+            0.525,
+            "value_pattern_weak(categorical)",
+        ),
+        ("x", "VARCHAR", ["a", "b", "c", "d", "e", "f"], 200, 30, None, "unknown", 0.0, ""),
+        ("x", "VARCHAR", ["a", "b", "c", "d", "e", "f"], 50, 26, None, "unknown", 0.0, ""),
+        (
+            "x",
+            "VARCHAR",
+            ["a", "b", "c", "d", "e", "f"],
+            51,
+            7,
+            None,
+            "categorical",
+            0.525,
+            "value_pattern_weak(categorical)",
+        ),
+        (
+            "x",
+            "VARCHAR",
+            ["a", "b", "c", "d", "e", "f"],
+            0,
+            25,
+            None,
+            "categorical",
+            0.525,
+            "value_pattern_weak(categorical)",
+        ),
+        ("x", "VARCHAR", ["a", "b", "c", "d", "e", "f"], 0, 26, None, "unknown", 0.0, ""),
+        ("x", "VARCHAR", ["a", "b"], 0, 0, None, "unknown", 0.0, ""),
+    ],
+)
+def test_semantic_patterns_boundaries_and_combine_pair(
+    col: str,
+    dtype: str,
+    samples: list[str] | None,
+    tot: int,
+    dist: int,
+    avg_len: float | None,
+    exp_type: str,
+    exp_conf: float,
+    exp_rule: str,
+) -> None:
+    """Verify COMPILED_PATTERNS, categorical/free_text/boolean/numeric boundaries, and _combine_pair scores."""
+    sug = suggest_semantic_type(
+        col, dtype, sample_values=samples, total_count=tot, distinct_count=dist, avg_length=avg_len
+    )
+    if exp_type == "dual_test":
+        assert sug.suggested_type == "email"
+        assert sug.confidence == 0.75
+        assert "dual_evidence(email)" in sug.matched_rules
+    elif col == "email" and samples and len(samples) == 10:
+        # sv == 0.1 must NOT hit the sv < 0.1 suppression (which yields 0.05)
+        assert sug.scores["email"] == 0.2
+    else:
+        assert sug.suggested_type == exp_type
+        assert sug.confidence == exp_conf
+        if exp_rule:
+            assert exp_rule in sug.matched_rules
+
+
+def test_semantic_numeric_id_density_person_suppression_and_junk_thresholds(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify numeric_id distinct-ratio, person_name digit/url suppression, junk thresholds, and DuckDB sampling."""
+    nid_lo = suggest_semantic_type(
+        "x", "VARCHAR", sample_values=["1", "2", "3", "4", "x"], total_count=10, distinct_count=5
+    )
+    assert nid_lo.scores["numeric_id"] == 0.16
+    nid_hi = suggest_semantic_type(
+        "x", "VARCHAR", sample_values=["1", "2", "3", "4", "x"], total_count=10, distinct_count=6
+    )
+    assert nid_hi.scores["numeric_id"] == 0.448
+    nid_miss = suggest_semantic_type(
+        "x", "VARCHAR", sample_values=["1", "2", "3", "x", "y"], total_count=10, distinct_count=10
+    )
+    assert nid_miss.scores["numeric_id"] == 0.0
+
+    # digit_ratio >= 0.2 or url >= 0.2 suppresses person_name
+    pn_digit = suggest_semantic_type(
+        "x", "VARCHAR", sample_values=["Alice", "Bob", "Carol", "Dave", "E1"], total_count=5, distinct_count=5
+    )
+    assert pn_digit.scores["person_name"] == 0.0
+    pn_url = suggest_semantic_type(
+        "x", "VARCHAR", sample_values=["a.com", "Alice", "Bob", "Carol", "Dave"], total_count=5, distinct_count=5
+    )
+    assert pn_url.scores["person_name"] == 0.0
+
+    # Junk percentage thresholds: 50.0 (0.7), 20.0 (0.85), 5.0 (0.95), 4.9+ctrl (0.95), 4.9+no_ctrl (1.0), <0.35->unknown
+    assert suggest_semantic_type("email", "VARCHAR", junk_stats=JunkStats(junk_percentage=50.0)).confidence == 0.525
+    assert suggest_semantic_type("email", "VARCHAR", junk_stats=JunkStats(junk_percentage=49.9)).confidence == 0.6375
+    assert suggest_semantic_type("email", "VARCHAR", junk_stats=JunkStats(junk_percentage=20.0)).confidence == 0.6375
+    assert suggest_semantic_type("email", "VARCHAR", junk_stats=JunkStats(junk_percentage=19.9)).confidence == 0.7125
+    assert suggest_semantic_type("email", "VARCHAR", junk_stats=JunkStats(junk_percentage=5.0)).confidence == 0.7125
+    assert suggest_semantic_type("email", "VARCHAR", junk_stats=JunkStats(junk_percentage=4.9)).confidence == 0.75
+    assert (
+        suggest_semantic_type(
+            "email", "VARCHAR", junk_stats=JunkStats(junk_percentage=4.9, control_char_count=1)
+        ).confidence
+        == 0.7125
+    )
+
+    drop_unk = suggest_semantic_type("my_e_mail", "VARCHAR", junk_stats=JunkStats(junk_percentage=50.0))
+    assert (drop_unk.suggested_type, drop_unk.confidence) == ("unknown", 0.0)
+    keep_mod = suggest_semantic_type("my_e_mail", "VARCHAR", junk_stats=JunkStats(junk_percentage=5.0))
+    assert (keep_mod.suggested_type, keep_mod.confidence) == ("email", 0.3562)
+
+    # Whitespace & control_char norm injection on type without default trim
+    ws_unk = suggest_semantic_type(
+        "zzz", "VARCHAR", junk_stats=JunkStats(leading_whitespace_count=1, control_char_count=1)
+    )
+    assert ws_unk.suggested_type == "unknown"
+    assert ws_unk.recommended_normalizations == ["trim", "collapse_spaces"]
+    tws_unk = suggest_semantic_type("zzz", "VARCHAR", junk_stats=JunkStats(trailing_whitespace_count=1))
+    assert tws_unk.recommended_normalizations == ["trim"]
+
+    # Ground-truth exclusions
+    for gt_col in ("cluster", "ground_truth", "__fuse_truth_cluster", "rec_id", "__raw_rec_id"):
+        gt_sug = suggest_semantic_type(gt_col, "VARCHAR")
+        assert (gt_sug.suggested_type, gt_sug.confidence, gt_sug.scores) == ("ground_truth", 1.0, {"ground_truth": 1.0})
+
+    # top_frequencies & DuckDB cur sampling fallback
+    freq_sug = suggest_semantic_type(
+        "col_f", "VARCHAR", top_frequencies=[FrequencyItem(value="a@b.com", count=5, percentage=100.0)]
+    )
+    assert freq_sug.suggested_type == "email"
+
+    mem_db.execute(
+        "CREATE VIEW src_sem_smp AS SELECT 'u@x.org' AS col_db UNION ALL SELECT NULL UNION ALL SELECT 'v@y.org'"
+    )
+    db_sug = suggest_semantic_type("col_db", "VARCHAR", cur=mem_db, source_name="sem_smp", seed=7)
+    assert db_sug.suggested_type == "email"
+
+
+def test_profile_cache_roundtrip_missing_empty_and_invalidation(
+    mem_db: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify cache.py round-trip, naive/aware timestamps, empty/missing cache, and all invalidation paths."""
+    assert get_profile_cache(mem_db, "missing_tbl") is None
+    assert get_column_profile_cache(mem_db, "missing_tbl", "c") is None
+
+    ensure_profile_table(mem_db, "empty_tbl")
+    assert get_profile_cache(mem_db, "empty_tbl") is None
+
+    t1 = datetime(2025, 1, 1, 12, 0, 0, tzinfo=UTC).replace(tzinfo=None)
+    t2 = datetime(2025, 1, 2, 12, 0, 0, tzinfo=UTC)
+    cp1 = ColumnProfile(
+        "c1",
+        "VARCHAR",
+        10,
+        2,
+        20.0,
+        5,
+        None,
+        None,
+        None,
+        [FrequencyItem(value="a", count=3, percentage=30.0)],
+        [HistogramBucket(bucket_index=0, bucket_min=0.0, bucket_max=1.0, count=2, percentage=20.0)],
+        None,
+        None,
+        None,
+        t1,
+    )
+    cp2 = ColumnProfile("c2", "DOUBLE", 10, 0, 0.0, 8, "1.0", "9.0", 3.0, [], [], JunkStats(), "numeric", 0.85, t2)
+    save_column_profile(mem_db, "rt", cp1)
+    save_column_profile(mem_db, "rt", cp2)
+
+    got_c1 = get_column_profile_cache(mem_db, "rt", "c1")
+    assert got_c1 is not None
+    assert (
+        got_c1.min_value,
+        got_c1.max_value,
+        got_c1.avg_string_length,
+        got_c1.suggested_semantic_type,
+        got_c1.confidence,
+    ) == (None, None, None, None, None)
+    assert got_c1.profiled_at.tzinfo is not None
+    assert got_c1.top_frequencies == [FrequencyItem(value="a", count=3, percentage=30.0)]
+    assert got_c1.histogram_buckets == [
+        HistogramBucket(bucket_index=0, bucket_min=0.0, bucket_max=1.0, count=2, percentage=20.0)
+    ]
+
+    ds = get_profile_cache(mem_db, "rt")
+    assert isinstance(ds, DatasetProfile)
+    assert (ds.source_name, ds.row_count, len(ds.columns), ds.profiled_at) == ("rt", 10, 2, t2)
+
+    # Invalidate VIEW, explicit cache_dir, temp_directory fallback, and closed connection error
+    mem_db.execute("CREATE VIEW profile_v_inv AS SELECT 'c' AS column_name")
+    cdir = tmp_path / "explicit_cache"
+    cdir.mkdir()
+    pq_v = cdir / "profile_v_inv.parquet"
+    pq_v.write_bytes(b"pq")
+    assert invalidate_profile_cache(mem_db, "v_inv", cache_dir=cdir) is True
+    assert not pq_v.exists()
+
+    temp_root = tmp_path / "proj_td"
+    (temp_root / "cache").mkdir(parents=True)
+    td_dir = temp_root / "temp"
+    td_dir.mkdir()
+    pq_td = temp_root / "cache" / "profile_td_src.parquet"
+    pq_td.write_bytes(b"pq")
+    mem_db.execute(f"SET temp_directory = '{td_dir.as_posix()}'")
+    assert invalidate_profile_cache(mem_db, "td_src") is True
+    assert not pq_td.exists()
+
+    with ProjectStore(":memory:", in_memory=True) as mem_st:
+        assert invalidate_profile_cache(mem_st.get_duckdb_connection(), "any_s", project_store=mem_st) is True
+
+    closed_con = duckdb.connect(":memory:")
+    closed_con.close()
+    assert invalidate_profile_cache(closed_con, "rt") is False
+    assert is_temporal_type("TIME") is False
+    assert is_temporal_type("TIMESTAMP_S") is True
+
+
+def test_metrics_junk_patterns_and_top_frequencies(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify empty tables, isolated junk patterns, breakdown scaling, and frequency limits/boundaries."""
+    mem_db.execute("CREATE TABLE t_empty (c VARCHAR, v DOUBLE)")
+    m_emp, j_emp = profile_column_metrics_and_junk(mem_db, "t_empty", "c", dtype="VARCHAR", total_rows=0)
+    assert (m_emp.total_count, m_emp.null_percentage, j_emp.junk_percentage) == (0, 0.0, 0.0)
+    assert compute_top_frequencies(mem_db, "t_empty", "c", total_rows=0) == []
+    assert compute_histogram_buckets(mem_db, "t_empty", "v", dtype="DOUBLE", total_rows=0) == []
+
+    mem_db.execute(
+        "CREATE TABLE t_iso (ws VARCHAR, ct VARCHAR, em VARCHAR, ph VARCHAR, mx VARCHAR); "
+        "INSERT INTO t_iso VALUES (' a', chr(2), '', 'n/a', '\u03b1\u0585');"
+    )
+    for col, pat in (
+        ("ws", ["untrimmed_whitespace"]),
+        ("ct", ["control_characters"]),
+        ("em", ["empty_strings", "placeholder_values"]),
+        ("ph", ["placeholder_values"]),
+        ("mx", ["mixed_script_confusables"]),
+    ):
+        _, jk = profile_column_metrics_and_junk(mem_db, "t_iso", col, total_rows=1)
+        assert jk.detected_patterns == pat
+
+    _, jk_emp_only = profile_column_metrics_and_junk(mem_db, "t_iso", "em", total_rows=1, placeholders=set())
+    assert jk_emp_only.detected_patterns == ["empty_strings"]
+
+    _, jk_no_ph = profile_column_metrics_and_junk(mem_db, "t_iso", "ph", total_rows=1, placeholders=set())
+    assert (jk_no_ph.placeholder_count, jk_no_ph.placeholder_breakdown) == (0, {})
+    assert "n/a" in DEFAULT_JUNK_PLACEHOLDERS
+
+    mem_db.execute(
+        "CREATE TABLE t_bd (c VARCHAR); INSERT INTO t_bd SELECT CASE WHEN i < 2 THEN 'na' ELSE 'ok' END FROM range(10) t(i)"
+    )
+    _, jk_bd = profile_column_metrics_and_junk(
+        mem_db, "t_bd", "c", total_rows=500_001, breakdown_table="t_bd", breakdown_sample_rows=5
+    )
+    assert jk_bd.placeholder_breakdown["na"] == 4
+
+    mem_db.execute("CREATE TABLE t_nulls (c VARCHAR, v DOUBLE); INSERT INTO t_nulls VALUES (NULL, NULL), (NULL, NULL)")
+    assert compute_top_frequencies(mem_db, "t_nulls", "c") == []
+    assert compute_histogram_buckets(mem_db, "t_nulls", "v", dtype="DOUBLE") == []
+
+    mem_db.execute(
+        "CREATE TABLE t_freq15 (c VARCHAR); INSERT INTO t_freq15 SELECT 'k_' || printf('%02d', i % 15) FROM range(30) t(i)"
+    )
+    assert len(compute_top_frequencies(mem_db, "t_freq15", "c")) == 10
+    assert compute_top_frequencies(mem_db, "t_freq15", "c", sample_rows=0) == []
+    scaled_f = compute_top_frequencies(mem_db, "t_freq15", "c", limit=2, total_rows=60, sample_rows=30)
+    assert (scaled_f[0].count, scaled_f[0].percentage) == (4, 6.6667)
+
+
+def test_metrics_histogram_spans_and_boundaries(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Verify 100k/100k+1 sampling boundaries, invalid num_bins, constant buckets, and medium/small/tiny spans."""
+    mem_db.execute("CREATE TABLE t_100k AS SELECT i % 2 AS k FROM range(100000) t(i)")
+    assert compute_top_frequencies(mem_db, "t_100k", "k", total_rows=100_000)[0].count == 50_000
+    assert len(compute_histogram_buckets(mem_db, "t_100k", "k", dtype="BIGINT", num_bins=1, total_rows=100_000)) == 1
+
+    mem_db.execute("CREATE TABLE t_100k1 AS SELECT i % 2 AS k FROM range(100001) t(i)")
+    assert len(compute_top_frequencies(mem_db, "t_100k1", "k")) == 2
+    assert len(compute_histogram_buckets(mem_db, "t_100k1", "k", dtype="BIGINT")) == 10
+
+    for bad_bins in (0, -1, True, 1.5):
+        with pytest.raises(ValueError, match="num_bins"):
+            compute_histogram_buckets(mem_db, "t_100k", "k", dtype="DOUBLE", num_bins=bad_bins)  # type: ignore[arg-type]
+
+    assert compute_histogram_buckets(mem_db, "t_100k", "k", dtype="VARCHAR") == []
+    assert compute_histogram_buckets(mem_db, "t_100k", "k", dtype="DOUBLE", sample_rows=0) == []
+
+    mem_db.execute(
+        "CREATE TABLE t_const (v DOUBLE, d DATE); INSERT INTO t_const VALUES (0.0, DATE '2024-01-01'), (0.0, DATE '2024-01-01'), (NULL, NULL)"
+    )
+    c_num = compute_histogram_buckets(mem_db, "t_const", "v", dtype="DOUBLE", num_bins=4, total_rows=3)
+    assert len(c_num) == 1
+    assert (c_num[0].bucket_min, c_num[0].bucket_max, c_num[0].count, c_num[0].percentage) == (0.0, 0.0, 2, 66.6667)
+    c_dt = compute_histogram_buckets(mem_db, "t_const", "d", dtype="DATE", num_bins=4, total_rows=3)
+    assert (c_dt[0].bucket_min, c_dt[0].bucket_max, c_dt[0].count) == ("2024-01-01", "2024-01-01", 2)
+
+    mem_db.execute(
+        "CREATE TABLE t_spans (med DOUBLE, sml DOUBLE, tiny DOUBLE, ts TIMESTAMP); INSERT INTO t_spans VALUES (0.0, 1e-6, 0.0, TIMESTAMP '2024-01-01 00:00:00'), (10.0, 5e-6, 1e-13, TIMESTAMP '2024-01-02 12:00:00')"
+    )
+    med_b = compute_histogram_buckets(mem_db, "t_spans", "med", dtype="DOUBLE", num_bins=5, total_rows=2)
+    assert (med_b[0].bucket_min, med_b[0].bucket_max, med_b[0].count, med_b[1].count, med_b[4].count) == (
+        0.0,
+        2.0,
+        1,
+        0,
+        1,
+    )
+    sml_b = compute_histogram_buckets(mem_db, "t_spans", "sml", dtype="DOUBLE", num_bins=4, total_rows=2)
+    assert sml_b[1].bucket_min == 2e-6
+    tiny_b = compute_histogram_buckets(mem_db, "t_spans", "tiny", dtype="DOUBLE", num_bins=2, total_rows=2)
+    assert tiny_b[-1].bucket_max == 1e-13
+    ts_b = compute_histogram_buckets(mem_db, "t_spans", "ts", dtype="TIMESTAMP", num_bins=2, total_rows=2)
+    assert ts_b[0].bucket_min == "2024-01-01 00:00:00"
+
+
+def test_profile_runner_orchestration_errors_sampling_and_resume(tmp_path: Path) -> None:
+    """Verify submit_profile_job, run_profile_job error guards, sample_size boundaries, disk Parquet write, and resume."""
+    fake_jm = MagicMock()
+    fake_jm.submit_job.return_value = "j_prof_1"
+    jid = submit_profile_job("store_x", "src_x", columns=["a"], sample_size=50, job_manager=fake_jm)
+    assert jid == "j_prof_1"
+    assert fake_jm.submit_job.call_args.kwargs["params"] == {
+        "source_name": "src_x",
+        "columns": ["a"],
+        "sample_size": 50,
+    }
+
+    with ProjectStore(tmp_path / "p_run_err") as st:
+        st.initialize_layout("ProfRunner")
+        pcon = st.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_p1 AS SELECT i AS __row, i AS id, 'v' || i AS name FROM range(100) t(i)")
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="jr_bad", kind="profile", status="running"),
+                    Job(id="jr_sub", kind="profile", status="running"),
+                    Job(id="jr_smp", kind="profile", status="running"),
+                    Job(id="jr_res", kind="profile", status="running"),
+                ]
+            )
+            s.commit()
+
+        with pytest.raises(ValueError, match="Invalid source identifier"):
+            run_profile_job(JobContext("jr_bad", "profile", {"source_name": "bad-name!"}, st, threading.Event()))
+        with pytest.raises(ValueError, match="does not exist"):
+            run_profile_job(JobContext("jr_bad", "profile", {"source_name": "missing"}, st, threading.Event()))
+        with pytest.raises(ValueError, match="not found"):
+            run_profile_job(
+                JobContext("jr_bad", "profile", {"source_name": "p1", "columns": ["nope"]}, st, threading.Event())
+            )
+
+        run_profile_job(
+            JobContext(
+                "jr_sub",
+                "profile",
+                {"source_name": "p1", "columns": ["id"], "sample_size": True},
+                st,
+                threading.Event(),
+            )
+        )
+        assert get_column_profile_cache(pcon, "p1", "id") is not None
+        assert get_column_profile_cache(pcon, "p1", "name") is None
+        assert (st.cache_dir / "profile_p1.parquet").is_file()
+        assert st.get_table_count("p1") == 100
+
+        invalidate_profile_cache(pcon, "p1", project_store=st)
+        run_profile_job(
+            JobContext("jr_smp", "profile", {"source_name": "p1", "sample_size": 25}, st, threading.Event())
+        )
+        cp_smp = get_column_profile_cache(pcon, "p1", "name")
+        assert cp_smp is not None
+        assert cp_smp.total_count == 25
+
+        ctx_res = JobContext("jr_res", "profile", {"source_name": "p1"}, st, threading.Event())
+        ctx_res.record_checkpoint("column", "id", str(st.duckdb_path), 100, 1, "done")
+        ctx_res.record_checkpoint("column", "name", str(st.duckdb_path), 100, 1, "done")
+        ensure_profile_table(pcon, "p1")
+        pcon.execute("DELETE FROM profile_p1 WHERE column_name = 'name'")
+        prog_events: list[tuple[int, int, int | None]] = []
+        orig_rp = ctx_res.report_progress
+
+        def _cap_rp(units_done: int, units_total: int, eta_s: int | None = None, rows_out: int | None = None) -> None:
+            prog_events.append((units_done, units_total, eta_s))
+            orig_rp(units_done=units_done, units_total=units_total, eta_s=eta_s, rows_out=rows_out)
+
+        with patch.object(ctx_res, "report_progress", side_effect=_cap_rp):
+            run_profile_job(ctx_res)
+        assert prog_events[0] == (1, 4, None)
+        assert prog_events[1] == (2, 4, None)
+        assert prog_events[2][0:2] == (3, 4)
+        assert prog_events[2][2] is not None
+        assert prog_events[3] == (4, 4, 0)
+        assert (cp_res := get_column_profile_cache(pcon, "p1", "name")) is not None
+        assert cp_res.total_count == 100
+
+
+def test_profile_runner_empty_view_and_exact_100k_boundary(tmp_path: Path) -> None:
+    """Verify run_profile_job handles 0-row views and does not sample at exact 100,000 rows."""
+    with ProjectStore(tmp_path / "p_run_100k") as st:
+        st.initialize_layout("Prof100k")
+        pcon = st.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_p_empty AS SELECT 1 AS id, 'x' AS v WHERE 1 = 0")
+        pcon.execute("CREATE VIEW src_p_100k AS SELECT i AS id FROM range(100000) t(i)")
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="jr_emp", kind="profile", status="running"),
+                    Job(id="jr_100k", kind="profile", status="running"),
+                ]
+            )
+            s.commit()
+        run_profile_job(JobContext("jr_emp", "profile", {"source_name": "p_empty"}, st, threading.Event()))
+        assert (cp_emp := get_column_profile_cache(pcon, "p_empty", "id")) is not None
+        assert cp_emp.total_count == 0
+        with patch("fused_engine.profile.compute_top_frequencies", wraps=compute_top_frequencies) as spy_tf:
+            run_profile_job(JobContext("jr_100k", "profile", {"source_name": "p_100k"}, st, threading.Event()))
+        assert spy_tf.call_args.args[1] == "src_p_100k"
+        assert spy_tf.call_args.kwargs.get("sample_rows") is None
+
+
+def test_profile_cache_edge_cases_and_resolution(mem_db: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Kill surviving mutants in cache.py for JSON fallback, defaults, cache_dir resolution, and type guards."""
+    from types import SimpleNamespace
+
+    import fused_engine.profile.cache as prof_cache
+    from fused_engine import sqlutil as su
+
+    assert prof_cache._jstr(SimpleNamespace(model_dump=lambda: {"k": 1})) == '{"k":1}'
+    ensure_profile_table(mem_db, "def_tbl")
+    mem_db.execute(
+        "INSERT INTO profile_def_tbl VALUES ('c', 'VARCHAR', 1, 0, 0.0, 1, NULL, NULL, NULL, '[{\"value\":\"x\"}]', '[]', '{}', NULL, NULL, CURRENT_TIMESTAMP)"
+    )
+    cp_def = get_column_profile_cache(mem_db, "def_tbl", "c")
+    assert cp_def is not None
+    assert cp_def.top_frequencies == [FrequencyItem(value="x", count=0, percentage=0.0)]
+
+    c_explicit = tmp_path / "exp_cache"
+    c_store = tmp_path / "st_cache"
+    c_explicit.mkdir()
+    c_store.mkdir()
+    pq_exp = c_explicit / "profile_both.parquet"
+    pq_st = c_store / "profile_both.parquet"
+    pq_exp.write_bytes(b"a")
+    pq_st.write_bytes(b"b")
+    invalidate_profile_cache(mem_db, "both", project_store=SimpleNamespace(cache_dir=c_store), cache_dir=c_explicit)
+    assert not pq_exp.exists()
+    assert pq_st.exists()
+
+    proj_only = tmp_path / "proj_only_dir"
+    (proj_only / "cache").mkdir(parents=True)
+    pq_po = proj_only / "cache" / "profile_po.parquet"
+    pq_po.write_bytes(b"po")
+    invalidate_profile_cache(mem_db, "po", project_store=SimpleNamespace(in_memory=False, project_dir=proj_only))
+    assert not pq_po.exists()
+
+    with patch.object(su, "invalidate_tf_cache") as spy_tf_inv:
+        invalidate_profile_cache(mem_db, "mem_c", cache_dir=":memory:")
+        assert spy_tf_inv.call_args.args[1] is None
+
+    assert is_numeric_type("INT(10)]") is False
+    assert prof_cache._table_ref('"quoted_tbl"') == '"quoted_tbl"'
+    assert prof_cache._table_ref("read_parquet('x')") == "read_parquet('x')"
+    assert prof_cache._table_count(mem_db, '"missing_table_xyz"', None) == 0
+
+    mock_cur = MagicMock()
+    mock_cur.execute.side_effect = duckdb.InterruptException("cancelled")
+    with pytest.raises(duckdb.InterruptException):
+        _try_rows(mock_cur, "SELECT 1")
+
+
+def test_profile_metrics_boundaries_rounding_and_slices(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Kill surviving mutants in metrics.py for junk scaling, percentages, empty fallback, and batched slices."""
+    import fused_engine.profile.metrics as prof_metrics
+
+    assert _should_sample_junk(500_001, "bd", 1) is True
+    assert _scale_junk_counts((1,) * 8, 100, 1, scale=True) == (100,) * 8
+
+    mem_db.execute(
+        "CREATE TABLE tm_bd (c VARCHAR); INSERT INTO tm_bd VALUES ('n/a'), ('n/a'), ('ok'), ('ok'), ('ok'), ('ok'), ('ok');"
+    )
+    assert (
+        _build_junk_stats(
+            mem_db, '"c"', '"tm_bd"', 7, (0, 0, 0, 0, 0, 1, 1, 0), {"n/a"}, "'n/a'", sample_rows=0
+        ).placeholder_breakdown
+        == {}
+    )
+    assert _build_junk_stats(
+        mem_db, '"c"', '"tm_bd"', 7, (0, 0, 0, 0, 0, 1, 1, 0), {"n/a"}, "'n/a'", sample_rows=1
+    ).placeholder_breakdown == {"n/a": 14}
+    assert _build_junk_stats(
+        mem_db, '"c"', '"tm_bd"', 7, (0, 0, 0, 0, 0, 1, 1, 0), {"n/a"}, "'n/a'", sample_rows=2
+    ).placeholder_breakdown == {"n/a": 7}
+    assert _build_junk_stats(
+        mem_db, '"c"', '"tm_bd"', 1, (0, 0, 0, 0, 0, 1, 1, 0), {"n/a"}, "'n/a'", sample_rows=5
+    ).placeholder_breakdown == {"n/a": 1}
+    assert _build_junk_stats(
+        mem_db, '"c"', '"tm_bd"', 6, (0, 0, 0, 0, 0, 1, 1, 0), {"n/a"}, "'n/a'", sample_rows=2
+    ).placeholder_breakdown == {"n/a": 6}
+    assert _build_junk_stats(
+        mem_db, '"c"', '"tm_bd"', 1, (0, 0, 0, 0, 0, 1, 1, 0), {"n/a"}, "'n/a'", sample_rows=None
+    ).placeholder_breakdown == {"n/a": 2}
+
+    mem_db.execute("CREATE TABLE tm_one (c VARCHAR); INSERT INTO tm_one VALUES ('n/a');")
+    m1, j1 = profile_column_metrics_and_junk(mem_db, "tm_one", "c", total_rows=1)
+    assert (m1.null_percentage, j1.junk_percentage, j1.placeholder_breakdown) == (0.0, 100.0, {"n/a": 1})
+
+    mem_db.execute(
+        "CREATE TABLE tm_seven (c VARCHAR); INSERT INTO tm_seven VALUES (NULL), ('n/a'), ('a'), ('b'), ('c'), ('d'), ('e');"
+    )
+    m7, j7 = profile_column_metrics_and_junk(mem_db, "tm_seven", "c", total_rows=7)
+    assert (m7.null_percentage, j7.junk_percentage) == (14.2857, 14.2857)
+
+    mem_db.execute("CREATE TABLE tm_null1 (c VARCHAR); INSERT INTO tm_null1 VALUES (NULL);")
+    mn1, _ = profile_column_metrics_and_junk(mem_db, "tm_null1", "c", total_rows=1)
+    assert mn1.null_percentage == 100.0
+
+    _, _ = prof_metrics._materialize_col_metrics_and_junk(
+        mem_db, "c", "VARCHAR", 5, (0, None, None, None, None) + (0,) * 8, '"tm_one"', set(), "NULL"
+    )
+    m_z, _ = prof_metrics._materialize_col_metrics_and_junk(
+        mem_db, "c", "VARCHAR", 5, (5, 3, None, None, None) + (0,) * 8, '"tm_one"', set(), "NULL"
+    )
+    m_x, _ = prof_metrics._materialize_col_metrics_and_junk(
+        mem_db, "c", "VARCHAR", 4, (2, 3, None, None, None) + (0,) * 8, '"tm_one"', set(), "NULL"
+    )
+    m_n, _ = prof_metrics._materialize_col_metrics_and_junk(
+        mem_db, "c", "VARCHAR", 5, (0, None, None, None, None) + (0,) * 8, '"tm_one"', set(), "NULL"
+    )
+    assert (m_z.distinct_count, m_x.distinct_count, m_n.distinct_count) == (0, 2, 0)
+
+    with patch("fused_engine.profile._try_rows", return_value=[]):
+        m_fb, _ = profile_column_metrics_and_junk(mem_db, "tm_one", "c", total_rows=10)
+    assert m_fb == ColumnMetricsResult("c", "VARCHAR", 0, 0, 0.0, 0, None, None, None)
+
+    mem_db.execute("CREATE TABLE tm_sl (a VARCHAR, b VARCHAR); INSERT INTO tm_sl VALUES ('x', 'y');")
+    cols_sl = [("a", "VARCHAR"), ("b", "VARCHAR")]
+    res_no_smp = _fetch_batched_profile_slices(mem_db, '"tm_sl"', '"tm_sl"', cols_sl, 1, "NULL", sample_junk=False)
+    res_smp = _fetch_batched_profile_slices(mem_db, '"tm_sl"', '"tm_sl"', cols_sl, 1, "NULL", sample_junk=True)
+    assert res_no_smp is not None
+    assert [len(s) for s in res_no_smp[1]] == [13, 13]
+    assert res_smp is not None
+    assert [len(s) for s in res_smp[1]] == [13, 13]
+
+
+def test_profile_histogram_bounds_rounding_and_sampling(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Kill surviving mutants in metrics.py for _round_hist_num, _hbound, _hist_bucket_bounds, and sampling."""
+    import fused_engine.profile.metrics as prof_metrics
+
+    assert prof_metrics._round_hist_num(0.0, 1.0) == 0.0
+    assert prof_metrics._round_hist_num(-1.0, 1.0) == -1.0
+    assert prof_metrics._round_hist_num(1.0, 1.0) == 1.0
+    assert prof_metrics._round_hist_num(0.123456789, 1e-3) == 0.123457
+    assert prof_metrics._round_hist_num(0.123456789, 1e-4) == 0.12345679
+    assert prof_metrics._round_hist_num(1.23456789e-5, 0.0) == 1.2346e-5
+    assert prof_metrics._round_hist_num(0.1234567890123456, 1e-11) == 0.123456789012346
+    assert prof_metrics._round_hist_num(0.12345678901234567, 1e-12) == 0.12345678901234567
+
+    assert prof_metrics._hbound(1.23456789e-4, True, "") == 0.000123
+    assert prof_metrics._hbound(-1e12, False, "%Y-%m-%d %H:%M:%S") == datetime(1, 1, 1, tzinfo=UTC).strftime(
+        "%Y-%m-%d %H:%M:%S"
+    )
+    assert prof_metrics._hbound(1e12, False, "%Y-%m-%d %H:%M:%S") == "9999-12-31 00:00:00"
+
+    assert prof_metrics._hist_bucket_bounds(1.0, 9.0, 4, True, "") == [(1.0, 3.0), (3.0, 5.0), (5.0, 7.0), (7.0, 9.0)]
+    inf_b = prof_metrics._hist_bucket_bounds(-1e308, 1e308, 4, True, "")
+    assert inf_b[0] == (-1e308, -5e307)
+    assert inf_b[3] == (5e307, 1e308)
+    sub_b = prof_metrics._hist_bucket_bounds(-5e-324, 5e-324, 4, True, "")
+    assert len(sub_b) == 4
+    assert sub_b[0][0] == -5e-324
+    assert sub_b[-1][1] == 5e-324
+
+    mem_db.execute(
+        "CREATE TABLE th_mix (v DOUBLE); INSERT INTO th_mix VALUES (0.0), (10.0); "
+        "CREATE TABLE th_one (v DOUBLE); INSERT INTO th_one VALUES (42.0); "
+        "CREATE TABLE th_const3 (v DOUBLE); INSERT INTO th_const3 VALUES (5.0), (5.0), (5.0); "
+        "CREATE TABLE th_sub4 (v DOUBLE); INSERT INTO th_sub4 VALUES (-5e-324), (5e-324); "
+        "CREATE TABLE th_inf (v DOUBLE); INSERT INTO th_inf VALUES (CAST('-inf' AS DOUBLE)), (1.0), (5.0), (CAST('inf' AS DOUBLE)), (CAST('NaN' AS DOUBLE));"
+    )
+    assert len(compute_top_frequencies(mem_db, "th_mix", "v", total_rows=2, sample_rows=1)) == 2
+    assert (
+        len(compute_histogram_buckets(mem_db, "th_mix", "v", dtype="DOUBLE", num_bins=2, total_rows=2, sample_rows=1))
+        == 2
+    )
+    b_gap = compute_histogram_buckets(mem_db, "th_mix", "v", dtype="DOUBLE", num_bins=5, total_rows=2)
+    assert (b_gap[1].count, b_gap[1].percentage) == (0, 0.0)
+    assert compute_histogram_buckets(mem_db, "th_one", "v", dtype="DOUBLE", num_bins=2, total_rows=1)[0].count == 1
+    assert (
+        compute_histogram_buckets(mem_db, "th_const3", "v", dtype="DOUBLE", num_bins=2, total_rows=6, sample_rows=3)[
+            0
+        ].count
+        == 6
+    )
+    b_sub4 = compute_histogram_buckets(mem_db, "th_sub4", "v", dtype="DOUBLE", num_bins=4, total_rows=2)
+    assert (b_sub4[0].count, b_sub4[3].count) == (1, 1)
+    b_inf = compute_histogram_buckets(mem_db, "th_inf", "v", dtype="DOUBLE", num_bins=2, total_rows=5)
+    assert (b_inf[0].bucket_min, b_inf[-1].bucket_max) == (1.0, 5.0)
+
+    mem_db.execute("CREATE TABLE th_100k AS SELECT i % 5 AS k FROM range(100000) t(i)")
+    with patch("fused_engine.profile._try_rows", wraps=_try_rows) as spy_sql:
+        compute_top_frequencies(mem_db, "th_100k", "k", total_rows=100_000)
+        compute_histogram_buckets(mem_db, "th_100k", "k", dtype="BIGINT", total_rows=100_000)
+        assert not any("USING SAMPLE" in str(c.args[1]) for c in spy_sql.call_args_list)
+
+    with patch("fused_engine.profile._try_rows", wraps=_try_rows) as spy_101:
+        f_250 = compute_top_frequencies(mem_db, "th_100k", "k", total_rows=250_000)
+        h_260 = compute_histogram_buckets(mem_db, "th_100k", "k", dtype="BIGINT", num_bins=5, total_rows=260_000)
+        compute_top_frequencies(mem_db, "th_100k", "k", total_rows=100_001)
+        compute_histogram_buckets(mem_db, "th_100k", "k", dtype="BIGINT", total_rows=100_001)
+        assert sum("USING SAMPLE" in str(c.args[1]) for c in spy_101.call_args_list) == 4
+    assert f_250[0].count == 50_000
+    assert h_260[0].count == 52_000
+
+
+def test_profile_semantic_boundaries_and_combines(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Kill surviving mutants in semantic.py for scoring bounds, ratios, tie rules, and cur overrides."""
+    from pydantic import ValidationError
+
+    from fused_engine.profile.semantic import SemanticSuggestion
+
+    for bad_conf in (-0.1, 1.1):
+        with pytest.raises(ValidationError):
+            SemanticSuggestion(column="c", suggested_type="unknown", confidence=bad_conf)
+
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["2024-01-01", "2024-01-02", "nope"]).scores["date"]
+        == 0.4667
+    )
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["12 Main St", "8 Oak Ave", "nope"]).scores["address"]
+        == 0.4667
+    )
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["Acme Inc.", "Foo LLC", "nope"]).scores["company_name"]
+        == 0.4667
+    )
+
+    b_one = suggest_semantic_type("x", "VARCHAR", sample_values=["true", "true"], total_count=2, distinct_count=1)
+    assert b_one.suggested_type == "boolean"
+    b_three = suggest_semantic_type(
+        "x", "VARCHAR", sample_values=["true", "false", "yes"], total_count=3, distinct_count=3
+    )
+    assert b_three.scores["boolean"] == 0.0
+    b_two = suggest_semantic_type("x", "VARCHAR", sample_values=["true", "maybe"], total_count=2, distinct_count=2)
+    assert b_two.scores["boolean"] == 0.35
+
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["a@b.com", "Alice Smith", "Bob Jones", "Carol Lee", "Dan Ray"]
+        ).scores["person_name"]
+        == 0.0
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["a.com", "b.org", "Alice Smith", "Bob Jones", "Carol Lee"]
+        ).scores["person_name"]
+        == 0.0
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["A1", "B2", "Alice Smith", "Bob Jones", "Carol Lee"]
+        ).scores["person_name"]
+        == 0.0
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["Alice Marie Smith", "Bob John Jones"], total_count=2, distinct_count=2
+        ).scores["person_name"]
+        == 0.4275
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["Alice Smith", "Bob"], total_count=2, distinct_count=2
+        ).scores["person_name"]
+        == 0.4275
+    )
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["Alice", "Bob"], total_count=2, distinct_count=2).scores[
+            "person_name"
+        ]
+        == 0.16
+    )
+
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["1", "2"], total_count=0, distinct_count=0).scores[
+            "numeric_id"
+        ]
+        == 0.68
+    )
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["1"], total_count=1, distinct_count=0).scores["numeric_id"]
+        == 0.35
+    )
+
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["a", "b", "c", "d", "e", "f"], total_count=100, distinct_count=26
+        ).suggested_type
+        == "unknown"
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["a", "b", "c", "d", "e", "f"], total_count=50, distinct_count=10
+        ).suggested_type
+        == "categorical"
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["a", "b", "c", "d", "e"], total_count=100, distinct_count=50
+        ).suggested_type
+        == "categorical"
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=[("a " * 17) + "x", ("b " * 17) + "xy"], total_count=2, distinct_count=2
+        ).suggested_type
+        == "free_text"
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["a " * 10] * 3, total_count=3, distinct_count=3
+        ).suggested_type
+        == "categorical"
+    )
+    assert (
+        suggest_semantic_type(
+            "x",
+            "VARCHAR",
+            sample_values=["a b" * 15, "nospace" * 6, "nospace" * 6, "nospace" * 6, "nospace" * 6],
+            total_count=5,
+            distinct_count=5,
+            avg_length=40.0,
+        ).suggested_type
+        != "free_text"
+    )
+
+    zip_num = suggest_semantic_type("x", "BIGINT", sample_values=["10001", "90210"], total_count=2, distinct_count=2)
+    assert (zip_num.scores["email"], zip_num.scores["postal_code"]) == (0.02, 0.85)
+    assert (
+        suggest_semantic_type("my_e_mail", "VARCHAR", sample_values=["a@b.com"] + ["bad"] * 10).scores["email"] == 0.05
+    )
+    assert suggest_semantic_type("email_verified", "VARCHAR", sample_values=["bad"]).scores["email"] == 0.0
+    assert suggest_semantic_type("my_e_mail", "VARCHAR", sample_values=["a@b.com", "bad"]).scores["email"] == 0.65
+    assert suggest_semantic_type("email", "VARCHAR", sample_values=["a@b.com"] + ["bad"] * 4).scores["email"] == 0.2
+    assert (
+        "weak(email)"
+        not in suggest_semantic_type("email", "VARCHAR", sample_values=["a@b.com"] + ["bad"] * 4).matched_rules
+    )
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["10001", "90210", "bad"]).scores["postal_code"] == 0.4667
+    )
+
+    exact_35 = suggest_semantic_type(
+        "x",
+        "VARCHAR",
+        sample_values=["10001", "90210", "30301", "bad1", "bad2", "bad3"],
+        total_count=30,
+        distinct_count=30,
+    )
+    assert (exact_35.suggested_type, exact_35.confidence, exact_35.matched_rules) == ("postal_code", 0.35, [])
+    assert suggest_semantic_type("zzz", "VARCHAR", junk_stats=JunkStats()).recommended_normalizations == []
+
+    mem_db.execute("CREATE VIEW src_sem_ov AS SELECT 'a@b.com' AS col")
+    assert (
+        suggest_semantic_type("col", "VARCHAR", sample_values=["nope"], cur=mem_db, source_name="sem_ov").suggested_type
+        == "unknown"
+    )
+    assert suggest_semantic_type("col", "VARCHAR", cur=mem_db, source_name=None).suggested_type == "unknown"
+
+
+def test_profile_runner_bounds_seed_and_inmem_checkpoint(tmp_path: Path) -> None:
+    """Kill surviving mutants in runner.py for sampling bounds, ID < __row, seed, 100k+1 table, and in-memory chk_out."""
+    import fused_engine.profile.runner as prof_runner
+
+    assert prof_runner._parse_profile_sample_cap(0) is None
+    assert prof_runner._parse_profile_sample_cap(-5) is None
+    assert prof_runner._parse_profile_sample_cap(1) == 1
+
+    with ProjectStore(tmp_path / "p_run_mut") as st:
+        st.initialize_layout("RunMut")
+        st.update_config(lambda c: c.__setitem__("seed", 1234))
+        pcon = st.get_duckdb_connection()
+        pcon.execute(
+            "CREATE VIEW src_r1 AS SELECT i AS \"ID\", 'v_' || printf('%02d', i % 15) AS c1, 'x' AS c2 FROM range(50) t(i)"
+        )
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [Job(id="j_eq", kind="profile", status="running"), Job(id="j_gt", kind="profile", status="running")]
+            )
+            s.commit()
+
+        run_profile_job(JobContext("j_eq", "profile", {"source_name": "r1", "sample_size": 50}, st, threading.Event()))
+        assert (
+            pcon.execute("SELECT 1 FROM information_schema.tables WHERE table_name = '_fuse_prof_smp_r1'").fetchone()
+            is None
+        )
+        assert get_column_profile_cache(pcon, "r1", "ID") is not None
+        cp_c1 = get_column_profile_cache(pcon, "r1", "c1")
+        assert cp_c1 is not None
+        assert len(cp_c1.top_frequencies) == 10
+
+        invalidate_profile_cache(pcon, "r1", project_store=st)
+        with patch("fused_engine.profile.compute_top_frequencies", wraps=compute_top_frequencies) as spy_tf:
+            run_profile_job(
+                JobContext("j_gt", "profile", {"source_name": "r1", "sample_size": 100}, st, threading.Event())
+            )
+        assert all(
+            c.args[1] == "src_r1" and c.kwargs["seed"] == 1234 and c.kwargs["sample_rows"] is None
+            for c in spy_tf.call_args_list
+        )
+
+        pcon.execute("CREATE VIEW src_r101 AS SELECT i AS id FROM range(100001) t(i)")
+        smp_tbl, _, _, _, smp_rows = prof_runner._prepare_profile_tables(
+            pcon, "src_r101", "r101", ["id"], 100_001, None, 42
+        )
+        assert smp_tbl == "_fuse_prof_smp_r101"
+        assert smp_rows == 100_000
+        prof_runner._cleanup_profile_cursor(MagicMock(), smp_tbl)
+
+    with ProjectStore(":memory:", in_memory=True) as mem_st:
+        mem_st.initialize_layout("MemRun")
+        mem_st.get_duckdb_connection().execute("CREATE VIEW src_m AS SELECT 1 AS id")
+        with mem_st.get_sqlite_session() as s:
+            s.add(Job(id="j_m", kind="profile", status="running"))
+            s.commit()
+        run_profile_job(JobContext("j_m", "profile", {"source_name": "m"}, mem_st, threading.Event()))
+        with mem_st.get_sqlite_session() as s:
+            init_cp = s.scalars(
+                select(JobCheckpoint).where(JobCheckpoint.job_id == "j_m", JobCheckpoint.step == "init")
+            ).one()
+            assert init_cp.output_path == "src_m"
+
+
+def test_profile_runner_timings_eta_and_resume(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in runner.py for ETA math, elapsed clamp, checkpoint timings, and pending filter."""
+    from types import SimpleNamespace
+
+    with ProjectStore(tmp_path / "p_run_tm") as st:
+        st.initialize_layout("RunTm")
+        pcon = st.get_duckdb_connection()
+        pcon.execute("CREATE VIEW src_r1 AS SELECT i AS \"ID\", 'a' AS c1, 'x' AS c2 FROM range(10) t(i)")
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_tm", kind="profile", status="running"),
+                    Job(id="j_zero", kind="profile", status="running"),
+                    Job(id="j_res_p", kind="profile", status="running"),
+                ]
+            )
+            s.commit()
+
+        ctx_tm = JobContext("j_tm", "profile", {"source_name": "r1"}, st, threading.Event())
+        etas: list[tuple[int, int, int | None]] = []
+        orig_rp = ctx_tm.report_progress
+
+        def _cap_eta(units_done: int, units_total: int, eta_s: int | None = None, rows_out: int | None = None) -> None:
+            etas.append((units_done, units_total, eta_s))
+            orig_rp(units_done=units_done, units_total=units_total, eta_s=eta_s, rows_out=rows_out)
+
+        monkeypatch.setattr(ctx_tm, "report_progress", _cap_eta)
+        ticks = iter([10.0, 21.5, 10.0, 22.0, 33.5, 22.0, 34.0, 45.5, 35.0, 46.0, 57.5, 46.0, 58.5])
+        fake_time = SimpleNamespace(monotonic=lambda: next(ticks))
+        with (
+            patch("fused_engine.profile.runner.time", fake_time),
+            patch("fused_engine.profile.time", fake_time, create=True),
+        ):
+            run_profile_job(ctx_tm)
+        assert etas == [(1, 5, None), (2, 5, 36), (3, 5, 25), (4, 5, 12), (5, 5, 0)]
+        with st.get_sqlite_session() as s:
+            cps = {
+                (cp.step, cp.chunk_key): (cp.output_path, cp.duration_ms)
+                for cp in s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_tm")).all()
+            }
+        assert cps[("init", "r1")] == (str(st.duckdb_path), 11500)
+        assert cps[("column", "ID")] == (str(st.duckdb_path), 11500)
+        assert cps[("cache", "r1")] == (str(st.duckdb_path), 48500)
+
+        invalidate_profile_cache(pcon, "r1", project_store=st)
+        ctx_zero = JobContext("j_zero", "profile", {"source_name": "r1"}, st, threading.Event())
+        zero_etas: list[int | None] = []
+        monkeypatch.setattr(
+            ctx_zero,
+            "report_progress",
+            lambda units_done, units_total, eta_s=None, rows_out=None: zero_etas.append(eta_s),
+        )
+        rev_ticks = iter([10.0, 10.0, 10.0, 10.0, 10.0, 9.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0, 10.0])
+        rev_time = SimpleNamespace(monotonic=lambda: next(rev_ticks))
+        with (
+            patch("fused_engine.profile.runner.time", rev_time),
+            patch("fused_engine.profile.time", rev_time, create=True),
+        ):
+            run_profile_job(ctx_zero)
+        assert zero_etas == [None, 0, 0, 0, 0]
+
+        ctx_res = JobContext("j_res_p", "profile", {"source_name": "r1"}, st, threading.Event())
+        ctx_res.record_checkpoint("column", "ID", str(st.duckdb_path), 10, 1, "done")
+        ensure_profile_table(pcon, "r1")
+        pcon.execute("DELETE FROM profile_r1 WHERE column_name IN ('c1', 'c2')")
+        with patch(
+            "fused_engine.profile._batch_profile_metrics_and_junk", wraps=_batch_profile_metrics_and_junk
+        ) as spy_bat:
+            run_profile_job(ctx_res)
+        assert [c[0] for c in spy_bat.call_args.args[2]] == ["c1", "c2"]
+
+
+def test_profile_metrics_edge_cases_and_sampling_bounds(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Kill surviving mutants in metrics.py for junk breakdown, fallback distinct, and frequency bounds."""
+    mem_db.execute("CREATE TABLE t_ph (c VARCHAR); INSERT INTO t_ph VALUES ('n/a'), ('ok')")
+    _, jk_neg = profile_column_metrics_and_junk(mem_db, "t_ph", "c", breakdown_sample_rows=-1)
+    assert jk_neg.placeholder_breakdown == {}
+
+    mem_db.execute("CREATE TABLE t_d500 AS SELECT i::BIGINT AS a FROM range(500) t(i)")
+    calls = 0
+
+    def _skip_first_try(cur: duckdb.DuckDBPyConnection, sql: str) -> list[Any]:
+        nonlocal calls
+        calls += 1
+        return [] if calls == 1 else _try_rows(cur, sql)
+
+    with patch("fused_engine.profile._try_rows", side_effect=_skip_first_try):
+        m_500, _ = profile_column_metrics_and_junk(mem_db, "t_d500", "a", dtype="BIGINT", total_rows=500)
+    assert m_500.distinct_count == 500
+
+    mem_db.execute("CREATE TABLE t_empty (c VARCHAR); CREATE TABLE t_one AS SELECT 'x' AS c;")
+    assert compute_top_frequencies(mem_db, "t_empty", "c", total_rows=0) == []
+    assert compute_top_frequencies(mem_db, "t_one", "c", total_rows=1, sample_rows=-1) == []
+    fr_one = compute_top_frequencies(mem_db, "t_one", "c", total_rows=1)
+    assert [(f.value, f.count, f.percentage) for f in fr_one] == [("x", 1, 100.0)]
+
+    mem_db.execute("CREATE TABLE t_100k AS SELECT ('v_' || (i % 7)) AS c FROM range(100001) t(i)")
+    assert compute_top_frequencies(mem_db, "t_100k", "c", total_rows=100_001) == compute_top_frequencies(
+        mem_db, "t_100k", "c", total_rows=100_001, seed=42
+    )
+    mem_db.execute("CREATE TABLE t_const100k AS SELECT 'a' AS c FROM range(100001) t(i)")
+    assert compute_top_frequencies(mem_db, "t_const100k", "c", total_rows=100_001)[0].count == 100_001
+
+
+def test_histogram_subnormal_bounds_and_precision(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Kill surviving mutants in metrics.py for _hist_bucket_bounds, subnormals, precision, and sampling."""
+    mem_db.execute("CREATE TABLE t_sub AS SELECT 0.0::DOUBLE AS v UNION ALL SELECT 5e-324::DOUBLE")
+    b_sub = compute_histogram_buckets(mem_db, "t_sub", "v", "DOUBLE", num_bins=4)
+    assert [(b.bucket_min, b.bucket_max) for b in b_sub] == [(0.0, 0.0), (0.0, 0.0), (0.0, 5e-324), (5e-324, 5e-324)]
+
+    mem_db.execute("CREATE TABLE t_sp1 AS SELECT 0.0::DOUBLE AS v UNION ALL SELECT 0.0012::DOUBLE")
+    b_sp1 = compute_histogram_buckets(mem_db, "t_sp1", "v", "DOUBLE", num_bins=3)
+    assert b_sp1[0].bucket_max == 0.0004
+
+    mem_db.execute("CREATE TABLE t_sp2 AS SELECT 0.0::DOUBLE AS v UNION ALL SELECT 0.0008::DOUBLE")
+    b_sp2 = compute_histogram_buckets(mem_db, "t_sp2", "v", "DOUBLE", num_bins=3)
+    assert b_sp2[0].bucket_max == 0.00026667
+
+    mem_db.execute("CREATE TABLE t_ulp AS SELECT 0.1::DOUBLE AS v UNION ALL SELECT 0.3::DOUBLE")
+    assert compute_histogram_buckets(mem_db, "t_ulp", "v", "DOUBLE", num_bins=3)[-1].bucket_max == 0.3
+
+    mem_db.execute("CREATE TABLE t_eq AS SELECT 5.0::DOUBLE AS v UNION ALL SELECT 5.0::DOUBLE")
+    assert compute_histogram_buckets(mem_db, "t_eq", "v", "DOUBLE", num_bins=3)[0].bucket_index == 0
+
+    mem_db.execute("CREATE TABLE t_h100k AS SELECT (i % 50)::DOUBLE AS v FROM range(100001) t(i)")
+    assert compute_histogram_buckets(mem_db, "t_h100k", "v", "DOUBLE", total_rows=100_001) == compute_histogram_buckets(
+        mem_db, "t_h100k", "v", "DOUBLE", total_rows=100_001, seed=42
+    )
+
+    with patch("fused_engine.profile._try_rows", side_effect=AssertionError("should not query")) as spy_tr:
+        assert compute_histogram_buckets(mem_db, "t_eq", "v", "DOUBLE", total_rows=0) == []
+    spy_tr.assert_not_called()
+
+
+def test_semantic_type_scoring_and_thresholds(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Kill surviving mutants in semantic.py for digit_ratio, mw, numeric_id, categorical, and _combine_pair."""
+    names_1d = ["Alice Smith", "Bob Jones", "Carol Lee", "Dave Kim", "Eve Wu", "Frank 1"]
+    assert suggest_semantic_type("x", "VARCHAR", sample_values=names_1d).scores["person_name"] > 0.5
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["a@b.com", "Alice Smith", "Bob Jones", "Carol Lee"]
+        ).scores["person_name"]
+        == 0.0
+    )
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["Alice Smith", "Bob", "Carol", "Dave"]).scores[
+            "person_name"
+        ]
+        == 0.16
+    )
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=["123", "456"], total_count=-1, distinct_count=1).scores[
+            "numeric_id"
+        ]
+        == 0.68
+    )
+    assert (
+        suggest_semantic_type(
+            "x", "VARCHAR", sample_values=["", "  ", "\t"], total_count=3, distinct_count=1
+        ).suggested_type
+        == "unknown"
+    )
+
+    six = ["a", "b", "c", "d", "e", "f"]
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=six, total_count=100, distinct_count=1).suggested_type
+        == "categorical"
+    )
+    assert (
+        suggest_semantic_type("x", "VARCHAR", sample_values=six, total_count=100, distinct_count=-1).suggested_type
+        == "unknown"
+    )
+
+    assert (
+        suggest_semantic_type("email", "VARCHAR", sample_values=["a@b.com", "bad1", "bad2", "bad3"]).scores["email"]
+        == 0.75
+    )
+    assert (
+        suggest_semantic_type("my_e_mail", "VARCHAR", sample_values=["a@b.com", "bad1", "bad2", "bad3"]).scores["email"]
+        == 0.375
+    )
+
+    no_jk = suggest_semantic_type("email", "VARCHAR", sample_values=["a@b.com"]).confidence
+    jk_60 = suggest_semantic_type(
+        "email", "VARCHAR", sample_values=["a@b.com"], junk_stats=JunkStats(junk_percentage=60.0)
+    ).confidence
+    assert jk_60 == round(no_jk * 0.7, 4)
+
+    mem_db.execute(
+        "CREATE VIEW src_sem_seed AS SELECT CASE WHEN i % 2 = 0 THEN 'a@b.com' ELSE 'nope' END AS col FROM range(200) t(i)"
+    )
+    assert suggest_semantic_type("col", "VARCHAR", cur=mem_db, source_name="sem_seed") == suggest_semantic_type(
+        "col", "VARCHAR", cur=mem_db, source_name="sem_seed", seed=42
+    )
+
+
+def test_profile_cache_single_col_and_runner_prep(mem_db: duckdb.DuckDBPyConnection) -> None:
+    """Kill surviving mutants in cache.py (1-col get_profile_cache) and runner.py (_prepare_profile_tables, cleanup)."""
+    import fused_engine.profile.runner as prof_runner
+
+    ensure_profile_table(mem_db, "one_c")
+    save_column_profile(
+        mem_db,
+        "one_c",
+        ColumnProfile(
+            "id", "BIGINT", 5, 0, 0.0, 5, "1", "5", 1.0, [], [], JunkStats(), "numeric_id", 0.9, datetime.now(UTC)
+        ),
+    )
+    ds = get_profile_cache(mem_db, "one_c")
+    assert ds is not None
+    assert ds.row_count == 5
+
+    mem_db.execute("CREATE VIEW src_1c AS SELECT i AS id FROM range(50) t(i)")
+    assert prof_runner._prepare_profile_tables(mem_db, "src_1c", "1c", ["id"], 50, 50, 42)[0] is None
+    assert prof_runner._prepare_profile_tables(mem_db, "src_1c", "1c", ["id"], 50, None, 42)[0] is None
+
+    mock_cur = MagicMock()
+    prof_runner._cleanup_profile_cursor(mock_cur, "_fuse_prof_smp_x")
+    mock_cur.execute.assert_called_once()
+    mock_cur.close.assert_called_once()
