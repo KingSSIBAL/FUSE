@@ -1924,12 +1924,21 @@ def test_f029_pool_mode_bypasses_fast_path_when_floor_lowered(tmp_path: Path) ->
             s.add_all(
                 [
                     Job(id="j_hi", kind="score_pool", status="running"),
+                    Job(id="j_v2_hi", kind="score_pool", status="running"),
+                    Job(id="j_v3_lo", kind="score_pool", status="running"),
                     Job(id="j_lo", kind="score_pool", status="running"),
-                    Job(id="j_v2", kind="score_pool", status="running"),
                     ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc),
                     ModelVersion(
                         version="v2",
                         parent_version="v1",
+                        kind="labels",
+                        applied=False,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
+                    ModelVersion(
+                        version="v3",
+                        parent_version="v2",
                         kind="labels",
                         applied=False,
                         threshold_weight=0.0,
@@ -1955,12 +1964,25 @@ def test_f029_pool_mode_bypasses_fast_path_when_floor_lowered(tmp_path: Path) ->
         assert pq.read_metadata(pdir / "review_pool_v1.parquet").num_rows == 0
         assert pred_mod.read_scored_floor(sdir_v1) == pytest.approx(100.0)
 
-        # Child model v2 in default mode='pool' with lowered floor (-8.0) must NOT reuse stale empty v1 pool
+        # Child v2 at same high floor (100.0) takes fast-path without creating scored/v2/
         pred_mod.run_predict_job(
-            JobContext("j_v2", "score_pool", {"model_version": "v2", "num_chunks": 1}, st, threading.Event())
+            JobContext(
+                "j_v2_hi",
+                "score_pool",
+                {"mode": "pool", "model_version": "v2", "num_chunks": 1, "score_floor": 100.0},
+                st,
+                threading.Event(),
+            )
         )
-        assert pq.read_metadata(pdir / "review_pool_v2.parquet").num_rows == 1
-        assert pred_mod.read_scored_floor(st.project_dir / "pairs" / bhash / "scored" / "v2") == pytest.approx(-8.0)
+        assert pq.read_metadata(pdir / "review_pool_v2.parquet").num_rows == 0
+        assert not (st.project_dir / "pairs" / bhash / "scored" / "v2").exists()
+
+        # Grandchild v3 in default mode='pool' with lowered floor (-8.0) must bypass chained empty v2 pool
+        pred_mod.run_predict_job(
+            JobContext("j_v3_lo", "score_pool", {"model_version": "v3", "num_chunks": 1}, st, threading.Event())
+        )
+        assert pq.read_metadata(pdir / "review_pool_v3.parquet").num_rows == 1
+        assert pred_mod.read_scored_floor(st.project_dir / "pairs" / bhash / "scored" / "v3") == pytest.approx(-8.0)
 
         # Same model v1 re-run in default mode='pool' with lowered threshold/floor must rebuild scored_pairs & pool
         pred_mod.run_predict_job(

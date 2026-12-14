@@ -267,6 +267,16 @@ def _prune_stale_pair_files(bdir: Path, bfiles: list[Path], sdir: Path, sfiles: 
                 stale.unlink(missing_ok=True)
 
 
+def _latest_scored_floor(base_dir: Path, bhash: str) -> float | None:
+    scored_base = base_dir / "pairs" / bhash / "scored"
+    if not scored_base.is_dir():
+        return None
+    for vd in sorted((p for p in scored_base.iterdir() if p.is_dir()), key=_ver_key, reverse=True):
+        if (stored := read_scored_floor(vd)) is not None:
+            return stored
+    return None
+
+
 def _resolve_reusable_prior_pool(
     base_dir: Path,
     bhash: str,
@@ -283,12 +293,19 @@ def _resolve_reusable_prior_pool(
         return None
     if (prev_pool := _find_prior_pool(pfile.parent, mv, pfile, link_type=link_type, seed=seed)) is None:
         return None
+    if (cur_floor := read_scored_floor(get_scored_cache_dir(base_dir, bhash, mver))) is not None and cur_floor > (
+        floor + 1e-12
+    ):
+        return None
     prev_ver = prev_pool.stem.removeprefix("review_pool_")
-    for ver in dict.fromkeys((mver, prev_ver, canonical_model_version_id(prev_ver))):
-        if (stored := read_scored_floor(get_scored_cache_dir(base_dir, bhash, ver))) is not None and stored > (
-            floor + 1e-12
-        ):
-            return None
+    prev_floors = [
+        stored
+        for ver in dict.fromkeys((prev_ver, canonical_model_version_id(prev_ver)))
+        if (stored := read_scored_floor(get_scored_cache_dir(base_dir, bhash, ver))) is not None
+    ]
+    eff_prev_floor = prev_floors[0] if prev_floors else _latest_scored_floor(base_dir, bhash)
+    if eff_prev_floor is not None and eff_prev_floor > (floor + 1e-12):
+        return None
     return prev_pool
 
 
