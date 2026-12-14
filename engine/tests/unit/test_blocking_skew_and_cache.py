@@ -605,3 +605,511 @@ def test_pr43_36_tiny_sample_proportion_floors_sample_size_for_valid_pairs() -> 
         assert res_single[0].pair_count == 1_999_000
     finally:
         con.close()
+
+
+@pytest.mark.parametrize(
+    ("cnts", "link_type", "expected"),
+    [
+        ([], "dedupe_only", 0),
+        ([1], "dedupe_only", 0),
+        ([5], "dedupe_only", 10),
+        ([3, 4], "dedupe_only", 21),
+        ([3, 4], "link_and_dedupe", 21),
+        ([5], "link_only", 0),
+        ([3, 4], "link_only", 12),
+        ([2, 3, 5], "link_only", 31),
+        ([2, 3, 5], "link", 31),
+    ],
+)
+def test_total_pairs_from_counts_and_possible_pairs_modes(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, cnts: list[int], link_type: str, expected: int
+) -> None:
+    """Verify total_pairs_from_counts and compute_total_possible_pairs arithmetic across link modes and table counts."""
+    from fused_engine.blocking import compute_total_possible_pairs, total_pairs_from_counts
+
+    assert total_pairs_from_counts(cnts, link_type) == expected
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tp_a (unique_id INT); INSERT INTO tp_a SELECT i FROM range(1, 5) t(i);")
+    con.execute("CREATE TABLE tp_b (unique_id INT); INSERT INTO tp_b SELECT i FROM range(1, 4) t(i);")
+    con.execute("CREATE TABLE tp_c (unique_id INT); INSERT INTO tp_c SELECT i FROM range(1, 6) t(i);")
+
+    assert compute_total_possible_pairs(con, "tp_a", "dedupe_only") == 6
+    assert compute_total_possible_pairs(con, ["tp_a", "tp_b"], "dedupe_only") == 6
+    assert compute_total_possible_pairs(con, ["tp_a", "tp_b"], "dedupe") == 6
+    assert compute_total_possible_pairs(con, ["tp_a", "tp_b"], "link_only") == 12
+    assert compute_total_possible_pairs(con, ["tp_a", "tp_b"], "link_and_dedupe") == 21
+    assert compute_total_possible_pairs(con, ["tp_a", "tp_b", "tp_c"], "link_only") == 47
+
+
+def test_blocking_cache_prefix_tokens_boundaries(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify blocking_cache_prefix parquet/memory/macro token paths, boundary tot=100_000, and rule key formatting."""
+    import hashlib
+    from types import SimpleNamespace
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tok_a (k VARCHAR); INSERT INTO tok_a VALUES ('A'), ('A');")
+    con.execute("CREATE TABLE tok_b (k VARCHAR); INSERT INTO tok_b VALUES ('B'), ('B');")
+    con.execute("CREATE TABLE tok_empty (k VARCHAR);")
+
+    # BIT_XOR(hash(k)) is 0 for both tok_a and tok_b, while SUM differs -> memory token uses both row[0] and row[1].
+    p_a = blocking_cache_prefix(["tok_a"], "dedupe_only", None, 42, 2, con=con)
+    p_b = blocking_cache_prefix(["tok_b"], "dedupe_only", None, 42, 2, con=con)
+    assert "|v=" in p_a
+    assert len(p_a.split("|v=")[1]) == 16
+    assert p_a != p_b
+    assert "|v=" not in blocking_cache_prefix(["tok_empty"], "dedupe_only", None, 42, 0, con=con)
+    assert "|v=" in blocking_cache_prefix(["tok_a"], "dedupe_only", None, 42, 100_000, con=con)
+    assert "|v=" not in blocking_cache_prefix(["tok_a"], "dedupe_only", None, 42, 100_001, con=con)
+    assert "|v=" not in blocking_cache_prefix(["tok_a"], "dedupe_only", None, 42, 2, con=None)
+    assert blocking_cache_prefix(["tok_a"], "dedupe_only", 1.0, 42, 2, con=con) == p_a
+    assert blocking_cache_prefix(["tok_a"], "dedupe_only", 0.5, 42, 2, con=con) != p_a
+
+    cdir = tmp_path / "cache"
+    sdir = tmp_path / "sources"
+    cdir.mkdir()
+    sdir.mkdir()
+    (sdir / "p.parquet").write_bytes(b"src_bytes")
+    (cdir / "raw_q.parquet").write_bytes(b"cache_bytes")
+
+    in_mem_store = SimpleNamespace(in_memory=True, cache_dir=cdir, sources_dir=sdir)
+    no_attr_store = SimpleNamespace(cache_dir=cdir, sources_dir=sdir)
+    assert "|v=" not in blocking_cache_prefix(["src_p"], "dedupe_only", None, 1, 2, store=in_mem_store)
+    assert "|v=" not in blocking_cache_prefix(["src_p"], "dedupe_only", None, 1, 2, store=no_attr_store)
+
+    src_only_store = SimpleNamespace(in_memory=False, cache_dir=None, sources_dir=sdir)
+    cache_only_store = SimpleNamespace(in_memory=False, cache_dir=cdir, sources_dir=None)
+    assert "|v=" in blocking_cache_prefix(["src_p"], "dedupe_only", None, 1, 2, store=src_only_store)
+    assert "|v=" not in blocking_cache_prefix(["src_missing"], "dedupe_only", None, 1, 2, store=src_only_store)
+    assert "|v=" in blocking_cache_prefix(["raw_q"], "dedupe_only", None, 1, 2, store=cache_only_store)
+
+    mac1 = SimpleNamespace(
+        in_memory=False, cache_dir=None, sources_dir=None, read_config=lambda: {"macros": {"a": 1, "b": 2}}
+    )
+    mac2 = SimpleNamespace(
+        in_memory=False, cache_dir=None, sources_dir=None, read_config=lambda: {"macros": {"b": 2, "a": 1}}
+    )
+    p_mac1 = blocking_cache_prefix(["norm_p"], "dedupe_only", None, 1, 2, store=mac1)
+    assert p_mac1 == blocking_cache_prefix(["norm_p"], "dedupe_only", None, 1, 2, store=mac2)
+    expected_mac_tok = "mac:" + hashlib.sha256(b'{"a": 1, "b": 2}').hexdigest()[:12]
+    assert p_mac1.endswith(f"|v={hashlib.sha256(expected_mac_tok.encode()).hexdigest()[:16]}")
+
+
+def test_blocking_rule_cache_key_variants() -> None:
+    """Verify blocking_rule_cache_key formatting across None, empty, and non-empty arrays_to_explode."""
+    h_none, fp_none = blocking_rule_cache_key("pfx", "l.a = r.a", None)
+    h_empty, fp_empty = blocking_rule_cache_key("pfx", "l.a = r.a", [])
+    h_arr, fp_arr = blocking_rule_cache_key("pfx", "l.a = r.a", ["", "tags"])
+    assert fp_none == "pfx|l.a = r.a"
+    assert fp_empty == "pfx|l.a = r.a|arr="
+    assert fp_arr == "pfx|l.a = r.a|arr=tags"
+    assert len({h_none, h_empty, h_arr}) == 3
+
+
+def test_blocking_cache_merge_upsert_partial_hit_and_error_resilience(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify upsert_blocking_cache no-ops, batch est_pairs preservation, storage error logging, and partial multi-rule hits."""
+    import logging
+    from contextlib import contextmanager
+
+    upsert_blocking_cache(None, [BlockingCache(rule_hash="x", input_fingerprint="fp", est_pairs=1)])
+    upsert_blocking_cache(temp_project_store, [])
+
+    upsert_blocking_cache(
+        temp_project_store,
+        [
+            BlockingCache(rule_hash="h_keep", input_fingerprint="fp1", est_pairs=12, largest_block_json=None),
+            BlockingCache(rule_hash="h_keep", input_fingerprint="fp2", est_pairs=None, largest_block_json={"k": 1}),
+        ],
+    )
+    with temp_project_store.get_sqlite_session() as sess:
+        row = sess.get(BlockingCache, "h_keep")
+        assert row is not None
+        assert row.est_pairs == 12
+        assert row.largest_block_json == {"k": 1}
+
+    class _FailingStore:
+        @contextmanager
+        def uow(self) -> Any:
+            raise RuntimeError("sqlite unavailable")
+            yield  # pragma: no cover
+
+    with caplog.at_level(logging.DEBUG):
+        upsert_blocking_cache(_FailingStore(), [BlockingCache(rule_hash="h_fail", input_fingerprint="fp", est_pairs=1)])
+    assert "Skipping blocking_cache upsert due to storage error" in caplog.text
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE pc_t (unique_id INT, a VARCHAR, b VARCHAR); INSERT INTO pc_t VALUES (1,'X','Y'),(2,'X','Z');"
+    )
+    pfx = blocking_cache_prefix(["pc_t"], "dedupe_only", None, 42, 2, con=con, store=temp_project_store)
+    h_b, fp_b = blocking_rule_cache_key(pfx, "l.b = r.b")
+    upsert_blocking_cache(temp_project_store, [BlockingCache(rule_hash=h_b, input_fingerprint=fp_b, est_pairs=77)])
+    res = count_comparisons(con, "pc_t", ["l.a = r.a", "l.b = r.b"], link_type="dedupe_only", store=temp_project_store)
+    assert [(r.pair_count, r.cumulative_pair_count) for r in res] == [(1, 1), (77, 1)]
+
+
+def test_count_comparisons_sampling_boundaries_and_validation(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify sampling boundaries (1999 vs 2000), empty/invalid inputs, and non-INT __row fallback."""
+    from fused_engine.blocking import count_comparisons_with_records
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE t1999 AS SELECT i AS unique_id, 'S' AS k FROM range(1, 2000) t(i);")
+    con.execute("CREATE TABLE t2000 AS SELECT i AS unique_id, 'S' AS k FROM range(1, 2001) t(i);")
+    con.execute("CREATE TABLE t_empty (unique_id INT, k VARCHAR);")
+    con.execute(
+        "CREATE TABLE t_str_row (__row VARCHAR, k VARCHAR); INSERT INTO t_str_row VALUES ('abc', 'S'), ('def', 'S');"
+    )
+
+    with pytest.raises(ValueError, match="does not exist"):
+        count_comparisons(con, "missing_tbl", ["l.a = r.a"])
+    with pytest.raises(ValueError, match="empty"):
+        count_comparisons(con, [], ["l.a = r.a"])
+    for bad_prop in (0.0, -0.2, 1.05):
+        with pytest.raises(ValueError, match="record_sample_proportion"):
+            count_comparisons(con, "t1999", ["l.k = r.k"], record_sample_proportion=bad_prop)
+
+    assert count_comparisons_with_records(con, "t1999", []) == ([], None, 0, 1.0)
+    res_zero, recs_zero, tot_zero, prop_zero = count_comparisons_with_records(con, "t_empty", ["l.k = r.k"])
+    assert (res_zero[0].pair_count, res_zero[0].cumulative_pair_count, recs_zero, tot_zero, prop_zero) == (
+        0,
+        0,
+        None,
+        0,
+        1.0,
+    )
+
+    _, recs_1999, _, p_1999 = count_comparisons_with_records(con, "t1999", ["l.k = r.k"], record_sample_proportion=0.1)
+    r_2000, recs_2000, _, p_2000 = count_comparisons_with_records(
+        con, "t2000", ["l.k = r.k"], record_sample_proportion=0.1, seed=42
+    )
+    assert p_1999 == 1.0
+    assert recs_1999 is not None
+    assert not recs_1999[0].get("is_estimate", False)
+    assert p_2000 == 0.1
+    assert recs_2000 is not None
+    assert recs_2000[0].get("is_estimate") is True
+    assert r_2000[0].pair_count == 1_999_000
+    assert count_comparisons(con, "t_str_row", ["l.k = r.k"])[0].pair_count == 1
+
+
+def test_count_comparisons_strata_filtering_and_chart_spec(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify link_and_dedupe/equal-weight strata, small sibling pass-through, rule filtering, and chart spec building."""
+    from fused_engine.blocking import ComparisonCountResult, build_blocking_chart_spec_from_counts
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE t2000_s AS SELECT i AS unique_id, 'S' AS k FROM range(1, 2001) t(i);")
+    con.execute("CREATE TABLE t2_small AS SELECT i AS unique_id, 'S' AS k FROM range(1, 3) t(i);")
+    con.execute("CREATE TABLE t1000_a AS SELECT i AS unique_id, 'S' AS k FROM range(1, 1001) t(i);")
+    con.execute("CREATE TABLE t1000_b AS SELECT i AS unique_id, 'S' AS k FROM range(1, 1001) t(i);")
+    con.execute("CREATE TABLE t1000_c AS SELECT i AS unique_id, 'S' AS k FROM range(1, 1001) t(i);")
+    con.execute("CREATE TABLE t1_solo AS SELECT 1 AS unique_id, 'HIT' AS k;")
+    con.execute(
+        "CREATE TABLE t2k_sparse AS SELECT i AS unique_id, CASE WHEN i = 1 THEN 'HIT' ELSE 'MISS' END AS k FROM range(1, 2001) t(i);"
+    )
+    con.execute("CREATE TABLE flt_t (unique_id INT, a VARCHAR); INSERT INTO flt_t VALUES (1, 'X'), (2, 'X');")
+
+    res_ld = count_comparisons(
+        con, ["t2000_s", "t2_small"], ["l.k = r.k"], link_type="link_and_dedupe", record_sample_proportion=0.5, seed=42
+    )
+    assert res_ld[0].pair_count == 2_003_001
+    res_eq3 = count_comparisons(
+        con,
+        ["t1000_a", "t1000_b", "t1000_c"],
+        ["l.k = r.k"],
+        link_type="link_only",
+        record_sample_proportion=0.1,
+        seed=42,
+    )
+    assert res_eq3[0].pair_count == 3_000_000
+    res_lo1 = count_comparisons(
+        con, ["t1_solo", "t2k_sparse"], ["l.k = r.k"], link_type="link_only", record_sample_proportion=0.0001, seed=42
+    )
+    assert res_lo1[0].pair_count in (0, 2000)
+
+    res_flt = count_comparisons(
+        con, "flt_t", [{"id": "off", "rule_sql": "l.a = r.a", "enabled": False}, "l.a = r.a", "l.no_col = r.no_col"]
+    )
+    assert [(r.rule_sql, r.pair_count) for r in res_flt] == [("l.a = r.a", 1)]
+
+    assert build_blocking_chart_spec_from_counts([], total_possible_pairs=10) is None
+    c_items = [ComparisonCountResult("r1", "l.a = r.a", 4, 4), ComparisonCountResult("r2", "l.b = r.b", 1, 2)]
+    assert build_blocking_chart_spec_from_counts(c_items, total_possible_pairs=0) is None
+    spec_est = build_blocking_chart_spec_from_counts(
+        c_items, total_possible_pairs=10, record_sample_proportion=0.5, raw_records=[{"mismatch": True}]
+    )
+    assert spec_est is not None
+    assert [
+        (v["marginal_comparison_count"], v["cumulative_comparison_count"], v["is_estimate"])
+        for v in spec_est["data"]["values"]
+    ] == [(4, 4, True), (0, 4, True)]
+    spec_exact = build_blocking_chart_spec_from_counts(
+        c_items[:1], total_possible_pairs=10, record_sample_proportion=1.0
+    )
+    assert spec_exact is not None
+    assert spec_exact["data"]["values"][0]["is_estimate"] is False
+
+
+def test_count_or_rule_union_and_count_uid_resolution(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore
+) -> None:
+    """Verify count_or_rule_union (empty, cache hit, sampled clamp) and _resolve_count_uid id-like vs non-id columns."""
+    from fused_engine.blocking import count_or_rule_union
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE oru_a (person_id INT, a VARCHAR, b VARCHAR); INSERT INTO oru_a VALUES (1,'X','P'),(2,'X','Q'),(3,'Y','Q');"
+    )
+    con.execute("CREATE TABLE oru_b (person_id INT, a VARCHAR, b VARCHAR);")
+    con.execute("CREATE TABLE oru_2k AS SELECT i AS unique_id, 'S' AS a, 'T' AS b FROM range(1, 2001) t(i);")
+    con.execute("CREATE TABLE non_id_a (tag_txt INT, k VARCHAR); INSERT INTO non_id_a VALUES (1, 'A'), (2, 'A');")
+    con.execute("CREATE TABLE non_id_b (tag_txt INT, k VARCHAR); INSERT INTO non_id_b VALUES (10, 'A');")
+
+    assert count_or_rule_union(con, "oru_a", []) == 0
+    assert count_or_rule_union(con, "oru_b", ["l.a = r.a"]) == 0
+    assert count_or_rule_union(con, ["oru_a", "oru_b"], ["l.a = r.a"], link_type="link_only") == 0
+
+    assert count_or_rule_union(con, "oru_a", ["l.a = r.a", "l.b = r.b"], store=temp_project_store) == 2
+    with patch("fused_engine.blocking.count_splink_comparisons_from_blocking_rules") as spy_cnt:
+        assert count_or_rule_union(con, "oru_a", ["l.a = r.a", "l.b = r.b"], store=temp_project_store) == 2
+    spy_cnt.assert_not_called()
+
+    assert (
+        count_or_rule_union(con, "oru_2k", ["l.a = r.a", "l.b = r.b"], record_sample_proportion=0.1, seed=42)
+        == 1_999_000
+    )
+    with patch(
+        "fused_engine.blocking.count_splink_comparisons_from_blocking_rules",
+        return_value=[{"cumulative_comparison_count": -5}],
+    ):
+        assert count_or_rule_union(con, "oru_a", ["l.a = r.a"]) == 0
+
+    assert count_comparisons(con, ["non_id_a", "non_id_b"], ["l.k = r.k"], link_type="link_only")[0].pair_count == 2
+    assert (
+        count_comparisons(
+            con,
+            ["non_id_a", "non_id_b"],
+            ["l.k = r.k"],
+            link_type="link_only",
+            cfg={"unique_id_column_name": "tag_txt"},
+        )[0].pair_count
+        == 2
+    )
+
+
+def test_blocking_rules_helpers_and_skew_edge_cases(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify rules.py public helpers, non-duckdb dialect, invalid array forms, reserved-word skew, and 3-table missing col."""
+    from fused_engine.blocking import (
+        expand_blocking_rule,
+        extract_rule_arrays,
+        extract_rule_sql,
+        filter_rules_for_tables,
+        is_rule_enabled,
+    )
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE sk_res (\"order\" INT, \"First Name\" VARCHAR); INSERT INTO sk_res VALUES (1, 'Ada'), (2, 'Ada');"
+    )
+    con.execute(
+        "CREATE TABLE sk_m1 (unique_id INT, fn VARCHAR, city VARCHAR); INSERT INTO sk_m1 VALUES (1, 'Ada', 'NY'), (2, 'Ada', 'NY');"
+    )
+    con.execute(
+        "CREATE TABLE sk_m2 (unique_id INT, fn VARCHAR, city VARCHAR); INSERT INTO sk_m2 VALUES (3, 'Ada', 'NY');"
+    )
+    con.execute("CREATE TABLE sk_m3 (unique_id INT, city VARCHAR); INSERT INTO sk_m3 VALUES (4, 'NY');")
+
+    assert detect_block_skew(con, "sk_res", 'l."First Name" = r."First Name"', limit=0) == []
+    assert detect_block_skew(con, "sk_res", {"rule_sql": 'l."First Name" = r."First Name"', "enabled": False}) == []
+    sk_quoted = detect_block_skew(con, "sk_res", 'l."First Name" = r."First Name" AND l."order" IS NOT NULL', limit=2)
+    assert sk_quoted[0].block_key == "Ada"
+    assert sk_quoted[0].block_size == 2
+
+    sk_rev = detect_block_skew(con, ["sk_m1", "sk_m2"], "r.fn = l.fn", limit=2, link_type="link_only")
+    assert [(r.block_key, r.block_size) for r in sk_rev] == [("Ada", 3)]
+
+    sk_miss = detect_block_skew(con, ["sk_m1", "sk_m2", "sk_m3"], "l.fn = r.fn", limit=2, link_type="link_and_dedupe")
+    assert sk_miss[0].block_key == "Ada"
+    assert sk_miss[0].block_size == 3
+
+    assert validate_blocking_sql("l.a = r.a", dialect="sqlite") == "l.a = r.a"
+    for bad in (
+        "l.a = l.b",
+        "array_has_any(l.tags)",
+        "array_has_any(l.tags, l.tags)",
+        "IF(list_intersect(l.tags, r.tags), 1, 0) = 1",
+    ):
+        with pytest.raises(ValueError, match=r".+"):
+            validate_blocking_sql(bad)
+    with pytest.raises(ValueError, match="forbidden"):
+        validate_blocking_sql(";", dialect="sqlite")
+
+    assert is_rule_enabled({"enabled": 0}) is True
+    assert is_rule_enabled({"enabled": False}) is False
+    assert extract_rule_sql({"rule_sql": "", "sql_condition": "l.a = r.a"}) == "l.a = r.a"
+    assert extract_rule_sql({}) == ""
+    assert extract_rule_sql(123) == "123"
+    assert extract_rule_arrays({"rule_sql": "l.a = r.a"}) == []
+    assert extract_rule_arrays({"rule_sql": "l.a = r.a", "arrays_to_explode": ["tags"]}) == ["tags"]
+
+    single_keep = expand_blocking_rule({"rule_sql": "l.zip = r.zip", "arrays_to_explode": ["tags"]})
+    assert single_keep == [{"blocking_rule": "l.zip = r.zip", "arrays_to_explode": ["tags"]}]
+    multi_opt_out = expand_blocking_rule(
+        {"rule_sql": "l.zip = r.zip OR array_has_any(l.tags, r.tags)", "arrays_to_explode": ["other"]}
+    )
+    assert multi_opt_out[1] == {"blocking_rule": "ARRAY_HAS_ANY(l.tags, r.tags)", "arrays_to_explode": []}
+
+    assert filter_rules_for_tables(con, [], ["l.fn = r.fn"]) == ["l.fn = r.fn"]
+    assert filter_rules_for_tables(con, ["sk_m1"], []) == []
+    assert filter_rules_for_tables(con, ["no_such_tbl"], ["l.fn = r.fn"]) == ["l.fn = r.fn"]
+    assert filter_rules_for_tables(con, ["sk_m1"], ["l.missing = r.missing"]) == ["l.missing = r.missing"]
+    assert filter_rules_for_tables(con, ["sk_m1"], ["l.fn = r.fn", "l.missing = r.missing"]) == ["l.fn = r.fn"]
+
+
+def test_counts_and_cache_remaining_branches(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore
+) -> None:
+    """Verify multi-stratum is_estimate, fractional link_only HT ratio, empty describe_cols, empty macros, and short/negative mock results."""
+    from types import SimpleNamespace
+
+    from fused_engine.blocking import count_comparisons_with_records
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE t2001_s AS SELECT i AS unique_id, 'S' AS k, 'Z' AS k2 FROM range(1, 2002) t(i);")
+    con.execute("CREATE TABLE t3_small AS SELECT i AS unique_id, 'S' AS k, 'Z' AS k2 FROM range(1, 4) t(i);")
+    con.execute("CREATE TABLE t7_a AS SELECT i AS unique_id, 'HIT' AS k FROM range(1, 8) t(i);")
+    con.execute("CREATE TABLE t2001_b AS SELECT i AS unique_id, 'HIT' AS k FROM range(1, 2002) t(i);")
+
+    # Multi-stratum link_and_dedupe records metadata + non-integer pop/smp ratio
+    res_ms, recs_ms, tot_ms, prop_ms = count_comparisons_with_records(
+        con,
+        ["t2001_s", "t3_small"],
+        ["l.k = r.k", "l.k2 = r.k2"],
+        link_type="link_and_dedupe",
+        record_sample_proportion=0.5,
+        seed=42,
+    )
+    assert tot_ms == 2004
+    assert prop_ms == 0.5
+    assert recs_ms is not None
+    assert recs_ms[0]["is_estimate"] is True
+    assert recs_ms[0]["total_possible_comparison_count"] == 2_007_006
+    assert res_ms[0].pair_count == 2_007_006
+    assert res_ms[1].cumulative_pair_count == 2_007_006
+
+    # Non-integer link_only HT ratio (7 * 2001 / 100 = 140.07 -> 14007, not 14000)
+    res_lo_frac = count_comparisons(
+        con, ["t7_a", "t2001_b"], ["l.k = r.k"], link_type="link_only", record_sample_proportion=0.05, seed=42
+    )
+    assert res_lo_frac[0].pair_count == 14_007
+
+    # synth_uid when tables already contain source_dataset and __fuse_uid
+    con.execute(
+        "CREATE TABLE su_a (source_dataset VARCHAR, __fuse_uid BIGINT, fn VARCHAR); INSERT INTO su_a VALUES ('x', 99, 'Ada'), ('x', 100, 'Ada');"
+    )
+    con.execute("CREATE TABLE su_b (fn VARCHAR); INSERT INTO su_b VALUES ('Ada');")
+    assert count_comparisons(con, ["su_a", "su_b"], ["l.fn = r.fn"], link_type="link_only")[0].pair_count == 2
+
+    # Empty macros dict + missing table memory token fallback
+    mac_empty = SimpleNamespace(in_memory=False, cache_dir=None, sources_dir=None, read_config=lambda: {"macros": {}})
+    assert "|v=" not in blocking_cache_prefix(["norm_none"], "dedupe_only", None, 1, 2, con=con, store=mac_empty)
+
+    # Multi-rule cache hit on rule 0 + miss on rule 1, plus short/negative/clamped mock returns
+    con.execute(
+        "CREATE TABLE mr_c (unique_id INT, a VARCHAR, b VARCHAR); INSERT INTO mr_c VALUES (1, 'X', 'Y'), (2, 'X', 'Y');"
+    )
+    res_r0 = count_comparisons(con, "mr_c", ["l.a = r.a"], store=temp_project_store)
+    assert res_r0[0].pair_count == 1
+    res_r01 = count_comparisons(con, "mr_c", ["l.a = r.a", "l.b = r.b"], store=temp_project_store)
+    assert [(r.pair_count, r.cumulative_pair_count) for r in res_r01] == [(1, 1), (1, 1)]
+
+    with patch(
+        "fused_engine.blocking.count_splink_comparisons_from_blocking_rules",
+        return_value=[{"marginal_comparison_count": -3, "cumulative_comparison_count": -2}],
+    ):
+        neg = count_comparisons(con, "mr_c", ["l.a = r.a", "l.b = r.b"])
+    assert [(r.pair_count, r.cumulative_pair_count) for r in neg] == [(0, 0), (0, 0)]
+
+    # Missing marginal_comparison_count falls back to cum on i=0, and i=1 reads miss_recs cumulative_comparison_count
+    with patch(
+        "fused_engine.blocking.count_splink_comparisons_from_blocking_rules",
+        side_effect=[
+            [{"cumulative_comparison_count": 5}, {"cumulative_comparison_count": 8}],
+            [{"cumulative_comparison_count": 3}],
+        ],
+    ):
+        fb = count_comparisons(con, "mr_c", ["l.a = r.a", "l.b = r.b"])
+    assert [(r.pair_count, r.cumulative_pair_count) for r in fb] == [(5, 5), (3, 8)]
+
+    # Sampled multi-rule clamp caps both i=0 and i=1 at max_pairs
+    with patch(
+        "fused_engine.blocking.count_splink_comparisons_from_blocking_rules",
+        return_value=[{"cumulative_comparison_count": 9_999_999}, {"cumulative_comparison_count": 9_999_999}],
+    ):
+        clamped_multi = count_comparisons(con, "t2001_s", ["l.k = r.k", "l.k2 = r.k2"], record_sample_proportion=0.1)
+    max_2001 = 2001 * 2000 // 2
+    assert [(r.pair_count, r.cumulative_pair_count) for r in clamped_multi] == [
+        (max_2001, max_2001),
+        (max_2001, max_2001),
+    ]
+
+
+def test_rules_and_skew_remaining_branches(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify syntax-error SQL, get_blocking_rule fallback, OR/tie-break skew, and dedupe_only multi-table skew."""
+    from types import SimpleNamespace
+
+    from fused_engine.blocking import extract_rule_sql
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE sk_t1 (unique_id INT, city VARCHAR, state VARCHAR, country VARCHAR); "
+        "INSERT INTO sk_t1 VALUES (1, 'B', NULL, 'US'), (2, 'B', NULL, 'US'), (3, 'A', 'CA', 'US'), (4, 'A', NULL, 'US');"
+    )
+    con.execute(
+        "CREATE TABLE sk_t2 (unique_id INT, city VARCHAR, state VARCHAR); INSERT INTO sk_t2 VALUES (10, 'Z', 'TX'), (20, 'Z', 'TX'), (30, 'Z', 'TX');"
+    )
+
+    with pytest.raises(ValueError, match="Invalid SQL syntax"):
+        validate_blocking_sql("l.a = (")
+    with pytest.raises(ValueError, match="Invalid SQL syntax"):
+        validate_blocking_sql("l.a = (", dialect="sqlite")
+    with pytest.raises(ValueError, match=r"XOR|equi-join|Invalid|explicit length"):
+        validate_blocking_sql("l.a = r.a AND (list_intersect(l.tags, r.tags) XOR TRUE)", dialect="mysql")
+
+    class _DummyRule:
+        def __init__(self, sql: str) -> None:
+            self._sql = sql
+
+        def get_blocking_rule(self, dialect: str) -> Any:
+            return SimpleNamespace(blocking_rule_sql=self._sql)
+
+        def __str__(self) -> str:
+            return "fallback_rule_str"
+
+    assert extract_rule_sql(_DummyRule("l.x = r.x")) == "l.x = r.x"
+    assert extract_rule_sql(_DummyRule("")) == "fallback_rule_str"
+
+    # Tie-break ascending by block_key when block_size is equal ('A' size 2 before 'B' size 2), plus limit=1 slicing
+    tied = detect_block_skew(con, "sk_t1", "l.city = r.city", limit=1)
+    assert [(r.block_key, r.block_size) for r in tied] == [("A", 2)]
+
+    # dedupe_only ignores sk_t2 (where 'Z' has size 3)
+    de_only = detect_block_skew(con, ["sk_t1", "sk_t2"], "l.city = r.city", limit=2, link_type="dedupe_only")
+    assert [(r.block_key, r.block_size) for r in de_only] == [("A", 2), ("B", 2)]
+
+    # Invalid / unparseable / bare list_intersect rules in detect_block_skew
+    for bad_sk in ("", "l.a = (", "list_intersect(l.tags, r.tags)"):
+        with pytest.raises(ValueError, match=r"equi-join|invalid"):
+            detect_block_skew(con, "sk_t1", bad_sk)
+
+    # Multi-table partial OR where left table lacks state column
+    con.execute(
+        "CREATE TABLE sk_l_only_city (unique_id INT, city VARCHAR); INSERT INTO sk_l_only_city VALUES (1, 'NY'), (2, NULL);"
+    )
+    part_or = detect_block_skew(
+        con, ["sk_l_only_city", "sk_t2"], "l.city = r.city OR l.state = r.state", limit=3, link_type="link_and_dedupe"
+    )
+    assert [(r.block_key, r.block_size) for r in part_or] == [("TX", 3), ("Z", 3), ("NY", 1)]
