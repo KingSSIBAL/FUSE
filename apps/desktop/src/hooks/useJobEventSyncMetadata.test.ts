@@ -181,3 +181,79 @@ describe('syncActiveModelMetadata rollback vs review-retrain applied status', ()
     expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
   });
 });
+
+describe('syncActiveModelMetadata version & kind boundary checks', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('trims kind, compares versions strictly (>), requires applied===false, and uses i+1 fallback', async () => {
+    useUIStore.getState().setSelectedProject('proj_bounds', {
+      id: 'proj_bounds',
+      name: 'Bounds',
+      path: 'C:/b',
+      linkMode: 'dedupe_only',
+      activeModelVersion: 1,
+      isModelApplied: true,
+      hasSources: true,
+      isProfiled: true,
+      isNormalized: true,
+      hasModel: true,
+      hasPredictions: false,
+      hasClusters: false,
+      labelCount: 0,
+    });
+    const makeClient = (rows: unknown[]) =>
+      ({
+        requestRaw: async () => ({ data: { rows }, status: 200, headers: new Headers() }),
+      }) as never;
+
+    // Trimmed & uppercased kind matches review retrain
+    await syncActiveModelMetadata(
+      makeClient([
+        { version: 'v2', kind: ' LABELS ', applied: false },
+        { version: 'v1', kind: 'em', applied: true },
+      ]),
+    );
+    expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(false);
+
+    // Same version unapplied retrain is NOT newer (> ver, not >=)
+    await syncActiveModelMetadata(
+      makeClient([
+        { version: 'v2', kind: 'em', applied: true },
+        { version: 'v2', kind: 'labels', applied: false },
+      ]),
+    );
+    expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
+
+    // Older unapplied retrain is NOT newer (> ver, not true)
+    await syncActiveModelMetadata(
+      makeClient([
+        { version: 'v2', kind: 'em', applied: true },
+        { version: 'v1', kind: 'labels', applied: false },
+      ]),
+    );
+    expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
+
+    // Newer APPLIED retrain does NOT mark model unapplied (applied === false)
+    await syncActiveModelMetadata(
+      makeClient([
+        { version: 'v2', kind: 'em', applied: true },
+        { version: 'v3', kind: 'labels', applied: true },
+      ]),
+    );
+    expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(true);
+
+    // Fallback version uses i + 1 (not i - 1): index 1 -> 2 > 1
+    await syncActiveModelMetadata(
+      makeClient([
+        { version: 'v1', kind: 'em', applied: true },
+        { kind: 'labels', applied: false },
+      ]),
+    );
+    expect(useUIStore.getState().projectMetadata?.isModelApplied).toBe(false);
+  });
+});

@@ -163,6 +163,7 @@ describe('useJobEventSync chronological hydration & engine.restarted', () => {
     await waitFor(() => expect(useUIStore.getState().stageStatuses.outputs.status).toBe('ready'));
     expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
     expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.projects.config() });
+    await waitFor(() => expect(useUIStore.getState().projectMetadata?.activeModelVersion).toBe(4));
 
     useJobProgressStore.getState().updateProgress({ jobId: 'j_x', progress: 0.5, status: 'running' });
     useJobStore
@@ -523,10 +524,116 @@ describe('useJobEventSync reconnect timer cleanup on early unmount', () => {
       await vi.advanceTimersByTimeAsync(50);
     });
     expect(sseCalls).toBe(1);
+    const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
     unmountEarly();
+    expect(clearSpy).toHaveBeenCalled();
     await act(async () => {
       await vi.advanceTimersByTimeAsync(3000);
     });
     expect(sseCalls).toBe(1);
+  });
+});
+
+describe('useJobEventSync mixed ISO/non-ISO sort, resync/restarted invalidations & hydrateCtrls', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('sorts mixed ISO vs non-ISO timestamps deterministically and syncs models on uppercase TRAIN_EM', async () => {
+    useUIStore.getState().setSelectedProject('p_mix', {
+      id: 'p_mix', name: 'Mix', path: 'C:/m', linkMode: 'dedupe_only', activeModelVersion: 1,
+      isModelApplied: true, hasSources: true, isProfiled: true, isNormalized: true,
+      hasModel: true, hasPredictions: true, hasClusters: true, labelCount: 0,
+    });
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_mix_tr', kind: 'TRAIN_EM', progress: 0.2 });
+    useJobStore.getState().handleJobEvent({ event_type: 'job.started', job_id: 'j_mix_cl', kind: 'cluster', progress: 0.2 });
+
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      http.get('http://127.0.0.1:8001/api/v1/training/models', () =>
+        HttpResponse.json({ rows: [{ version: 6, applied: true }] }),
+      ),
+      getListJobsApiV1JobsGetMockHandler(() =>
+        buildPagedJobsResponse([
+          buildJobResponse({ id: 'j_mix_tr', kind: 'TRAIN_EM', status: 'completed', progress: 1, created_at: 'ts_non_iso', finished_at: null }),
+          buildJobResponse({ id: 'j_mix_cl', kind: 'cluster', status: 'completed', progress: 1, created_at: '2026-01-01T00:00:00Z', finished_at: null }),
+        ]),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(': ok\n\n', { status: 200, headers: { 'Content-Type': 'text/event-stream' } }),
+      ),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper: makeWrapper(qc) });
+    await waitFor(() => expect(useUIStore.getState().projectMetadata?.activeModelVersion).toBe(6));
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('stale');
+    unmount();
+  });
+
+  it('invalidates exact keys on empty resync/restarted and tracks hydrateCtrls add/delete/abort', async () => {
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    let jobsCall = 0;
+    let completedResyncSignal!: AbortSignal;
+    let abortObservedOnInflight = false;
+    let releaseInflight!: () => void;
+
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      http.get('http://127.0.0.1:8001/api/v1/jobs', async ({ request }) => {
+        jobsCall += 1;
+        if (jobsCall === 2) completedResyncSignal = request.signal;
+        if (jobsCall === 4) {
+          request.signal.addEventListener('abort', () => { abortObservedOnInflight = true; });
+          await new Promise<void>((r) => { releaseInflight = r; });
+        }
+        return HttpResponse.json(buildPagedJobsResponse([]));
+      }),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({
+            start(c) { ctrl = c; c.enqueue(enc.encode(': ok\n\n')); },
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper: makeWrapper(qc) });
+    await waitFor(() => expect(jobsCall).toBe(1));
+
+    invSpy.mockClear();
+    await act(async () => {
+      ctrl.enqueue(enc.encode('event: engine.resync\ndata: {}\n\n'));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(jobsCall).toBe(2));
+    expect(invSpy).toHaveBeenCalledTimes(2);
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.jobs.all });
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.projects.status() });
+
+    invSpy.mockClear();
+    await act(async () => {
+      ctrl.enqueue(enc.encode('event: engine.restarted\ndata: {}\n\n'));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(jobsCall).toBe(3));
+    expect(invSpy).toHaveBeenCalledTimes(2);
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.jobs.all });
+    expect(invSpy).toHaveBeenCalledWith({ queryKey: queryKeys.projects.status() });
+
+    await act(async () => {
+      ctrl.enqueue(enc.encode('event: engine.resync\ndata: {}\n\n'));
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(releaseInflight).toBeDefined());
+    unmount();
+    expect(completedResyncSignal.aborted).toBe(false);
+    expect(abortObservedOnInflight).toBe(true);
+    releaseInflight();
   });
 });
