@@ -1317,6 +1317,32 @@ async def test_project_status_disk_in_memory_and_stages(client: AsyncClient, tem
 
 
 @pytest.mark.asyncio
+async def test_project_status_returns_closed_when_store_closes_concurrently(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify /projects/status returns 200 with is_open=False if ProjectStoreClosedError occurs during inspection."""
+    from fused_engine.storage.store import ProjectStoreClosedError
+
+    mem = ProjectStore(":memory:", in_memory=True)
+    mem.initialize_layout("RaceClose")
+    mem.close()
+    set_active_store(mem)
+    try:
+        resp_closed = await client.get("/api/v1/projects/status")
+        assert resp_closed.status_code == 200
+        assert resp_closed.json()["is_open"] is False
+    finally:
+        set_active_store(temp_project_store)
+
+    with patch.object(
+        temp_project_store, "get_sqlite_session", side_effect=ProjectStoreClosedError("closed mid-status")
+    ):
+        resp_mid = await client.get("/api/v1/projects/status")
+    assert resp_mid.status_code == 200
+    assert resp_mid.json()["is_open"] is False
+
+
+@pytest.mark.asyncio
 async def test_project_settings_bounds_and_config_parsing(
     client: AsyncClient, temp_project_store: ProjectStore
 ) -> None:

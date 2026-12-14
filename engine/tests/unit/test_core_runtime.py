@@ -1491,3 +1491,43 @@ def test_app_host_guard_premount_auth_and_error_mapping() -> None:
         r_500 = client.get("/err-unhandled")
         assert r_500.status_code == 500
         assert r_500.json()["code"] == "FUSE_INTERNAL_ERROR"
+
+
+@pytest.mark.parametrize(
+    ("dev_mode", "origin", "expect_allowed"),
+    [
+        ("1", "http://127.0.0.1:5173", True),
+        ("1", "http://tauri.localhost", True),
+        ("0", "http://tauri.localhost", True),
+        ("1", "https://evil.example", False),
+        ("0", "http://127.0.0.1:5173", False),
+    ],
+)
+def test_cors_headers_preserved_on_mapped_and_unhandled_exceptions(
+    monkeypatch: pytest.MonkeyPatch, dev_mode: str, origin: str, expect_allowed: bool
+) -> None:
+    """Verify mapped (409) and unhandled (500) exceptions pass through CORSMiddleware with strict origin checks."""
+    from fused_engine.storage.store import ProjectStoreClosedError
+
+    monkeypatch.setenv("FUSE_DEV_MODE", dev_mode)
+    app = create_app(defer_warmup=False)
+
+    @app.get("/_cors/closed")
+    async def _closed() -> None:
+        raise ProjectStoreClosedError("ProjectStore is closed")
+
+    @app.get("/_cors/boom")
+    async def _boom() -> None:
+        raise RuntimeError("unhandled boom")
+
+    with TestClient(app, base_url="http://127.0.0.1", raise_server_exceptions=False) as client:
+        r_409 = client.get("/_cors/closed", headers={"Origin": origin})
+        r_500 = client.get("/_cors/boom", headers={"Origin": origin})
+
+    assert r_409.status_code == 409
+    assert r_409.json()["code"] == "PROJECT_CLOSED"
+    assert r_500.status_code == 500
+    assert r_500.json()["code"] == "FUSE_INTERNAL_ERROR"
+    expected = origin if expect_allowed else None
+    assert r_409.headers.get("access-control-allow-origin") == expected
+    assert r_500.headers.get("access-control-allow-origin") == expected

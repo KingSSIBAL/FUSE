@@ -262,6 +262,18 @@ def _map_unhandled_exception(exc: Exception) -> tuple[int, str, str, str] | None
     return mp
 
 
+def _exception_to_problem_response(request: Request, exc: Exception) -> CustomORJSONResponse:
+    if (mp := _map_unhandled_exception(exc)) is not None:
+        return _problem_response(
+            request,
+            FuseProblemError(mp[0], str(exc), title=mp[1], code=mp[2], remediation=mp[3], problem_type="about:blank"),
+        )
+    logger.exception("Unhandled server exception at %s: %s", request.url.path, exc)
+    return _problem_response(
+        request, FuseProblemError(500, "An unexpected internal server error occurred.", problem_type="about:blank")
+    )
+
+
 def _register_exception_handlers(app: FastAPI) -> None:
     @app.exception_handler(StarletteHTTPException)
     async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> CustomORJSONResponse:
@@ -280,17 +292,7 @@ def _register_exception_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(Exception)
     async def unhandled_exception_handler(request: Request, exc: Exception) -> CustomORJSONResponse:
-        if (mp := _map_unhandled_exception(exc)) is not None:
-            return _problem_response(
-                request,
-                FuseProblemError(
-                    mp[0], str(exc), title=mp[1], code=mp[2], remediation=mp[3], problem_type="about:blank"
-                ),
-            )
-        logger.exception("Unhandled server exception at %s: %s", request.url.path, exc)
-        return _problem_response(
-            request, FuseProblemError(500, "An unexpected internal server error occurred.", problem_type="about:blank")
-        )
+        return _exception_to_problem_response(request, exc)
 
 
 def _premount_projects_response(request: Request) -> CustomORJSONResponse:
@@ -383,7 +385,10 @@ def _register_warmup_gate(app: FastAPI) -> None:
                 )
         if is_proj and not getattr(request.app.state, "routers_mounted", False):
             return _premount_projects_response(request)
-        return await call_next(request)
+        try:
+            return await call_next(request)
+        except Exception as exc:
+            return _exception_to_problem_response(request, exc)
 
 
 def _allowed_cors_origins(*, dev_mode: bool) -> list[str]:
