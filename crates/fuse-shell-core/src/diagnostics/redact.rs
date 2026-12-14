@@ -469,19 +469,19 @@ mod tests {
                 "\nKEEP_LINE",
             ),
         ];
-        for (raw, secret, expected_preserved) in cases {
+        for (idx, (raw, needle, expected_preserved)) in cases.into_iter().enumerate() {
             let scrubbed = scrub_sensitive_text(raw, None);
             assert!(
-                !scrubbed.contains(secret),
-                "secret {secret:?} leaked in {scrubbed:?} for {raw:?}"
+                !scrubbed.contains(needle),
+                "redaction failed for case #{idx}"
             );
             assert!(
                 scrubbed.contains(REDACTED_TOKEN),
-                "missing redaction marker in {scrubbed:?}"
+                "missing redaction marker for case #{idx}"
             );
             assert!(
                 scrubbed.contains(expected_preserved),
-                "over-consumed {expected_preserved:?} in {scrubbed:?}"
+                "over-consumed {expected_preserved:?} for case #{idx}"
             );
         }
 
@@ -526,7 +526,7 @@ mod tests {
 
     #[test]
     fn f005_redacts_bearer_token_prefixed_credentials_and_preserves_prose() {
-        for cred in [
+        for (idx, cred) in [
             "Bearer token.secret",
             "Bearer token-abc",
             "Bearer token_123",
@@ -536,11 +536,14 @@ mod tests {
             "Bearer token~x",
             "bearer TOKEN.jwt.payload",
             "Bearer token.",
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let scrubbed = scrub_sensitive_text(cred, None);
             assert_eq!(
                 scrubbed, "Bearer [REDACTED_TOKEN]",
-                "credential {cred:?} was not redacted"
+                "bearer case #{idx} was not redacted"
             );
         }
 
