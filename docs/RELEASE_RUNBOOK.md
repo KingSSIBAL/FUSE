@@ -64,11 +64,11 @@ powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File tools/smoke_zero
 
 ## 2. Version Bump, Changelog & Drift Verification
 
-`tools/bump_version.py` accepts strict `X.Y.Z` (e.g., `0.9.0`, `1.0.0`, `1.0.1`) or `X.Y.Z-rcN` (`N >= 1`, e.g., `1.0.0-rc1`) and atomically updates all 19 tracked version files:
+`tools/bump_version.py` accepts strict `X.Y.Z` (e.g., `0.9.0`, `1.0.0`, `1.0.1`) or `X.Y.Z-rcN` (`N >= 1`, e.g., `1.0.0-rc1`) and atomically updates all 20 tracked version files:
 
 | Target Format | Updated Files | Example (`1.0.0-rc1`) |
 | :--- | :--- | :--- |
-| SemVer (`X.Y.Z` / `X.Y.Z-rcN`) | `package.json`, `apps/desktop/package.json`, `Cargo.toml`, `Cargo.lock`, `tauri.conf.json`, `CITATION.cff`, `THIRD_PARTY_NOTICES.txt`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `site/*.html`, `site/assets/citation-studio.js` | `1.0.0-rc1` |
+| SemVer (`X.Y.Z` / `X.Y.Z-rcN`) | `package.json`, `apps/desktop/package.json`, `Cargo.toml`, `crates/fuse-shell-core/Cargo.toml`, `Cargo.lock`, `tauri.conf.json`, `CITATION.cff`, `THIRD_PARTY_NOTICES.txt`, `.github/ISSUE_TEMPLATE/bug_report.yml`, `site/*.html`, `site/assets/citation-studio.js` | `1.0.0-rc1` |
 | PEP-440 | `engine/pyproject.toml`, `engine/uv.lock`, `engine/src/fused_engine/__init__.py` | `1.0.0rc1` |
 | Win32 4-part numeric | `apps/desktop/src-tauri/windows-app-manifest.xml` | `1.0.0.0` |
 | Support series | `SECURITY.md` (`major.minor.x` / `< major.minor.0`) | `1.0.x` / `< 1.0.0` |

@@ -294,7 +294,7 @@ Get-AuthenticodeSignature .\FUSE-verified\FUSE\python\python.exe, .\FUSE-verifie
         </div>
 
         <h3>4. SignPath Foundation Code Signing Policy</h3>
-        <p>Free code signing provided by SignPath.io, certificate by SignPath Foundation.</p>
+        <p>Free code signing provided by SignPath.io, certificate by SignPath Foundation. SignPath Foundation HSM cutover is scheduled for ~2026-12-29; pre-cutover <code>v0.9.x</code> builds are unsigned previews.</p>
         <ul>
           <li><strong>Official distribution:</strong> Signed Windows binaries are published exclusively via <a href="https://github.com/KingSSIBAL/FUSE/releases">GitHub Releases</a>.</li>
           <li><strong>Isolated CI provenance:</strong> Builds and signing requests originate exclusively from the isolated <code>.github/workflows/release.yml</code> workflow on tagged commits reachable from <code>main</code> or <code>release/*</code>, paired with SLSA Build L2 provenance and CycloneDX SBOM attestations.</li>
