@@ -338,3 +338,245 @@ describe('connectSSE global vs job-filtered connection status tracking', () => {
     closeStreamQuietly(resyncCtrl);
   });
 });
+
+function sseStreamResponse(lines: string[], ctrlOut?: ReadableStreamDefaultController<Uint8Array>[]): Response {
+  const enc = new TextEncoder();
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(c) {
+        if (ctrlOut) ctrlOut.push(c);
+        for (const line of lines) c.enqueue(enc.encode(line));
+        if (!ctrlOut) c.close();
+      },
+    }),
+    { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+  );
+}
+
+describe('connectSSE ID tracker eviction, trimming & numeric boundary guards', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('evicts non-numeric IDs in FIFO order after 256 entries and clears seenSet on engine.restarted', async () => {
+    const enc = new TextEncoder();
+    let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            ctrl = c;
+            c.enqueue(enc.encode(': ok\n\n'));
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      ),
+    );
+    const seen: string[] = [];
+    const stop = connectSSE(API_BASE, 'tok', (ev) => seen.push(String(ev.message ?? '')));
+    await waitFor(() => expect(ctrl).toBeDefined());
+
+    for (let i = 1; i <= 256; i += 1) {
+      ctrl.enqueue(enc.encode(`id: tok-${i}\nevent: job.step\ndata: {"message":"m-${i}"}\n\n`));
+    }
+    ctrl.enqueue(enc.encode('id: tok-1\nevent: job.step\ndata: {"message":"dup-1-before-evict"}\n\n'));
+    ctrl.enqueue(enc.encode('id: tok-257\nevent: job.step\ndata: {"message":"m-257"}\n\n'));
+    ctrl.enqueue(enc.encode('id: tok-1\nevent: job.step\ndata: {"message":"m-1-after-evict"}\n\n'));
+    ctrl.enqueue(enc.encode('event: engine.restarted\ndata: {"message":"rst"}\n\n'));
+    ctrl.enqueue(enc.encode('id: tok-257\nevent: job.step\ndata: {"message":"m-257-after-rst"}\n\n'));
+
+    await waitFor(() => expect(seen).toContain('m-257-after-rst'));
+    stop();
+    closeStreamQuietly(ctrl);
+    expect(seen).not.toContain('dup-1-before-evict');
+    expect(seen).toContain('m-1-after-evict');
+    expect(seen.filter((m) => m === 'm-257-after-rst')).toHaveLength(1);
+  });
+
+  it('trims whitespace IDs, rejects leading-zero equal numeric IDs, and ignores non-decimal or unsafe integers', async () => {
+    const delivered: string[] = [];
+    let attempt = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      attempt += 1;
+      if (attempt === 1) {
+        return sseStreamResponse([
+          'id: evt-t \nevent: job.step\ndata: {"message":"trim-1"}\n\n',
+          'id: evt-t\nevent: job.step\ndata: {"message":"trim-dup"}\n\n',
+          'id: \t\nevent: job.step\ndata: {"message":"blank-1"}\n\n',
+          'id: \t\nevent: job.step\ndata: {"message":"blank-2"}\n\n',
+          'id: 1e2\nevent: job.step\ndata: {"message":"sci-100"}\n\n',
+          'id: 99999999999999999999\nevent: job.step\ndata: {"message":"unsafe-big"}\n\n',
+          'id: 5\nevent: job.step\ndata: {"message":"five"}\n\n',
+          'id: 05\nevent: job.step\ndata: {"message":"zero-five-dup"}\n\n',
+          'id: 10 \nevent: job.step\ndata: {"message":"ten-space"}\n\n',
+          'id: 9\nevent: job.step\ndata: {"message":"nine-stale"}\n\n',
+        ]);
+      }
+      return new Response(null, { status: 401 });
+    });
+
+    const statuses: SSEConnectionStatus[] = [];
+    const stop = connectSSE(API_BASE, 'tok', (ev) => delivered.push(String(ev.message ?? '')), {
+      baseDelayMs: 1,
+      maxDelayMs: 2,
+      maxRetries: 1,
+      onStatusChange: (s) => statuses.push(s),
+    });
+    await waitFor(() => expect(statuses).toContain('error'));
+    stop();
+    expect(delivered).toEqual(['trim-1', 'blank-1', 'blank-2', 'sci-100', 'unsafe-big', 'five', 'ten-space']);
+  });
+});
+
+describe('connectSSE engine.restarted ID tracking & applyHeaderFloor boundaries', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('tracks numeric/unsafe/non-decimal IDs on engine.restarted and preserves Last-Event-ID floor rules', async () => {
+    const seenLastIds: Array<string | null> = [];
+    const delivered: string[] = [];
+    let attempt = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (_input, init) => {
+      attempt += 1;
+      seenLastIds.push(new Headers(init?.headers).get('last-event-id'));
+      if (attempt === 1) {
+        return sseStreamResponse([
+          'id: 10\nevent: engine.restarted\ndata: {"message":"rst-10"}\n\n',
+          'id: 10\nevent: job.step\ndata: {"message":"dup-10"}\n\n',
+          'id: 8\nevent: job.step\ndata: {"message":"stale-8"}\n\n',
+          'id: 3\nevent: job.step\ndata: {"message":"stale-3"}\n\n',
+        ]);
+      }
+      if (attempt === 2) {
+        return sseStreamResponse([
+          'id: 1e2\nevent: engine.restarted\ndata: {"message":"rst-sci"}\n\n',
+          'id: 50\nevent: job.step\ndata: {"message":"fifty-ok"}\n\n',
+          'id: 99999999999999999999\nevent: engine.restarted\ndata: {"message":"rst-unsafe"}\n\n',
+          'id: 005\nevent: job.step\ndata: {"message":"zero-zero-five"}\n\n',
+        ]);
+      }
+      if (attempt === 3) {
+        return sseStreamResponse([
+          'id: 5\nevent: engine.resync\ndata: {"message":"resync-5"}\n\n',
+          'id: 99999999999999999999\nevent: job.step\ndata: {"message":"tail-unsafe"}\n\n',
+        ]);
+      }
+      return new Response(null, { status: 401 });
+    });
+
+    const statuses: SSEConnectionStatus[] = [];
+    const stop = connectSSE(API_BASE, 'tok', (ev) => delivered.push(String(ev.message ?? '')), {
+      baseDelayMs: 1,
+      maxDelayMs: 2,
+      maxRetries: 3,
+      onStatusChange: (s) => statuses.push(s),
+    });
+    await waitFor(() => expect(statuses).toContain('error'));
+    stop();
+
+    expect(seenLastIds).toEqual([null, '10', '005', '99999999999999999999']);
+    expect(delivered).toEqual(['rst-10', 'rst-sci', 'fifty-ok', 'rst-unsafe', 'zero-zero-five', 'resync-5', 'tail-unsafe']);
+  });
+});
+
+describe('connectSSE subscriber unsubscribe, error disconnect & abort guards', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('unsubscribes status listeners, keeps global connected when 2nd stream fails, and clears on drop', async () => {
+    const enc = new TextEncoder();
+    const openCtrls: ReadableStreamDefaultController<Uint8Array>[] = [];
+    let reqCount = 0;
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async () => {
+      reqCount += 1;
+      if (reqCount === 1) {
+        return sseStreamResponse([': live-1\n\n'], openCtrls);
+      }
+      if (reqCount === 2) {
+        return new Response(null, { status: 500 });
+      }
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          start(c) {
+            c.enqueue(enc.encode(': live-3\n\n'));
+            c.error(new Error('mid-stream drop'));
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+      );
+    });
+
+    const subA: boolean[] = [];
+    const unsubA = subscribeSSEStatus((live) => subA.push(live));
+    const s1Statuses: SSEConnectionStatus[] = [];
+    const stop1 = connectSSE(API_BASE, 'tok', () => {}, { onStatusChange: (s) => s1Statuses.push(s) });
+    await waitFor(() => expect(s1Statuses).toContain('connected'));
+    expect(subA).toEqual([true]);
+
+    const s2Statuses: SSEConnectionStatus[] = [];
+    const stop2 = connectSSE(API_BASE, 'tok', () => {}, {
+      maxRetries: 0,
+      onStatusChange: (s) => s2Statuses.push(s),
+    });
+    await waitFor(() => expect(s2Statuses).toContain('error'));
+    stop2();
+    expect(isSSEConnected()).toBe(true);
+    expect(subA).toEqual([true]);
+
+    unsubA();
+    stop1();
+    openCtrls.forEach(closeStreamQuietly);
+    expect(isSSEConnected()).toBe(false);
+    expect(subA).toEqual([true]);
+
+    const subB: boolean[] = [];
+    const unsubB = subscribeSSEStatus((live) => subB.push(live));
+    const s3Statuses: SSEConnectionStatus[] = [];
+    const stop3 = connectSSE(API_BASE, 'tok', () => {}, {
+      baseDelayMs: 500,
+      maxRetries: 1,
+      onStatusChange: (s) => s3Statuses.push(s),
+    });
+    await waitFor(() => expect(s3Statuses).toContain('reconnecting'));
+    expect(isSSEConnected()).toBe(false);
+    expect(subB).toEqual([true, false]);
+    stop3();
+    unsubB();
+  });
+
+  it('ignores onopen/onmessage callbacks when ctrl.signal is aborted before fetch resolves or mid-chunk', async () => {
+    let resolveDelayed!: (r: Response) => void;
+    vi.spyOn(globalThis, 'fetch').mockImplementationOnce(
+      () =>
+        new Promise((res) => {
+          resolveDelayed = res;
+        }),
+    );
+    const statuses: SSEConnectionStatus[] = [];
+    const stopDelayed = connectSSE(API_BASE, 'tok', () => {}, { onStatusChange: (s) => statuses.push(s) });
+    await waitFor(() => expect(resolveDelayed).toBeTypeOf('function'));
+    stopDelayed();
+    resolveDelayed(sseStreamResponse([': late-open\n\n']));
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(isSSEConnected()).toBe(false);
+    expect(statuses).toEqual(['connecting', 'disconnected']);
+
+    const seen: string[] = [];
+    vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+      sseStreamResponse([
+        'event: job.started\ndata: {"message":"first"}\n\n' +
+          'event: job.done\ndata: {"message":"second-ignored"}\n\n',
+      ]),
+    );
+    const stopMid = connectSSE(API_BASE, 'tok', (ev) => {
+      seen.push(String(ev.message ?? ''));
+      stopMid();
+    });
+    await waitFor(() => expect(seen).toEqual(['first']));
+    await Promise.resolve();
+    expect(seen).toEqual(['first']);
+  });
+});
