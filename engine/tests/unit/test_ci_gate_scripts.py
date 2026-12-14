@@ -701,11 +701,11 @@ def test_w3_s2_01_run_mutation_modmap_paths_and_wave2_coverage() -> None:
 
 
 def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
-    """Verify nightly-assurance.yml stays within <= 18 mutate-py shards, <= 25 Windows runners, and covers all runtime engine modules."""
+    """Verify nightly-assurance.yml stays within <= 26 mutate-py shards, 1 Windows runner, and covers all runtime engine modules."""
     modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     matrix_items: list[dict[str, str]] = wf["jobs"]["mutate-py"]["strategy"]["matrix"]["include"]
-    assert 0 < len(matrix_items) <= 18
+    assert 0 < len(matrix_items) <= 26
     win_jobs = sum(
         len(m["include"]) if "include" in m else (len(m["shard"]) if "shard" in m else 1)
         for job in wf["jobs"].values()
@@ -716,7 +716,7 @@ def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity() -> None:
     assert win_jobs == 1
 
     review_shards = {str(it["shard"]) for it in matrix_items if it["module"] == "review"}
-    assert review_shards == {"0/2", "1/2"}
+    assert review_shards == {"0/3", "1/3", "2/3"}
 
     notify = wf["jobs"]["notify-failure"]
     assert notify["permissions"] == {"issues": "write"}
