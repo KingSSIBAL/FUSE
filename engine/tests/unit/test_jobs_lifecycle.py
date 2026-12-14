@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import queue
 import threading
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -770,4 +772,138 @@ def test_f108_cancel_job_returns_true_when_worker_commits_cancel_before_db_check
             assert j.status == "cancelled"
     finally:
         worker_cancelled.set()
+        jm.shutdown()
+
+
+def test_job_manager_active_isolation_pending_store_and_timeouts(temp_project_store: ProjectStore) -> None:
+    """Verify active job ID isolation, _pending_stores/_active_ctx store checks, timeout defaults, and cancel status guards."""
+    st = temp_project_store
+    jm = JobManager()
+    started = threading.Event()
+    release = threading.Event()
+
+    def _hold(_ctx: JobContext) -> None:
+        started.set()
+        release.wait(timeout=5.0)
+
+    try:
+        assert jm._effective_wait_timeout() == 2.0
+        assert JobManager(active_wait_timeout_s=0.15)._effective_wait_timeout() == 0.15
+        assert jm.signal_cancel_flag("missing_job") is False
+
+        jm.submit_job(st, "predict", {}, _hold, job_id="j_mid")
+        assert started.wait(timeout=5.0)
+        assert jm.wait_for_store_idle(st, timeout=0.02) is False
+        assert jm.is_job_id_free("aaa") is True
+        assert jm.is_job_id_free("zzz") is True
+        assert jm.is_job_id_free("j_mid") is False
+        assert jm.is_job_tracked("aaa") is False
+        assert jm.is_job_tracked("zzz") is False
+        assert jm.is_job_tracked("j_mid") is True
+        assert jm.cancel_job("aaa") is False
+        assert jm.cancel_job("zzz") is False
+
+        jm._cleanup_active("aaa")
+        jm._cleanup_active("zzz")
+        jm._cleanup_active("j_mid", threading.Event())
+        assert jm.is_job_tracked("j_mid") is True
+        assert jm.has_store_jobs(st) is True
+
+        release.set()
+        assert jm.wait_for_job_idle("j_mid", timeout=5.0)
+
+        with jm._reserve_id("j_pend_only", st):
+            assert jm.has_store_jobs(st) is True
+        assert jm.has_store_jobs(st) is False
+
+        fake_ctx = SimpleNamespace(job_id="j_ctx_only", store=st, cancel=lambda: None)
+        jm._active_context = fake_ctx
+        assert jm.has_store_jobs(st) is True
+        assert jm.cancel_store_jobs(st, timeout=0.02) is False
+        jm._active_context = None
+
+        jm._job_stores["j_failed_db"] = st
+        jm._cancel_events["j_failed_db"] = threading.Event()
+        with (
+            patch.object(manager_mod, "_cancel_in_db", return_value=(False, "predict", 0.5, False)),
+            patch.object(manager_mod, "_job_status_in_db", return_value="failed"),
+        ):
+            assert jm.cancel_job("j_failed_db") is False
+    finally:
+        release.set()
+        jm.shutdown()
+
+
+def test_job_manager_permanent_shutdown_reset_worker_empty_timeout_and_duck_store(
+    temp_project_store: ProjectStore,
+) -> None:
+    """Verify shutdown(permanent=True)/reset(), _worker_loop Empty continue + empty-jid break, resume progress reset, and duck-typed store."""
+    work_q: queue.Queue[Any] = queue.Queue()
+    jm = JobManager(work_queue=work_q)
+    st = temp_project_store
+    st_duck = SimpleNamespace(
+        project_dir=st.project_dir,
+        in_memory=False,
+        logs_dir=st.logs_dir,
+        governor=st.governor,
+        get_sqlite_session=st.get_sqlite_session,
+        apply_governor_limits=st.apply_governor_limits,
+        clean_orphan_spills=st.clean_orphan_spills,
+    )
+    try:
+        jm.submit_job(st_duck, "predict", {}, lambda _c: None, job_id="j_duck")  # type: ignore[arg-type]
+        assert jm.wait_for_job_idle("j_duck", timeout=5.0)
+
+        with st.get_sqlite_session() as s:
+            j = s.get(Job, "j_duck")
+            assert j is not None
+            j.status = "failed"
+            j.progress = 0.65
+            s.commit()
+
+        with (
+            patch("fused_engine.jobs.manager._resolve_runner", return_value=lambda _c: None),
+            patch.object(jm, "_enqueue", return_value="j_duck"),
+        ):
+            jm.resume_job(st, "j_duck")
+        with st.get_sqlite_session() as s:
+            j_res = s.get(Job, "j_duck")
+            assert j_res is not None
+            assert j_res.progress == 0.0
+
+        jm.shutdown(permanent=True)
+        with pytest.raises(FuseProblemError) as exc_perm:
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_perm_blocked")
+        assert exc_perm.value.status_code == 409
+        assert exc_perm.value.code == "JOB_WORKER_SHUTTING_DOWN"
+
+        jm.reset()
+        ran: list[str] = []
+        stop_ev = threading.Event()
+        calls = [0]
+
+        def _q_get(timeout: float = 0.2) -> Any:
+            calls[0] += 1
+            if calls[0] == 1:
+                raise queue.Empty
+            if calls[0] == 2:
+                return ("j_loop_ok", lambda _c: ran.append("ok"), st, threading.Event())
+            return ("", lambda _c: None, st, threading.Event())
+
+        with (
+            patch.object(work_q, "get", side_effect=_q_get),
+            patch.object(jm, "_run_worker_item", side_effect=lambda jid, _r, _s, _e: ran.append(jid)),
+        ):
+            jm._worker_loop(stop_ev)
+        assert ran == ["j_loop_ok"]
+
+        ev_null = threading.Event()
+        work_q.put(("", lambda _c: None, st, threading.Event()))
+        work_q.put(("j_null_store", lambda _c: None, None, ev_null))
+        drained: list[Any] = jm._drain_pending_queue()
+        assert drained == [("j_null_store", None, ev_null)]
+        work_q.put(("j_null_store2", lambda _c: None, None, ev_null))
+        jm._cancel_drained_queue()
+        assert ev_null.is_set() is True
+    finally:
         jm.shutdown()
