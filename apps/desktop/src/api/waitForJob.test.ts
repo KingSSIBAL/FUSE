@@ -667,16 +667,22 @@ describe('waitForJob ensureFresh rerunAfterFlight & mid-poll cancellation', () =
     expect(calls).toBe(2);
 
     calls = 0;
-    let cancelAfterFirst = false;
+    let cancelledMid = false;
+    registerJobWatcher(() => () => {});
     vi.spyOn(client, 'requestRaw').mockImplementation(async () => {
       calls += 1;
-      cancelAfterFirst = true;
       return { data: { status: 'running' }, status: 200, headers: new Headers() } as never;
     });
-    const pMidCancel = waitForJob(client, 'job_mid_cancel', () => cancelAfterFirst, 50);
-    await vi.advanceTimersByTimeAsync(50);
+    const pMidCancel = waitForJob(client, 'job_mid_cancel', () => cancelledMid, 500);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    cancelledMid = true;
+    const sseMidCancel = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
     expect(await pMidCancel).toBeUndefined();
     expect(calls).toBe(1);
+    sseMidCancel.stop();
+    sseMidCancel.closeStream();
   });
 });
 
@@ -756,15 +762,18 @@ describe('waitForJob SSE toggle polling, null watcher & nullish payload guards',
     calls = 0;
     vi.spyOn(client, 'requestRaw').mockImplementation(async () => {
       calls += 1;
-      if (calls === 1) return { data: { status: 'running' }, status: 200, headers: new Headers() } as never;
+      if (calls <= 2) return { data: { status: 'running' }, status: 200, headers: new Headers() } as never;
       return { data: { status: 'done', stillPolled: true }, status: 200, headers: new Headers() } as never;
     });
     const pNullMidSse = waitForJob(client, 'job_null_mid_sse', () => false, 50);
+    await vi.advanceTimersByTimeAsync(0);
     expect(calls).toBe(1);
     const sseMid = openFakeGlobalSse();
-    await vi.advanceTimersByTimeAsync(50);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(100);
     expect(await pNullMidSse).toEqual({ status: 'done', stillPolled: true });
-    expect(calls).toBe(2);
+    expect(calls).toBe(3);
     sseMid.stop();
     sseMid.closeStream();
   });
