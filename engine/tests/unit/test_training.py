@@ -3837,3 +3837,390 @@ def test_holdout_benchmark_mutant_kills(t_store: ProjectStore, tmp_path: Path, m
         JobContext("j_hbm_mk", "holdout_benchmark", {"label_set_id": "ls_ho_mk"}, t_store, threading.Event())
     )
     assert seen_blocked_srcs[-1] == "blocked_pairs"
+
+
+def test_training_runner_quarantine_and_u_mutant_kills(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving quarantine, u-estimation, and save-model mutants in training_runner.py."""
+    import fused_engine.training.training_runner as tr_runner
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_tr (rec_id INT, id INT, fn VARCHAR); INSERT INTO src_tr VALUES (1, 10, 'Ada'), (2, 20, 'Ada')"
+    )
+    with t_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_gold", name="Gold", kind="gold"))
+        s.commit()
+    tr_mod.validate_training_params({"kind": "retrain_round", "label_set_id": "ls_gold"}, t_store)
+    assert tr_runner._resolve_em_proportion(1, {"record_sample_proportion": 0.5}) == 1.0
+
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "tr"}],
+            "unique_id_column_name": "rec_id",
+            "blocking": ["l.fn = r.fn"],
+            "comparisons": [_exact("fn")],
+        }
+    )
+    seen_val_flags: list[bool] = []
+    seen_uid_cols: list[str] = []
+
+    def _spy_create(*args: Any, **kwargs: Any) -> Any:
+        seen_val_flags.append(bool(kwargs.get("validate_settings")))
+        seen_uid_cols.append(str((kwargs.get("settings") or {}).get("unique_id_column_name") or ""))
+        return create_splink_linker(*args, **kwargs)
+
+    monkeypatch.setattr("fused_engine.training.training_runner.create_splink_linker", _spy_create)
+    ctx_em = _run_job(t_store, "j_tr_mk1", "train_em", {"kind": "em"})
+    assert seen_val_flags == [False]
+    assert seen_uid_cols == ["rec_id"]
+    assert ctx_em.is_checkpoint_done("init", "0")
+
+    seen_u_mps: list[int] = []
+
+    def _spy_u(_lnk: Any, **kw: Any) -> None:
+        seen_u_mps.append(int(kw["max_pairs"]))
+
+    monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _spy_u)
+    _run_job(t_store, "j_u_mp1", "train_u", {"kind": "".join(["u"]), "max_pairs": 123})
+    _run_job(t_store, "j_u_mp2", "train_em", {"kind": "unsupervised", "max_pairs": 123})
+    assert seen_u_mps == [123, 5_000_000]
+
+    lnk_s = create_splink_linker(
+        con,
+        {"tr": "src_tr"},
+        {"link_type": "dedupe_only", "comparisons": [_exact("fn")]},
+        t_store.temp_dir,
+        validate_settings=False,
+    )
+    tr_runner._save_trained_model(
+        ctx_em,
+        con,
+        t_store,
+        lnk_s,
+        {"tr": "src_tr"},
+        [],
+        {
+            "link_type": "dedupe_only",
+            "blocking_rules_to_generate_predictions": ["l.fn = r.fn"],
+            "comparisons": [_exact("fn")],
+        },
+        {},
+        "em",
+        42,
+        {},
+        tmp_path / "ckpt_s.json",
+    )
+    with t_store.get_sqlite_session() as s:
+        mv_last = s.scalars(select(ModelVersion).order_by(ModelVersion.created_at.desc())).first()
+        assert mv_last is not None
+        assert mv_last.blocking_hash != "initial"
+
+
+def test_training_runner_prior_stage_mutant_kills(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving _run_prior_stage mutants in training_runner.py."""
+    import fused_engine.training.training_runner as tr_runner
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_pr (rec_id INT, fn VARCHAR); INSERT INTO src_pr VALUES (1, 'Ada'), (2, 'Ada')")
+    prior_calls: list[dict[str, Any]] = []
+
+    def _spy_prior(**kw: Any) -> float:
+        prior_calls.append(kw)
+        return 0.05
+
+    monkeypatch.setattr(splink_training, "estimate_probability_two_random_records_match", _spy_prior)
+    ctx_p = JobContext("j_pr_mk", "train_prior", {}, t_store, threading.Event())
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_pr_mk", kind="train_prior", status="running", params_json={}))
+        s.commit()
+    ckpt_p = tmp_path / "ckpt_p.json"
+    saved_p: dict[str, Any] = {}
+    tr_runner._run_prior_stage(
+        ctx_p,
+        con,
+        {"tr": "src_pr"},
+        {"deterministic_matching_rules": ["l.fn = r.fn"]},
+        {},
+        "".join(["u"]),
+        "dedupe_only",
+        "rec_id",
+        42,
+        saved_p,
+        ckpt_p,
+    )
+    assert prior_calls == []
+    tr_runner._run_prior_stage(
+        ctx_p,
+        con,
+        {"tr": "src_pr"},
+        {"deterministic_matching_rules": ["l.fn = r.fn"]},
+        {},
+        "x_em",
+        "dedupe_only",
+        "rec_id",
+        42,
+        {},
+        ckpt_p,
+    )
+    assert len(prior_calls) == 1
+    prior_calls.clear()
+    tr_runner._run_prior_stage(
+        ctx_p,
+        con,
+        {"tr": "src_pr"},
+        {},
+        {"recall": 0.9},
+        "".join(["prior"]),
+        "dedupe_only",
+        "rec_id",
+        42,
+        saved_p,
+        ckpt_p,
+    )
+    assert len(prior_calls) == 1
+    assert prior_calls[0]["recall"] == pytest.approx(0.9)
+    assert ckpt_p.is_file()
+    prior_calls.clear()
+    tr_runner._run_prior_stage(ctx_p, con, {"tr": "src_pr"}, {}, {}, "em", "dedupe_only", "rec_id", 42, {}, ckpt_p)
+    assert prior_calls == []
+
+    ctx_u_done = JobContext("j_u_done", "train_u", {}, t_store, threading.Event())
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_u_done", kind="train_u", status="running", params_json={}))
+        s.commit()
+    ctx_u_done.record_checkpoint(step="prior", chunk_key="0", output_path="", row_count=0, duration_ms=0, status="done")
+    tr_runner._run_prior_stage(
+        ctx_u_done, con, {"tr": "src_pr"}, {}, {}, "u", "dedupe_only", "rec_id", 42, {}, tmp_path / "ckpt_u.json"
+    )
+
+
+def test_model_registry_and_param_diffs_mutant_kills(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in model_registry.py and param_diffs.py."""
+    from types import SimpleNamespace
+
+    from sqlalchemy import text
+
+    import fused_engine.training.model_registry as mr_mod
+    import fused_engine.training.param_diffs as pm_mod
+    from fused_engine.storage.models import Meta
+
+    assert mr_mod._version_dir_candidates("v1") == ["v1", "v0001"]
+    cfg_box: dict[str, Any] = {"seed": 1}
+    fake_store = SimpleNamespace(read_config=lambda: dict(cfg_box), write_config=lambda c: cfg_box.update(c))
+    assert (
+        mr_mod._update_store_active_model(fake_store, "v2", "bh2", has_target_pdir=True)["active_model_version"]  # type: ignore[arg-type]
+        == "v2"
+    )
+    lvl_c: dict[str, Any] = {"m_probability": None, "u_probability": 0.0}
+    mr_mod._clamp_level_probs(lvl_c)
+    assert lvl_c["u_probability"] == 1e-6
+    assert mr_mod._resolve_ckpt_dir(t_store) == t_store.cache_dir / "checkpoints"
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_mr (unique_id INT, fn VARCHAR); INSERT INTO src_mr VALUES (1, 'Ada'), (2, 'Ada')")
+    assert mr_mod._model_blocking_hash(con, {"mr": "src_mr"}, rules=["l.fn = r.fn"]) != "initial"
+
+    with t_store.get_sqlite_session() as s:
+        mv1 = mr_mod.save_model_version(
+            s, t_store, {"comparisons": [_exact("fn")]}, {"applied": True, "blocking_hash": "bh_mr"}
+        )
+        mv2 = mr_mod.save_model_version(
+            s, t_store, {"comparisons": [_exact("fn")]}, {"applied": False, "blocking_hash": "bh_mr2"}
+        )
+        assert t_store.read_config().get("active_model_version") == mv1.version
+        assert s.get(Meta, 1) is not None
+        s.execute(text("UPDATE meta SET draft_config_json = '{\"ext_flag\": 9}' WHERE id = 1"))
+        assert mr_mod._stage_active_model_config(s, t_store, mv2)["ext_flag"] == 9
+        orig_commit = s.commit
+        flaky = {"n": 0}
+
+        def _flaky_commit() -> None:
+            flaky["n"] += 1
+            if flaky["n"] == 1:
+                raise OperationalError("COMMIT", {}, Exception("database is locked"))
+            orig_commit()
+
+        monkeypatch.setattr(s, "commit", _flaky_commit)
+        mr_mod._activate_target(s, t_store, mv2)
+        assert flaky["n"] >= 2
+        mr_mod._sync_activated_store(t_store, target=mv2)
+        mr_mod._write_model_artifacts(t_store, mv2, {"comparisons": []}, s_ver="5.0.0")
+        mr_mod._finish_job(JobContext("j_fin", "train_em", {}, t_store, threading.Event()), store=t_store)
+
+    assert pm_mod._finite_prob(0.1234567891) == 0.123456789
+    assert pm_mod._bayes_weight(0.9, 0.1) == 3.1699
+    assert pm_mod._level_key_and_label({}, 1)[1] == "Level 2"
+    diff = pm_mod.compute_model_parameter_diffs(
+        {
+            "probability_two_random_records_match": 0.123456789,
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {
+                            "sql_condition": "l.fn = r.fn",
+                            "label_for_charts": "Exact",
+                            "m_probability": 0.123456789,
+                            "u_probability": 0.05,
+                        }
+                    ],
+                }
+            ],
+        },
+        {
+            "probability_two_random_records_match": 0.234567891,
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [{"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.5}],
+                }
+            ],
+        },
+    )
+    assert diff["probability_two_random_records_match"]["right"] == 0.234567891
+    assert diff["comparisons"][0]["levels"][0]["label"] == "Exact"
+    diff_m = pm_mod.compute_model_parameter_diffs(
+        {
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {"sql_condition": "l.fn = r.fn", "m_probability": 0.111111111, "u_probability": 0.05}
+                    ],
+                }
+            ]
+        },
+        {
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {"sql_condition": "l.fn = r.fn", "m_probability": 0.222222229, "u_probability": 0.05}
+                    ],
+                }
+            ]
+        },
+    )
+    assert diff_m["comparisons"][0]["levels"][0]["m_delta"] == 0.111111118
+
+
+def test_tf_and_holdout_benchmark_mutant_kills(
+    t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving mutants in tf_and_rules.py and holdout_benchmark.py."""
+    from types import SimpleNamespace
+
+    import fused_engine.training.holdout_benchmark as hb_mod
+    import fused_engine.training.model_registry as mr_mod
+    import fused_engine.training.tf_and_rules as tf_mod
+    from fused_engine.storage.models import ReviewRound
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_mr (unique_id INT, fn VARCHAR); INSERT INTO src_mr VALUES (1, 'Ada'), (2, 'Ada')")
+    assert tf_mod._table_avail_cols(con, ["src_mr"]) == {"unique_id", "fn"}
+    assert tf_mod._linker_input_column_map(
+        con,
+        SimpleNamespace(
+            _input_tables_dict={
+                "a": SimpleNamespace(physical_name="src_mr"),
+                "b": SimpleNamespace(physical_name="nonexistent_mr"),
+            }
+        ),
+    ) == {"unique_id": "unique_id", "fn": "fn"}
+    orig_lv = {"sql_condition": "l.fn = r.fn"}
+    tf_mod._apply_tf_column_overrides([{"output_column_name": "fn", "comparison_levels": [orig_lv]}], ["fn"])
+    assert "tf_adjustment" not in orig_lv
+
+    monkeypatch.setattr(tr_mod, "materialize_tf_tables", _raiser(RuntimeError("tf fail")))
+    lnk_tf = create_splink_linker(
+        con,
+        {"mr": "src_mr"},
+        {"link_type": "dedupe_only", "comparisons": [_exact("fn")]},
+        t_store.temp_dir,
+        validate_settings=False,
+    )
+    assert (
+        tf_mod._materialize_tf_tables(
+            con,
+            t_store,
+            lnk_tf,
+            {"mr": "src_mr"},
+            {"comparisons": [_exact("fn")]},
+            {"materialize_tf_tables": 0, "tf_adjustment_columns": ["fn"]},
+        )
+        == []
+    )
+
+    bad_dir = tmp_path / "bad_pqs"
+    bad_dir.mkdir(parents=True, exist_ok=True)
+    (bad_dir / "bad.tmp.parquet").write_bytes(b"bad")
+    (bad_dir / "sub.parquet").mkdir(parents=True, exist_ok=True)
+    assert hb_mod._valid_parquets_in_dir(bad_dir) == []
+    assert hb_mod._resolve_stripped_seen_side("default", "zeta:1", {"zeta"}) == ("zeta", "1")
+    assert hb_mod._fallback_cfg_source_count({"table": "t"}, "k", lambda _n: -1) is None
+
+    bhash_ho = "bh_ho_disk"
+    for sub, fn in (("blocked", "b1.parquet"), ("scored/v1", "s1.parquet")):
+        p = t_store.pairs_dir / bhash_ho / sub
+        p.mkdir(parents=True, exist_ok=True)
+        pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2], "match_weight": [1.0]}), p / fn)
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "mr"}],
+            "blocking": ["l.fn = r.fn"],
+            "active_blocking_hash": bhash_ho,
+        }
+    )
+    with t_store.get_sqlite_session() as s:
+        mv_d = mr_mod.save_model_version(
+            s, t_store, {"comparisons": [_exact("fn")]}, {"applied": True, "blocking_hash": bhash_ho}
+        )
+        s.add_all(
+            [LabelSet(id="ls_hb_g", name="Gold", kind="gold"), LabelSet(id="ls_hb_ho", name="HO", kind="holdout")]
+        )
+        s.flush()
+        s.add(
+            Label(
+                id="l_hb_g",
+                label_set_id="ls_hb_g",
+                uid_l="1",
+                uid_r="2",
+                src_l="mr",
+                src_r="mr",
+                clerical_match_score=1.0,
+                reviewer="qa",
+                queue_source="al",
+            )
+        )
+        s.add(
+            ReviewRound(
+                id="rr_hb_act",
+                label_set_id="ls_hb_g",
+                model_in_version=mv_d.version,
+                status="active",
+                record_ids_json=["mr:::3:::mr:::4"],
+            )
+        )
+        s.commit()
+        _, bf, sf = hb_mod.discover_holdout_pair_files(con, t_store, mv_d, {"active_blocking_hash": bhash_ho})
+        assert len(bf) == 1
+        assert len(sf) == 1
+    seen_ho = hb_mod._collect_non_holdout_seen_pairs(t_store, "mr")
+    assert ("mr", "1", "mr", "2") in seen_ho
+    assert ("mr", "3", "mr", "4") in seen_ho
+
+    seen_s_src: list[Any] = []
+    monkeypatch.setattr(tr_mod, "discover_holdout_pair_files", lambda *_a: (bhash_ho, bf, sf))
+    monkeypatch.setattr(
+        tr_mod, "persist_holdout_sample_round", lambda _c, _s, **kw: seen_s_src.append(kw["scored_src"])
+    )
+    hb_mod.run_holdout_benchmark_job(
+        JobContext("j_hb_sf", "holdout_benchmark", {"label_set_id": "ls_hb_ho"}, t_store, threading.Event())
+    )
+    assert seen_s_src == [sf]
