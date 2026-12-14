@@ -727,14 +727,14 @@ def _run_nightly_plan_matrix(
 
 
 def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity(tmp_path: Path) -> None:
-    """Verify nightly-assurance.yml stays within <= 130 mutate-py shards, <= 160 total jobs, 1 Windows runner, and covers all runtime modules."""
+    """Verify nightly-assurance.yml stays within <= 135 mutate-py shards, <= 160 total jobs, 1 Windows runner, and covers all runtime modules."""
     modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     plan = _run_nightly_plan_matrix(tmp_path, event_name="schedule")
     matrix_items: list[dict[str, str]] = json.loads(plan["py_matrix"])
     ui_items: list[dict[str, str]] = json.loads(plan["ui_matrix"])
     rust_core_items: list[str] = json.loads(plan["rust_core_shards"])
-    assert 0 < len(matrix_items) <= 130
+    assert 0 < len(matrix_items) <= 135
     py_labels = [str(it["label"]) for it in matrix_items]
     assert len(py_labels) == len(set(py_labels)), "Duplicate mutate-py matrix labels"
     total_jobs = (

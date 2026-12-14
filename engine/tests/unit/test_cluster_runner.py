@@ -28,7 +28,7 @@ from fused_engine.jobs.context import CancellableCursor, JobCancelledException, 
 from fused_engine.schemas import ClusterRequest
 from fused_engine.splink_layer import training as splink_training
 from fused_engine.splink_layer.tf import materialize_tf_tables
-from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion, ReviewRound
+from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, Meta, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
 
 
@@ -792,7 +792,7 @@ def test_persist_clusters_and_bridge_resolutions_retry_on_sqlite_busy(
 
         def _flaky_uow(key: str) -> Any:
             attempts[key] += 1
-            if attempts[key] == 1:
+            if (key == "clusters" and attempts[key] in {1, 3}) or (key != "clusters" and attempts[key] == 1):
                 raise sqlite3.OperationalError("database is locked")
             return orig_uow()
 
@@ -814,12 +814,15 @@ def test_persist_clusters_and_bridge_resolutions_retry_on_sqlite_busy(
         finally:
             con.close()
 
-        assert attempts == {"clusters": 2, "bridges": 2}
+        assert attempts == {"clusters": 4, "bridges": 2}
         with st.get_sqlite_session() as s:
             mv = s.get(ModelVersion, "v1")
             assert mv is not None
             assert mv.threshold_weight == pytest.approx(2.75)
             assert mv.metrics_json["cluster_metrics"]["total_clusters"] == 1
+            meta = s.get(Meta, 1)
+            assert meta is not None
+            assert meta.table_counts_json["clusters_v1"] == 1
             br_rows = s.scalars(select(BridgeResolution)).all()
             assert len(br_rows) == 1
             assert br_rows[0].uid == "u9"
