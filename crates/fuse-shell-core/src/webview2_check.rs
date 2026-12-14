@@ -134,6 +134,7 @@ fn is_valid_system_root(raw: &str) -> bool {
         && !crate::diagnostics::is_unc_path(path)
         && is_local_windows_drive_root(raw)
         && (!cfg!(windows) || path.is_absolute())
+        && !raw.split(['\\', '/']).any(|seg| seg == "..")
         && !path
             .components()
             .any(|c| matches!(c, std::path::Component::ParentDir))
@@ -396,6 +397,7 @@ mod tests {
             r".\planted",
             "Windows",
             r"C:\Windows\..\evil",
+            "C:/Windows/../evil",
         ] {
             let fallback = resolve_system_binary_with(Some(rejected), &["System32", "reg.exe"]);
             assert_eq!(
