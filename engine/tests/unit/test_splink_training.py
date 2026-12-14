@@ -7,7 +7,7 @@ import random
 import tempfile
 import threading
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -2861,3 +2861,506 @@ def test_f014_match_weights_histogram_filters_nan_and_inf(ephemeral_duckdb_con: 
     )
     with pytest.raises(ValueError, match="zero non-null match weights"):
         training.generate_splink_match_weights_histogram(con, "mwh_only_nonfinite")
+
+
+def test_em_prior_uid_denom_cleanup_and_validation_boundaries(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill prior.py mutants across UID resolution, _prior_candidate_denom, relation targets, validation, and cleanup."""
+    from fused_engine.splink_layer.em import prior as em_prior
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE p_id (id INT, surname VARCHAR); INSERT INTO p_id VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones'); "
+        "CREATE TABLE p_key (person_key INT, email VARCHAR); INSERT INTO p_key VALUES (1, 'a@x'), (2, 'a@x'), (3, 'b@x'); "
+        "CREATE TABLE p_rec (city VARCHAR, rec_num INT); INSERT INTO p_rec VALUES ('NY', 1), ('NY', 2), ('LA', 3); "
+        "CREATE TABLE p_only_uid (unique_id INT); INSERT INTO p_only_uid VALUES (1), (2); "
+        "CREATE TABLE p_no_uid (fn VARCHAR); INSERT INTO p_no_uid VALUES ('Alice'), ('Alice'), ('Bob'); "
+        "CREATE TABLE p_empty (unique_id INT, fn VARCHAR); "
+        "CREATE TABLE p_csrc1 (unique_id INT, custom_src VARCHAR, fn VARCHAR); INSERT INTO p_csrc1 VALUES (1, 's1', 'Alice'), (2, 's1', 'Bob'); "
+        "CREATE TABLE p_csrc2 (unique_id INT, custom_src VARCHAR, fn VARCHAR); INSERT INTO p_csrc2 VALUES (10, 's2', 'Alice'), (20, 's2', 'Carol'); "
+        "CREATE TABLE p_partial_uid1 (unique_id INT, fn VARCHAR); INSERT INTO p_partial_uid1 VALUES (1, 'Ada'), (2, 'Bob'); "
+        "CREATE TABLE p_partial_uid2 (other_id INT, fn VARCHAR); INSERT INTO p_partial_uid2 VALUES (10, 'Ada'), (20, 'Carol');"
+    )
+
+    assert em_prior._prior_candidate_denom([2, 3, 4], "link_only") == 26
+    assert em_prior._prior_candidate_denom([5], "dedupe_only") == 10
+    assert em_prior._prior_candidate_denom([1], "dedupe_only") == 0
+    assert em_prior._count_target_rows(con, con.sql("SELECT 1 AS a WHERE 1=0")) == 0
+    assert em_prior._count_target_rows(con, "p_empty") == 0
+
+    assert training.estimate_probability_two_random_records_match(con, "p_id") == pytest.approx(1.0 / 3.0)
+    assert training.estimate_probability_two_random_records_match(con, "p_key") == pytest.approx(1.0 / 3.0)
+    assert training.estimate_probability_two_random_records_match(
+        con, "p_rec", cfg={"unique_id_column_name": "rec_num"}
+    ) == pytest.approx(1.0 / 3.0)
+    assert training.estimate_probability_two_random_records_match(con, "p_only_uid") == pytest.approx(1e-9, abs=1e-15)
+    assert training.estimate_probability_two_random_records_match(con, "p_no_uid", "l.fn = r.fn") == pytest.approx(
+        1.0 / 3.0
+    )
+    assert training.estimate_probability_two_random_records_match(
+        con, "p_no_uid", "l.fn = r.fn", input_tables={"a": "p_no_uid", "b": "p_empty"}, link_type="link_and_dedupe"
+    ) == pytest.approx(1.0 / 3.0)
+    assert training.estimate_probability_two_random_records_match(
+        con,
+        "p_csrc1",
+        "l.fn = r.fn",
+        input_tables=["p_csrc1", "p_csrc2"],
+        link_type="link_and_dedupe",
+        cfg={"source_dataset_column_name": "custom_src"},
+    ) == pytest.approx(1.0 / 6.0)
+    assert training.estimate_probability_two_random_records_match(
+        con,
+        "p_partial_uid1",
+        "l.fn = r.fn",
+        input_tables={"a": "p_partial_uid1", "b": "p_partial_uid2"},
+        link_type="link_only",
+    ) == pytest.approx(0.25)
+    rel_only = con.sql("SELECT 'Alice' AS fn UNION ALL SELECT 'Alice' AS fn UNION ALL SELECT 'Bob' AS fn")
+    _, rel_tgt, _ = em_prior._build_prior_targets(con, "p_no_uid", ["fn"], {"fn": "fn"}, {}, {"r": rel_only})
+    assert "_prior" in rel_tgt
+
+    with pytest.raises(ValueError, match="Failed to query table"):
+        training.estimate_probability_two_random_records_match(con, "missing_prior_tbl")
+    with pytest.raises(ValueError, match="Failed to query table"):
+        training.estimate_probability_two_random_records_match(
+            con, "p_id", input_tables={"a": "p_id", "b": "missing_prior_tbl"}
+        )
+    with pytest.raises(ValueError, match="contains 0 records"):
+        training.estimate_probability_two_random_records_match(con, "p_empty")
+    for bad_r in (0.0, -0.1, 1.1):
+        with pytest.raises(ValueError, match="recall"):
+            training.estimate_probability_two_random_records_match(con, "p_id", recall=bad_r)
+        with pytest.raises(ValueError, match="record_sample_proportion"):
+            training.estimate_probability_two_random_records_match(con, "p_id", record_sample_proportion=bad_r)
+
+    fake_lnk = SimpleNamespace(
+        _settings_obj=SimpleNamespace(as_dict=lambda: {"probability_two_random_records_match": float("nan")})
+    )
+    monkeypatch.setattr(
+        em_prior,
+        "create_splink_linker",
+        lambda *_a, **_k: SimpleNamespace(
+            _settings_obj=SimpleNamespace(as_dict=lambda: {"probability_two_random_records_match": float("nan")}),
+            training=SimpleNamespace(estimate_probability_two_random_records_match=lambda *_a2, **_k2: None),
+            _input_tables_dict={},
+            _db_api=SimpleNamespace(_created_tables=set()),
+            _intermediate_table_cache={},
+        ),
+    )
+    del fake_lnk
+    assert em_prior._run_prior_linker_estimate(con, "p_id", "dedupe_only", "id", [], 1.0, 1.0)[1] == pytest.approx(
+        0.0001
+    )
+
+
+def test_em_blocking_analysis_where_formatting_and_multilink_boundaries(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Kill blocking_analysis.py mutants across empty rules, UID resolution, _format_table_where, and 2/3/4-source blocks."""
+    from fused_engine.splink_layer.em import blocking_analysis as em_ba
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ba_u (Unique_ID INT, fn VARCHAR, a VARCHAR, b VARCHAR); "
+        "INSERT INTO ba_u VALUES (1, 'Alice', 'X', 'P'), (2, 'Alice', 'X', 'P'), (3, 'Bob', 'Y', 'Q'); "
+        "CREATE TABLE ba_r (custom_pk INT, fn VARCHAR, a VARCHAR, b VARCHAR); "
+        "INSERT INTO ba_r VALUES (10, 'Alice', 'X', 'P'), (20, 'Carol', 'Z', 'R'); "
+        "CREATE TABLE ml4_a (unique_id INT, a VARCHAR, b VARCHAR, tags VARCHAR[]); "
+        "INSERT INTO ml4_a VALUES (1, 'K', 'nope', ['t1']), (2, 'K', 'nope', ['t1']); "
+        "CREATE TABLE ml4_b (unique_id INT, a VARCHAR, b VARCHAR, tags VARCHAR[]); "
+        "INSERT INTO ml4_b VALUES (10, 'K', 'K', ['t1']), (11, 'K', 'y', ['t1']); "
+        "CREATE TABLE ml4_c (unique_id INT, a VARCHAR, b VARCHAR, tags VARCHAR[]); "
+        "INSERT INTO ml4_c VALUES (20, 'z', 'K', ['t1']), (21, 'K', 'K', ['t2']); "
+        "CREATE TABLE ml4_d (unique_id INT, a VARCHAR, b VARCHAR, tags VARCHAR[]); "
+        "INSERT INTO ml4_d VALUES (30, 'nope', 'K', ['t1']);"
+    )
+
+    assert training.count_splink_comparisons_from_blocking_rules(con, ["ba_u"], ["", "   "]) == []
+    c_single_link = training.count_splink_comparisons_from_blocking_rules(
+        con, ["ba_u"], ["l.fn = r.fn"], link_type="link"
+    )
+    c_fuse_uid = training.count_splink_comparisons_from_blocking_rules(
+        con, ["ba_u"], ["l.fn = r.fn"], unique_id_col="__fuse_uid"
+    )
+    c_cfg_uid = training.count_splink_comparisons_from_blocking_rules(
+        con, ["ba_r"], ["l.fn = r.fn"], cfg={"unique_id_col": "custom_pk"}
+    )
+    assert c_single_link[0]["marginal_comparison_count"] == 1
+    assert c_fuse_uid[0]["marginal_comparison_count"] == 1
+    assert c_cfg_uid[0]["marginal_comparison_count"] == 0
+
+    t_cols = {"unique_id", "firstname", "a", "b"}
+    assert em_ba._format_table_where("", t_cols) == "1=1"
+    assert em_ba._format_table_where("   ", t_cols) == "1=1"
+    assert em_ba._format_table_where("(((", t_cols) == "((("
+    assert em_ba._format_table_where("left.a = 'X' AND right.b = 'Y'", t_cols, t_idx=0, multi=True) == "a = 'X'"
+    assert em_ba._format_table_where("left.a = 'X' AND right.b = 'Y'", t_cols, t_idx=1, multi=True) == "b = 'Y'"
+    assert (
+        em_ba._format_table_where("FirstName_l = 'Alice' AND FirstName_r = 'Bob'", t_cols, t_idx=2, multi=True)
+        == "FirstName = 'Alice' AND FirstName = 'Bob'"
+    )
+    assert em_ba._combine_side_wheres("l.a = 'X'", t_cols, frozenset({"l"})) == "a = 'X'"
+    assert (
+        em_ba._combine_side_wheres("l.a = 'X' AND r.b = 'Y'", t_cols, frozenset({"l", "r"}))
+        == "((a = 'X') OR (b = 'Y'))"
+    )
+    assert em_ba._combine_side_wheres("l.a = 'X' AND r.missing = 'Y'", t_cols, frozenset({"l", "r"})) == "1=1"
+
+    b4 = training.compute_splink_n_largest_blocks(
+        con,
+        ["ml4_a", "ml4_b", "ml4_c", "ml4_d"],
+        "l.a = r.b AND array_has_any(l.tags, r.tags)",
+        "l.a != 'bad' AND r.b != 'bad'",
+        1,
+        link_type="link_only",
+        n_largest=1,
+    )
+    b3_multi_key = training.compute_splink_n_largest_blocks(
+        con, ["ml4_a", "ml4_b", "ml4_c"], "l.a = r.a AND l.b = r.b", "1=1", 2, link_type="link_only", n_largest=1
+    )
+    b2_link = training.compute_splink_n_largest_blocks(
+        con, ["ba_u", "ba_r"], "l.fn = r.fn", "l.a = 'X' AND r.b = 'P'", 1, link_type="link_only"
+    )
+    b2_ld = training.compute_splink_n_largest_blocks(
+        con, ["ba_u", "ba_r"], "l.fn = r.fn", "1=1", 1, link_type="link_and_dedupe"
+    )
+    b1_lim = training.compute_splink_n_largest_blocks(
+        con, "ba_u", "l.fn = r.fn", "1=1", 0, link_type="dedupe_only", n_largest=1
+    )
+    b_empty = training.compute_splink_n_largest_blocks(con, "ba_u", "l.fn = r.fn", "1=0", 1)
+
+    assert b4 == [("K - t1", 6)]
+    assert b3_multi_key == [("K - K", 2)]
+    assert b2_link == [("Alice", 3)]
+    assert b2_ld[0] == ("Alice", 3)
+    assert len(b1_lim) == 1
+    assert b_empty == []
+
+
+def test_em_probabilities_fixed_and_simplex_boundaries() -> None:
+    """Kill probabilities.py mutants across _clamp, _parse_fixed_values, _validate_fixed_levels, and _waterfill_simplex."""
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    eps = em_prob.PROB_EPSILON
+    for bad in (float("nan"), float("inf"), True):
+        with pytest.raises(ValueError, match="finite float"):
+            em_prob._clamp(bad)
+    assert em_prob._clamp(0.0) == eps
+    assert em_prob._clamp(1.0) == pytest.approx(1.0 - eps, abs=1e-15)
+    assert em_prob._clamp(0.5) == 0.5
+
+    lv_exact = cl.ExactMatch("fn").get_comparison("duckdb").comparison_levels[1]
+    assert em_prob._raw_level_prob(lv_exact, "u_probability") == pytest.approx(float(lv_exact.u_probability or 0.0))
+
+    assert (
+        em_prob._parse_fixed_values([SimpleNamespace(_m_probability=1.0, _fix_m_probability=True)], 1, "c")[0][1] == 1.0
+    )
+    assert (
+        em_prob._parse_fixed_values([SimpleNamespace(_m_probability=eps, _fix_m_probability=True)], 2, "c")[0][1] == eps
+    )
+    assert em_prob._parse_fixed_values([SimpleNamespace(_m_probability=1.0 - eps, _fix_m_probability=True)], 2, "c")[0][
+        1
+    ] == pytest.approx(1.0 - eps, abs=1e-15)
+
+    _, _, mass_ok = em_prob._validate_fixed_levels(
+        [SimpleNamespace(_m_probability=1.0 + 5e-10, _fix_m_probability=True)], "c"
+    )
+    assert mass_ok == pytest.approx(1.0, abs=1e-8)
+    _, _, mass_tight = em_prob._validate_fixed_levels(
+        [
+            SimpleNamespace(_m_probability=1.0 - 2 * eps, _fix_m_probability=True),
+            SimpleNamespace(_m_probability=eps),
+            SimpleNamespace(_m_probability=eps),
+        ],
+        "c",
+    )
+    assert mass_tight == pytest.approx(1.0 - 2 * eps, abs=1e-15)
+    with pytest.raises(ValueError, match="insufficient residual mass"):
+        em_prob._validate_fixed_levels(
+            [
+                SimpleNamespace(_m_probability=1.0 - 2 * eps + 1e-8, _fix_m_probability=True),
+                SimpleNamespace(_m_probability=eps),
+                SimpleNamespace(_m_probability=eps),
+            ],
+            "c",
+        )
+
+    assert em_prob._waterfill_simplex([0.0, 0.0], 0.4, 0.1) == pytest.approx([0.2, 0.2])
+    assert em_prob._waterfill_simplex([0.1, 0.9], 1.0, 0.1) == pytest.approx([0.1, 0.9])
+    assert em_prob._any_prob_out_of_bounds([eps, 1.0 - eps]) is False
+    assert em_prob._needs_simplex_project([0.5, 0.5 + 1e-13], 1.0, all_finite=True) is False
+    assert em_prob._needs_simplex_project([0.5, 0.5 + 1e-11], 1.0, all_finite=True) is True
+
+    em_prob._project_level_probs([], "m_probability", 1.0)
+    none_targets: list[dict[str, Any]] = [{"m_probability": None}]
+    em_prob._project_level_probs(none_targets, "m_probability", 1.0)
+    assert none_targets[0]["m_probability"] is None
+    part_targets: list[dict[str, Any]] = [{"m_probability": 0.5}, {"m_probability": None}]
+    em_prob._project_level_probs(part_targets, "m_probability", 1.0)
+    assert [t["m_probability"] for t in part_targets] == pytest.approx([1.0 - eps, eps], abs=1e-12)
+
+
+def test_em_probabilities_clamping_subfloor_and_reconcile(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Kill probabilities.py mutants across _clamp_comparison_levels, _clamp_subfloor_levels, stabilize_em_subfloor, and reconcile."""
+    import splink
+
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    eps = em_prob.PROB_EPSILON
+    u_comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" = "fn_r"', "u_probability": 0.2, "fix_u_probability": True, "m_probability": 0.8},
+            {"sql_condition": 'levenshtein("fn_l", "fn_r") <= 1', "u_probability": 0.1, "m_probability": 0.1},
+            {"sql_condition": "ELSE", "u_probability": 0.3, "m_probability": 0.1},
+        ],
+    }
+    clamped_u = em_prob._clamp_comparison_levels(u_comp)
+    assert clamped_u["comparison_levels"][0]["u_probability"] == pytest.approx(0.2)
+    assert sum(lv["u_probability"] for lv in clamped_u["comparison_levels"]) == pytest.approx(1.0, abs=1e-12)
+    assert em_prob._clamp_comparison_levels({"output_column_name": "x", "comparison_levels": None}) == {
+        "output_column_name": "x",
+        "comparison_levels": None,
+    }
+    sub_exact = {
+        "output_column_name": "x",
+        "comparison_levels": [
+            {"sql_condition": "a", "m_probability": eps},
+            {"sql_condition": "b", "m_probability": 1.0 - eps},
+        ],
+    }
+    assert em_prob._clamp_subfloor_levels(sub_exact) == sub_exact
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE prob_t (unique_id INT, fn VARCHAR); INSERT INTO prob_t VALUES (1, 'A'), (2, 'B');")
+    lnk = predict.create_splink_linker(
+        con, "prob_t", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    assert em_prob.stabilize_em_subfloor(lnk) == (lnk, {}, False)
+    assert em_prob.reconcile_em_session_medians(lnk, {}) is lnk
+    lnk._settings_obj.comparisons[0]._comparison_levels_excluding_null[0].m_probability = 0.95
+    unchanged = em_prob.reconcile_em_session_medians(lnk, {("fn", 0, "m"): [0.95]})
+    assert unchanged is lnk
+    assert ("fn", 0, "m") in _compat.get_carried_em_samples(unchanged)
+
+    # Subfloor stabilize clone path
+    sc_sub = splink.SettingsCreator.from_path_or_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 1e-8, "u_probability": 0.1},
+                        {"sql_condition": "ELSE", "m_probability": 1.0 - 1e-8, "u_probability": 0.9},
+                    ],
+                }
+            ],
+        }
+    )
+    lnk_sub = splink.Linker(
+        splink.DuckDBAPI(connection=con).register(con.table("prob_t"), table_name="prob_sub_r"),
+        settings=sc_sub,
+        validate_settings=False,
+    )
+    lnk_sub._settings_obj.comparisons[0]._comparison_levels_excluding_null[0]._trained_m_probabilities = [
+        {"probability": 1e-8}
+    ]
+    stab_lnk, stab_samples, did_stab = em_prob.stabilize_em_subfloor(lnk_sub)
+    assert did_stab is True
+    assert stab_lnk is not lnk_sub
+    assert ("fn", 0, "m") in stab_samples
+
+
+def test_em_estimation_probe_errors_fallbacks_and_shrinkage(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill estimation.py mutants across probe_em_rule_pair_count, EM exceptions, _chk_lbls, fallback counts, and shrinkage."""
+    from fused_engine.splink_layer.em import estimation as em_est
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE est_a (unique_id INT, fn VARCHAR); INSERT INTO est_a VALUES (1, 'Ada'), (2, 'Ada'), (3, 'Bob'); "
+        "CREATE TABLE est_b (unique_id INT, fn VARCHAR); INSERT INTO est_b VALUES (10, 'Ada'), (20, 'Carol'); "
+        "CREATE TABLE est_lbl (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE, queue_source VARCHAR); "
+        "INSERT INTO est_lbl VALUES (1, 2, 0.5, 'random'), (1, 3, 0.4, 'random'), (2, 3, 1.0, ' Bridge '); "
+        "CREATE TABLE est_low (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); "
+        "INSERT INTO est_low VALUES (1, 3, 0.49), (2, 3, 1.1); "
+        "CREATE TABLE est_empty (unique_id_l INT, unique_id_r INT);"
+    )
+    lnk1 = predict.create_splink_linker(
+        con, "est_a", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    lnk2 = predict.create_splink_linker(
+        con,
+        {"a": "est_a", "b": "est_b"},
+        {"link_type": "link_only", "comparisons": [cl.ExactMatch("fn")]},
+        validate_settings=False,
+    )
+
+    assert (
+        training.probe_em_rule_pair_count(SimpleNamespace(_db_api=None, _input_tables_dict={}), "l.fn = r.fn", 0.1)
+        is None
+    )
+    assert training.probe_em_rule_pair_count(lnk2, "l.fn = r.fn", 0.5) == pytest.approx(2.0)
+    assert training.probe_em_rule_pair_count(lnk1, "l.unique_id = -999 AND r.unique_id = -998", 0.1) == pytest.approx(
+        0.0
+    )
+    assert training.probe_em_rule_pair_count(lnk1, "l.nonexistent_col = r.nonexistent_col", 0.1) is None
+
+    import splink.blocking_analysis as ba
+
+    monkeypatch.setattr(
+        ba,
+        "count_comparisons_from_blocking_rules",
+        lambda *_a, **_k: [{"cumulative_comparison_count": 5.0, "total_possible_comparison_count": 3.0}],
+    )
+    assert training.probe_em_rule_pair_count(lnk1, "l.fn = r.fn", 0.25) == pytest.approx(3.0)
+    monkeypatch.undo()
+
+    training.estimate_u_using_random_sampling(lnk1, max_pairs=0, min_count_per_level=1, num_chunks=2, seed=7)
+    with pytest.raises(ValueError, match="blocking_rule or training_rule"):
+        training.estimate_parameters_using_expectation_maximisation(lnk1)
+    _, lnk_tr = training.estimate_parameters_using_expectation_maximisation(lnk1, training_rule="l.fn = r.fn")
+    assert lnk_tr is lnk1
+
+    _compat.set_carried_em_samples(lnk1, {("fn", 0, "m"): [0.8]})
+    with pytest.raises(ValueError, match="EM training failed"):
+        training.estimate_parameters_using_expectation_maximisation(lnk1, "l.unique_id = -999 AND r.unique_id = -998")
+    assert _compat.get_carried_em_samples(lnk1) == {("fn", 0, "m"): [0.8]}
+
+    monkeypatch.setattr(
+        lnk1.training,
+        "estimate_parameters_using_expectation_maximisation",
+        lambda *_a, **_k: (_ for _ in ()).throw(
+            _compat.SplinkException(
+                "missing __splink__agreement_pattern_counts and count(*) as agreement_pattern_count"
+            )
+        ),
+    )
+    assert training.estimate_parameters_using_expectation_maximisation(lnk1, "l.fn = r.fn")[0] is None
+    monkeypatch.setattr(
+        lnk1.training,
+        "estimate_parameters_using_expectation_maximisation",
+        lambda *_a, **_k: (_ for _ in ()).throw(_compat.SplinkException("other splink error")),
+    )
+    with pytest.raises(ValueError, match="Splink training exception"):
+        training.estimate_parameters_using_expectation_maximisation(lnk1, "l.fn = r.fn")
+    monkeypatch.undo()
+
+    for bad_lbl, pat in (
+        ("", "must be provided"),
+        ("no_such_lbl", "Failed to query"),
+        ("est_empty", "0 records"),
+        ("est_low", "clerical_match_score >= 0.5"),
+    ):
+        with pytest.raises(ValueError, match=pat):
+            training.estimate_m_from_pairwise_labels(lnk1, bad_lbl)
+    with pytest.raises(ValueError, match="active DuckDB connection"):
+        training.estimate_m_from_pairwise_labels(
+            cast("Any", SimpleNamespace(_db_api=None, _settings_obj=None)), "est_lbl"
+        )
+    for bad_a in (-1.0, float("nan"), True):
+        with pytest.raises(ValueError, match="alpha_0"):
+            training.estimate_m_from_pairwise_labels(lnk1, "est_lbl", alpha_0=bad_a)
+
+    lnk_m = predict.create_splink_linker(
+        con, "est_a", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    lnk_s05 = training.estimate_m_from_pairwise_labels(lnk_m, "est_lbl", alpha_0=20.0)
+    assert float(lnk_s05._settings_obj.comparisons[0].comparison_levels[1].m_probability or 0.0) == pytest.approx(
+        (1.0 + 20.0 * 0.95) / 21.0, abs=1e-6
+    )
+
+    assert em_est._comp_cv_case_sql({"comparison_levels": None}, []) is None
+    assert (
+        em_est._comp_cv_case_sql(
+            {"comparison_levels": ["skip", {"sql_condition": "ELSE", "is_null_level": True}, {"sql_condition": ""}]}, []
+        )
+        is None
+    )
+    assert em_est._shrink_comparison_m_dict(
+        {"comparison_levels": None}, [], [], has_mu=True, level_counts={}, comp_counts={}, pos_cnt=1, alpha_0=1.0
+    ) == {"comparison_levels": None}
+    assert em_est._shrink_level_m(1.0, 0.0, 0.3, 10.0) == pytest.approx(0.3)
+    bad_fb = em_est._fallback_nonnull_counts_from_labels(con, lnk1, "missing_tbl", [], [])
+    assert bad_fb == (False, {}, {})
+
+
+def test_em_build_oof_scored_labels_table_full_and_edge_cases(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill estimation.py mutants in _score_label_fold, _oof_partition_labels, _run_oof_fold, and build_oof_scored_labels_table."""
+    from fused_engine.splink_layer.em import estimation as em_est
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE oof_src (person_id INT, origin VARCHAR, fn VARCHAR); "
+        "INSERT INTO oof_src VALUES "
+        "(1, 'a', 'Alice'), (2, 'a', 'Alice'), (3, 'b', 'Alice'), (4, 'a', 'Bob'), (5, 'b', 'Bob'), (6, 'b', 'Carol'); "
+        "CREATE TABLE oof_lbl (person_id_l INT, origin_l VARCHAR, person_id_r INT, origin_r VARCHAR, clerical_match_score DOUBLE, queue_source VARCHAR); "
+        "INSERT INTO oof_lbl VALUES "
+        "(1, 'a', 2, 'a', 1.0, 'random'), (1, 'a', 3, 'b', 1.0, 'random'), (4, 'a', 5, 'b', 1.0, 'random'), "
+        "(1, 'a', 4, 'a', 0.0, 'random'), (2, 'a', 6, 'b', 0.0, 'random'), (3, 'b', 5, 'b', 0.0, 'random'), "
+        "(1, 'a', 6, 'b', CAST('nan' AS DOUBLE), 'random'), (2, 'a', 5, 'b', 1.5, 'random'); "
+        "CREATE TABLE oof_noscore (person_id_l INT, person_id_r INT); INSERT INTO oof_noscore VALUES (1, 2), (2, 3); "
+        "CREATE TABLE oof_one (person_id_l INT, person_id_r INT, clerical_match_score DOUBLE); INSERT INTO oof_one VALUES (1, 2, 1.0); "
+        "CREATE TABLE oof_one_pos (person_id_l INT, origin_l VARCHAR, person_id_r INT, origin_r VARCHAR, clerical_match_score DOUBLE); "
+        "INSERT INTO oof_one_pos VALUES (1, 'a', 2, 'a', 1.0), (1, 'a', 4, 'a', 0.0), (2, 'a', 6, 'b', 0.0), (3, 'b', 5, 'b', 0.0);"
+    )
+    cfg = {
+        "link_type": "link_and_dedupe",
+        "unique_id_column_name": "person_id",
+        "source_dataset_column_name": "origin",
+        "probability_two_random_records_match": 0.2,
+        "comparisons": [cl.ExactMatch("fn")],
+    }
+    lnk = predict.create_splink_linker(con, "oof_src", cfg, validate_settings=False)
+    lnk_prior = predict.create_splink_linker(
+        con,
+        "oof_src",
+        {
+            "link_type": "link_and_dedupe",
+            "unique_id_column_name": "person_id",
+            "source_dataset_column_name": "origin",
+            "probability_two_random_records_match": 0.2,
+            "comparisons": [],
+        },
+        validate_settings=False,
+    )
+
+    res = em_est.build_oof_scored_labels_table(lnk, "oof_lbl", alpha_0=20.0, n_folds=3)
+    assert res is not None
+    out_con, oof_tbl = res
+    assert out_con is con
+    oof_rows = con.execute(
+        f"SELECT clerical_match_score, match_weight, found_by_blocking_rules FROM {oof_tbl}"
+    ).fetchall()
+    assert len(oof_rows) == 6
+    assert sum(1 for r in oof_rows if r[0] == 1.0 and r[1] > 0.0) == 3
+    assert sum(1 for r in oof_rows if r[0] == 0.0 and r[1] < 0.0) == 3
+    con.execute(f"DROP TABLE IF EXISTS {oof_tbl}")
+
+    res_pr = em_est.build_oof_scored_labels_table(lnk_prior, "oof_one_pos", n_folds=2)
+    assert res_pr is not None
+    pr_rows = con.execute(f"SELECT clerical_match_score, match_weight FROM {res_pr[1]}").fetchall()
+    assert len(pr_rows) == 4
+    assert all(r[1] == pytest.approx(-2.0) for r in pr_rows)
+    con.execute(f"DROP TABLE IF EXISTS {res_pr[1]}")
+
+    assert em_est.build_oof_scored_labels_table(lnk, "oof_noscore") is None
+    assert em_est.build_oof_scored_labels_table(lnk, "oof_one") is None
+
+    monkeypatch.setattr(em_est, "_run_oof_fold", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("oof boom")))
+    assert em_est.build_oof_scored_labels_table(lnk, "oof_lbl", n_folds=2) is None
+    monkeypatch.undo()
+
+    leaked_oof = [
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_oof_%' OR table_name LIKE '__splink__%'"
+        ).fetchall()
+        if r[0] not in _compat.splink_table_names(lnk) and r[0] not in _compat.splink_table_names(lnk_prior)
+    ]
+    assert leaked_oof == []

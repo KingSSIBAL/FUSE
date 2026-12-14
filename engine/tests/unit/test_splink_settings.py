@@ -1853,3 +1853,424 @@ def test_settings_levels_simplex_reconcile_and_tf_validation_boundaries() -> Non
     assert isinstance(reconciled_ns[0], dict)
     mixed = sl._reconcile_comparison_levels([cll.ExactMatchLevel("fn"), {"sql_condition": "ELSE"}])
     assert isinstance(mixed[0], _compat.ComparisonLevelCreator)
+
+
+def test_compiler_defaults_aliases_enabled_flags_and_dialect_validation() -> None:
+    """Kill compiler.py mutants across defaults, key aliases, enabled=None/0, exact 1e-9 clamping, and dialect errors."""
+    compiled = settings.compile_settings_dict({"link_type": "dedupe_only", "comparisons": [_cmp("fn")]})
+    assert compiled["em_convergence"] == pytest.approx(0.0001, abs=1e-12)
+    assert compiled["max_iterations"] == 25
+    assert compiled["retain_intermediate_calculation_columns"] is False
+
+    alias_specs: list[dict[str, Any]] = [
+        {"type": "ExactMatch", "col_name": "fn"},
+        {"metric": "ExactMatch", "output_column_name": "sn"},
+        {"template": "ExactMatch", "column": "city"},
+        {"comparison_type": "ExactMatch", "column_name": "dob"},
+    ]
+    alias_compiled = settings.compile_settings_dict({"link_type": "dedupe_only", "comparisons": alias_specs})
+    assert [c["output_column_name"] for c in alias_compiled["comparisons"]] == ["fn", "sn", "city", "dob"]
+
+    with pytest.raises(ValueError, match="Settings failed dialect validation"):
+        settings.compile_settings({"link_type": "dedupe_only", "comparisons": [{"comparison_type": "ExactMatch"}]})
+    with pytest.raises(ValueError, match="Comparison must contain at least one comparison level"):
+        settings.compile_settings({"link_type": "dedupe_only", "comparisons": [{"column_name": "fn"}]})
+
+    br_cfg = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [_cmp("fn")],
+            "blocking_rules": [
+                {"rule_sql": "l.fn = r.fn", "enabled": None},
+                {"rule_sql": "l.sn = r.sn", "enabled": 0},
+                {"rule_sql": "l.dob = r.dob", "enabled": False},
+            ],
+        }
+    )
+    assert len(br_cfg["blocking_rules_to_generate_predictions"]) == 2
+
+    low_p = settings.compile_settings_dict(
+        {"link_type": "dedupe_only", "probability_two_random_records_match": 1e-12, "comparisons": [_cmp("fn")]}
+    )["probability_two_random_records_match"]
+    hi_p = settings.compile_settings_dict(
+        {"link_type": "dedupe_only", "probability_two_random_records_match": 1.0 - 1e-12, "comparisons": [_cmp("fn")]}
+    )["probability_two_random_records_match"]
+    assert low_p == pytest.approx(1e-9, abs=1e-15)
+    assert hi_p == pytest.approx(1.0 - 1e-9, abs=1e-15)
+
+
+def test_comparisons_defaults_nonstring_types_and_datetime_guards() -> None:
+    """Kill comparisons.py mutants on default thresholds, ordering, non-string type detection, and datetime formats."""
+    from fused_engine.splink_layer.settings import comparisons as sc
+
+    assert "exactmatch" in sc._cls_map(cl, _compat.ComparisonCreator)
+
+    lev_def = settings.build_splink_comparison("LevenshteinAtThresholds", "fn").create_comparison_dict("duckdb")
+    lev_sqls = [str(lv["sql_condition"]) for lv in lev_def["comparison_levels"]]
+    assert 'levenshtein("fn_l", "fn_r") <= 1' in lev_sqls
+    assert 'levenshtein("fn_l", "fn_r") <= 2' in lev_sqls
+
+    dlev_def = settings.build_splink_comparison("DamerauLevenshteinAtThresholds", "fn").create_comparison_dict("duckdb")
+    dlev_sqls = [str(lv["sql_condition"]) for lv in dlev_def["comparison_levels"]]
+    assert 'damerau_levenshtein("fn_l", "fn_r") <= 1' in dlev_sqls
+    assert 'damerau_levenshtein("fn_l", "fn_r") <= 2' in dlev_sqls
+
+    ordered_checks: list[tuple[str, dict[str, Any], list[str]]] = [
+        ("ForenameSurnameComparison", {"surname_col": "sn"}, [">= 0.92", ">= 0.88"]),
+        ("DistanceInKMAtThresholds", {"lat_col": "lat_x", "long_col": "lon_x"}, ["<= 5", "<= 25"]),
+        ("PairwiseStringDistanceFunctionAtThresholds", {"distance_function_name": "jaro"}, [">= 0.92", ">= 0.8"]),
+        ("PairwiseStringDistanceFunctionAtThresholds", {"distance_function_name": "levenshtein"}, ["<= 1", "<= 2"]),
+        ("DistanceFunctionAtThresholds", {"distance_function_name": "jaro"}, [">= 0.9", ">= 0.8"]),
+        ("DistanceFunctionAtThresholds", {"distance_function_name": "levenshtein"}, ["<= 1", "<= 2"]),
+        ("CosineSimilarityAtThresholds", {}, [">= 0.9", ">= 0.8", ">= 0.7"]),
+        ("NameComparison", {}, [">= 0.92", ">= 0.88", ">= 0.7"]),
+        ("PostcodeComparison", {"lat_col": "lat_x", "long_col": "lon_x"}, ["<= 1.0", "<= 10.0", "<= 100.0"]),
+        ("AbsoluteTimeDifferenceAtThresholds", {}, ["<= 60", "<= 3600"]),
+    ]
+    for ctype, kw, tokens in ordered_checks:
+        sqls = [
+            str(lv["sql_condition"])
+            for lv in settings.build_splink_comparison(ctype, "col_a", **kw).create_comparison_dict("duckdb")[
+                "comparison_levels"
+            ]
+        ]
+        idxs = [next(i for i, s in enumerate(sqls) if tok in s) for tok in tokens]
+        assert idxs == sorted(idxs), f"Unexpected level order for {ctype}: {sqls}"
+
+    pc_null = settings.build_splink_comparison(
+        "PostcodeComparison", "pc", invalid_postcodes_as_null=True
+    ).create_comparison_dict("duckdb")
+    pc_keep = settings.build_splink_comparison("PostcodeComparison", "pc").create_comparison_dict("duckdb")
+    assert pc_null["comparison_levels"][0]["sql_condition"] != pc_keep["comparison_levels"][0]["sql_condition"]
+
+    dt_def = settings.build_splink_comparison("AbsoluteDateDifferenceAtThresholds", "dob").create_comparison_dict(
+        "duckdb"
+    )
+    assert all(lv.get("tf_adjustment_column") is None for lv in dt_def["comparison_levels"])
+    dt_inv = settings.build_splink_comparison(
+        "AbsoluteDateDifferenceAtThresholds",
+        "dob",
+        thresholds=[10, 20],
+        metrics=["day", "month"],
+        invalid_dates_as_null=False,
+    ).create_comparison_dict("duckdb")
+    dt_val = settings.build_splink_comparison(
+        "AbsoluteDateDifferenceAtThresholds", "dob", thresholds=[], metrics=[]
+    ).create_comparison_dict("duckdb")
+    assert len(dt_inv["comparison_levels"]) == 5
+    assert dt_inv["comparison_levels"][0]["sql_condition"] != dt_val["comparison_levels"][0]["sql_condition"]
+
+    dob_inv = settings.build_splink_comparison(
+        "DateOfBirthComparison", "dob", datetime_thresholds=[], datetime_metrics=[], invalid_dates_as_null=False
+    ).create_comparison_dict("duckdb")
+    dob_def = settings.build_splink_comparison("DateOfBirthComparison", "dob").create_comparison_dict("duckdb")
+    assert dob_inv["comparison_levels"][0]["sql_condition"] != dob_def["comparison_levels"][0]["sql_condition"]
+
+
+def test_comparisons_type_casts_sentinel_and_format_boundaries() -> None:
+    """Kill comparisons.py mutants in is_non_string_col_type, _safe_dt_fmt, _dt_metrics, _num_thresholds, and sentinel hoisting."""
+    import splink.comparison_level_library as cll
+
+    from fused_engine.splink_layer.settings import comparisons as sc
+
+    for str_like in (
+        "",
+        "   ",
+        "INT[2]",
+        "LIST<INT>",
+        "ARRAY(INT)",
+        "STRUCT(a INT)",
+        "MAP(INT, VARCHAR)",
+        "VARCHAR(255)",
+        "VARCHAR(255) NOT NULL",
+    ):
+        assert sc.is_non_string_col_type(str_like) is False
+    for non_str in ("INT", "DECIMAL(10, 2)", "DOUBLE PRECISION"):
+        assert sc.is_non_string_col_type(non_str) is True
+
+    for ok_fmt in ("%Y %m %d", "%Y-%m-%d\u00e9"):
+        d = settings.build_splink_comparison(
+            "DateOfBirthComparison", "dob", datetime_format=ok_fmt
+        ).create_comparison_dict("duckdb")
+        assert any(ok_fmt in str(lv["sql_condition"]) for lv in d["comparison_levels"])
+    for bad_fmt in ("\x1f%Y", "\x7f%Y", 123):
+        with pytest.raises(ValueError, match="datetime_format"):
+            settings.build_splink_comparison("DateOfBirthComparison", "dob", datetime_format=bad_fmt)
+    for bad_m in (["day!"], ["week"], [123]):
+        with pytest.raises(ValueError, match="datetime metric"):
+            settings.build_splink_comparison("AbsoluteDateDifferenceAtThresholds", "dob", metrics=bad_m)
+    assert sc._num_thresholds([], [1, 2]) == [1, 2]
+    with pytest.raises(ValueError, match="finite numbers"):
+        sc._num_thresholds(["bad"], [1])
+
+    fs_sn = settings.build_splink_comparison(
+        "ForenameSurnameComparison", "fn", surname="sn", column_type="VARCHAR", surname_column_type="BIGINT"
+    ).create_comparison_dict("duckdb")
+    assert any('CAST("sn_l" AS TEXT)' in str(lv["sql_condition"]) for lv in fs_sn["comparison_levels"])
+    assert not any('CAST("fn_l" AS TEXT)' in str(lv["sql_condition"]) for lv in fs_sn["comparison_levels"])
+
+    lev_snt = settings.build_splink_comparison(
+        "LevenshteinAtThresholds", "fn", surname_column_type="BIGINT"
+    ).create_comparison_dict("duckdb")
+    assert not any("CAST(" in str(lv["sql_condition"]) for lv in lev_snt["comparison_levels"])
+
+    jaro_no_hoist = settings.build_splink_comparison(
+        "JaroAtThresholds", "fn", score_thresholds=[0.8], sentinel_hoisting=False
+    ).create_comparison_dict("duckdb")
+    assert "-100" not in str(jaro_no_hoist["comparison_levels"][0]["sql_condition"])
+
+    jw_notf = settings.build_splink_comparison(
+        "JaroWinklerAtThresholds", "zip", column_type="BIGINT", term_frequency_adjustments=False
+    ).create_comparison_dict("duckdb")
+    assert all(lv.get("tf_adjustment_column") is None for lv in jw_notf["comparison_levels"])
+
+    raw_cast = cl.CustomComparison(
+        [
+            cll.CustomLevel('CAST("zip_l" AS VARCHAR) IS NULL OR CAST("zip_r" AS VARCHAR) IS NULL').configure(
+                is_null_level=True
+            ),
+            cll.CustomLevel('CAST("zip_l" AS VARCHAR) = CAST("zip_r" AS VARCHAR)'),
+            cll.ElseLevel(),
+        ],
+        output_column_name="zip",
+    )
+    unwrapped = sc._unwrap_exact_null_casts(raw_cast, ["other", "zip"], tf=True).create_comparison_dict("duckdb")
+    assert unwrapped["comparison_levels"][1]["tf_adjustment_column"] == "zip"
+
+
+def test_levels_exact_helpers_tf_and_reconciliation_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill levels.py mutants across _is_exact, _exact_col_name, _validate_tf_weight, _clamp_and_normalize_probs, and level builders."""
+    from types import SimpleNamespace
+
+    import splink.comparison_level_library as cll
+    import sqlglot
+
+    from fused_engine.splink_layer.settings import levels as sl
+
+    with pytest.raises(ValueError, match="Invalid SQL syntax"):
+        settings.normalize_custom_level_sql("l.fn = )(")
+    monkeypatch.setattr(sqlglot, "parse_one", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("bad ast")))
+    with pytest.raises(ValueError, match="Invalid CustomLevel SQL syntax"):
+        settings.normalize_custom_level_sql("l.fn = r.fn")
+    monkeypatch.undo()
+
+    assert sl._is_exact('((("fn_l" = "fn_r")))', "fn") is True
+    assert sl._is_exact('("fn_r" = "fn_l")', "fn") is True
+    for non_ex in ("", "   ", "ELSE", "((ELSE))", '"fn_l" = "fn_l"', '"fn_r" = "fn_r"'):
+        assert sl._is_exact(non_ex, "fn") is False
+    assert sl._exact_col_name('((("fn_l" = "fn_r")))') == "fn"
+    assert sl._exact_col_name('"fn_l" = "fn_l"') is None
+
+    with pytest.raises(ValueError, match="exact match level"):
+        settings.compile_settings(
+            {
+                "link_type": "dedupe_only",
+                "comparisons": [
+                    {
+                        "output_column_name": "x",
+                        "comparison_levels": [
+                            {"sql_condition": '"x_l" = "x_l"'},
+                            {"sql_condition": 'jaro_winkler_similarity("x_l", "x_r") >= 0.9', "tf_adjustment": True},
+                            {"sql_condition": "ELSE"},
+                        ],
+                    }
+                ],
+            }
+        )
+
+    assert sl._validate_tf_weight(1.0) == 1.0
+    assert sl._validate_tf_weight(0.0) == 0.0
+    with pytest.raises(ValueError, match="tf_adjustment_weight"):
+        sl._validate_tf_weight(1.5)
+    with pytest.raises(ValueError, match="must be in"):
+        sl._validate_open_unit_prob("0.5", "m_probability")
+
+    assert sl._clamp_and_normalize_probs([0.5]) == [0.5]
+    assert sum(sl._clamp_and_normalize_probs([1.5, 0.5])) == pytest.approx(1.0, abs=1e-12)
+    assert sum(sl._clamp_and_normalize_probs([0.999999, 1e-8, 1e-8])) == pytest.approx(1.0, abs=1e-12)
+    assert sum(sl._validate_prob_vector([0.5, 0.50009], "m_probabilities")) == pytest.approx(1.0, abs=1e-12)
+    with pytest.raises(ValueError, match=r"sum to 1\.0"):
+        sl._validate_prob_vector([0.5, 0.5001001], "m_probabilities")
+
+    # Null level and ELSE ignore m/u/fix/tf; partial > 1.0 fails; explicit tf_adjustment_column allowed on fuzzy
+    cfg = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                {
+                    "column_name": "fn",
+                    "comparison_levels": [
+                        {
+                            "type": "null",
+                            "col_name": "fn",
+                            "m_probability": 0.5,
+                            "fix_m_probability": True,
+                            "tf_adjustment_column": "fn",
+                        },
+                        {"sql_condition": '((("fn_l" = "fn_r")))', "label": "Exact"},
+                        {
+                            "sql_condition": 'jaro_winkler_similarity("fn_l", "fn_r") >= 0.8',
+                            "tf_adjustment": True,
+                            "m_probability": 0.5,
+                        },
+                        {
+                            "sql_condition": 'jaro_winkler_similarity("fn_l", "fn_r") >= 0.6',
+                            "tf_adjustment_column": "sn",
+                        },
+                        {"sql_condition": "ELSE", "tf_adjustment_column": "fn"},
+                    ],
+                }
+            ],
+        }
+    )
+    lvls = cfg["comparisons"][0]["comparison_levels"]
+    assert lvls[0]["sql_condition"] == '"fn_l" IS NULL OR "fn_r" IS NULL'
+    assert lvls[0].get("fix_m_probability") is not True
+    assert "tf_adjustment_column" not in lvls[0]
+    assert lvls[2]["tf_adjustment_column"] == "fn"
+    assert lvls[2].get("fix_m_probability") is not True
+    assert lvls[3]["tf_adjustment_column"] == "sn"
+    assert "tf_adjustment_column" not in lvls[4]
+    assert sl._level_sql_summary({"type": "ElseLevel"}) == ("ELSE", False)
+
+    lvl_c = settings._build_comparison_level_creator(cll.CustomLevel("l.fn = r.fn"), "fn")
+    assert lvl_c.get_comparison_level("duckdb").sql_condition == '"fn_l" = "fn_r"'
+    lvl_ns = settings._build_comparison_level_creator(SimpleNamespace(sql_condition="l.fn = r.fn"), "fn")
+    assert lvl_ns.get_comparison_level("duckdb").sql_condition == '"fn_l" = "fn_r"'
+
+    for bad_cmp in (
+        {
+            "output_column_name": "fn",
+            "comparison_levels": [{"type": "null", "is_null_level": True}, {"sql_condition": "ELSE"}],
+        },
+        {"col_name": "fn", "comparison_levels": []},
+        {
+            "column": "fn",
+            "comparison_levels": [
+                {"sql_condition": '"fn_l" = "fn_r"'},
+                {"sql_condition": "ELSE", "tf_adjustment_column": "bad;tf"},
+            ],
+        },
+        {
+            "output_column_name": "fn",
+            "comparison_levels": [
+                {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.7},
+                {"sql_condition": 'levenshtein("fn_l", "fn_r") <= 1', "m_probability": 0.5},
+                {"sql_condition": "ELSE"},
+            ],
+        },
+    ):
+        with pytest.raises(ValueError, match=r"level|empty|tf_adjustment_column|sum"):
+            settings.compile_settings({"link_type": "dedupe_only", "comparisons": [bad_cmp]})
+
+    allow_all, exact_cols = sl._collect_exact_cols(
+        [
+            {"sql_condition": '"fn_l" = "fn_r"', "is_null_level": True},
+            {"sql_condition": None},
+            {"sql_condition": "   "},
+            {"sql_condition": "((("},
+            SimpleNamespace(sql_condition='("sn_r" = "sn_l")'),
+        ],
+        "fn",
+    )
+    assert allow_all is False
+    assert exact_cols == {"sn"}
+    assert sl._reconcile_comparison_levels([{"is_null_level": True}])[0]["is_null_level"] is True
+
+
+def test_levels_clamp_bounds_column_alias_and_disable_tf() -> None:
+    """Kill levels.py mutants on upper clamp 1.0 - eps, column alias fallback, and disable_tf_exact_match_detection without explicit column."""
+    from fused_engine.splink_layer.settings import levels as sl
+
+    assert sl._clamp_and_normalize_probs([1.0], eps=1e-6) == pytest.approx([1.0 - 1e-6], abs=1e-12)
+    assert sl._clamp_and_normalize_probs([1.0, 0.1], eps=0.25) == pytest.approx([0.75, 0.25], abs=1e-12)
+
+    col_alias = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                {
+                    "column": "fn",
+                    "comparison_levels": [
+                        {
+                            "sql_condition": 'jaro_winkler_similarity("fn_l", "fn_r") >= 0.9',
+                            "tf_adjustment": True,
+                            "disable_tf_exact_match_detection": True,
+                        },
+                        {"sql_condition": "ELSE"},
+                    ],
+                }
+            ],
+        }
+    )
+    assert col_alias["comparisons"][0]["output_column_name"] == "fn"
+    assert col_alias["comparisons"][0]["comparison_levels"][0]["tf_adjustment_column"] == "fn"
+
+
+def test_blocking_array_threshold_boundaries_and_rule_specs() -> None:
+    """Kill blocking.py mutants across _nd, _unwrap_len, _num_lit, _pos_single_afn boundaries, _filter_branch_arrays, and rule specs."""
+    from types import SimpleNamespace
+
+    from fused_engine.splink_layer.settings import blocking as sb
+
+    assert sb._nd("") == "duckdb"
+    assert sb._nd(None) == "duckdb"
+    assert sb._nd("   ") == "duckdb"
+
+    explode_rules = (
+        "array_overlaps(l.tags, r.tags)",
+        "cardinality(list_intersect(l.tags, r.tags)) > 0",
+        "size(list_intersect(l.tags, r.tags)) > 0",
+        "length(list_intersect(l.tags, r.tags)) > 0",
+        "len(list_intersect(l.tags, r.tags)) > 0.5",
+        "len(list_intersect(l.tags, r.tags)) >= 1",
+        "len(list_intersect(l.tags, r.tags)) >= 0.5",
+        "0 < len(list_intersect(l.tags, r.tags))",
+        "0.5 < len(list_intersect(l.tags, r.tags))",
+        "1 <= len(list_intersect(l.tags, r.tags))",
+        "0.5 <= len(list_intersect(l.tags, r.tags))",
+    )
+    no_explode_rules = (
+        "cardinality(list_intersect(l.tags, r.tags), 1) > 0",
+        "len(list_intersect(l.tags, r.tags)) > -0.5",
+        "len(list_intersect(l.tags, r.tags)) > 1",
+        "len(list_intersect(l.tags, r.tags)) >= 0",
+        "len(list_intersect(l.tags, r.tags)) >= 2",
+        "1 < len(list_intersect(l.tags, r.tags))",
+        "-0.5 < len(list_intersect(l.tags, r.tags))",
+        "0 <= len(list_intersect(l.tags, r.tags))",
+        "2 <= len(list_intersect(l.tags, r.tags))",
+    )
+    for r in explode_rules:
+        assert sb._infer_explode_arrays(r) == ["tags"], f"Expected explode for {r}"
+    for r in no_explode_rules:
+        assert sb._infer_explode_arrays(r) is None, f"Unexpected explode for {r}"
+
+    assert sb._filter_branch_arrays(None, "l.tags = r.tags", "duckdb", ["tags", "other"]) == ["tags"]
+    assert sb._filter_branch_arrays(None, "(((", "duckdb", ["tags", "other"]) == ["tags", "other"]
+    assert sb._filter_branch_arrays(None, "l.tags = r.tags", "duckdb", []) == []
+
+    assert len(sb.create_block_on_rule(["fn", "sn"]).get_blocking_rule("duckdb")._equi_join_conditions) == 2
+    assert len(sb.create_block_on_rule("fn", "sn").get_blocking_rule("duckdb")._equi_join_conditions) == 2
+    assert len(sb.create_block_on_rule("fn").get_blocking_rule("duckdb")._equi_join_conditions) == 1
+
+    split_rules = sb._build_blocking_rule_creator(brl.CustomRule("l.fn = r.fn OR l.sn = r.sn"))
+    assert isinstance(split_rules, list)
+    assert len(split_rules) == 2
+    assert isinstance(sb._build_blocking_rule_creator(brl.block_on("fn")), _compat.BlockingRuleCreator)
+    assert isinstance(sb._build_blocking_rule_creator({"block_on": ["fn", "sn"]}), _compat.BlockingRuleCreator)
+    assert isinstance(sb._build_blocking_rule_creator({"columns": "fn"}), _compat.BlockingRuleCreator)
+    for spec in (
+        {"blocking_rule": "l.fn = r.fn"},
+        {"sql_condition": "l.fn = r.fn"},
+        {"rule": "l.fn = r.fn"},
+        SimpleNamespace(blocking_rule="l.fn = r.fn"),
+        SimpleNamespace(rule_sql="l.fn = r.fn"),
+        SimpleNamespace(sql_condition="l.fn = r.fn"),
+    ):
+        assert "l.fn = r.fn" in sb._build_blocking_rule_creator(spec).get_blocking_rule("duckdb").blocking_rule_sql
+    with pytest.raises(ValueError, match="cannot be empty"):
+        sb._build_blocking_rule_creator(SimpleNamespace(sql_condition="  "))
+    passthru_rule = SimpleNamespace(sql_condition=None, blocking_rule=None)
+    assert isinstance(sb._build_blocking_rule_creator(brl.block_on("city")), _compat.BlockingRuleCreator)
+    del passthru_rule
