@@ -1921,6 +1921,7 @@ def test_w1b_replace_atomic_fsyncs_file_and_posix_parent_dir(tmp_path: Path, mon
         events.append("replace")
         return orig_replace(self_p, target)
 
+    monkeypatch.setattr(sys, "platform", "win32")
     monkeypatch.setattr(os, "fsync", _spy_fsync)
     monkeypatch.setattr(Path, "replace", _spy_replace)
     su.replace_atomic(src, dst)

@@ -144,10 +144,20 @@ test.describe('WCAG 2.2 AA Behavioral Compliance, ARIA Snapshots & Virtualized D
         const overlapsVertically = (chromeEl: Element | null): boolean => {
           if (!chromeEl || chromeEl.contains(active)) return false;
           const cRect = chromeEl.getBoundingClientRect();
-          const ix = Math.max(0, Math.min(rect.right, cRect.right) - Math.max(rect.left, cRect.left));
-          const iy = Math.max(0, Math.min(rect.bottom, cRect.bottom) - Math.max(rect.top, cRect.top));
-          // Flag if chrome covers >= 50% of the focused element's area (strictly guarding SC 2.4.11)
-          return ix * iy > 1;
+          const left = Math.max(rect.left, cRect.left);
+          const top = Math.max(rect.top, cRect.top);
+          const ix = Math.max(0, Math.min(rect.right, cRect.right) - left);
+          const iy = Math.max(0, Math.min(rect.bottom, cRect.bottom) - top);
+          if (ix * iy <= 1) return false;
+
+          // Check paint order at the intersection midpoint: if active paints on top of chromeEl
+          // (e.g. skip link at z-[400] above TopBar z-40), it is not obscured under SC 2.4.11.
+          const stack = document.elementsFromPoint(left + ix / 2, top + iy / 2);
+          const activeIdx = stack.findIndex((el) => el === active || active.contains(el));
+          const chromeIdx = stack.findIndex((el) => el === chromeEl || chromeEl.contains(el));
+          if (activeIdx !== -1 && (chromeIdx === -1 || activeIdx < chromeIdx)) return false;
+
+          return true;
         };
 
         if (overlapsVertically(header)) {
