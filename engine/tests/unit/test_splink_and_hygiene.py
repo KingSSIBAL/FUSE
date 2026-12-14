@@ -709,3 +709,63 @@ def test_drop_created_tables_unwraps_raw_duckdb_cursor() -> None:
         assert remaining == []
     finally:
         con.close()
+
+
+def test_splink_compat_fallback_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _compat.py fallback branches: linker_link_type, clamping, resource fallback, carried samples, and blocked_id_pairs eviction."""
+    assert _c.verify_splink_compat()["compatible"] is True
+
+    # linker_link_type fallback to _settings_obj._link_type
+    stub_lt = SimpleNamespace(_settings_obj=SimpleNamespace(_link_type="link_only"))
+    assert _c.linker_link_type(stub_lt) == "link_only"
+    assert _c.linker_link_type(SimpleNamespace(), default="dedupe_only") == "dedupe_only"
+
+    # clone_linker_with_settings with empty _input_tables_dict returns linker unchanged
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE c_t (unique_id INT, fn VARCHAR); INSERT INTO c_t VALUES (1, 'A');")
+        lnk = create_splink_linker(
+            con, "c_t", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+        )
+        with monkeypatch.context() as mp:
+            mp.setattr(lnk, "_input_tables_dict", {})
+            assert _c.clone_linker_with_settings(lnk, link_type="link_only") is lnk
+    finally:
+        con.close()
+
+    # sync_trained_linker_params clamps m/u into [1e-6, 1 - 1e-6]
+    clamped = _c._clamped_comparisons_json(
+        [
+            "bad",
+            {
+                "output_column_name": "fn",
+                "comparison_levels": [{"sql_condition": "ELSE", "m_probability": 0.0, "u_probability": 1.0}],
+            },
+        ]
+    )
+    assert clamped[0]["comparison_levels"][0]["m_probability"] == pytest.approx(1e-6)
+    assert clamped[0]["comparison_levels"][0]["u_probability"] == pytest.approx(1.0 - 1e-6)
+
+    # read_splink_labelling_resource fallback to importlib.resources when _slt.read_resource is unavailable
+    import splink.internals.labelling_tool as slt_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(slt_mod, "read_resource", None, raising=False)
+        assert "d3" in _c.read_splink_labelling_resource("d3.js").lower()
+        assert len(_c.read_splink_labelling_resource("stdlib.js")) > 100
+        with pytest.raises(FileNotFoundError):
+            _c.read_splink_labelling_resource("missing_asset.js")
+
+    # _finite_prob_list, get_carried_em_samples on unhashable key, and drop_sdfs evicting __splink__blocked_id_pairs
+    assert _c._finite_prob_list("not_a_list") == []
+    assert _c.get_carried_em_samples([]) == {}
+    dropped_bp: list[bool] = []
+    evict_stub = SimpleNamespace(
+        _intermediate_table_cache={
+            "__splink__blocked_id_pairs": SimpleNamespace(
+                drop_table_from_database_and_remove_from_cache=lambda: dropped_bp.append(True)
+            )
+        }
+    )
+    _c.drop_sdfs(evict_linker=evict_stub)
+    assert dropped_bp == [True]
