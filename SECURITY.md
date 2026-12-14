@@ -35,7 +35,7 @@ FUSE is an offline Windows x64 desktop workbench designed for sensitive record-l
 
 ## Verifying Releases
 
-Every `v1.0.x` GA release publishes Authenticode-signed Windows binaries, SHA-256 checksums, a CycloneDX v1.6 SBOM, and GitHub Attestations (SLSA Build Provenance + SBOM).
+Every `v1.0.x` GA release publishes Authenticode-signed Windows binaries (certificate by SignPath Foundation via SignPath.io; see [Code Signing Policy](#code-signing-policy)), SHA-256 checksums, a CycloneDX v1.6 SBOM, and GitHub Attestations (SLSA Build Provenance + SBOM) on [GitHub Releases](https://github.com/KingSSIBAL/FUSE/releases).
 
 ### 1. Verify SHA-256 Checksums (`CHECKSUMS.txt`)
 
@@ -66,6 +66,16 @@ gh attestation verify FUSE-1.0.0-win-x64.msi --repo KingSSIBAL/FUSE
 # Verify CycloneDX SBOM attestation
 gh attestation verify FUSE-1.0.0-win-x64.zip --repo KingSSIBAL/FUSE --predicate-type https://cyclonedx.org/bom
 ```
+
+## Code Signing Policy
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+
+- **Official Distribution:** Signed Windows binaries are published exclusively on [GitHub Releases](https://github.com/KingSSIBAL/FUSE/releases).
+- **Isolated CI Provenance:** Builds and signing requests originate exclusively from the isolated [`.github/workflows/release.yml`](.github/workflows/release.yml) workflow on tagged commits reachable from `main` or `release/*`, paired with SLSA Build L2 provenance and CycloneDX SBOM attestations.
+- **HSM Key Custody:** The private signing key is generated and stored solely inside SignPath Foundation's managed Hardware Security Module (HSM) and is never exported to developer machines or CI runners.
+- **Team Roles & MFA:** Committer, Reviewer, and Approver roles are enforced with multi-factor authentication (MFA) for maintainer Reijel C. Agub (`@KingSSIBAL`).
+- **Privacy & Zero Telemetry:** FUSE is strictly offline-first with zero telemetry, zero analytics, zero auto-updaters, and zero non-loopback network egress (`NFR-S1`); binaries do not transfer personal data to external servers.
 
 ## Reporting a Vulnerability
 
