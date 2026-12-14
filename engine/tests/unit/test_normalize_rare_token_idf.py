@@ -792,3 +792,65 @@ def test_rare_token_corpus_single_source_and_sql_only_pyarrow_prestep() -> None:
         assert ddl_non_interned.replace("__rt_ni", "__rt_x") != ddl_dedupe.replace("__rt_dd", "__rt_x")
     finally:
         con.close()
+
+
+def test_rare_token_duck_enabled_keyword_args_and_min_df_sql() -> None:
+    """Verify duck-typed steps without .enabled, keyword-first-arg preview, and link_only BETWEEN 1 AND SQL."""
+    from types import SimpleNamespace
+
+    duck_macro: Any = SimpleNamespace(
+        id="m_duck_rt",
+        name="DuckRT",
+        input_column="org_name",
+        output_column="org_name_rt",
+        steps=[SimpleNamespace(type="rare_token_idf", params={})],
+    )
+    assert is_rare_token_idf_macro(duck_macro) is True
+    pre_steps, rt_step = validate_rare_token_idf_macro(duck_macro)
+    assert pre_steps == []
+    assert rt_step.type == "rare_token_idf"
+
+    ddl_lo, _, _, _ = plan_rare_token_idf_sql(
+        "__rt_lo_sql",
+        '"src_a" AS "src"',
+        '"src"."__row"',
+        '"src"."org"',
+        {"min_df": 2, "max_df": 200, "top_k": 2},
+        link_type="link_only",
+    )
+    assert "BETWEEN 1 AND 200" in ddl_lo
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert preview_rare_token_idf(con, sample_values=["Alpha Beta", "Alpha Beta"], params={"min_df": 2}) == [
+            ["alpha", "beta"],
+            ["alpha", "beta"],
+        ]
+    finally:
+        con.close()
+
+
+def test_rare_token_two_source_corpus_and_single_valid_branch_fallback() -> None:
+    """Verify 2-source corpus_sources retains df=2 tokens without link_only, and 1 valid branch falls back to None."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            'CREATE TABLE "src_t1" ("__row" BIGINT, "org" VARCHAR); '
+            "INSERT INTO \"src_t1\" VALUES (1, 'SharedA OnlyOne'), (2, 'Other'); "
+            'CREATE TABLE "src_t2" ("__row" BIGINT, "org" VARCHAR); '
+            "INSERT INTO \"src_t2\" VALUES (1, 'SharedA OnlyTwo');"
+        )
+        m_rt = _rt_macro(inp="org", out="org_rt", params={"min_df": 2, "max_df": 200, "top_k": 2})
+        materialize_table_macros(con, "t1", [m_rt], ["__row", "org"], corpus_sources=["t1", "t2"])
+        assert dict(con.execute('SELECT "__row", org_rt FROM "norm_t1"').fetchall()) == {1: ["shareda"], 2: []}
+
+        m_rt2 = _rt_macro(mid="m_rt2", inp="org", out="org_rt2", params={"min_df": 2, "max_df": 200, "top_k": 2})
+        materialize_table_macros(
+            con, "t1", [m_rt2], ["__row", "org"], corpus_sources=["t1", "missing_t"], link_type="link_only"
+        )
+        assert dict(con.execute('SELECT "__row", org_rt2 FROM "norm_t1"').fetchall()) == {
+            1: ["onlyone", "shareda"],
+            2: ["other"],
+        }
+    finally:
+        con.close()
