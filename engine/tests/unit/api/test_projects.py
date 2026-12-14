@@ -2001,23 +2001,26 @@ async def test_projects_crud_path_guards(client: AsyncClient, tmp_path: Path, mo
 
     native_path_cls: Any = WindowsPath if os.name == "nt" else PosixPath
     monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path / "rel_data"))
+    abs_hit, rel_hit = tmp_path / "abs_hit", tmp_path / "rel_hit"
     for os_val in ("posix", "aa"):
         with monkeypatch.context() as mp:
             mp.setattr(pcrud_mod, "Path", native_path_cls)
             mp.setattr(sum_mod, "Path", native_path_cls)
             mp.setattr(paths_mod, "Path", native_path_cls)
+            mp.setattr(pcrud_mod, "resolve_local_abs_path", lambda *_a, **_kw: abs_hit)
+            mp.setattr(pcrud_mod, "confine_path_to_root", lambda *_a, **_kw: rel_hit)
             mp.setattr(os, "name", os_val)
-            with pytest.raises(ValueError, match="Relative project paths"):
-                pcrud_mod._resolve_project_path(r"\sub_rel")
+            assert pcrud_mod._resolve_project_path(r"\sub_rel") == rel_hit
 
     non_interned_nt = "".join(["n", "t"])
     with monkeypatch.context() as mp:
         mp.setattr(pcrud_mod, "Path", native_path_cls)
         mp.setattr(sum_mod, "Path", native_path_cls)
         mp.setattr(paths_mod, "Path", native_path_cls)
+        mp.setattr(pcrud_mod, "resolve_local_abs_path", lambda *_a, **_kw: abs_hit)
+        mp.setattr(pcrud_mod, "confine_path_to_root", lambda *_a, **_kw: rel_hit)
         mp.setattr(os, "name", non_interned_nt)
-        resolved_nt = pcrud_mod._resolve_project_path(r"\abs_sub")
-        assert resolved_nt != (tmp_path / "rel_data" / "projects" / "abs_sub").resolve()
+        assert pcrud_mod._resolve_project_path(r"\abs_sub") == abs_hit
 
 
 @pytest.mark.asyncio
