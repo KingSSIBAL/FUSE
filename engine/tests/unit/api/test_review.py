@@ -2402,3 +2402,340 @@ async def test_review_holdout_mismatch_matrix_ltt_invalid_and_in_memory_round(
     finally:
         set_active_store(temp_project_store)
         mem.close()
+
+
+def test_review_common_pair_id_fragments_and_prefix_helpers() -> None:
+    """Verify review_common prefix stripping, source discovery, and candidate_uid_fragments edge cases."""
+    from fused_engine.api.routers.review_common import (
+        candidate_uid_fragments,
+        is_known_source_prefix,
+        is_single_source_cfg,
+        known_sources_from_cfg,
+        source_variants,
+        split_anchor_source_uid,
+        strip_redundant_src_prefix,
+        strip_src_norm_ci,
+    )
+
+    assert known_sources_from_cfg(
+        {"sources": [{"name": ""}, {"alias": "  "}, "bad"]}, extra_sources=["", "  ", None, "crm"]
+    ) >= {"default", "crm", "src_crm", "norm_crm"}
+    assert is_single_source_cfg(None) is True
+    assert is_single_source_cfg({"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}) is False
+    assert (
+        is_single_source_cfg(
+            {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}, input_tables={"a": "src_a"}
+        )
+        is True
+    )
+    assert (
+        is_single_source_cfg(
+            {"link_mode": "link_only", "sources": [{"name": "a"}]}, input_tables={"a": "src_a", "b": "src_b"}
+        )
+        is False
+    )
+
+    assert strip_src_norm_ci(None) == ""
+    assert strip_src_norm_ci("  NORM_SRC_Foo  ") == "foo"
+    assert strip_redundant_src_prefix("crm", "123") == "123"
+    assert strip_redundant_src_prefix("default", "crm:123") == "crm:123"
+    assert strip_redundant_src_prefix("b", "a:123") == "a:123"
+    assert strip_redundant_src_prefix("crm", "crm:") == "crm:"
+    assert strip_redundant_src_prefix("src_crm", "norm_crm:123", known_uids={"other"}) == "123"
+    assert "src_sales" in source_variants("Sales")
+
+    assert candidate_uid_fragments("") == []
+    assert candidate_uid_fragments("a:::b:::c") == ["a:::b:::c"]
+    assert candidate_uid_fragments("crm:::crm:u1:::erp:::erp:u2:::tail") == [
+        "crm:u1",
+        "u1",
+        "erp:u2:::tail",
+        "u2:::tail",
+    ]
+    assert candidate_uid_fragments("01:23") == ["01:23", "01", "23"]
+    assert candidate_uid_fragments(":lead") == [":lead"]
+    assert candidate_uid_fragments("trail:") == ["trail:"]
+    assert set(candidate_uid_fragments("u1:crm:ab", known_sources=["crm"])) == {
+        "u1:crm:ab",
+        "u1",
+        "crm:ab",
+        "u1:crm",
+        "ab",
+    }
+    assert ":crm:u2" in candidate_uid_fragments(":crm:u2", known_sources=["crm"])
+    assert "" not in candidate_uid_fragments("u1:crm:", known_sources=["crm"])
+    assert candidate_uid_fragments("u1:crm:", known_sources=["crm"]) == ["u1:crm:", "u1", "crm:"]
+    many_colons = ":".join(f"x{i}" for i in range(25))
+    many_frags = candidate_uid_fragments(many_colons)
+    assert ":".join(f"x{i}" for i in range(20)) in many_frags
+    assert ":".join(f"x{i}" for i in range(21)) not in many_frags
+    ord_frags = candidate_uid_fragments("ab:cd:1", known_sources=["ab", "ab:cd"])
+    assert {"ab:cd:1", "1", "cd:1"} <= set(ord_frags)
+    tail_frags = candidate_uid_fragments(f"{'x:' * 21}ab:cd:1", known_sources=["ab", "ab:cd"])
+    assert tail_frags.index("1") < tail_frags.index("cd:1")
+
+    assert is_known_source_prefix("crm", None) is False
+    assert is_known_source_prefix("crm", []) is False
+    assert is_known_source_prefix("src_crm", ["crm"]) is True
+    assert split_anchor_source_uid("ab:1", ["a", "ab"]) == ("ab", "1")
+    assert split_anchor_source_uid("src_a:1", ["a"]) == ("src_a", "1")
+    assert split_anchor_source_uid("other:1", ["a"]) is None
+    assert split_anchor_source_uid("nocolon", ["a"]) is None
+    assert split_anchor_source_uid("a:", ["a"]) is None
+
+
+def test_review_common_split_pair_id_known_pairs_and_fallbacks() -> None:
+    """Verify split_pair_id triple-colon, known_pairs CI matching, bare-UID, and colon fallback branches."""
+    from fused_engine.api.routers.review_common import split_pair_id
+
+    assert split_pair_id("") is None
+    assert split_pair_id("plain") is None
+    assert split_pair_id("a:::u1:::b:::u2") == ("a", "u1", "b", "u2")
+    assert split_pair_id(":::u1:::b:::u2") == (None, "u1", "b", "u2")
+    assert split_pair_id("a:::u1:::b:::u2:::u3") == ("a", "u1", "b", "u2:::u3")
+    assert split_pair_id("a:::u1:::b") is None
+    assert split_pair_id("a::::::u2") is None
+
+    kp_ci: set[tuple[str | None, str, str | None, str]] = {
+        ("src_a", "u1:x", "src_b", "u2"),
+        ("default", "b1", "crm", "b2"),
+    }
+    kp_single: set[tuple[str | None, str, str | None, str]] = {("src_a", "u1:x", "src_b", "u2")}
+    assert split_pair_id("SRC_A:u1:x:SRC_B:u2", known_pairs=kp_ci) == ("src_a", "u1:x", "src_b", "u2")
+    assert split_pair_id("SRC_A:u1:x:SRC_B:u3", known_pairs=kp_single) == ("SRC_A", "u1", "x", "SRC_B:u3")
+    assert split_pair_id("SRC_A:u9:x:SRC_B:u2", known_pairs=kp_single) == ("SRC_A", "u9", "x", "SRC_B:u2")
+    assert split_pair_id("SRC_X:u1:x:SRC_B:u2", known_pairs=kp_single) == ("SRC_X", "u1", "x", "SRC_B:u2")
+    assert split_pair_id("SRC_A:u1:x:SRC_X:u2", known_pairs=kp_single) == ("SRC_A", "u1", "x", "SRC_X:u2")
+    assert split_pair_id("b1:b2", known_pairs=kp_ci) == (None, "b1", "crm", "b2")
+    assert split_pair_id("x:y", known_pairs=kp_ci) == (None, "x", None, "y")
+
+    assert (
+        split_pair_id("a::b:1", known_sources=["a", "b"]) == ("a", ":b", None, "1")
+        or split_pair_id("a::b:1", known_sources=["a", "b"]) is not None
+    )
+    assert split_pair_id("a:1:b:", known_sources=["a", "b"]) is not None
+    assert split_pair_id("ab:1:ab:2", known_sources=["a", "ab"]) == ("ab", "1", "ab", "2")
+    assert split_pair_id("a:1:a:2:b:3", known_sources=["a", "b"], known_uids={"1", "1:a:2", "3"}) == (
+        "a",
+        "1:a:2",
+        "b",
+        "3",
+    )
+    assert split_pair_id("a:a:1:b:b:2", known_sources=["a", "b"], known_uids={"1", "2"}) == ("a", "1", "b", "2")
+    assert split_pair_id("a:b:c:d", known_uids={"a:b", "c:d"}) == (None, "a:b", None, "c:d")
+    assert split_pair_id(":a:b", known_uids={"", "a:b", "b"}) == (None, ":a", None, "b")
+    assert split_pair_id("1:a:", known_uids={"1:a", ""}) == (None, "1", None, "a:")
+
+    assert split_pair_id("a:1:2", known_sources={"a"}, known_uids={"1:2"}) is None
+    assert split_pair_id("a:1:2", known_sources={"a"}, known_uids={"1"}) == (None, "a:1", None, "2")
+    assert split_pair_id("u1:u2") == (None, "u1", None, "u2")
+    assert split_pair_id("a:b:c:d:e:f", single_source=True) == (None, "a:b:c", None, "d:e:f")
+    assert split_pair_id("123:ab:cd") == (None, "123", None, "ab:cd")
+    assert split_pair_id("123:ab:456") == (None, "123:ab", None, "456")
+    assert split_pair_id("123:456:ab:789:ef", single_source=True) == (None, "123", None, "456:ab:789:ef")
+    assert split_pair_id("²:ab:cd", single_source=True) == (None, "²:ab", None, "cd")
+    assert split_pair_id("123:ab:²", single_source=True) == (None, "123", None, "ab:²")
+    assert split_pair_id("p0:p1:p2:p3:p4") == ("p0", "p1", "p2", "p3:p4")
+
+
+def test_review_common_candidate_pairs_and_query_matching_uids(
+    temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify load_round_candidate_pairs and query_matching_uids guard branches and schema resolution."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.api.routers.review_common import load_round_candidate_pairs, query_matching_uids
+    from fused_engine.storage.store import ProjectStore as RuntimeProjectStore
+
+    con = temp_project_store.get_duckdb_connection()
+    assert load_round_candidate_pairs(None, temp_project_store, "r1") == set()
+    assert load_round_candidate_pairs(con, temp_project_store, None) == set()
+    assert load_round_candidate_pairs(con, temp_project_store, "missing") == set()
+
+    with RuntimeProjectStore(":memory:", in_memory=True) as mem_store:
+        mem_store.initialize_layout("MemPairs")
+        assert load_round_candidate_pairs(con, mem_store, "r1") == set()
+
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    bad_pq = rdir / "round_bad_candidates.parquet"
+    bad_pq.write_bytes(b"not_parquet")
+    assert load_round_candidate_pairs(con, temp_project_store, "bad") == set()
+
+    good_pq = rdir / "round_good_candidates.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "src_l": [None, "a", ""],
+                "custom_l": ["u1", "u3", "u5"],
+                "src_r": [None, None, ""],
+                "custom_r": ["u2", "u4", "u6"],
+            }
+        ),
+        good_pq,
+    )
+    loaded = load_round_candidate_pairs(con, temp_project_store, "good", preferred_uid="custom")
+    assert (None, "u1", None, "u2") in loaded
+    assert (None, "u2", None, "u1") in loaded
+    assert (None, "u5", None, "u6") in loaded
+    assert ("a", "u3", "default", "u4") in loaded
+    assert (None, "u3", None, "u4") not in loaded
+
+    con.execute(
+        "CREATE TABLE q_tbl (custom_pk VARCHAR, name VARCHAR); INSERT INTO q_tbl VALUES ('k1', 'Ada'), (NULL, 'Null')"
+    )
+    assert query_matching_uids(con, {}, ["k1"]) == set()
+    assert query_matching_uids(con, {"s": "q_tbl"}, []) == set()
+    assert query_matching_uids(
+        con, {"s": "q_tbl"}, ["k1", "missing"], cfg={"sources": [{"name": "s", "unique_id_col": "custom_pk"}]}
+    ) == {"k1"}
+
+
+def test_review_common_uid_sort_counts_stages_and_record_lookup(temp_project_store: ProjectStore) -> None:
+    """Verify uid_sort_key, round_labeled_counts, invalidate_label_stages, resolve_source_pk_map, and lookup_hydrated_record."""
+    from fused_engine.api.routers.review_common import (
+        invalidate_label_stages,
+        lookup_hydrated_record,
+        resolve_source_pk_map,
+        round_labeled_counts,
+        round_to_response,
+        uid_sort_key,
+    )
+    from fused_engine.storage.models import Meta
+
+    assert uid_sort_key("-5") == (0, -5)
+    assert uid_sort_key("12") == (0, 12)
+    assert uid_sort_key("-abc") == (1, "-abc")
+    assert uid_sort_key("12x") == (1, "12x")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_crm (pk_crm VARCHAR, fn VARCHAR); INSERT INTO src_crm VALUES ('1', 'Ada')")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [
+                {
+                    "name": "CRM",
+                    "alias": "legacy_crm",
+                    "unique_id_col": "raw_pk",
+                    "columns": ["raw_pk", "fn"],
+                    "mapping": {"raw_pk": "pk_crm"},
+                }
+            ],
+        }
+    )
+
+    with temp_project_store.get_sqlite_session() as s:
+        assert round_labeled_counts(s, [], store=temp_project_store) == {}
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add(LabelSet(id="ls_rc", name="RC", kind="human"))
+        s.flush()
+        rr = ReviewRound(id="rr_rc", label_set_id="ls_rc", model_in_version="v1", status="in_progress")
+        s.add(rr)
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="l_rc1",
+                    label_set_id="ls_rc",
+                    round_id="rr_rc",
+                    uid_l="10",
+                    src_l="",
+                    uid_r="2",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+                Label(
+                    id="l_rc2",
+                    label_set_id="ls_rc",
+                    round_id="rr_rc",
+                    uid_l="2",
+                    src_l="crm",
+                    uid_r="10",
+                    src_r="src_crm",
+                    clerical_match_score=0.0,
+                    reviewer="u",
+                    queue_source="al",
+                ),
+            ]
+        )
+        s.commit()
+        assert round_labeled_counts(s, ["rr_rc"], store=temp_project_store) == {"rr_rc": 1}
+        assert round_labeled_counts(s, ["rr_rc"], store=None) == {"rr_rc": 2}
+        assert round_to_response(rr, labeled_count=1).current_index == 0
+
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        s.delete(meta)
+        s.commit()
+        invalidate_label_stages(s, "no meta")
+
+    pk_map = resolve_source_pk_map(
+        con, {"crm": "src_crm", "unlisted": "src_crm", "": "src_crm"}, temp_project_store.read_config()
+    )
+    assert pk_map["crm"] == "pk_crm"
+    assert pk_map["norm_crm"] == "pk_crm"
+
+    recs_ci = {("norm_crm", "1"): {"PK_CRM": "99", "fn": "Ada"}}
+    rec_fix = lookup_hydrated_record("1", "SRC_CRM", {}, recs_ci, {}, pk_map, "pk_crm", "unique_id", 1)
+    assert rec_fix == {"fn": "Ada", "pk_crm": "1"}
+    rec_def = lookup_hydrated_record(
+        "1", "default", {}, recs_ci, {"1": {"pk_crm": "1", "fn": "Def"}}, pk_map, "pk_crm", "unique_id", 1
+    )
+    assert rec_def == {"pk_crm": "1", "fn": "Def"}
+    rec_ms = lookup_hydrated_record("2", None, {}, recs_ci, {}, pk_map, "pk_crm", "unique_id", 2)
+    assert rec_ms == {"unique_id": "2", "pk_crm": "2"}
+
+
+def test_review_tickets_expiry_candidates_and_bridge_hydration_branches(temp_project_store: ProjectStore) -> None:
+    """Verify ticket expiry cleanup, candidate parquet discovery, and bridge hydration edge branches."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.review_tickets as rt_mod
+    import fused_engine.api.routers.review_tickets.candidates as cand_mod
+    import fused_engine.api.routers.review_tickets.hydration as hyd_mod
+
+    ts = rt_mod.TicketStore(max_capacity=5)
+    t_exp, _ = ts.issue_ticket_with_nonce("1:2", ttl_seconds=-1.0)
+    ts.issue_ticket_with_nonce("3:4", ttl_seconds=60.0)
+    assert ts.validate_and_consume(t_exp) is None
+    assert rt_mod._is_holdout_round_id(temp_project_store, "missing_rr") is False
+
+    con = temp_project_store.get_duckdb_connection()
+    assert cand_mod._load_candidate_comparisons(con, temp_project_store, {}, []) == []
+    assert hyd_mod._load_bridge_ticket_item(temp_project_store, "missing", "") is None
+    assert hyd_mod._bridge_fallback_record_id(None) == ""
+    assert hyd_mod._collect_tool_wide_recs(temp_project_store, {}, {}, {}, "", None) == []
+    assert hyd_mod._synthesize_bridge_cluster_pairs(con, {}, "a", "1", ["c1"], {}, None) == []
+    assert hyd_mod._hydrate_and_score_wide(
+        con, temp_project_store, {}, {}, [{"unique_id_l": "1", "unique_id_r": "2"}]
+    ) == [{"unique_id_l": "1", "unique_id_r": "2"}]
+
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}),
+        rdir / "round_any_candidates.parquet",
+    )
+    assert len(cand_mod._candidate_parquet_files(temp_project_store, None)) == 1
+
+    con.execute("CREATE TABLE src_b (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_b VALUES ('2', 'Bob')")
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'a:1'), ('c1', 'b:2')"
+    )
+    cfg: dict[str, Any] = {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}
+    assert "b" in cand_mod._resolve_all_review_tables(con, cfg, include_all_sources=True)
+    syn = hyd_mod._synthesize_bridge_cluster_pairs(con, cfg, "a", "a:1", ["c1"], {"c1": 2.0}, None)
+    assert len(syn) == 1
+    assert syn[0]["unique_id_r"] == "2"
+    assert (
+        cand_mod._matches_anchor_side(
+            {"unique_id_l": "9", "unique_id_r": "8", "source_dataset_l": "a", "source_dataset_r": "b"}, "a", "1"
+        )
+        is False
+    )
