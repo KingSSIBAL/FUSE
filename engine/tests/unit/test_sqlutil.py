@@ -1843,11 +1843,13 @@ def test_sqlutil_paths_and_duckdb_ops_mutant_kills(tmp_path: Path, monkeypatch: 
         with pytest.raises(ValueError, match="local drive root"):
             su.resolve_local_abs_path("local.csv")
 
+    anchor_root = Path(tmp_path.anchor).resolve()
     with monkeypatch.context() as mp:
-        mp.setattr(su, "__file__", "C:/a/sqlutil.py")
+        mp.delenv("FUSE_RESOURCES_DIR", raising=False)
+        mp.setattr(su, "__file__", str(anchor_root / "a" / "sqlutil.py"))
         mp.setattr(sys, "executable", "")
         mp.setattr(Path, "is_dir", lambda _self: False)
-        assert su.resolve_resources_dir().as_posix() == "C:/resources"
+        assert su.resolve_resources_dir() == anchor_root / "resources"
 
     src_at = tmp_path / "at_src.txt"
     src_at.write_text("hi", encoding="utf-8")
