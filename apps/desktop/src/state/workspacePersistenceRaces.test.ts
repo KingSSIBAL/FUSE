@@ -223,6 +223,7 @@ describe('workspacePersistence mutation-killing key & offline edge cases', () =>
   it('covers all isProjectScopedQueryKey branches', () => {
     expect(isProjectScopedQueryKey([123])).toBe(false);
     expect(isProjectScopedQueryKey(['system', 'info'])).toBe(false);
+    expect(isProjectScopedQueryKey(['system', '/api/v1/tables'])).toBe(false);
     expect(isProjectScopedQueryKey(['projects', 'list'])).toBe(false);
     expect(isProjectScopedQueryKey(['projects', 'config'])).toBe(true);
     expect(isProjectScopedQueryKey(['jobs', '1'])).toBe(true);
@@ -390,5 +391,136 @@ describe('workspacePersistence mutation-killing race & rollback cases', () => {
     await pA;
     expect(invSpy).not.toHaveBeenCalled();
     expect(okToast).not.toHaveBeenCalled();
+  });
+});
+
+describe('workspacePersistence mutation-killing offline & workspace identity guards', () => {
+  beforeEach(setupWorkspacePersistenceMutTest);
+
+  afterEach(() => {
+    setActiveQueryClient(null);
+    vi.restoreAllMocks();
+  });
+
+  it('advances seq and clears activeSeqs on offline update while online request is in flight', async () => {
+    const qc = new QueryClient();
+    const okToast = vi.spyOn(showToast, 'success');
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+    let res1!: (v: unknown) => void;
+
+    const p1 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { res1 = r; })), 'link_only', qc);
+    await persistLinkModeChange(null, 'link_and_dedupe', qc);
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_and_dedupe');
+
+    res1({ ok: true });
+    await p1;
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_and_dedupe');
+    expect(okToast).not.toHaveBeenCalled();
+    expect(invSpy).not.toHaveBeenCalled();
+
+    await persistLinkModeChange(mockReqClient(() => Promise.resolve({ ok: true })), 'dedupe_only', qc);
+    useUIStore.getState().updateProjectMetadata({ linkMode: 'link_only' });
+    await persistLinkModeChange(mockReqClient(() => Promise.reject(new Error('err'))), 'link_and_dedupe', qc);
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
+  });
+
+  it('guards isSameWorkspace on selectedProject & slot.projectId and resets slot when projectId changes at same epoch', async () => {
+    const qc = new QueryClient();
+    const okToast = vi.spyOn(showToast, 'success');
+    const problemToast = vi.spyOn(showToast, 'problem');
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+    const baseMeta = useUIStore.getState().projectMetadata!;
+
+    let res1!: (v: unknown) => void;
+    const p1 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { res1 = r; })), 'link_only', qc);
+    useUIStore.setState({ selectedProject: 'other_direct' });
+    res1({ ok: true });
+    await p1;
+    expect(okToast).not.toHaveBeenCalled();
+    expect(invSpy).not.toHaveBeenCalled();
+
+    useUIStore.setState({ selectedProject: 'proj_mut', projectMetadata: baseMeta });
+    let res2!: (v: unknown) => void;
+    const p2 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { res2 = r; })), 'link_only', qc);
+    useUIStore.setState({ selectedProject: 'proj_b', projectMetadata: { ...baseMeta, id: 'proj_b' } });
+    await persistLinkModeChange(mockReqClient(() => Promise.resolve({ ok: true })), 'link_and_dedupe', qc);
+    okToast.mockClear();
+    invSpy.mockClear();
+    useUIStore.setState({ selectedProject: 'proj_mut', projectMetadata: baseMeta });
+    res2({ ok: true });
+    await p2;
+    expect(okToast).not.toHaveBeenCalled();
+    expect(invSpy).not.toHaveBeenCalled();
+
+    useUIStore.setState({ selectedProject: 'proj_c', projectMetadata: { ...baseMeta, id: 'proj_c', linkMode: 'link_only' } });
+    problemToast.mockClear();
+    await persistLinkModeChange(mockReqClient(() => Promise.reject(new Error('fail-c'))), 'link_and_dedupe', qc);
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
+    expect(problemToast).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('workspacePersistence mutation-killing ordering, baseline & null-meta guards', () => {
+  beforeEach(setupWorkspacePersistenceMutTest);
+
+  afterEach(() => {
+    setActiveQueryClient(null);
+    vi.restoreAllMocks();
+  });
+
+  it('guards appliedSeq downgrade, intermediate optimistic metadata, and non-stale single success', async () => {
+    const qc = new QueryClient();
+    let res1!: (v: unknown) => void;
+    let res2!: (v: unknown) => void;
+    const p1 = persistSeedChange(mockReqClient(() => new Promise((r) => { res1 = r; })), 101, qc);
+    const p2 = persistSeedChange(mockReqClient(() => new Promise((r) => { res2 = r; })), 202, qc);
+    res1({ ok: true });
+    await p1;
+    expect(useUIStore.getState().projectMetadata?.seed).toBe(202);
+    res2({ ok: true });
+    await p2;
+
+    let resA!: (v: unknown) => void;
+    let resB!: (v: unknown) => void;
+    let rejC!: (e: Error) => void;
+    const pA = persistSeedChange(mockReqClient(() => new Promise((r) => { resA = r; })), 111, qc);
+    const pB = persistSeedChange(mockReqClient(() => new Promise((r) => { resB = r; })), 222, qc);
+    const pC = persistSeedChange(mockReqClient(() => new Promise((_, j) => { rejC = j; })), 333, qc);
+    resB({ ok: true });
+    await pB;
+    resA({ ok: true });
+    await pA;
+    rejC(new Error('fail-c'));
+    await pC;
+    expect(useUIStore.getState().projectMetadata?.seed).toBe(222);
+
+    let resSingle!: (v: unknown) => void;
+    const pSingle = persistSeedChange(mockReqClient(() => new Promise((r) => { resSingle = r; })), 444, qc);
+    useUIStore.getState().setStageStatus('matching', 'done');
+    resSingle({ ok: true });
+    await pSingle;
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+  });
+
+  it('keeps baseline while older request in flight and skips metadata rollback when hasValue is false', async () => {
+    const qc = new QueryClient();
+    let rej1!: (e: Error) => void;
+    let rej2!: (e: Error) => void;
+    const p1 = persistSeedChange(mockReqClient(() => new Promise((_, j) => { rej1 = j; })), 101, qc);
+    const p2 = persistSeedChange(mockReqClient(() => new Promise((_, j) => { rej2 = j; })), 202, qc);
+    rej2(new Error('fail-2'));
+    await p2;
+
+    useUIStore.getState().updateProjectMetadata({ seed: 555 });
+    useUIStore.getState().setStageStatus('matching', 'stale');
+    rej1(new Error('fail-1'));
+    await p1;
+    expect(useUIStore.getState().projectMetadata?.seed).toBe(42);
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('done');
+
+    useUIStore.setState({ projectMetadata: null });
+    const updateSpy = vi.spyOn(useUIStore.getState(), 'updateProjectMetadata');
+    await persistLinkModeChange(mockReqClient(() => Promise.reject(new Error('fail-null'))), 'link_only', qc);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
   });
 });
