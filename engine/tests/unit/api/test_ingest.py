@@ -1020,3 +1020,34 @@ async def test_ingest_source_endpoint_validates_ole2_xlsx_empty_and_reserved_pat
     r_prev_xlsx = await client.post("/api/v1/sources/preview", json={"file_path": str(valid_xlsx), "limit": 5})
     assert r_prev_xlsx.status_code == 200
     assert r_prev_xlsx.json()["rows"] == [{"id": 1, "name": "Ada"}]
+
+
+@pytest.mark.asyncio
+async def test_mapping_validates_uid_when_parquet_only_has_row_or_lacks_uid_col(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover _validate_parquet_uid returning False when parquet only has __row or omits unique_id_col."""
+    eff_dir = temp_project_store.sources_dir
+    eff_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"__row": [1, 2]}), eff_dir / "row_only.parquet")
+    pq.write_table(pa.table({"other_col": ["a", "b"]}), eff_dir / "missing_uid.parquet")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_row_only AS SELECT 1 AS __row, 'u1' AS uid UNION ALL SELECT 2, 'u2'")
+    con.execute("CREATE OR REPLACE VIEW src_missing_uid AS SELECT 1 AS __row, 'u1' AS uid UNION ALL SELECT 2, 'u2'")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [
+                {"name": "row_only", "unique_id_col": "uid", "columns": ["uid"]},
+                {"name": "missing_uid", "unique_id_col": "uid", "columns": ["uid"]},
+            ],
+        }
+    )
+
+    assert (
+        await client.put("/api/v1/sources/mapping", json={"source_name": "row_only", "mapping": {}})
+    ).status_code == 200
+    assert (
+        await client.put("/api/v1/sources/mapping", json={"source_name": "missing_uid", "mapping": {}})
+    ).status_code == 200
