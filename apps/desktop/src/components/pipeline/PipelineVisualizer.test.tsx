@@ -1,5 +1,7 @@
+import React from 'react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { fireEvent, screen } from '@testing-library/react';
+import { act, fireEvent, screen } from '@testing-library/react';
+import { axe } from 'vitest-axe';
 import { renderWithMantine } from '@/test/utils';
 import { useJobStore } from '@/state/useJobStore';
 import { useUIStore } from '@/state/useUIStore';
@@ -93,5 +95,30 @@ describe('PipelineVisualizer: status derivation, keyboard navigation & stage sel
     rerender(<PipelineVisualizer />);
     fireEvent.click(screen.getByRole('button', { name: /Comparison Vectors/i }));
     expect(useUIStore.getState().activeStage).toBe('matching');
+  });
+
+  it('ignores unrelated useUIStore changes via targeted selector and passes vitest-axe', async () => {
+    const onRender = vi.fn();
+    const { container } = renderWithMantine(
+      <React.Profiler id="pipeline-visualizer" onRender={onRender}>
+        <PipelineVisualizer />
+      </React.Profiler>,
+    );
+    expect(await axe(container)).toHaveNoViolations();
+    const baselineRenders = onRender.mock.calls.length;
+
+    act(() => {
+      useUIStore.getState().setTheme('dark');
+      useUIStore.getState().openModal('about');
+      useUIStore.getState().setSidebarCollapsed(true);
+      useUIStore.getState().setCommandPaletteOpen(true);
+    });
+    expect(onRender).toHaveBeenCalledTimes(baselineRenders);
+
+    act(() => {
+      useUIStore.getState().setStageStatus('ingest', 'done');
+    });
+    expect(onRender).toHaveBeenCalledTimes(baselineRenders + 1);
+    expect(screen.getByRole('button', { name: /Ingest Sources - Status: done/i })).toBeInstanceOf(HTMLElement);
   });
 });

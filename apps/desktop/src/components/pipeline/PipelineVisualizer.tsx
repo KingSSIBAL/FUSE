@@ -14,6 +14,7 @@ import {
   Lock,
   ChevronRight
 } from 'lucide-react';
+import { useShallow } from 'zustand/react/shallow';
 import { useUIStore, type PipelineStage, type StageStatus } from '@/state/useUIStore';
 import { useJobStore } from '@/state/useJobStore';
 import { cn } from '@/lib/utils';
@@ -203,7 +204,21 @@ export const PipelineVisualizer: React.FC<PipelineVisualizerProps> = ({
   className = '',
   onStageSelect
 }) => {
-  const { activeStage: storeStage, activeSubStep, stageStatuses, setActiveStage, setActiveSubStep } = useUIStore();
+  const {
+    activeStage: storeStage,
+    activeSubStep,
+    stageStatuses,
+    setActiveStage,
+    setActiveSubStep,
+  } = useUIStore(
+    useShallow((s) => ({
+      activeStage: s.activeStage,
+      activeSubStep: s.activeSubStep,
+      stageStatuses: s.stageStatuses,
+      setActiveStage: s.setActiveStage,
+      setActiveSubStep: s.setActiveSubStep,
+    })),
+  );
   const jobs = useJobStore((s) => s.jobs);
   const activeJobIds = useJobStore((s) => s.activeJobIds);
   const curStage = propStage || storeStage;

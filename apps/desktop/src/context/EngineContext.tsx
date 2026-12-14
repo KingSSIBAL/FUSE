@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState, useCallback, useMemo, useRef } from 'react';
+import React, { createContext, useContext, useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
 import { isTauri } from '@tauri-apps/api/core';
 import { ApiClient, setActiveApiClient, type EngineEndpoint } from '../api/client';
@@ -250,22 +250,26 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
   }, [isTauriMode]);
 
   const clientRef = useRef<ApiClient | null>(null);
-  const client = useMemo(() => {
-    const next = status === 'online' && endpoint ? new ApiClient(endpoint) : null;
-    clientRef.current = next;
-    setActiveApiClient(next);
-    return next;
-  }, [status, endpoint]);
-  useEffect(() => {
+  const client = useMemo(
+    () => (status === 'online' && endpoint ? new ApiClient(endpoint) : null),
+    [status, endpoint],
+  );
+  // Sync module-level activeClient before child useEffect hooks fire, without mutating during render.
+  useLayoutEffect(() => {
     clientRef.current = client;
     setActiveApiClient(client);
-    if (client && restartedRef.current) { restartedRef.current = false; void queryClient?.resetQueries(); }
     return () => {
       if (clientRef.current === client) {
         clientRef.current = null;
         setActiveApiClient(null);
       }
     };
+  }, [client]);
+  useEffect(() => {
+    if (client && restartedRef.current) {
+      restartedRef.current = false;
+      void queryClient?.resetQueries();
+    }
   }, [client, queryClient]);
   const value = useMemo<EngineContextValue>(
     () => ({

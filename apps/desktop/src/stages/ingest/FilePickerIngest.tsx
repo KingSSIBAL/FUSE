@@ -402,9 +402,8 @@ export function FilePickerIngest(): React.JSX.Element {
           {formatError}
         </Alert>
       )}
-      <div
-        role="button"
-        tabIndex={0}
+      <button
+        type="button"
         aria-label={
           'Upload data files dropzone — Drag & Drop Data Files or Browse Locally. ' +
           'Supports CSV/TSV, Parquet, and Excel (.xlsx). Native filesystem paths stream directly into DuckDB. Select Files'
@@ -417,16 +416,16 @@ export function FilePickerIngest(): React.JSX.Element {
           }
         }}
         className={
-          'p-8 border-2 border-dashed rounded-xl text-center cursor-pointer ' +
+          'block w-full p-8 border-2 border-dashed rounded-xl text-center cursor-pointer ' +
           'focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary ' +
           (isDragging ? 'border-primary bg-primary-tint' : 'border-border bg-muted/40 hover:border-input')
         }
       >
-        <UploadCloud className="w-9 h-9 mx-auto text-primary/80 mb-2" />
-        <Text size="sm" fw={600}>
+        <UploadCloud className="w-9 h-9 mx-auto text-primary/80 mb-2" aria-hidden="true" />
+        <Text component="span" display="block" size="sm" fw={600}>
           Drag &amp; Drop Data Files or Browse Locally
         </Text>{' '}
-        <Text size="xs" c="dimmed" mt={4} mb="sm">
+        <Text component="span" display="block" size="xs" c="dimmed" mt={4} mb="sm">
           Supports CSV/TSV, Parquet, and Excel (.xlsx). Native filesystem paths stream directly into DuckDB.
         </Text>{' '}
         <Button
@@ -440,7 +439,7 @@ export function FilePickerIngest(): React.JSX.Element {
         >
           Select Files
         </Button>
-      </div>
+      </button>
       <ConfiguredSourcesCard sources={sources} />
       {stagedItems.length > 0 && (
         <PreIngestPreviewModal
