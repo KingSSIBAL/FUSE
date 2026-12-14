@@ -329,6 +329,7 @@ describe('useJobEventSync score_full/cluster stage gates & non-active job.failed
     expect(useUIStore.getState().stageStatuses.outputs.status).toBe('locked');
 
     useUIStore.getState().updateProjectMetadata({ hasPredictions: false, hasClusters: false });
+    useUIStore.getState().setStageStatus('matching', 'stale', 'Stale matching');
     invSpy.mockClear();
     await act(async () => {
       push('job.done', { job_id: 'j_cl', kind: 'cluster' });

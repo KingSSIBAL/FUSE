@@ -386,3 +386,51 @@ describe('useJobEventSync A->B->A epoch guard (F-066)', () => {
     unmount();
   });
 });
+
+describe('useJobEventSync project_id whitespace/slash/case & stale hydrate guards', () => {
+  beforeEach(resetAll);
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    resetAll();
+  });
+
+  it('trims project_id, strips repeated trailing slashes, accepts blank project_id, and uses lowerCase', async () => {
+    useUIStore.getState().setSelectedProject('proj_ss');
+    let streamCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    const enc = new TextEncoder();
+    const push = (event: string, data: Record<string, unknown>): void => {
+      streamCtrl.enqueue(enc.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`));
+    };
+    server.use(
+      getHealthCheckApiV1HealthGetMockHandler(() => buildHealthResponse()),
+      getListJobsApiV1JobsGetMockHandler(() => buildPagedJobsResponse([])),
+      http.get('http://127.0.0.1:8001/api/v1/jobs/events', () =>
+        new HttpResponse(
+          new ReadableStream<Uint8Array>({
+            start(c) { streamCtrl = c; c.enqueue(enc.encode(': ok\n\n')); },
+          }),
+          { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+        ),
+      ),
+    );
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, React.createElement(EngineProvider, null, children));
+    const { unmount } = renderHook(() => useJobEventSync(ENDPOINT), { wrapper });
+    await waitFor(() => expect(streamCtrl).toBeDefined());
+
+    await act(async () => {
+      push('job.started', { job_id: 'j_sharp_s', kind: 'profile', project_id: 'proj_ß', progress: 0.1 });
+      push('job.started', { job_id: 'j_blank_pid', kind: 'profile', project_id: '   ', progress: 0.1 });
+      push('job.started', { job_id: 'j_trim_slash', kind: 'profile', project_id: '  PROJ_SS\\\\  ', progress: 0.1 });
+      await Promise.resolve();
+    });
+    await waitFor(() => expect(useJobStore.getState().jobs['j_trim_slash']?.status).toBe('running'));
+    expect(useJobStore.getState().jobs['j_blank_pid']?.status).toBe('running');
+    expect(useJobStore.getState().jobs['j_sharp_s']).toBeUndefined();
+
+    streamCtrl.close();
+    unmount();
+  });
+});
