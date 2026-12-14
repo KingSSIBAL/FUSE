@@ -22,9 +22,31 @@ from cosmic_ray.work_item import TestOutcome as CrTestOutcome
 from cosmic_ray.work_item import WorkerOutcome
 
 if TYPE_CHECKING:
+    from collections.abc import Generator
+
     from _pytest.monkeypatch import MonkeyPatch
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_CHILD_ENV_KEYS = (
+    "FUSE_MUTATION_DUCKDB_THREADS",
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "HYPOTHESIS_PROFILE",
+    "FUSE_RESOURCES_DIR",
+)
+
+
+@pytest.fixture(autouse=True)
+def _restore_child_env() -> Generator[None, None, None]:
+    saved = {k: os.environ.get(k) for k in _CHILD_ENV_KEYS}
+    try:
+        yield
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = prev
 
 
 def _load_tool(name: str, filename: str) -> Any:
@@ -1603,3 +1625,441 @@ def test_extract_killing_test_preserves_spaces_and_save_kill_history_retries_per
     monkeypatch.setattr(Path, "replace", _always_denied)
     sel.save_kill_history(hist, {"m|op|1": "tests/unit/test_foo.py::test_other"})
     assert list(tmp_path.glob(".kill-hist-*.tmp")) == []
+
+
+def test_junit_global_and_per_item_timeout_formulas_and_plan_threading(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify JUnit-derived global_timeout capping, per-item targeted timeout clamping, and fork-plan threading."""
+    sel = _load_tool("fuse_test_cov_timeouts", "cr_cov_select.py")
+
+    # Global timeout formula: empty -> fallback, small -> 5x+15, mid -> 300s cap, huge/single-slow -> safe override
+    assert sel.compute_global_timeout([], fallback_timeout=42.3) == 42.3
+    assert sel.compute_global_timeout([], fallback_timeout=5.0) == 15.0
+    assert sel.compute_global_timeout([0.0, 0.0], fallback_timeout=999.0) == 15.0
+    assert sel.compute_global_timeout([0.5, 1.5], fallback_timeout=999.0) == 25.0
+    assert sel.compute_global_timeout([10.0] * 10, fallback_timeout=999.0) == 300.0
+    assert sel.compute_global_timeout([10.0] * 20, fallback_timeout=999.0) == 300.0
+    assert sel.compute_global_timeout([65.0, 5.0], fallback_timeout=999.0) == 340.0
+
+    # load_junit_testcase_times/durations skip corrupt/empty XML and missing/invalid time attributes
+    empty_xml = tmp_path / "empty.xml"
+    empty_xml.write_text("", encoding="utf-8")
+    corrupt_xml = tmp_path / "corrupt.xml"
+    corrupt_xml.write_text("<testsuites><testcase", encoding="utf-8")
+    assert sel.load_junit_durations(empty_xml) == {}
+    assert sel.load_junit_testcase_times(empty_xml) == []
+    assert sel.load_junit_durations(corrupt_xml) == {}
+    assert sel.load_junit_testcase_times(corrupt_xml) == []
+    assert sel.compute_global_timeout(sel.load_junit_testcase_times(corrupt_xml), fallback_timeout=75.0) == 75.0
+
+    junit_xml = tmp_path / "junit.xml"
+    junit_xml.write_text(
+        "<testsuites><testsuite>"
+        '<testcase classname="tests.unit.test_a" name="test_fast" time="0.20"/>'
+        '<testcase classname="tests.unit.test_a" name="test_mid[x::y]" time="4.00"/>'
+        '<testcase classname="tests.unit.test_a" name="test_slow" time="80.00"/>'
+        '<testcase classname="tests.unit.test_a" name="test_no_time"/>'
+        '<testcase classname="tests.unit.test_a" name="test_neg" time="-1.0"/>'
+        '<testcase classname="tests.unit.test_a" name="test_inf" time="inf"/>'
+        '<testcase classname="tests.unit.test_a" name="test_bad" time="bad"/>'
+        '<testcase classname="tests.unit.test_a" name="test_nan" time="nan"/>'
+        "</testsuite></testsuites>",
+        encoding="utf-8",
+    )
+    times = sel.load_junit_testcase_times(junit_xml)
+    assert times == [0.2, 4.0, 80.0]
+    assert sel.compute_global_timeout(times, fallback_timeout=999.0) == 415.0
+
+    durations = sel.load_junit_durations(junit_xml)
+    for invalid_name in ("test_no_time", "test_neg", "test_inf", "test_bad", "test_nan"):
+        assert invalid_name not in durations
+        assert (
+            sel.compute_item_timeout([f"tests/unit/test_a.py::{invalid_name}"], durations, global_timeout=250.0)
+            == 250.0
+        )
+    # Targeted fast item: 5 * 0.2 + 15 = 16.0s (not 300s!)
+    assert sel.compute_item_timeout(["tests/unit/test_a.py::test_fast"], durations, global_timeout=300.0) == 16.0
+    # Parametrized with '::' inside bracket + multiple tests: 5 * (0.2 + 4.0) + 15 = 36.0s
+    assert (
+        sel.compute_item_timeout(
+            ["tests/unit/test_a.py::test_fast", "tests/unit/test_a.py::test_mid[x::y]"], durations, global_timeout=300.0
+        )
+        == 36.0
+    )
+    # Slow targeted item clamped to global_timeout
+    assert sel.compute_item_timeout(["tests/unit/test_a.py::test_slow"], durations, global_timeout=300.0) == 300.0
+    # Lower bound floor 15.0s even if global_timeout < 15.0
+    assert sel.compute_item_timeout(["tests/unit/test_a.py::test_fast"], durations, global_timeout=10.0) == 15.0
+    # Full fallback (None / empty), missing duration, or whole-file collapse -> global_timeout
+    assert sel.compute_item_timeout(None, durations, global_timeout=250.0) == 250.0
+    assert sel.compute_item_timeout([], durations, global_timeout=250.0) == 250.0
+    assert sel.compute_item_timeout(["tests/unit/test_a.py::test_unknown"], durations, global_timeout=250.0) == 250.0
+    assert (
+        sel.compute_item_timeout(
+            ["tests/unit/test_a.py::test_fast"],
+            durations,
+            global_timeout=250.0,
+            resolved_targets=["tests/unit/test_a.py"],
+        )
+        == 250.0
+    )
+
+    # execute_plan threads per-item timeouts into fork executor for targeted items only
+    captured: dict[str, Any] = {}
+
+    class _FakeForkMod:
+        @staticmethod
+        def execute_fork_plan(*_args: Any, **kwargs: Any) -> tuple[int, int]:
+            captured.update(kwargs)
+            return (1, 1)
+
+    monkeypatch.setattr(os, "fork", lambda: 0, raising=False)
+    monkeypatch.setattr(sel, "_load_fork_executor", lambda: _FakeForkMod())
+    sel.execute_plan(
+        tmp_path / "db.sqlite",
+        {"j_tgt": ["tests/unit/test_a.py::test_fast"], "j_fb": None},
+        python_exe=sys.executable,
+        fallback_tests=["tests/unit/test_a.py"],
+        engine_root=_REPO_ROOT / "engine",
+        timeout=300.0,
+        worker_urls=[],
+        executor="fork",
+        workers=2,
+        durations=durations,
+    )
+    assert captured["item_timeouts"] == {"j_tgt": 16.0}
+
+
+def test_per_item_timeout_enforced_in_schemata_and_single_mutant_fork_pools(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify per-item alarm_sec, parent deadline, and LPT order in schemata and single-mutant pools."""
+    fork_mod = _load_tool("fuse_test_fork_item_to", "run_mutation_fork.py")
+    sch_mod = _load_tool("fuse_test_sch_item_to", "cr_schemata.py")
+
+    # (a) Persistent schemata plugin applies per-item SIGALRM seconds rather than global pool timeout
+    alarms_seen: list[int] = []
+
+    def _fake_exec_mut(_sess: Any, _m: str, _mid: int, _d: str, jid: str, _t: Any, alarm_sec: int) -> tuple[Any, bool]:
+        alarms_seen.append(alarm_sec)
+        return (
+            {
+                "job_id": jid,
+                "worker_outcome": WorkerOutcome.NORMAL.value,
+                "test_outcome": CrTestOutcome.KILLED.value,
+                "killing_test": None,
+                "output": "",
+                "diff": "",
+                "needs_fallback": False,
+                "recycle": False,
+            },
+            False,
+        )
+
+    monkeypatch.setattr(fork_mod, "_execute_schemata_mutant", _fake_exec_mut)
+
+    class _Item:
+        def __init__(self, nid: str) -> None:
+            self.nodeid = nid
+
+    class _Sess:
+        testsfailed = 0
+        items = (_Item("tests/test_a.py::test_1"),)
+
+    compiled = sch_mod.CompiledSchemata(
+        module_name="pkg.mod",
+        abs_path=tmp_path / "mod.py",
+        is_pkg=False,
+        schemata_source="X = 1\n",
+        mutant_id_by_job={"j_fast": 1, "j_fb": 2},
+        diffs_by_job={"j_fast": "d1", "j_fb": "d2"},
+        fallback_job_ids=(),
+    )
+    q = iter(
+        [
+            fork_mod.ForkWorkItem(job_id="j_fast", mutations=(), targets=("tests/test_a.py::test_1",), timeout=16.2),
+            fork_mod.ForkWorkItem(job_id="j_fb", mutations=(), targets=("tests/test_a.py::test_1",), timeout=None),
+        ]
+    )
+    plugin = fork_mod._SchemataPytestPlugin(
+        compiled, alarm_sec=300, next_item_fn=lambda: next(q, None), emit_verdict_fn=lambda _v: None, on_ready_fn=None
+    )
+    plugin.pytest_runtestloop(_Sess())
+    assert alarms_seen == [17, 300]
+
+    # (b) Parent _dispatch_to_idle_workers sends per-item timeout over NDJSON and sets per-item deadline
+    sent: list[dict[str, Any]] = []
+    monkeypatch.setattr(fork_mod, "_write_all", lambda _fd, data: sent.append(json.loads(data.decode("utf-8"))))
+    grp = fork_mod._ModuleGroupState(
+        compiled=compiled,
+        collect_targets=["tests/test_a.py"],
+        overlay_dir=tmp_path,
+        queue=fork_mod.deque(
+            [fork_mod.ForkWorkItem(job_id="j_fast", mutations=(), targets=("tests/test_a.py::test_1",), timeout=16.0)]
+        ),
+    )
+    w = fork_mod._ActiveSchemataWorker(
+        pid=101, cmd_fd=5, res_fd=6, buf=bytearray(), deadline=0.0, ready=True, group=grp
+    )
+    before = time.monotonic()
+    fork_mod._dispatch_to_idle_workers({6: w}, default_timeout=300.0, hard_timeout=None)
+    assert sent == [{"job_id": "j_fast", "targets": ["tests/test_a.py::test_1"], "timeout": 16.0}]
+    assert 19.0 <= (w.deadline - before) <= 23.0
+
+    # (c) Single-mutant fork pool dispatches longest-first with per-item timeout and hard_timeout
+    spawn_calls: list[tuple[str, float, float]] = []
+
+    def _fake_spawn(item: Any, **kwargs: Any) -> Any:
+        spawn_calls.append((item.job_id, float(kwargs["timeout"]), float(kwargs["hard_timeout"])))
+        r_fd, w_fd = os.pipe()
+        os.write(
+            w_fd, json.dumps({"worker_outcome": "normal", "test_outcome": "killed", "output": "", "diff": ""}).encode()
+        )
+        os.close(w_fd)
+        return fork_mod._ActiveChild(
+            pid=200 + len(spawn_calls),
+            job_id=item.job_id,
+            read_fd=r_fd,
+            buf=bytearray(),
+            deadline=time.monotonic() + 30.0,
+        )
+
+    monkeypatch.setattr(fork_mod, "_spawn_child", _fake_spawn)
+    monkeypatch.setattr(fork_mod, "_wait_readable", lambda fds, _t: list(fds))
+    monkeypatch.setattr(os, "waitpid", lambda pid, _f: (pid, 0))
+    fb_items = [
+        fork_mod.ForkWorkItem(job_id="j_fast", mutations=(), targets=("t.py::a",), timeout=16.0),
+        fork_mod.ForkWorkItem(job_id="j_fallback", mutations=(), targets=("t.py",), timeout=None),
+    ]
+    res_map: dict[str, Any] = {}
+    fork_mod._run_single_mutant_fork_pool(
+        fb_items,
+        engine_root=tmp_path,
+        timeout=200.0,
+        workers=1,
+        hard_timeout=None,
+        results=res_map,
+        killing_tests_out=None,
+        pool_overlay_root=tmp_path,
+    )
+    assert spawn_calls == [("j_fallback", 200.0, 205.0), ("j_fast", 16.0, 21.0)]
+    assert set(res_map) == {"j_fast", "j_fallback"}
+
+
+class _MultiGroupFakeHarness:
+    """Minimal multi-module schemata pipe simulator for testing cross-file dispatch and isolated aborts."""
+
+    def __init__(self, fork_mod: Any, *, bad_modules: set[str]) -> None:
+        self._fork_mod = fork_mod
+        self._bad_modules = bad_modules
+        self.spawned_modules: list[str] = []
+        self._fd_seq = 9500
+        self._buffers: dict[int, bytearray] = {}
+        self._closed: set[int] = set()
+        self._cmd_to_res: dict[int, int] = {}
+
+    def spawn(self, compiled: Any, **_kw: Any) -> Any:
+        self.spawned_modules.append(compiled.module_name)
+        self._fd_seq += 2
+        cmd_fd, res_fd = self._fd_seq, self._fd_seq + 1
+        self._cmd_to_res[cmd_fd] = res_fd
+        ok = compiled.module_name not in self._bad_modules
+        self._buffers[res_fd] = bytearray((json.dumps({"ready": ok}) + "\n").encode())
+        if not ok:
+            self._closed.add(res_fd)
+        return self._fork_mod._ActiveSchemataWorker(
+            pid=self._fd_seq, cmd_fd=cmd_fd, res_fd=res_fd, buf=bytearray(), deadline=time.monotonic() + 10.0
+        )
+
+    def write_all(self, fd: int, payload: bytes) -> None:
+        jid = json.loads(payload.decode())["job_id"]
+        reply = {
+            "job_id": jid,
+            "worker_outcome": "normal",
+            "test_outcome": "killed",
+            "killing_test": None,
+            "output": "",
+            "diff": f"d-{jid}",
+            "needs_fallback": False,
+            "recycle": False,
+        }
+        self._buffers[self._cmd_to_res[fd]].extend((json.dumps(reply) + "\n").encode())
+
+    def close_cmd(self, worker: Any) -> None:
+        if worker.cmd_fd >= 0:
+            res_fd = self._cmd_to_res.get(worker.cmd_fd)
+            worker.cmd_fd = -1
+            if res_fd is not None:
+                self._closed.add(res_fd)
+
+    def drain(self, fd: int, buf: bytearray) -> bool:
+        if pending := self._buffers.get(fd):
+            buf.extend(pending)
+            pending.clear()
+        return fd in self._closed
+
+    def attach(self, monkeypatch: MonkeyPatch) -> None:
+        monkeypatch.setattr(self._fork_mod, "_spawn_schemata_worker", self.spawn)
+        monkeypatch.setattr(self._fork_mod, "_write_all", self.write_all)
+        monkeypatch.setattr(self._fork_mod, "_close_worker_cmd", self.close_cmd)
+        monkeypatch.setattr(self._fork_mod, "_drain_fd_into", self.drain)
+        monkeypatch.setattr(
+            self._fork_mod,
+            "_wait_readable",
+            lambda fds, _t: [f for f in fds if self._buffers.get(f) or f in self._closed],
+        )
+        monkeypatch.setattr(self._fork_mod, "_close_and_reap_worker", lambda _w, *, force_kill: 0)
+
+
+def test_schemata_groups_largest_first_cross_file_dispatch_and_isolated_abort(
+    tmp_path: Path, monkeypatch: MonkeyPatch
+) -> None:
+    """Verify sort_compiled_groups largest-first, zero idle stalls across file groups, and isolated group aborts."""
+    fork_mod = _load_tool("fuse_test_fork_groups", "run_mutation_fork.py")
+    sch_mod = _load_tool("fuse_test_sch_groups", "cr_schemata.py")
+
+    def _make_compiled(name: str, jids: list[str]) -> Any:
+        return sch_mod.CompiledSchemata(
+            module_name=name,
+            abs_path=tmp_path / f"{name}.py",
+            is_pkg=False,
+            schemata_source="X = 1\n",
+            mutant_id_by_job={j: i + 1 for i, j in enumerate(jids)},
+            diffs_by_job={j: f"d-{j}" for j in jids},
+            fallback_job_ids=(),
+        )
+
+    c_small = _make_compiled("pkg.small", ["s1"])
+    c_big = _make_compiled("pkg.big", ["b1", "b2", "b3"])
+    c_bad = _make_compiled("pkg.bad", ["x1"])
+    it_small = [fork_mod.ForkWorkItem(job_id="s1", mutations=(), targets=("tests/test_s.py::t1",), timeout=16.0)]
+    it_big = [
+        fork_mod.ForkWorkItem(job_id="b1", mutations=(), targets=("tests/test_b.py::t1",), timeout=16.0),
+        fork_mod.ForkWorkItem(job_id="b2", mutations=(), targets=("tests/test_b.py::t2",), timeout=60.0),
+        fork_mod.ForkWorkItem(job_id="b3", mutations=(), targets=("tests/test_b.py::t3",), timeout=None),
+    ]
+    it_bad = [fork_mod.ForkWorkItem(job_id="x1", mutations=(), targets=("tests/test_x.py::t1",), timeout=16.0)]
+
+    ordered = fork_mod.sort_compiled_groups([(c_small, it_small), (c_big, it_big)], default_timeout=120.0)
+    assert [c.module_name for c, _ in ordered] == ["pkg.big", "pkg.small"]
+    assert [it.job_id for it in ordered[0][1]] == ["b3", "b2", "b1"]
+
+    harness = _MultiGroupFakeHarness(fork_mod, bad_modules={"pkg.bad"})
+    harness.attach(monkeypatch)
+    results: dict[str, Any] = {}
+    fb = fork_mod._run_schemata_groups_pool(
+        [(c_small, it_small), (c_bad, it_bad), (c_big, it_big)],
+        engine_root=tmp_path,
+        timeout=120.0,
+        workers=4,
+        hard_timeout=None,
+        results=results,
+        killing_tests_out=None,
+        pool_overlay_root=tmp_path,
+    )
+    assert harness.spawned_modules[:3] == ["pkg.big", "pkg.big", "pkg.big"]
+    assert "pkg.small" in harness.spawned_modules
+    assert set(results) == {"b1", "b2", "b3", "s1"}
+    assert [it.job_id for it in fb] == ["x1"]
+
+
+def test_run_mutation_ps1_parallel_prepass_flags_and_junit_global_timeout(tmp_path: Path) -> None:
+    """Verify run_mutation.ps1 enables xdist parallel pre-pass for wCount>1 and computes JUnit serial timeout."""
+    ps1_path = _REPO_ROOT / "tools/run_mutation.ps1"
+    ps1_src = ps1_path.read_text(encoding="utf-8")
+    assert "if ($wCount -gt 1)" in ps1_src
+    assert '"-n", "auto", "--maxprocesses=$wCount", "--dist=worksteal"' in ps1_src
+    assert "Get-JunitGlobalTimeout -JunitPath $junitXml -WallFallbackSec $sw.Elapsed.TotalSeconds" in ps1_src
+
+    small_xml = tmp_path / "small.xml"
+    small_xml.write_text(
+        '<testsuite><testcase classname="t" name="a" time="1.0"/><testcase classname="t" name="b" time="2.0"/></testsuite>',
+        encoding="utf-8",
+    )
+    capped_xml = tmp_path / "capped.xml"
+    capped_xml.write_text(
+        "<testsuite>"
+        + "".join(f'<testcase classname="t" name="t{i}" time="10.0"/>' for i in range(10))
+        + "</testsuite>",
+        encoding="utf-8",
+    )
+    slow_xml = tmp_path / "slow.xml"
+    slow_xml.write_text(
+        '<testsuite><testcase classname="t" name="t0" time="65.0"/><testcase classname="t" name="t1" time="5.0"/></testsuite>',
+        encoding="utf-8",
+    )
+    ps_script = (
+        "$errs = $null\n"
+        f"$ast = [System.Management.Automation.Language.Parser]::ParseFile({str(ps1_path)!r}, [ref]$null, [ref]$errs)\n"
+        "if ($errs.Count -gt 0) { exit 1 }\n"
+        "foreach ($fn in $ast.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {\n"
+        "    if ($fn.Name -eq 'Get-JunitGlobalTimeout') { Invoke-Expression $fn.Extent.Text }\n"
+        "}\n"
+        "$out = @(\n"
+        f"    (Get-JunitGlobalTimeout -JunitPath {str(small_xml)!r} -WallFallbackSec 0.5),\n"
+        f"    (Get-JunitGlobalTimeout -JunitPath {str(capped_xml)!r} -WallFallbackSec 5.0),\n"
+        f"    (Get-JunitGlobalTimeout -JunitPath {str(slow_xml)!r} -WallFallbackSec 10.0),\n"
+        f"    (Get-JunitGlobalTimeout -JunitPath {str(tmp_path / 'missing.xml')!r} -WallFallbackSec 8.0)\n"
+        ")\n"
+        "$out | ConvertTo-Json -Compress\n"
+    )
+    proc = subprocess.run(_pwsh_cmd("-Command", ps_script), capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout.strip()) == [30.0, 300.0, 340.0, 55.0]
+
+
+def test_mutation_child_thread_caps_env_duckdb_and_docker_tmpfs(tmp_path: Path, monkeypatch: MonkeyPatch) -> None:
+    """Verify mutation child env sets thread caps, conftest caps DuckDB threads cleanly, and Docker mounts /tmp tmpfs."""
+    import duckdb
+
+    from fused_engine.storage.store import ProjectStore
+
+    fork_mod = _load_tool("fuse_test_fork_threads", "run_mutation_fork.py")
+    for env_key in (
+        "FUSE_MUTATION_DUCKDB_THREADS",
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+        "HYPOTHESIS_PROFILE",
+        "FUSE_RESOURCES_DIR",
+    ):
+        monkeypatch.delenv(env_key, raising=False)
+    fork_mod._configure_child_env(_REPO_ROOT / "engine")
+    assert os.environ["FUSE_MUTATION_DUCKDB_THREADS"] == "1"
+    assert os.environ["OMP_NUM_THREADS"] == "1"
+    assert os.environ["OPENBLAS_NUM_THREADS"] == "1"
+
+    # Direct duckdb.connect() and ProjectStore.apply_governor_limits() honor FUSE_MUTATION_DUCKDB_THREADS=1
+    con = duckdb.connect(":memory:")
+    try:
+        row = con.execute("SELECT current_setting('threads')").fetchone()
+        assert row is not None
+        assert int(row[0]) == 1
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "thr_proj") as st:
+        st.initialize_layout("ThrProj")
+        scon = st.get_duckdb_connection()
+        st.apply_governor_limits(scon)
+        row2 = scon.execute("SELECT current_setting('threads')").fetchone()
+        assert row2 is not None
+        assert int(row2[0]) == 1
+
+    # Invalid/non-positive/non-ASCII-digit FUSE_MUTATION_DUCKDB_THREADS values never crash and disable cap
+    from tests import conftest as root_conftest
+
+    monkeypatch.delenv("FUSE_MUTATION_DUCKDB_THREADS", raising=False)
+    assert root_conftest._mutation_duckdb_thread_cap() is None
+    for raw_bad in ("0", "-1", "bad", "²"):
+        monkeypatch.setenv("FUSE_MUTATION_DUCKDB_THREADS", raw_bad)
+        assert root_conftest._mutation_duckdb_thread_cap() is None
+    bad_con = duckdb.connect(":memory:")
+    bad_con.close()
+
+    # Docker runner mounts /tmp in RAM tmpfs and run_mutation.ps1 sets thread caps for parallel pre-pass
+    docker_ps1 = (_REPO_ROOT / "tools/run_mutation_docker.ps1").read_text(encoding="utf-8")
+    assert '"--tmpfs"' in docker_ps1
+    assert '"/tmp:rw,exec,size=4g"' in docker_ps1
+    mut_ps1 = (_REPO_ROOT / "tools/run_mutation.ps1").read_text(encoding="utf-8")
+    assert '"FUSE_MUTATION_DUCKDB_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS"' in mut_ps1

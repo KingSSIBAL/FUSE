@@ -18,6 +18,7 @@ from hypothesis import strategies as st
 
 from fused_engine import sqlutil
 from fused_engine.api.routers import outputs, outputs_export
+from fused_engine.api.routers.outputs_export import incremental as outputs_export_incremental
 from fused_engine.cluster import incremental, runner
 from fused_engine.jobs.context import CancellableCursor, JobCancelledException, JobContext
 from fused_engine.schemas import BridgeResolveRequest, IncrementalMatchRequest
@@ -3152,6 +3153,8 @@ def test_execute_incremental_job_rollback_parquet_views_on_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify multi-chunk _execute_incremental_job restores Parquet-backed clusters + clusters_v0001 views and drops staging on cancel."""
+    assert outputs_export_incremental.INCREMENTAL_BATCH_SIZE == 10_000
+    monkeypatch.setattr(outputs_export_incremental, "INCREMENTAL_BATCH_SIZE", 4)
     with ProjectStore(tmp_path / "inc_rb_pq") as st:
         st.initialize_layout("IncRbPq")
         con = st.get_duckdb_cursor()
@@ -3164,7 +3167,7 @@ def test_execute_incremental_job_rollback_parquet_views_on_cancel(
         )
         st.hydrate_views(con=con)
         con.execute(
-            "CREATE TABLE src_delta AS SELECT ('d_' || i::VARCHAR) AS unique_id, md5(i::VARCHAR) AS name FROM range(10005) t(i)"
+            "CREATE TABLE src_delta AS SELECT ('d_' || i::VARCHAR) AS unique_id, md5(i::VARCHAR) AS name FROM range(7) t(i)"
         )
         ev = threading.Event()
         calls = 0
@@ -3200,11 +3203,13 @@ def test_execute_incremental_job_rollback_physical_table_on_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Verify multi-chunk _execute_incremental_job renames _fused_inc_base_tbl back to physical clusters table on chunk error."""
+    assert outputs_export_incremental.INCREMENTAL_BATCH_SIZE == 10_000
+    monkeypatch.setattr(outputs_export_incremental, "INCREMENTAL_BATCH_SIZE", 4)
     with ProjectStore(tmp_path / "inc_rb_tbl") as st_tbl:
         st_tbl.initialize_layout("IncRbTbl")
         con_t = st_tbl.get_duckdb_cursor()
         con_t.execute(
-            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'p1'); CREATE TABLE src_delta AS SELECT ('d_' || i::VARCHAR) AS unique_id FROM range(10005) t(i)"
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'p1'); CREATE TABLE src_delta AS SELECT ('d_' || i::VARCHAR) AS unique_id FROM range(7) t(i)"
         )
         calls_t = 0
         orig_match_t = runner.match_incremental_subgraph

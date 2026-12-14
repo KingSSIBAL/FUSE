@@ -133,6 +133,8 @@ if ($Stack -eq "shell") {
     $dockerArgs.Add("-it")
 }
 $dockerArgs.Add("--shm-size=2g")
+$dockerArgs.Add("--tmpfs")
+$dockerArgs.Add("/tmp:rw,exec,size=4g")
 $dockerArgs.Add("-w")
 $dockerArgs.Add("/work")
 
