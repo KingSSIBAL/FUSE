@@ -500,3 +500,294 @@ describe('waitForJob SSE reconnect catch-up poll & job-scoped stream isolation',
     streams.forEach(closeStreamQuietly);
   });
 });
+
+function openFakeGlobalSse(): { stop: () => void; closeStream: () => void } {
+  const enc = new TextEncoder();
+  let ctrl: ReadableStreamDefaultController<Uint8Array> | undefined;
+  vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
+    new Response(
+      new ReadableStream<Uint8Array>({
+        start(c) {
+          ctrl = c;
+          c.enqueue(enc.encode(': ok\n\n'));
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'text/event-stream' } },
+    ),
+  );
+  const stop = connectSSE(ENDPOINT.baseUrl, ENDPOINT.token, () => {});
+  return { stop, closeStream: () => closeStreamQuietly(ctrl) };
+}
+
+describe('waitForJob pre-cancel, timer cleanup & optional status guards', () => {
+  afterEach(cleanupClientTest);
+
+  it('clears interval/catchup/cancel timers on completion and skips clearInterval when timer is null', async () => {
+    vi.useFakeTimers();
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const client = new ApiClient(ENDPOINT);
+    registerJobWatcher((_id, cb) => {
+      cb({ status: 'completed', data: { sync: 1 } });
+      return () => {};
+    });
+    expect(await waitForJob(client, 'job_sync_no_timer')).toEqual({ sync: 1 });
+    expect(clearIntervalSpy).not.toHaveBeenCalled();
+
+    registerJobWatcher(null);
+    let calls = 0;
+    const reqSpy = vi.spyOn(client, 'requestRaw').mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return { data: { status: 'running' }, status: 200, headers: new Headers() } as never;
+      return { data: { status: 'done', finished: true }, status: 200, headers: new Headers() } as never;
+    });
+    const isCancelled = vi.fn(() => false);
+    const pDone = waitForJob(client, 'job_timer_cleanup', isCancelled, 100);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await pDone).toEqual({ status: 'done', finished: true });
+    expect(reqSpy).toHaveBeenCalledWith('/api/v1/jobs/job_timer_cleanup', { method: 'GET' });
+    expect(vi.getTimerCount()).toBe(0);
+    const cancelCountAtDone = isCancelled.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(calls).toBe(2);
+    expect(isCancelled.mock.calls.length).toBe(cancelCountAtDone);
+  });
+
+  it('handles pre-cancelled watcher with SSE connected, undefined status snapshots, and catchup timer cleanup', async () => {
+    vi.useFakeTimers();
+    const { stop, closeStream } = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const client = new ApiClient(ENDPOINT);
+    const unsubPre = vi.fn();
+    registerJobWatcher(() => unsubPre);
+    const preCancelSpy = vi.fn(() => true);
+    const preResult = await waitForJob(client, 'job_pre_sse_cancel', preCancelSpy, 500);
+    expect(preResult).toBeUndefined();
+    expect(unsubPre).toHaveBeenCalledTimes(1);
+    expect(preCancelSpy).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+
+    let emitSnap!: (s: { status?: string | undefined; data?: Record<string, unknown> | undefined }) => void;
+    registerJobWatcher((_id, cb) => {
+      emitSnap = cb;
+      return () => {};
+    });
+    const reqSpy = vi.spyOn(client, 'requestRaw');
+    const pWatch = waitForJob(client, 'job_undef_status', () => false, 500);
+    expect(vi.getTimerCount()).toBeGreaterThan(0);
+    emitSnap({ status: undefined });
+    emitSnap({ status: 'done', data: { ok: true } });
+    expect(await pWatch).toEqual({ ok: true });
+    expect(vi.getTimerCount()).toBe(0);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reqSpy).not.toHaveBeenCalled();
+
+    stop();
+    closeStream();
+  });
+});
+
+describe('waitForJob ensureFresh rerunAfterFlight & mid-poll cancellation', () => {
+  afterEach(cleanupClientTest);
+
+  it('reruns once after in-flight poll when SSE reconnects, ignores normal overlap, and skips if settled', async () => {
+    vi.useFakeTimers();
+    const client = new ApiClient(ENDPOINT);
+    let emitWatch!: (s: { status: string; data?: Record<string, unknown> }) => void;
+    registerJobWatcher((_id, cb) => {
+      emitWatch = cb;
+      return () => {};
+    });
+
+    let resolveReq1!: () => void;
+    let calls = 0;
+    vi.spyOn(client, 'requestRaw').mockImplementation(() => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((res) => {
+          resolveReq1 = () => res({ data: { status: 'running' }, status: 200, headers: new Headers() } as never);
+        });
+      }
+      return Promise.resolve({ data: { status: 'running' }, status: 200, headers: new Headers() } as never);
+    });
+
+    const pFresh = waitForJob(client, 'job_fresh_rerun', () => false, 200);
+    expect(calls).toBe(1);
+    const sse1 = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
+    resolveReq1();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(calls).toBe(2);
+    emitWatch({ status: 'done', data: { fresh: true } });
+    expect(await pFresh).toEqual({ fresh: true });
+    sse1.stop();
+    sse1.closeStream();
+
+    calls = 0;
+    const pSettled = waitForJob(client, 'job_settled_flight', () => false, 200);
+    expect(calls).toBe(1);
+    const sse2 = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
+    emitWatch({ status: 'done', data: { early: true } });
+    expect(await pSettled).toEqual({ early: true });
+    resolveReq1();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    sse2.stop();
+    sse2.closeStream();
+  });
+
+  it('does not rerun normal overlapping poll and stops on mid-poll cancellation', async () => {
+    vi.useFakeTimers();
+    const client = new ApiClient(ENDPOINT);
+    registerJobWatcher(null);
+
+    let resolveReq1!: () => void;
+    let calls = 0;
+    vi.spyOn(client, 'requestRaw').mockImplementation(() => {
+      calls += 1;
+      if (calls === 1) {
+        return new Promise((res) => {
+          resolveReq1 = () => res({ data: { status: 'running' }, status: 200, headers: new Headers() } as never);
+        });
+      }
+      return Promise.resolve({ data: { status: 'done', ok: 1 }, status: 200, headers: new Headers() } as never);
+    });
+
+    const pOverlap = waitForJob(client, 'job_normal_overlap', () => false, 100);
+    await vi.advanceTimersByTimeAsync(150);
+    expect(calls).toBe(1);
+    resolveReq1();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    await vi.advanceTimersByTimeAsync(100);
+    expect(await pOverlap).toEqual({ status: 'done', ok: 1 });
+    expect(calls).toBe(2);
+
+    calls = 0;
+    let cancelAfterFirst = false;
+    vi.spyOn(client, 'requestRaw').mockImplementation(async () => {
+      calls += 1;
+      cancelAfterFirst = true;
+      return { data: { status: 'running' }, status: 200, headers: new Headers() } as never;
+    });
+    const pMidCancel = waitForJob(client, 'job_mid_cancel', () => cancelAfterFirst, 50);
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await pMidCancel).toBeUndefined();
+    expect(calls).toBe(1);
+  });
+});
+
+describe('waitForJob SSE toggle polling, null watcher & nullish payload guards', () => {
+  afterEach(cleanupClientTest);
+
+  it('pauses interval polling on SSE connect, resumes on disconnect, and cancels catchup on second SSE connect', async () => {
+    vi.useFakeTimers();
+    const client = new ApiClient(ENDPOINT);
+    registerJobWatcher(() => () => {});
+    let calls = 0;
+    vi.spyOn(client, 'requestRaw').mockImplementation(async () => {
+      calls += 1;
+      if (calls <= 2) return { data: { status: 'running' }, status: 200, headers: new Headers() } as never;
+      return { data: { status: 'done', resumed: true }, status: 200, headers: new Headers() } as never;
+    });
+
+    const pToggle = waitForJob(client, 'job_sse_toggle', () => false, 100);
+    expect(calls).toBe(1);
+    const sse1 = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(calls).toBe(2);
+
+    sse1.stop();
+    sse1.closeStream();
+    expect(await pToggle).toEqual({ status: 'done', resumed: true });
+    expect(calls).toBe(3);
+
+    calls = 0;
+    const sseA = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    let emitCatchupDone!: (s: { status: string; data?: Record<string, unknown> }) => void;
+    registerJobWatcher((_id, cb) => {
+      emitCatchupDone = cb;
+      return () => {};
+    });
+    const pCatchup = waitForJob(client, 'job_catchup_2nd_sse', () => false, 500);
+    const sseB = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(calls).toBe(1);
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(600);
+    expect(calls).toBe(1);
+    emitCatchupDone({ status: 'done', data: { ok: true } });
+    expect(await pCatchup).toEqual({ ok: true });
+    sseA.stop();
+    sseA.closeStream();
+    sseB.stop();
+    sseB.closeStream();
+  });
+
+  it('keeps polling when watchJobStores is null even while SSE is connected and handles nullish response data', async () => {
+    vi.useFakeTimers();
+    const sse = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const client = new ApiClient(ENDPOINT);
+    registerJobWatcher(null);
+    let calls = 0;
+    vi.spyOn(client, 'requestRaw').mockImplementation(async () => {
+      calls += 1;
+      if (calls <= 10) return { data: undefined, status: 204, headers: new Headers() } as never;
+      return { data: { status: 'completed', ok: true }, status: 200, headers: new Headers() } as never;
+    });
+
+    const pNullWatcher = waitForJob(client, 'job_null_watcher_sse', () => false, 50);
+    await vi.advanceTimersByTimeAsync(50 * 10);
+    expect(await pNullWatcher).toEqual({ status: 'completed', ok: true });
+    expect(calls).toBe(11);
+
+    sse.stop();
+    sse.closeStream();
+
+    calls = 0;
+    vi.spyOn(client, 'requestRaw').mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) return { data: { status: 'running' }, status: 200, headers: new Headers() } as never;
+      return { data: { status: 'done', stillPolled: true }, status: 200, headers: new Headers() } as never;
+    });
+    const pNullMidSse = waitForJob(client, 'job_null_mid_sse', () => false, 50);
+    expect(calls).toBe(1);
+    const sseMid = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(50);
+    expect(await pNullMidSse).toEqual({ status: 'done', stillPolled: true });
+    expect(calls).toBe(2);
+    sseMid.stop();
+    sseMid.closeStream();
+  });
+
+  it('cancels sseCatchupTimer when SSE disconnects before catchup fires', async () => {
+    vi.useFakeTimers();
+    const sse = openFakeGlobalSse();
+    await vi.advanceTimersByTimeAsync(0);
+
+    const client = new ApiClient(ENDPOINT);
+    registerJobWatcher(() => () => {});
+    let calls = 0;
+    vi.spyOn(client, 'requestRaw').mockImplementation(async () => {
+      calls += 1;
+      return { data: { status: 'done', fast: true }, status: 200, headers: new Headers() } as never;
+    });
+    const clearTimeoutSpy = vi.spyOn(globalThis, 'clearTimeout');
+    const pStartPolling = waitForJob(client, 'job_cancel_catchup', () => false, 500);
+    expect(calls).toBe(0);
+    sse.stop();
+    sse.closeStream();
+    expect(clearTimeoutSpy).toHaveBeenCalled();
+    expect(await pStartPolling).toEqual({ status: 'done', fast: true });
+    expect(calls).toBe(1);
+  });
+});
