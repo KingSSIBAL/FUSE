@@ -27,12 +27,27 @@ describe('scrubDiagnosticText parity with diagnostics.rs (P2-A8-01)', () => {
     expect(scrubbed).not.toContain('tok_esc');
     expect(scrubbed).toContain('FUSED_TOKEN=[REDACTED_TOKEN]');
 
-    expect(scrubDiagnosticText('{"FUSED_TOKEN":"plain_json_tok"}')).not.toContain('plain_json_tok');
-    expect(scrubDiagnosticText("FUSED_TOKEN='single_quoted_tok'")).toBe('FUSED_TOKEN=[REDACTED_TOKEN]');
+    const escapedQuoteJson = '{\\"FUSED_TOKEN\\": \\"sec\\\\\\"leak\\"} other=\\"keep\\"';
+    const scrubbedEscQuote = scrubDiagnosticText(escapedQuoteJson);
+    expect(scrubbedEscQuote).not.toContain('sec');
+    expect(scrubbedEscQuote).not.toContain('leak');
+    expect(scrubbedEscQuote).toContain('other=\\"keep\\"');
+
+    const escapedBackslashJson = '{\\"FUSED_TOKEN\\": \\"tok\\\\\\\\\\"} other=\\"keep\\"';
+    const scrubbedEscBs = scrubDiagnosticText(escapedBackslashJson);
+    expect(scrubbedEscBs).not.toContain('tok');
+    expect(scrubbedEscBs).toContain('other=\\"keep\\"');
+
+    expect(scrubDiagnosticText('{"FUSED_TOKEN":"plain\\"tok\\""}')).toBe('{FUSED_TOKEN=[REDACTED_TOKEN]}');
+    expect(scrubDiagnosticText("FUSED_TOKEN='single\\'tok'")).toBe('FUSED_TOKEN=[REDACTED_TOKEN]');
     expect(scrubDiagnosticText('FUSED_TOKEN=\\"unterminated_tok')).toBe('FUSED_TOKEN=[REDACTED_TOKEN]');
     expect(scrubDiagnosticText('Missing Bearer token header; got Bearer eyJhbGciOiJIUzI1NiJ9')).toBe(
       'Missing Bearer token header; got Bearer [REDACTED_TOKEN]',
     );
+    expect(scrubDiagnosticText('Missing Bearer TOKEN header')).toBe('Missing Bearer TOKEN header');
+    for (const suffix of ['token.secret', 'token-abc', 'token_123', 'token+1', 'token/a', 'token=1', 'token~x']) {
+      expect(scrubDiagnosticText(`Authorization: Bearer ${suffix}`)).toBe('Authorization: Bearer [REDACTED_TOKEN]');
+    }
   });
 
   it('redacts DuckDB E-strings, typed SQL literals, dollar-quoted tags, multi-line strings, and unclosed EOF literals', () => {
@@ -56,13 +71,35 @@ describe('scrubDiagnosticText parity with diagnostics.rs (P2-A8-01)', () => {
       ["SELECT ''AS empty", "SELECT '?'AS empty"],
       ['SELECT $$s1$$, $a_1$s2$a_1$, $_x$s3$_x$, $1$123$1$', "SELECT '?', '?', '?', $1$123$1$"],
       ['SELECT $abc', 'SELECT $abc'],
-      ['a $$unclosed\nb $$closed$$ c', "a '?'closed'?'"],
+      ['a $$unclosed\nb $$closed$$ c', "a '?'\nb '?' c"],
+      ['a $$unclosed\nb $$ secret PII', "a '?'\nb '?'"],
+      ["a 'unclosed\nb ' secret PII'", "a '?'\nb '?'"],
+      ["a 'unclosed\nb 'AS secret'", "a '?'\nb '?'"],
+      ["a 'unclosed\nb 'also_unclosed", "a '?'\nb '?'"],
+      ["a 'unclosed\nb 'secret PII' c 'unclosed2", "a '?'\nb '?' c '?'"],
+      ["a 'unclosed\nb ' secret PII' c 'unclosed2", "a '?'\nb '?' c '?'"],
+      ['a $$unclosed\nb $$secret PII$$ c $$unclosed2', "a '?'\nb '?' c '?'"],
+      ["a 'unclosed\nINFO: 'secret PII' and users' data", "a '?'\nINFO: '?' and users' data"],
+      ["a 'unclosed\nINFO: don't touch 'secret'", "a '?'\nINFO: don't touch '?'"],
+      ["WHERE x = 'line1\n' AND y = 1", "WHERE x = '?' AND y = 1"],
       ['a $$unclosed\r\nb $tag$x', "a '?'\r\nb '?'"],
       ['a $tag$unclosed\nKEEP', "a '?'\nKEEP"],
     ];
     for (const [raw, expected] of cases) {
       expect(scrubDiagnosticText(raw)).toBe(expected);
     }
+  });
+
+  it('scrubs thousands of distinct unclosed $tag$ tokens in linear O(N) time (F-036)', () => {
+    const count = 4000;
+    const lines = Array.from({ length: count }, (_, i) => `$t${String(i)}$secret_pii_${String(i)}`);
+    const payload = lines.join('\n');
+    const t0 = performance.now();
+    const out = scrubDiagnosticText(payload);
+    const elapsedMs = performance.now() - t0;
+    expect(elapsedMs).toBeLessThan(1000);
+    expect(out).not.toContain('secret_pii_');
+    expect(out.split('\n')).toHaveLength(count);
   });
 
   it('redacts UNC user paths including admin shares and JSON-escaped variants idempotently (F-054)', () => {

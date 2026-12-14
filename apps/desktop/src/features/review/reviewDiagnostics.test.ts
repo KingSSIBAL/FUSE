@@ -425,3 +425,64 @@ describe('parseScorePairProbability and findPairProbabilityFromPreview', () => {
     ).toBe(0.44);
   });
 });
+
+describe('findPairProbabilityFromPreview dedupe_only colon ID guard (F-037)', () => {
+  it('does not collide colon-containing record IDs in dedupe_only or concrete-vs-default matching (F-037)', () => {
+    // dedupe_only colon-containing IDs must NOT collide across distinct prefixes or unprefixed IDs (F-037)
+    expect(
+      findPairProbabilityFromPreview(
+        [
+          makePreviewRow({
+            join_key_l: 'orgA:100',
+            join_key_r: 'orgB:200',
+            source_dataset_l: null,
+            source_dataset_r: null,
+            match_probability: 0.95,
+          }),
+          makePreviewRow({
+            join_key_l: 'deptX:100',
+            join_key_r: 'deptY:200',
+            source_dataset_l: null,
+            source_dataset_r: null,
+            match_probability: 0.12,
+          }),
+        ],
+        { uid_l: 'deptX:100', uid_r: 'deptY:200' },
+        false,
+      ),
+    ).toBe(0.12);
+
+    expect(
+      findPairProbabilityFromPreview(
+        [
+          makePreviewRow({
+            join_key_l: 'orgA:100',
+            join_key_r: '200',
+            source_dataset_l: 'default',
+            source_dataset_r: 'default',
+            match_probability: 0.88,
+          }),
+        ],
+        { uid_l: '100', uid_r: '200', src_l: 'default', src_r: 'default' },
+        false,
+      ),
+    ).toBeNull();
+
+    // Concrete rowSrc + default pairSrc must NOT strip mismatched colon prefix from pairUid
+    expect(
+      findPairProbabilityFromPreview(
+        [
+          makePreviewRow({
+            join_key_l: 'crm:10',
+            join_key_r: '20',
+            source_dataset_l: 'crm',
+            source_dataset_r: 'erp',
+            match_probability: 0.66,
+          }),
+        ],
+        { uid_l: 'other:10', uid_r: '20', src_l: undefined, src_r: 'erp' },
+        false,
+      ),
+    ).toBeNull();
+  });
+});

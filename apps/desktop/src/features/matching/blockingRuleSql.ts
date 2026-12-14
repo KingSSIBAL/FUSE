@@ -48,9 +48,12 @@ export function escapeSqlIdentifier(ident: string, fallback = 'first_name'): str
   return (ident.replace(/\0/g, '').trim() || fallback).replace(/"/g, '""');
 }
 
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
 export function branchReferencesColumn(sql: string, col: string): boolean {
-  const escaped = col.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const pattern = new RegExp(`(?:[lr]\\."${escaped}"|[lr]\\.${escaped}\\b|"${escaped}"|\\b${escaped}\\b)`, 'i');
+  const rawEsc = escapeRegExp(col);
+  const sqlEsc = escapeRegExp(col.replace(/"/g, '""'));
+  const pattern = new RegExp(`(?:[lr]\\."${sqlEsc}"|[lr]\\.${rawEsc}\\b|"${sqlEsc}"|\\b${rawEsc}\\b)`, 'i');
   return pattern.test(sql);
 }
 
@@ -188,7 +191,7 @@ const DMETA_SQL_RE = /\bdouble_metaphone\s*\(|_dmeta(?:_[lr])?\b/i;
 const ORDER_INVARIANT_LABEL_RE =
   /\b(?:org_simhash|simhash|s2_?br|token[\s_-]*sort|jaccard|array[\s_-]*intersect|columns?[\s_-]*reversed|reversed)\b/i;
 const ARRAY_INTERSECT_REF_RE =
-  /\b(?:array_intersect|list_intersect|array_has_any|list_has_any)\s*\([^)]*\b[lr]\.(?:"([^"]+)"|([a-zA-Z0-9_]+))/gi;
+  /\b(?:array_intersect|list_intersect|array_has_any|list_has_any)\s*\([^)]*\b[lr]\.(?:"((?:[^"]|"")+)"|([a-zA-Z0-9_]+))/gi;
 
 function collectMacroOutputCols(macros: readonly MacroDefinition[], stepNames: ReadonlySet<string>): Set<string> {
   const cols = new Set<string>();
@@ -210,8 +213,9 @@ function isRareTokenColumn(col: string, rareMacroCols: ReadonlySet<string>): boo
 function sqlReferencesAnyColumn(sql: string, cols: ReadonlySet<string>): boolean {
   if (cols.size === 0) return false;
   for (const col of cols) {
-    const esc = col.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    if (new RegExp(`(?:"${esc}_[lr]"|\\b${esc}_[lr]\\b|[lr]\\."${esc}"|[lr]\\.${esc}\\b)`, 'i').test(sql)) {
+    const rawEsc = escapeRegExp(col);
+    const sqlEsc = escapeRegExp(col.replace(/"/g, '""'));
+    if (new RegExp(`(?:"${sqlEsc}_[lr]"|\\b${rawEsc}_[lr]\\b|[lr]\\."${sqlEsc}"|[lr]\\.${rawEsc}\\b)`, 'i').test(sql)) {
       return true;
     }
   }
@@ -244,7 +248,7 @@ export function detectRareTokenJwWarning(
   for (const r of rules) {
     if (!r.enabled) continue;
     for (const col of r.arraysToExplode ?? []) addRareCol(col);
-    for (const m of r.sql.matchAll(ARRAY_INTERSECT_REF_RE)) addRareCol(m[1] ?? m[2] ?? '');
+    for (const m of r.sql.matchAll(ARRAY_INTERSECT_REF_RE)) addRareCol((m[1] ? m[1].replace(/""/g, '"') : m[2]) ?? '');
   }
   if (rareBlockingCols.length === 0) return null;
 

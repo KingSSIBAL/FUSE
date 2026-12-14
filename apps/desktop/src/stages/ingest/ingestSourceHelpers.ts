@@ -83,10 +83,13 @@ export function buildStagedIngestItems(
   existingSources: SourceFileItem[],
   pendingValues: Iterable<{ item: SourceFileItem }>,
 ): StagedIngestItem[] {
-  const usedNames = new Set([
-    ...existingSources.map((s) => s.name.toLowerCase()),
-    ...Array.from(pendingValues, (p) => p.item.name.toLowerCase()),
-  ]);
+  const pendingByPath = new Map<string, string>();
+  const usedNames = new Set(existingSources.map((s) => s.name.toLowerCase()));
+  for (const pend of pendingValues) {
+    usedNames.add(pend.item.name.toLowerCase());
+    const normPend = normalizePath(pend.item.path);
+    if (!pendingByPath.has(normPend)) pendingByPath.set(normPend, pend.item.name);
+  }
   const seenPaths = new Set<string>();
   const newItems: StagedIngestItem[] = [];
   for (const [i, p] of validPaths.entries()) {
@@ -94,13 +97,7 @@ export function buildStagedIngestItems(
     if (seenPaths.has(normP)) continue;
     seenPaths.add(normP);
     const existing = existingSources.find((s) => normalizePath(s.path) === normP);
-    let pendingName: string | undefined;
-    for (const pend of pendingValues) {
-      if (normalizePath(pend.item.path) === normP) {
-        pendingName = pend.item.name;
-        break;
-      }
-    }
+    const pendingName = pendingByPath.get(normP);
     const stem = sanitizeSourceName(p.split(/[\\/]/).pop() || `source_${String(i + 1)}`, i);
     let name = existing?.name ?? pendingName ?? stem;
     let n = 2;

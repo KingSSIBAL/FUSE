@@ -124,3 +124,30 @@ describe('ingestSourceHelpers pure normalization and staging logic', () => {
     expect(staged[0]?.rowCount).toBe(10);
   });
 });
+
+describe('buildStagedIngestItems single-use iterable support (F-022)', () => {
+  it('reuses pending source names when pendingValues is a single-use MapIterator (F-022)', () => {
+    const pendingMap = new Map<string, { item: SourceFileItem }>([
+      [
+        'c:/data/pending.parquet',
+        {
+          item: {
+            id: 'p_1',
+            name: 'custom_pending_name',
+            path: 'C:/data/pending.parquet',
+            format: 'parquet',
+            sizeBytes: 0,
+          },
+        },
+      ],
+    ]);
+
+    const staged = buildStagedIngestItems(
+      ['C:\\data\\pending.parquet', 'D:/other/custom_pending_name.csv'],
+      [],
+      pendingMap.values(),
+    );
+
+    expect(staged.map((s) => s.name)).toEqual(['custom_pending_name', 'custom_pending_name_2']);
+  });
+});

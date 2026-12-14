@@ -4,6 +4,7 @@ import type { RuleGroupType } from 'react-querybuilder';
 import {
   branchReferencesColumn,
   buildBlockingClause,
+  detectRareTokenJwWarning,
   escapeSqlIdentifier,
   isChartSpecRecord,
   mapRawBlockingRules,
@@ -118,5 +119,68 @@ describe('blockingRuleSql pure SQL builders & mappers', () => {
     });
     expect(mapped[1]).toMatchObject({ id: 'blk_1', isEquiJoinAnchored: false, enabled: true });
     expect(mapped[2]).toMatchObject({ id: 'blk_2', sql: '', isEquiJoinAnchored: false });
+  });
+});
+
+describe('blockingRuleSql SQL-escaped double-quoted identifier matching (F-024)', () => {
+  it('matches SQL-escaped double-quoted identifiers in branchReferencesColumn and sqlReferencesAnyColumn (F-024)', () => {
+    const quotedCol = 'user"id';
+    const clause = buildBlockingClause(quotedCol, 'array_intersect').sql;
+    expect(clause).toBe('len(array_intersect(l."user""id", r."user""id")) >= 1');
+    expect(branchReferencesColumn(clause, quotedCol)).toBe(true);
+    expect(branchReferencesColumn('"user""id" = "other"', quotedCol)).toBe(true);
+    expect(branchReferencesColumn('l."other""id" = r."other""id"', quotedCol)).toBe(false);
+
+    const rules = [
+      {
+        id: 'r_rare',
+        sql: 'len(array_intersect(l."org""x_rare_tokens", r."org""x_rare_tokens")) >= 1',
+        description: 'Rare tokens',
+        cachedPairsCount: 10,
+        isEquiJoinAnchored: true,
+        enabled: true,
+      },
+    ];
+    const macros = [
+      {
+        id: 'm1',
+        name: 'Org Sort',
+        input_column: 'org_name',
+        output_column: 'org"sig',
+        steps: [{ type: 'token_sort', enabled: true }],
+      },
+      {
+        id: 'm2',
+        name: 'Org Dmeta',
+        input_column: 'org_name',
+        output_column: 'org"dmeta',
+        steps: [{ type: 'double_metaphone', enabled: true }],
+      },
+    ];
+
+    // Order-invariant macro output column with double quote in comparison level suppresses warning
+    const resolvedComparisons = [
+      {
+        output_column_name: 'org_cmp',
+        comparison_levels: [
+          { sql_condition: 'jaro_winkler_similarity("org_name_l", "org_name_r") >= 0.9', label: 'JW' },
+          { sql_condition: '"org""sig_l" = "org""sig_r"', label: 'Sorted exact' },
+        ],
+      },
+    ];
+    expect(detectRareTokenJwWarning(rules, resolvedComparisons, macros)).toBeNull();
+
+    // Double-metaphone array_intersect column with double quote is NOT treated as order-invariant
+    const dmetaComparisons = [
+      {
+        output_column_name: 'org_cmp',
+        comparison_levels: [
+          { sql_condition: 'jaro_winkler_similarity("org_name_l", "org_name_r") >= 0.9', label: 'JW' },
+          { sql_condition: 'len(array_intersect("org""dmeta_l", "org""dmeta_r")) >= 1', label: 'Phonetic' },
+        ],
+      },
+    ];
+    const warn = detectRareTokenJwWarning(rules, dmetaComparisons, macros);
+    expect(warn?.columns).toEqual(['org"x_rare_tokens']);
   });
 });
