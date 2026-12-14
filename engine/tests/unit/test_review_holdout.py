@@ -46,6 +46,7 @@ from fused_engine.review import (
     sample_holdout_bands,
     sample_review_batch_cte,
 )
+from fused_engine.schemas import BenchmarkErrorPair
 from fused_engine.splink_layer.training import compute_horvitz_thompson_truth_space_from_scored
 from fused_engine.storage.models import Job, Label, LabelSet, ModelVersion, ReviewRound
 from fused_engine.storage.store import ProjectStore
@@ -3256,3 +3257,268 @@ def test_clerical_unfloored_error_paths_and_kpis_fallback(t_store: ProjectStore)
         with ctx_mod._HOLDOUT_CACHE_LOCK:
             ctx_mod._HOLDOUT_SCORED_CACHE.clear()
             ctx_mod._HOLDOUT_SCORED_CACHE.update(saved_cache)
+
+
+def test_cfg_truth_link_type_fallbacks_and_edge_cases() -> None:
+    """Kill mutants in cfg_truth_link_type fallback chain, keyword-only guard, and boundary clamping."""
+    import fused_engine.api.routers.dashboard_holdout_errors as err_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert err_mod.cfg_truth_link_type(con, None) is None
+        assert err_mod.cfg_truth_link_type(con, {"sources": [{"name": "a"}, {"name": "b"}]}) is None
+        assert err_mod.cfg_truth_link_type(con, {"link_mode": "link_only"}) == "link_only"
+        assert err_mod.cfg_truth_link_type(con, cfg={"link_mode": "link_only"}, fallback_tables=1) == "dedupe_only"
+        assert (
+            err_mod.cfg_truth_link_type(
+                con, {"link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}]}, fallback_tables=1
+            )
+            == "link_only"
+        )
+        con.execute("CREATE TABLE src_a (unique_id VARCHAR); CREATE TABLE src_b (unique_id VARCHAR);")
+        assert err_mod.cfg_truth_link_type(con, {"link_mode": "link_only"}, fallback_tables=1) == "link_only"
+    finally:
+        con.close()
+
+
+def test_query_benchmark_errors_source_join_and_dedupe_scoping() -> None:
+    """Kill mutants in query_benchmark_errors threshold default, source-join gating, and dedupe_only scoping."""
+    import fused_engine.api.routers.dashboard_holdout_errors as err_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE src_a (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_a VALUES ('1', 'c1'), ('2', 'c1'), ('3', 'c2'), ('4', 'c3'); "
+            "CREATE TABLE src_b (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_b VALUES ('2', 'c1'); "
+            "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, source_dataset_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('', '', '1', '2', -0.5), ('', '', '3', '4', 0.5);"
+        )
+        errs_def, tot_def = err_mod.query_benchmark_errors(con, [("src_a", "unique_id", "cluster")])
+        assert tot_def == 2
+        assert {(e.left_id, e.right_id) for e in errs_def} == {("1", "2"), ("3", "4")}
+
+        errs_1s, tot_1s = err_mod.query_benchmark_errors(
+            con, [("src_a", "unique_id", "cluster")], threshold_w=0.0, cfg={"sources": [{"name": "a"}]}
+        )
+        assert tot_1s == 2
+        assert len(errs_1s) == 2
+
+        assert err_mod.query_benchmark_errors(
+            con, [("src_a", "unique_id", "cluster")], threshold_w=0.0, cfg={"sources": [{"name": "a"}, {"name": "b"}]}
+        ) == ([], 0)
+        assert err_mod.query_benchmark_errors(
+            con, [("src_a", "unique_id", "cluster"), ("src_b", "unique_id", "cluster")], threshold_w=0.0
+        ) == ([], 0)
+
+        con.execute(
+            "CREATE TABLE src_MixedCase (unique_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_MixedCase VALUES ('1', 'c1'), ('2', 'c2'), ('3', 'c3'), ('4', 'c3'); "
+            "CREATE TABLE sp_mix (source_dataset_l VARCHAR, source_dataset_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sp_mix VALUES ('', '', '1', '2', 5.0), ('MixedCase', 'MixedCase', '3', '4', 5.0);"
+        )
+        errs_mix, tot_mix = err_mod.query_benchmark_errors(
+            con, [("src_MixedCase", "unique_id", "cluster")], threshold_w=0.0, scored_table="sp_mix"
+        )
+        assert tot_mix == 1
+        assert errs_mix[0].left_id == "1"
+
+        con.execute(
+            "CREATE TABLE src_sd (unique_id VARCHAR, source_dataset VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_sd VALUES ('1', 'sa', 'c1'), ('2', 'sa', 'c2'); "
+            "CREATE TABLE sp_sd (source_dataset_l VARCHAR, source_dataset_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sp_sd VALUES ('', '', '1', '2', 5.0);"
+        )
+        assert (
+            len(err_mod.query_benchmark_errors(con, [("src_sd", "unique_id", "cluster")], scored_table="sp_sd")[0]) == 1
+        )
+        con.execute("INSERT INTO src_sd VALUES ('3', 'sb', 'c3')")
+        assert err_mod.query_benchmark_errors(con, [("src_sd", "unique_id", "cluster")], scored_table="sp_sd") == (
+            [],
+            0,
+        )
+
+        con.execute(
+            "CREATE TABLE sp_ab (source_dataset_l VARCHAR, source_dataset_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sp_ab VALUES ('a', 'b', '1', '2', 5.0);"
+        )
+        tbls_ab = [("src_a", "unique_id", "cluster"), ("src_b", "unique_id", "cluster")]
+        assert (
+            len(
+                err_mod.query_benchmark_errors(
+                    con, tbls_ab, scored_table="sp_ab", cfg={"sources": [{"name": "a"}, {"name": "b"}]}
+                )[0]
+            )
+            == 1
+        )
+        assert err_mod.query_benchmark_errors(con, tbls_ab, scored_table="sp_ab", cfg={"sources": [{"name": "a"}]}) == (
+            [],
+            0,
+        )
+        assert err_mod.query_benchmark_errors(con, tbls_ab, scored_table="sp_ab", cfg={"other": 1}) == ([], 0)
+        assert err_mod.query_benchmark_errors(
+            con, tbls_ab, scored_table="sp_ab", cfg={"link_mode": "alpha", "sources": [{"name": "a"}, {"name": "b"}]}
+        ) == ([], 0)
+    finally:
+        con.close()
+
+
+def test_query_benchmark_errors_uid_resolution_and_empty_truth() -> None:
+    """Kill mutants in preferred UID resolution, empty source_dataset fallback, and internal kwarg signatures."""
+    import fused_engine.api.routers.dashboard_holdout_errors as err_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE src_EmptyMix (unique_id VARCHAR, source_dataset VARCHAR, cluster VARCHAR); "
+            "CREATE TABLE src_p1 (unique_id VARCHAR, person_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_p1 VALUES ('p1', 'p1', 'c1'); "
+            "CREATE TABLE src_p2 (unique_id VARCHAR, person_id VARCHAR, alt_id VARCHAR, cluster VARCHAR); "
+            "INSERT INTO src_p2 VALUES ('p2', 'p2', 'p2', 'c2'); "
+            "CREATE TABLE sp_uid (source_dataset_l VARCHAR, source_dataset_r VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, person_id_l VARCHAR, person_id_r VARCHAR, alt_id_l VARCHAR, alt_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO sp_uid VALUES ('p1', 'p2', 'x1', 'x2', 'p1', 'p2', 'p1', 'p2', 9.0), ('p1', 'p2', 'p1', 'p2', 'z1', 'z2', 'z1', 'z2', 5.0);"
+        )
+        info = err_mod._truth_table_src_info(con, tbl="src_EmptyMix", u_col="unique_id", t_col="cluster")
+        assert info[3] == ["emptymix"]
+        assert info[4] is False
+
+        errs_same, tot_same = err_mod.query_benchmark_errors(
+            con, [("src_p1", "person_id", "cluster"), ("src_p2", "person_id", "cluster")], scored_table="sp_uid"
+        )
+        assert tot_same == 1
+        assert errs_same[0].match_weight == pytest.approx(9.0)
+
+        errs_diff, tot_diff = err_mod.query_benchmark_errors(
+            con, [("src_p1", "person_id", "cluster"), ("src_p2", "alt_id", "cluster")], scored_table="sp_uid"
+        )
+        assert tot_diff == 1
+        assert errs_diff[0].match_weight == pytest.approx(5.0)
+
+        sql_built = err_mod._build_benchmark_errors_sql(
+            con, tbl_list=[("src_p1", "person_id", "cluster")], scored_table="sp_uid", cfg=None
+        )
+        assert "FROM" in sql_built
+    finally:
+        con.close()
+
+
+def test_collect_dashboard_errors_modes_and_cfg(t_store: ProjectStore) -> None:
+    """Kill mutants in collect_dashboard_errors mode routing, cfg precedence, and kwarg boundaries."""
+    import fused_engine.api.routers.dashboard_holdout_errors as err_mod
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ce (unique_id VARCHAR, cluster VARCHAR, alt_cluster VARCHAR); "
+        "INSERT INTO src_ce VALUES ('1', 'c1', 'a1'), ('2', 'c1', 'a2'), ('3', 'c2', 'a2'); "
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1', '2', 5.0), ('3', '4', -2.0);"
+    )
+    t_store.write_config({"truth_column": "alt_cluster"})
+    ho_err = BenchmarkErrorPair(
+        left_id="5",
+        right_id="6",
+        src_l="default",
+        src_r="default",
+        match_weight=-2.0,
+        error_type="fn",
+        ground_truth=True,
+    )
+    ho_ctx = HoldoutEvalContext(
+        "ls_ho", "rr_ho", [-4.0, 0.0, 4.0], [], {}, rows=[("5", "6", 1.0, "default", "default")]
+    )
+
+    with t_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_ce", name="CE", kind="human"))
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_ce",
+                uid_l="3",
+                src_l="default",
+                uid_r="4",
+                src_r="default",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="unc",
+            )
+        )
+        s.commit()
+
+        assert err_mod._holdout_errors(con, t_store, None, {}, holdout_ctx=None, threshold_w=0.0) == ([], 0)
+        assert err_mod.collect_dashboard_errors(con, t_store, s, None, None, 0.0, "holdout", holdout_ctx=None) == (
+            [],
+            0,
+        )
+        assert err_mod.collect_dashboard_errors(con, t_store, s, None, None, 0.0, "benchmark", None, cfg={}) == ([], 0)
+        assert err_mod.collect_dashboard_errors(
+            con, t_store, s, None, None, 0.0, "benchmark", None, cfg={"truth_column": "cluster"}
+        ) == ([], 0)
+        assert err_mod.collect_dashboard_errors(
+            con, t_store, s, None, None, 0.0, "truth", None, cfg={"truth_column": "cluster"}
+        ) == ([], 0)
+
+        non_interned_tr = "".join(["train", "ing"])
+        cl_errs, cl_tot = err_mod.collect_dashboard_errors(
+            con, t_store, s, None, None, 0.0, non_interned_tr, ho_ctx, precomputed_ho_errors=([ho_err], 1)
+        )
+        assert cl_tot == 1
+        assert (cl_errs[0].left_id, cl_errs[0].right_id) == ("3", "4")
+
+        con.execute("DROP TABLE src_ce")
+        all_errs, all_tot = err_mod.collect_dashboard_errors(
+            con, t_store, s, None, None, 0.0, "all", ho_ctx, precomputed_ho_errors=([ho_err], 1)
+        )
+        assert all_tot == 1
+        assert (all_errs[0].left_id, all_errs[0].right_id) == ("3", "4")
+
+
+def test_collect_dashboard_errors_clerical_pool_and_version_fallback(t_store: ProjectStore) -> None:
+    """Kill mutants in _query_clerical_label_errors pool and version fallback_any resolution."""
+    import fused_engine.api.routers.dashboard_holdout_errors as err_mod
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO review_pool VALUES ('3', '4', -2.0);"
+    )
+    with t_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_cp", name="CP", kind="human"))
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_cp",
+                uid_l="3",
+                src_l="default",
+                uid_r="4",
+                src_r="default",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="unc",
+            )
+        )
+        s.commit()
+
+        rp_errs, rp_tot = err_mod.collect_dashboard_errors(con, t_store, s, None, None, 0.0, "training", None)
+        assert rp_tot == 1
+        assert (rp_errs[0].left_id, rp_errs[0].right_id) == ("3", "4")
+
+        con.execute("DROP TABLE review_pool")
+        bhash = "c" * 16
+        t_store.write_config({"active_blocking_hash": bhash})
+        sc_v2 = t_store.pairs_dir / bhash / "scored" / "v2"
+        sc_v2.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "match_weight": [-2.0]}), sc_v2 / "s.parquet"
+        )
+        assert err_mod.collect_dashboard_errors(con, t_store, s, None, "v1", 0.0, "training", None) == ([], 0)
+
+        for p_f in sc_v2.glob("*.parquet"):
+            p_f.unlink()
+        pool_dir = t_store.pairs_dir / bhash / "pool"
+        pool_dir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table({"unique_id_l": ["3"], "unique_id_r": ["4"], "match_weight": [-2.0]}),
+            pool_dir / "review_pool_v2.parquet",
+        )
+        assert err_mod.collect_dashboard_errors(con, t_store, s, None, "v1", 0.0, "training", None) == ([], 0)
