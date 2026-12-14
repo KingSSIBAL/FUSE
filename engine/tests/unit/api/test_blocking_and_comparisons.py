@@ -353,3 +353,92 @@ async def test_comparisons_settings_json_empty_sources_and_error(
     r_err = await client.get("/api/v1/comparisons/settings-json")
     assert r_err.status_code == 422
     assert r_err.json()["code"] == "SETTINGS_COMPILATION_ERROR"
+
+
+@pytest.mark.asyncio
+async def test_comparisons_lookup_column_type_and_compile_kwargs_branches(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify _lookup_column_type exact match/none store and _build_compile_kwargs partner/custom guards."""
+    from unittest.mock import patch
+
+    import fused_engine.api.routers.comparisons as cmp_mod
+
+    with patch.object(cmp_mod, "get_optional_store", return_value=None):
+        assert cmp_mod._lookup_column_type("mmm") is None
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_t (aaa INT, mmm VARCHAR, zzz INT)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "t"}]})
+
+    assert cmp_mod._lookup_column_type("mmm") == "VARCHAR"
+    assert cmp_mod._lookup_column_type("aaa") == "INTEGER"
+
+    r_str = await client.post(
+        "/api/v1/comparisons/compile",
+        json={"comparison_type": "JaroWinklerAtThresholds", "column": "mmm", "params": {"score_thresholds": [0.9]}},
+    )
+    assert r_str.status_code == 200
+    assert not any("CAST" in lv["sql_condition"] for lv in r_str.json()["comparison_levels"])
+
+    kw_km = cmp_mod._build_compile_kwargs("DistanceInKMAtThresholds", "lat", None, {"km_thresholds": [5]})
+    assert kw_km == {"km_thresholds": [5], "lat_col": "lat"}
+    assert "long_col" not in kw_km
+
+    r_km_nopartner = await client.post(
+        "/api/v1/comparisons/compile",
+        json={
+            "comparison_type": "DistanceInKMAtThresholds",
+            "column": "lat",
+            "params": {"long_col": "lon", "km_thresholds": [5]},
+        },
+    )
+    assert r_km_nopartner.status_code == 200
+    assert any("lon_l" in lv["sql_condition"] for lv in r_km_nopartner.json()["comparison_levels"])
+
+    kw_exact = cmp_mod._build_compile_kwargs("ExactMatch", "code", None, {})
+    assert "comparison_levels" not in kw_exact
+
+
+@pytest.mark.asyncio
+async def test_comparisons_description_and_compiled_sql_validation(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify comparison_description forwarding on PUT/compile and SQL validation over compiled levels."""
+    from types import SimpleNamespace
+    from typing import Any
+    from unittest.mock import patch
+
+    from fused_engine.splink_layer.settings import build_splink_comparison as real_build
+
+    del temp_project_store
+    seen_descs: list[object] = []
+
+    def _spy_build(comparison_type: str, column_name: str, **kw: Any) -> Any:
+        seen_descs.append(kw.get("comparison_description"))
+        return real_build(comparison_type, column_name, **kw)
+
+    comp_with_desc = {
+        "output_column_name": "first_name",
+        "comparison_description": "My custom desc",
+        "comparison_levels": [{"sql_condition": '"first_name_l" = "first_name_r"'}, {"sql_condition": "ELSE"}],
+    }
+    with patch("fused_engine.api.routers.comparisons.build_splink_comparison", side_effect=_spy_build):
+        r_put = await client.put("/api/v1/comparisons", json=[comp_with_desc])
+        assert r_put.status_code == 200
+        r_comp_desc = await client.post("/api/v1/comparisons/compile", json={"comparison": comp_with_desc})
+        assert r_comp_desc.status_code == 200
+    assert seen_descs == ["My custom desc", "My custom desc", "My custom desc"]
+
+    bad_compiled = SimpleNamespace(
+        create_comparison_dict=lambda _eng: {
+            "output_column_name": "code",
+            "comparison_levels": [{"sql_condition": "DROP TABLE x"}, {"sql_condition": "ELSE"}],
+        }
+    )
+    with patch("fused_engine.api.routers.comparisons.build_splink_comparison", return_value=bad_compiled):
+        r_bad_sql = await client.post(
+            "/api/v1/comparisons/compile", json={"comparison_type": "ExactMatch", "column": "code"}
+        )
+    assert r_bad_sql.status_code == 422
+    assert r_bad_sql.json()["code"] == "COMPARISON_COMPILATION_ERROR"
