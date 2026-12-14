@@ -368,3 +368,81 @@ async def test_f056_libraries_import_csv_rejects_disallowed_extensions(client: A
     resp = await client.post("/api/v1/libraries/import-csv", params={"file_path": str(conf_file), "category": "leak"})
     assert resp.status_code == 400
     assert resp.json()["code"] == "UNSUPPORTED_FORMAT"
+
+
+@pytest.mark.asyncio
+async def test_libraries_list_synonyms_seeds_defaults_and_validates_fields(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify GET /synonyms seeds defaults on empty DB, filters by scope/query, and validates synonym inputs."""
+    del temp_project_store
+    r_seed = await client.get("/api/v1/libraries/synonyms", params={"offset": 0, "limit": 5})
+    assert r_seed.status_code == 200
+    seed_body = r_seed.json()
+    assert seed_body["total"] > 0
+    assert 0 < len(seed_body["items"]) <= 5
+    assert seed_body["items"][0]["scope"] == "global"
+
+    r_proj_empty = await client.get("/api/v1/libraries/synonyms", params={"scope": "project"})
+    assert r_proj_empty.status_code == 200
+    assert r_proj_empty.json()["total"] == 0
+
+    for bad_req in (
+        {"category": "cat", "term": "   ", "canonical": "C"},
+        {"category": "cat", "term": "t", "canonical": "   "},
+    ):
+        r_bad = await client.post("/api/v1/libraries/synonyms", json=bad_req)
+        assert r_bad.status_code == 400
+        assert r_bad.json()["code"] == "INVALID_SYNONYM"
+
+    r_exp = await client.get("/api/v1/libraries/export-csv", params={"category": "bad/cat*?"})
+    assert r_exp.status_code == 200
+    assert 'filename="library_bad_cat__.csv"' in r_exp.headers["content-disposition"]
+
+    missing_csv = tmp_path / "does_not_exist.csv"
+    r_miss = await client.post(
+        "/api/v1/libraries/import-csv", params={"file_path": str(missing_csv), "category": "general"}
+    )
+    assert r_miss.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_normalize_trigger_empty_macros_and_preview_outputs(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify empty explicit/config macros on trigger and valid + ReadOnlySQLViolationError preview paths."""
+    from fused_engine.sqlutil import ReadOnlySQLViolationError
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_people AS SELECT 1 AS __row, 'u1' AS uid, '  hello  ' AS name")
+    temp_project_store.write_config({**temp_project_store.read_config(), "sources": [{"name": "people"}], "macros": []})
+
+    with patch("fused_engine.api.routers.normalize.submit_normalize_job", return_value="job_empty_1") as mock_sub:
+        r_exp_empty = await client.post("/api/v1/normalize", json={"macros": []})
+        assert r_exp_empty.status_code == 202
+        assert mock_sub.call_args.kwargs["macros"] == []
+
+        r_cfg_empty = await client.post("/api/v1/normalize")
+        assert r_cfg_empty.status_code == 202
+        assert mock_sub.call_args.kwargs["macros"] is None
+
+    ok_macro = {
+        "id": "m_up",
+        "name": "TrimUpper",
+        "input_column": "name",
+        "output_column": "name_clean",
+        "steps": [{"type": "trim"}, {"type": "upper"}],
+    }
+    r_prev = await client.post(
+        "/api/v1/normalize/macros/preview", json={"macro": ok_macro, "sample_values": ["  hello  "]}
+    )
+    assert r_prev.status_code == 200
+    assert r_prev.json()["output_values"] == ["HELLO"]
+
+    with patch(
+        "fused_engine.api.routers.normalize.preview_macro_transformations",
+        side_effect=ReadOnlySQLViolationError("disallowed"),
+    ):
+        r_ro = await client.post("/api/v1/normalize/macros/preview", json={"macro": ok_macro, "sample_values": ["abc"]})
+    assert r_ro.status_code == 403
+    assert r_ro.json()["code"] == "SQL_READ_ONLY_VIOLATION"
