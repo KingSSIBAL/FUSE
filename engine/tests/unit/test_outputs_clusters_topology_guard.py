@@ -5,13 +5,17 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 from fastapi import HTTPException
 
+from fused_engine.api.deps import fetch_records_by_uids
 from fused_engine.api.routers import outputs_clusters as clusters_router
 from fused_engine.api.routers.outputs_clusters import enrich as enrich_mod
 from fused_engine.api.routers.outputs_clusters import get_cluster_detail, list_clusters
 from fused_engine.api.routers.outputs_clusters import queries as queries_mod
+from fused_engine.cluster.correlation import MAX_KTRUSS_NODES
 from fused_engine.storage.models import ClusterTombstone, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
@@ -571,3 +575,306 @@ async def test_outputs_clusters_remaining_guards(
         mp.setattr(enrich_mod, "resolve_input_tables", lambda *_a, **_kw: {"custom_raw": "custom_raw"})
         tbls = enrich_mod._resolve_enrich_tables(con, {}, [{"name": "aliased", "table": "custom_raw"}])
     assert tbls == {"aliased": "custom_raw"}
+
+
+@pytest.mark.asyncio
+async def test_outputs_clusters_preferred_uid_fallback_and_tombstone_single_filters(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Kill preferred_uid_from_cfg fallback mutants and tombstone default limit/offset + single-filter mutants."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, cust_id VARCHAR); "
+        "INSERT INTO clusters VALUES ('c1', '10'), ('c1', '11'); "
+        "CREATE TABLE scored_pairs (cust_id_l VARCHAR, cust_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('10', '11', 3.5);"
+    )
+    items = list_clusters(limit=50, store=temp_project_store)
+    assert len(items) == 1
+    assert items[0].mean_weight == pytest.approx(3.5)
+    det = get_cluster_detail("c1", store=temp_project_store)
+    assert len(det.edges) == 1
+    assert det.mean_weight == pytest.approx(3.5)
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ClusterTombstone(old_cluster_id="c1", new_cluster_id="c9", event_type="merge", batch_id="b1"),
+                ClusterTombstone(old_cluster_id="c2", new_cluster_id="c9", event_type="retire", batch_id="b2"),
+                ClusterTombstone(old_cluster_id="c4", new_cluster_id="c9", event_type="split", batch_id="b3"),
+                *[
+                    ClusterTombstone(old_cluster_id=f"x{i}", new_cluster_id="c9", event_type="merge", batch_id="b1")
+                    for i in range(198)
+                ],
+            ]
+        )
+        s.commit()
+
+    r_def = (await client.get("/api/v1/outputs/tombstones")).json()
+    assert r_def["total"] == 201
+    assert len(r_def["items"]) == 200
+
+    for key, val, exp_cid in (("batch_id", "b2", "c2"), ("event_type", "retire", "c2"), ("old_cluster_id", "c2", "c2")):
+        res = (await client.get("/api/v1/outputs/tombstones", params={key: val})).json()
+        assert res["total"] == 1
+        assert [it["old_cluster_id"] for it in res["items"]] == [exp_cid]
+
+
+def test_outputs_clusters_ktruss_bounds_and_queries_mutants(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill k-truss boundary mutants and queries.py fallback_any, density, edge stats, seed, and endpoint mutants."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO clusters SELECT 'c1001', CAST(100 + i AS VARCHAR) FROM range(1, 47) t(i) "
+        "UNION ALL SELECT 'c_diff', 'd1' UNION ALL SELECT 'c_diff', 'd2' UNION ALL SELECT 'c_diff', 'd3' "
+        "UNION ALL SELECT 'c_zero_e', 'z1' UNION ALL SELECT 'c_zero_e', 'z2' "
+        "UNION ALL SELECT 'c_hb_eq', 'h1' UNION ALL SELECT 'c_hb_eq', 'h2' UNION ALL SELECT 'c_hb_eq', 'h3'; "
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs "
+        "SELECT CAST(100 + a.i AS VARCHAR), CAST(100 + b.i AS VARCHAR), 5.0, 0.95 FROM range(1, 47) a(i) JOIN range(1, 47) b(i) ON a.i < b.i QUALIFY ROW_NUMBER() OVER (ORDER BY a.i, b.i) <= 1001; "
+        "INSERT INTO scored_pairs VALUES ('d1', 'd2', 1.0, 0.7), ('d2', 'd3', 5.0, 0.99);"
+    )
+    temp_project_store.write_config({**temp_project_store.read_config(), "hairball_node_cutoff": 3})
+
+    with monkeypatch.context() as mp:
+        mp.setattr(clusters_router, "MAX_KTRUSS_NODES", 47)
+        mp.setattr(clusters_router, "MAX_KTRUSS_EDGES", 1002)
+        mp.setattr(queries_mod, "MAX_KTRUSS_NODES", 47)
+        mp.setattr(queries_mod, "MAX_KTRUSS_EDGES", 1002)
+        det_ok = get_cluster_detail("c1001", store=temp_project_store)
+        assert det_ok.is_ktruss_hairball is False
+
+    topo_calls: list[bool] = []
+
+    def _spy_topo(*args: Any, **kwargs: Any) -> list[tuple[str, str, float]]:
+        topo_calls.append(True)
+        return queries_mod._query_cluster_topology_edges(*args, **kwargs)
+
+    for max_n, max_e in ((45, 1002), (47, 1000)):
+        topo_calls.clear()
+        with monkeypatch.context() as mp:
+            mp.setattr(clusters_router, "MAX_KTRUSS_NODES", max_n)
+            mp.setattr(clusters_router, "MAX_KTRUSS_EDGES", max_e)
+            mp.setattr(queries_mod, "MAX_KTRUSS_NODES", max_n)
+            mp.setattr(queries_mod, "MAX_KTRUSS_EDGES", max_e)
+            mp.setattr(clusters_router, "_query_cluster_topology_edges", _spy_topo)
+            assert get_cluster_detail("c1001", store=temp_project_store).is_ktruss_hairball is True
+        assert topo_calls == []
+
+    det_diff = get_cluster_detail("c_diff", store=temp_project_store)
+    assert (det_diff.total_edges, det_diff.edges_truncated) == (2, False)
+    assert (det_diff.min_weight, det_diff.max_weight, det_diff.mean_weight) == pytest.approx((1.0, 5.0, 3.0))
+
+    det_zero = get_cluster_detail("c_zero_e", store=temp_project_store)
+    assert (det_zero.edges, det_zero.total_edges, det_zero.edges_truncated) == ([], 0, False)
+    assert get_cluster_detail("c_hb_eq", store=temp_project_store).records_truncated is False
+
+    con.execute("DROP TABLE scored_pairs")
+    det_no_sp = get_cluster_detail("c_diff", store=temp_project_store)
+    assert (det_no_sp.edges, det_no_sp.total_edges, det_no_sp.edges_truncated) == ([], 0, False)
+
+
+def test_queries_helpers_seed_fallback_and_topology_mutants(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill queries.py context fallback, negative density, row classification, default seed, lower_pfx, and ul/ur guards."""
+    con = temp_project_store.get_duckdb_connection()
+    pq_v1 = temp_project_store.pairs_dir / "bh1" / "scored" / "v0001" / "p.parquet"
+    pq_v1.parent.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [2.0]}), pq_v1)
+    con.execute("CREATE TABLE clusters_v0002 (cluster_id VARCHAR, unique_id VARCHAR);")
+    assert queries_mod._resolve_clusters_context(con, temp_project_store, "v0002")[2] is None
+
+    sql_neg, _ = queries_mod._build_scored_clusters_query(
+        '"clusters"',
+        '"unique_id"',
+        "CAST(c.unique_id AS VARCHAR)",
+        "edge_counts AS (SELECT 'x' AS cluster_id, 0 AS edge_cnt, NULL AS min_weight, NULL AS max_weight, NULL AS mean_weight)",
+        hb_cutoff=500,
+        threshold=0.0,
+        limit=10,
+        offset=0,
+        min_density=-0.5,
+    )
+    assert "WHERE density >= ?" not in sql_neg
+
+    cls_rows: list[dict[str, Any]] = [
+        {"cluster_id": "c0", "size": 0},
+        {"cluster_id": "c1", "size": 1},
+        {"cluster_id": "cn", "size": None},
+    ]
+    assert queries_mod._classify_page_topology_rows(cls_rows) == {}
+    assert all(r["is_ktruss_hairball"] is False and r["maxst_bottleneck_confidence"] == 1.0 for r in cls_rows)
+
+    seen_seeds: list[int] = []
+
+    def _spy_diag(n: int, edges: Any, *, seed: int = 0) -> tuple[bool, float]:
+        seen_seeds.append(seed)
+        return (False, float(len(edges)))
+
+    con.execute(
+        "CREATE TABLE cl_ms_mix (cluster_id VARCHAR, unique_id VARCHAR); "
+        "INSERT INTO cl_ms_mix VALUES ('cm', 'Alpha:1'), ('cm', 'Beta:2'); "
+        "CREATE TABLE sp_ms_mix (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sp_ms_mix VALUES ('alpha:1', 'beta:2', 4.0);"
+    )
+    topo_e = queries_mod._query_cluster_topology_edges(
+        con,
+        "cl_ms_mix",
+        "cm",
+        "unique_id",
+        use_comp=True,
+        src_canon_map={},
+        sp_info=(
+            ["unique_id_l", "unique_id_r", "match_weight"],
+            '"sp_ms_mix"',
+            'CAST(s."unique_id_l" AS VARCHAR)',
+            'CAST(s."unique_id_r" AS VARCHAR)',
+        ),
+        threshold=0.0,
+    )
+    assert len(topo_e) == 1
+
+    with monkeypatch.context() as mp:
+        mp.setattr(queries_mod, "compute_cluster_topology_diagnostics", _spy_diag)
+        queries_mod._enrich_page_cluster_topology(
+            con,
+            [{"cluster_id": "cm", "size": 2, "is_oversized_hairball": False}],
+            '"cl_ms_mix"',
+            "CAST(c.unique_id AS VARCHAR)",
+            (
+                ["unique_id_l", "unique_id_r", "match_weight"],
+                '"sp_ms_mix"',
+                'CAST(s."unique_id_l" AS VARCHAR)',
+                'CAST(s."unique_id_r" AS VARCHAR)',
+            ),
+            0.0,
+        )
+        queries_mod._compute_detail_topology(2, 1, [{"unique_id_l": "1", "unique_id_r": "2", "match_probability": 0.9}])
+    assert seen_seeds == [42, 42]
+    assert queries_mod._compute_detail_topology(MAX_KTRUSS_NODES + 1, 1, []) == (True, 0.0)
+    assert queries_mod._compute_detail_topology(
+        2, 1, [{"unique_id_l": "1", "unique_id_r": "", "match_probability": 0.9}]
+    ) == (False, 0.0)
+
+
+def test_enrich_cluster_records_mutants(temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill remaining enrich.py UID splitting, table resolution, shadowed norm, lookup, and source resolution mutants."""
+    assert enrich_mod._split_cluster_rec_uid("a:1", "b", is_multisource=True, src_canon_map={}) == ("b", "a:1")
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE a_raw (unique_id VARCHAR, note VARCHAR); INSERT INTO a_raw VALUES ('1', 'ar'); "
+        "CREATE TABLE custom_tbl (unique_id VARCHAR, note VARCHAR); INSERT INTO custom_tbl VALUES ('1', 'ct'); "
+        "CREATE TABLE src_custom_src (unique_id VARCHAR, note VARCHAR); INSERT INTO src_custom_src VALUES ('1', 'shadow'); "
+        "CREATE TABLE norm_alpha (unique_id VARCHAR, clean VARCHAR); INSERT INTO norm_alpha VALUES ('alpha:1', 'NormPref'), ('Alpha:2', 'NormCase'); "
+        "CREATE TABLE src_alpha (unique_id VARCHAR, raw_note VARCHAR, __row BIGINT); INSERT INTO src_alpha VALUES ('alpha:1', 'RawPref', 1), ('3', 'RawOnly', 2);"
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(enrich_mod, "resolve_input_tables", lambda *_a, **_kw: {"a_raw": "a_raw"})
+        tbls = enrich_mod._resolve_enrich_tables(
+            con,
+            {},
+            [
+                {"name": "", "table": "custom_tbl"},
+                {"name": "z_aliased", "table": "a_raw"},
+                {"name": "a_raw", "table": "a_raw"},
+            ],
+        )
+    assert tbls == {"z_aliased": "a_raw", "a_raw": "a_raw"}
+
+    by_key: dict[tuple[str, str], dict[str, Any]] = {}
+    by_uid: dict[str, dict[str, Any]] = {}
+    enrich_mod._merge_shadowed_enrich_records(con, {"custom_src": "custom_tbl"}, ["1"], {}, by_key, by_uid)
+    assert by_key == {}
+
+    m_a = {"name": "Ada"}
+    m_b = {"name": "Ada"}
+    assert (
+        enrich_mod._resolve_enriched_source("", m_a, "a:1", "1", {"a": "src_a", "b": "src_b"}, {("a", "1"): m_a}, {})
+        == "a"
+    )
+    assert (
+        enrich_mod._resolve_enriched_source("", m_a, "a:1", "1", {"a": "src_a", "b": "src_b"}, {("a", "a:1"): m_a}, {})
+        == "a"
+    )
+    assert (
+        enrich_mod._resolve_enriched_source("", m_a, "a:1", "1", {"a": "src_a", "b": "src_b"}, {("a", "1"): m_b}, {})
+        == ""
+    )
+
+    mixed_len: list[dict[str, Any]] = [
+        {"cluster_id": "c1", "unique_id": "1", "a": 1, "b": 2},
+        {"cluster_id": "c1", "unique_id": "3"},
+    ]
+    assert enrich_mod._enrich_cluster_records(con, temp_project_store, mixed_len) == mixed_len
+
+    con.execute(
+        "CREATE TABLE norm_gamma (unique_id VARCHAR, clean VARCHAR); INSERT INTO norm_gamma VALUES ('Alpha:2', 'NormCase');"
+    )
+    cfg_ms = {"link_mode": "link_only", "sources": [{"name": "alpha"}, {"name": "beta"}, {"name": "gamma"}]}
+    cfg_dd = {"link_mode": "".join(["dedupe_", "only"]), "sources": [{"name": "alpha"}, {"name": "beta"}]}
+    con.execute(
+        "CREATE TABLE src_beta (unique_id VARCHAR, b_tag VARCHAR); INSERT INTO src_beta VALUES ('bare_b', 'hit_b');"
+    )
+    assert (
+        enrich_mod._enrich_cluster_records(
+            con, temp_project_store, [{"cluster_id": "c1", "unique_id": "beta:bare_b"}], cfg=cfg_ms
+        )[0]["b_tag"]
+        == "hit_b"
+    )
+    assert (
+        "b_tag"
+        not in enrich_mod._enrich_cluster_records(
+            con, temp_project_store, [{"cluster_id": "c1", "unique_id": "beta:bare_b"}], cfg=cfg_dd
+        )[0]
+    )
+    assert (
+        enrich_mod._enrich_cluster_records(
+            con,
+            temp_project_store,
+            [{"cluster_id": "c1", "unique_id": "Alpha:2", "source_dataset": "gamma"}],
+            cfg=cfg_ms,
+        )[0]["clean"]
+        == "NormCase"
+    )
+    res_raw_uid = enrich_mod._enrich_cluster_records(
+        con, temp_project_store, [{"cluster_id": "c1", "unique_id": "3", "source_dataset": "alpha"}], cfg=cfg_ms
+    )
+    assert res_raw_uid[0]["raw_note"] == "RawOnly"
+    assert "__row" not in res_raw_uid[0]
+
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, tag VARCHAR); INSERT INTO src_a VALUES ('SRC_A:1', 'a_raw'); "
+        "CREATE TABLE src_b (unique_id VARCHAR, tag VARCHAR); INSERT INTO src_b VALUES ('1', 'b_bare'), ('SRC_A:2', 'b_raw');"
+    )
+    cfg_ab = {"link_mode": "link_only", "sources": [{"name": "a", "alias": "SRC_A"}, {"name": "b"}]}
+    seen_uids: list[list[str]] = []
+    orig_fetch = fetch_records_by_uids
+
+    def _spy_fetch(c: Any, itbls: Any, uids: list[str], **kw: Any) -> Any:
+        seen_uids.append(list(uids))
+        return orig_fetch(c, itbls, uids, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(enrich_mod, "fetch_records_by_uids", _spy_fetch)
+        enrich_mod._enrich_cluster_records(
+            con, temp_project_store, [{"cluster_id": "c1", "unique_id": "SRC_A:a"}], cfg=cfg_ab
+        )
+        enrich_mod._enrich_cluster_records(
+            con, temp_project_store, [{"cluster_id": "c1", "unique_id": "SRC_A:z"}], cfg=cfg_ab
+        )
+        enrich_mod._enrich_cluster_records(
+            con, temp_project_store, [{"cluster_id": "c1", "unique_id": "a", "source_dataset": "a"}], cfg=cfg_ab
+        )
+    assert seen_uids[:3] == [["SRC_A:a", "a", "a:a"], ["SRC_A:z", "z", "a:z"], ["a"]]
+    ci_hit = enrich_mod._enrich_cluster_records(
+        con, temp_project_store, [{"cluster_id": "c1", "unique_id": "SRC_A:1", "source_dataset": "a"}], cfg=cfg_ab
+    )
+    assert ci_hit[0]["tag"] == "a_raw"
+    b_raw_hit = enrich_mod._enrich_cluster_records(
+        con, temp_project_store, [{"cluster_id": "c1", "unique_id": "SRC_A:2", "source_dataset": "a"}], cfg=cfg_ab
+    )
+    assert b_raw_hit[0]["tag"] == "b_raw"
