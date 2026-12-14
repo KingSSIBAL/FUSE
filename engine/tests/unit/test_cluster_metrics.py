@@ -1546,3 +1546,226 @@ def test_metrics_graph_ktruss_seed_default_kwonly_and_cfg_forwarding(monkeypatch
         assert seen_seeds == [42, 17, 99]
     finally:
         con.close()
+
+
+def test_graph_metrics_kwonly_and_resolve_edge_source_is_table(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Enforce kwonly guards on graph metrics helpers and is_table=True for scored_pairs fallback."""
+    from fused_engine.cluster.metrics import graph as metrics_graph
+
+    con = duckdb.connect(":memory:")
+    try:
+        with pytest.raises(TypeError):
+            metrics_graph._format_suspicious_item("c", 3, 0.5, False, [], 500, None, True)  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            metrics_graph._compute_ktruss_and_maxst_by_cluster(con, 42)  # type: ignore[call-arg]
+        with pytest.raises(TypeError):
+            metrics_graph._prepare_gm_candidates(con, "c", "unique_id", 2, 500, True)  # type: ignore[call-arg]
+
+        con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+        seen_flags: list[bool] = []
+        orig_proj = sqlutil.project_select_sql
+
+        def _spy_proj(c: Any, table: str, *, is_table: bool = True, alias: str = "") -> str:
+            seen_flags.append(is_table)
+            return orig_proj(c, table, is_table=is_table, alias=alias)
+
+        monkeypatch.setattr(sqlutil, "project_select_sql", _spy_proj)
+        sql, paths = metrics_graph._resolve_edge_source(con)
+        assert sql is not None
+        assert paths == []
+        assert seen_flags == [True]
+    finally:
+        con.close()
+
+
+def test_graph_metrics_ktruss_edge_cap_and_zero_edge_cluster(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _MAX_KTRUSS_EDGES strict >, ec > 0 guard, and sz >= 4 zero-edge k-truss flag."""
+    from fused_engine.cluster.metrics import graph as metrics_graph
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP TABLE _fused_multi_stats (cluster_id VARCHAR, cluster_size BIGINT, n_edges BIGINT, density DOUBLE); "
+            "INSERT INTO _fused_multi_stats VALUES ('c_eq', 3, 3, 1.0), ('c_gt', 4, 4, 0.6667), ('c_neg', 3, -1, 0.0); "
+            "CREATE TEMP TABLE _fused_active_edges (cluster_id VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE); "
+            "INSERT INTO _fused_active_edges VALUES ('c_eq','1','2',0.9),('c_eq','2','3',0.9),('c_eq','1','3',0.9);"
+        )
+        seen_sizes: list[int] = []
+
+        def _spy_topo(n_nodes: int, _edges: Any, *, seed: int = 42) -> tuple[bool, float]:
+            seen_sizes.append(n_nodes)
+            return (False, 0.9)
+
+        monkeypatch.setattr(metrics_graph, "_MAX_KTRUSS_EDGES", 3)
+        monkeypatch.setattr(metrics_graph, "compute_cluster_topology_diagnostics", _spy_topo)
+        topo = metrics_graph._compute_ktruss_and_maxst_by_cluster(con)
+        assert seen_sizes == [3]
+        assert topo == {"c_eq": (False, 0.9), "c_gt": (True, 0.0), "c_neg": (False, 0.0)}
+
+        con.execute(
+            "CREATE TABLE cl_5z (cluster_id VARCHAR, unique_id INT); "
+            "INSERT INTO cl_5z SELECT 'c5', i::INT FROM range(1, 6) t(i); "
+            "CREATE TABLE ed_5z (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO ed_5z VALUES (1, 2, -5.0);"
+        )
+        gm = runner.compute_cluster_graph_metrics(con, "cl_5z", scored_table="ed_5z", threshold_match_weight=0.0)
+        assert gm.ktruss_hairball_count == 1
+        assert gm.suspicious_clusters[0]["is_ktruss_hairball"] is True
+    finally:
+        con.close()
+
+
+def test_graph_metrics_gm_candidate_edge_caps_and_hb_edge_scaling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify _prepare_gm_candidates strict > cap, max(1, top_k), and hb_limit * 10 edge scaling."""
+    from fused_engine.cluster.metrics import graph as metrics_graph
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_c (cluster_id VARCHAR, unique_id INT); "
+            "INSERT INTO cl_c VALUES ('a',1),('a',2),('a',3),('b',4),('b',5),('b',6); "
+            "CREATE TABLE _fused_active_edges (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE, cluster_id VARCHAR); "
+            "INSERT INTO _fused_active_edges VALUES (1,2,5.0,0.9,'a'),(4,5,5.0,0.9,'b'); "
+            "CREATE TEMP TABLE _fused_multi_stats (cluster_id VARCHAR, cluster_size BIGINT, n_edges BIGINT, density DOUBLE); "
+            "INSERT INTO _fused_multi_stats VALUES ('a', 3, 1, 0.33), ('b', 3, 1, 0.33);"
+        )
+        monkeypatch.setattr(splink_cluster, "GM_MAX_NON_CLIQUE_EDGES", 2)
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 1)
+        metrics_graph._prepare_gm_candidates(con, "cl_c", "unique_id", 2, 500, inc_cent=False)
+        assert con.execute("SELECT COUNT(*) FROM _fused_gm_cands").fetchone() == (2,)
+
+        con.execute(
+            "INSERT INTO _fused_active_edges VALUES (2,3,5.0,0.9,'a'); UPDATE _fused_multi_stats SET n_edges = 2 WHERE cluster_id = 'a';"
+        )
+        metrics_graph._prepare_gm_candidates(con, "cl_c", "unique_id", 2, 500, inc_cent=False)
+        assert con.execute("SELECT COUNT(*) FROM _fused_gm_cands").fetchone() == (1,)
+
+        monkeypatch.setattr(splink_cluster, "GM_TOP_CANDIDATE_CLUSTERS", 0)
+        metrics_graph._prepare_gm_candidates(con, "cl_c", "unique_id", 2, 500, inc_cent=False)
+        assert con.execute("SELECT COUNT(*) FROM _fused_gm_cands").fetchone() == (1,)
+
+        con.execute(
+            "CREATE TABLE cl_108 AS SELECT 'c108' AS cluster_id, i::INT AS unique_id FROM range(1, 109) t(i); "
+            "CREATE TABLE ed_5500 AS SELECT a.i::INT AS unique_id_l, b.i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+            "FROM range(1, 109) a(i) JOIN range(1, 109) b(i) ON a.i < b.i LIMIT 5500;"
+        )
+        gm_600 = runner.compute_cluster_graph_metrics(
+            con, "cl_108", scored_table="ed_5500", threshold_match_weight=0.0, hairball_node_cutoff=600
+        )
+        assert gm_600.node_centrality[1] > 0.0
+        assert not any(c.get("is_oversized_hairball") for c in gm_600.suspicious_clusters)
+    finally:
+        con.close()
+
+
+def test_graph_metrics_density_bounds_extra_hb_and_bridge_cleanup() -> None:
+    """Verify density clamp bounds, extra k-truss append at len=99, int cid bridges, and bridge table cleanup."""
+    from fused_engine.cluster.metrics import graph as metrics_graph
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP TABLE _fused_multi_stats (cluster_id VARCHAR, cluster_size BIGINT, n_edges BIGINT, density DOUBLE);"
+        )
+        _, d_emp = metrics_graph._query_suspicious_and_density(con, [], 1, 1)
+        assert d_emp == {"mean_density": 1.0, "min_density": 1.0, "max_density": 1.0}
+
+        con.execute("INSERT INTO _fused_multi_stats VALUES ('c1', 2, 1, 1.5)")
+        _, d_hi_s1 = metrics_graph._query_suspicious_and_density(con, [], 1, 2)
+        _, d_hi_s0 = metrics_graph._query_suspicious_and_density(con, [], 0, 1)
+        assert d_hi_s1["min_density"] == 1.0
+        assert d_hi_s0["min_density"] == 1.5
+
+        con.execute("DELETE FROM _fused_multi_stats; INSERT INTO _fused_multi_stats VALUES ('c1', 2, 1, 0.5)")
+        _, d_neg_s = metrics_graph._query_suspicious_and_density(con, [], -1, 1)
+        assert d_neg_s["max_density"] == 0.5
+
+        con.execute(
+            "DELETE FROM _fused_multi_stats; "
+            "INSERT INTO _fused_multi_stats SELECT 'lg_' || i::VARCHAR, 21, 10, 1.0 FROM range(1, 100) t(i) "
+            "UNION ALL VALUES ('ex_hb', 4, 0, 0.5);"
+        )
+        susp99, _ = metrics_graph._query_suspicious_and_density(con, [], 0, 100, topo_by_cid={"ex_hb": (True, 0.2)})
+        assert len(susp99) == 100
+        assert susp99[-1]["cluster_id"] == "ex_hb"
+
+        con.execute(
+            "CREATE TABLE cl_int_cid (cluster_id INT, source_dataset VARCHAR, unique_id INT); "
+            "INSERT INTO cl_int_cid VALUES (1, 'a', 10), (1, 'a', 11), (1, 'a', 12); "
+            "CREATE TABLE ed_no_src (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO ed_no_src VALUES (10, 11, 5.0, 0.8), (11, 12, 5.0, 0.8);"
+        )
+        gm = runner.compute_cluster_graph_metrics(
+            con, "cl_int_cid", scored_table="ed_no_src", threshold_match_weight=0.0
+        )
+        assert len(gm.suspicious_clusters[0]["bridge_edges"]) == 2
+        assert gm.suspicious_clusters[0]["is_ktruss_hairball"] is False
+        with pytest.raises(duckdb.CatalogException):
+            con.execute("SELECT * FROM _fused_bridge_eps")
+    finally:
+        con.close()
+
+
+def test_graph_metrics_defaults_validation_and_empty_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify default threshold=0.0, finite/bool guard, cutoff floor=1, empty/1-row tables, and include_cluster_density=False."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_def (cluster_id VARCHAR, unique_id INT); INSERT INTO cl_def VALUES ('c1', 1), ('c1', 2), ('c1', 3); "
+            "CREATE TABLE ed_def (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+            "INSERT INTO ed_def VALUES (1, 2, 0.5), (2, 3, -0.5); "
+            "CREATE TABLE cl_empty (cluster_id VARCHAR, unique_id INT); "
+            "CREATE TABLE cl_one (cluster_id VARCHAR, unique_id INT); INSERT INTO cl_one VALUES ('s1', 1);"
+        )
+        with pytest.raises(ValueError, match="finite"):
+            runner.compute_cluster_graph_metrics(con, "cl_def", threshold_match_weight=True)
+        with pytest.raises(ValueError, match="finite"):
+            runner.compute_cluster_graph_metrics(con, "cl_def", threshold_match_weight=float("nan"))
+
+        assert runner.compute_cluster_graph_metrics(con, "cl_empty").total_clusters == 0
+        assert runner.compute_cluster_graph_metrics(con, "cl_one").total_clusters == 1
+        assert runner.compute_cluster_graph_metrics(con, "cl_def", hairball_node_cutoff=0).hairball_node_cutoff == 1
+        assert runner.compute_cluster_graph_metrics(con, "cl_def", hairball_node_cutoff=1).hairball_node_cutoff == 1
+
+        density_flags: list[bool] = []
+        orig_gm = splink_cluster.compute_splink_graph_metrics
+
+        def _spy_gm(*args: Any, **kwargs: Any) -> Any:
+            density_flags.append(bool(kwargs.get("include_cluster_density")))
+            return orig_gm(*args, **kwargs)
+
+        monkeypatch.setattr(splink_cluster, "compute_splink_graph_metrics", _spy_gm)
+        gm_def = runner.compute_cluster_graph_metrics(con, "cl_def", scored_table="ed_def")
+        assert gm_def.bridge_edges == [(1, 2)]
+        assert density_flags == [False]
+    finally:
+        con.close()
+
+
+def test_graph_metrics_case_source_null_uid_and_no_edge_suspicious() -> None:
+    """Verify lower_pfx=True on cluster sizes, NULL-UID exclusion from singletons, multi_cl=0, and no-edge susp fields."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cl_case (cluster_id VARCHAR, source_dataset VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_case VALUES ('c1', 'SrcA', '1'), ('c1', 'srca', '1'); "
+            "CREATE TABLE cl_null_u (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_null_u VALUES ('cn', NULL); "
+            "CREATE TABLE cl_sng (cluster_id VARCHAR, unique_id INT); INSERT INTO cl_sng VALUES ('s1', 1), ('s2', 2); "
+            "CREATE TABLE ed_sng (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO ed_sng VALUES (1, 2, -5.0); "
+            "CREATE TABLE cl_22 AS SELECT 'big' AS cluster_id, i::INT AS unique_id FROM range(1, 23) t(i);"
+        )
+        gm_case = runner.compute_cluster_graph_metrics(con, "cl_case")
+        assert (gm_case.singletons, gm_case.max_cluster_size) == (1, 1)
+
+        gm_null = runner.compute_cluster_graph_metrics(con, "cl_null_u")
+        assert (gm_null.total_clusters, gm_null.singletons) == (1, 0)
+
+        gm_sng = runner.compute_cluster_graph_metrics(con, "cl_sng", scored_table="ed_sng", threshold_match_weight=0.0)
+        assert gm_sng.node_centrality == {1: 1.0, 2: 1.0}
+
+        gm_22 = runner.compute_cluster_graph_metrics(con, "cl_22", hairball_node_cutoff=25)
+        assert len(gm_22.suspicious_clusters) == 1
+        assert gm_22.suspicious_clusters[0]["density"] == 1.0
+        assert gm_22.suspicious_clusters[0]["is_oversized_hairball"] is False
+    finally:
+        con.close()
