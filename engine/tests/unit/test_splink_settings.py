@@ -2274,3 +2274,135 @@ def test_blocking_array_threshold_boundaries_and_rule_specs() -> None:
     passthru_rule = SimpleNamespace(sql_condition=None, blocking_rule=None)
     assert isinstance(sb._build_blocking_rule_creator(brl.block_on("city")), _compat.BlockingRuleCreator)
     del passthru_rule
+
+
+def test_levels_and_blocking_remaining_mutant_boundaries() -> None:
+    """Kill remaining levels.py and blocking.py mutants on simplex edge cases, TF min_u, allow_non_exact_tf, array bounds, and dialects."""
+    import sqlglot
+
+    from fused_engine.splink_layer.settings import blocking as sb
+    from fused_engine.splink_layer.settings import levels as sl
+
+    # levels.py: line 100 (upper clamp before scaling), line 103 (eps=0.0 & total==2.0), line 105 (eps=0.0 when total<1)
+    assert sl._clamp_and_normalize_probs([1.0, 0.5], eps=0.1) == pytest.approx([0.9 / 1.4, 0.5 / 1.4], abs=1e-12)
+    assert sl._clamp_and_normalize_probs([1.0, 0.0], eps=0.0) == [1.0, 0.0]
+    assert sl._clamp_and_normalize_probs([0.9, 0.9, 0.2], eps=0.1) == pytest.approx([0.45, 0.45, 0.1], abs=1e-12)
+    assert sl._clamp_and_normalize_probs([0.4, 0.4], eps=0.0) == pytest.approx([0.5, 0.5], abs=1e-12)
+
+    # levels.py: line 167 (tf_minimum_u_value preserved when set, omitted when None) & line 188 (allow_non_exact_tf default True)
+    tf_min_cfg = settings.compile_settings_dict(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                {
+                    "output_column_name": "fn",
+                    "comparison_levels": [
+                        {"sql_condition": '"fn_l" = "fn_r"', "tf_adjustment": True, "tf_minimum_u_value": 0.001},
+                        {"sql_condition": "ELSE"},
+                    ],
+                },
+                {
+                    "output_column_name": "sn",
+                    "comparison_levels": [
+                        {"sql_condition": '"sn_l" = "sn_r"', "tf_adjustment": True},
+                        {"sql_condition": "ELSE"},
+                    ],
+                },
+            ],
+        }
+    )
+    assert tf_min_cfg["comparisons"][0]["comparison_levels"][0]["tf_minimum_u_value"] == pytest.approx(0.001)
+    assert "tf_minimum_u_value" not in tf_min_cfg["comparisons"][1]["comparison_levels"][0]
+    fuzzy_tf_lv = settings._build_comparison_level_creator(
+        {"sql_condition": 'jaro_winkler_similarity("fn_l", "fn_r") >= 0.9', "tf_adjustment": True}, "fn"
+    ).get_comparison_level("duckdb")
+    assert cast("Any", fuzzy_tf_lv).as_dict()["tf_adjustment_column"] == "fn"
+
+    # blocking.py: lines 56, 67, 75, 85, 86, 89, 90, 252, 264, 276, 306
+    assert sb._infer_explode_arrays("len(array_concat(l.tags, r.tags)) > 0") is None
+    zero_arg_size = sqlglot.parse_one("size()", read="duckdb")
+    assert sb._unwrap_len(zero_arg_size) is zero_arg_size
+    assert sb._num_lit(sqlglot.parse_one("-1", read="duckdb")) == -1.0
+    assert sb._num_lit(sqlglot.parse_one("1", read="duckdb")) == 1.0
+    for out_of_range_rule in (
+        "len(list_intersect(l.tags, r.tags)) > 2",
+        "len(list_intersect(l.tags, r.tags)) >= -1",
+        "2 < len(list_intersect(l.tags, r.tags))",
+        "-1 <= len(list_intersect(l.tags, r.tags))",
+    ):
+        assert sb._infer_explode_arrays(out_of_range_rule) is None
+
+    assert len(sb.create_block_on_rule(["fn"], "sn").get_blocking_rule("duckdb")._equi_join_conditions) == 2
+    pg_rule = sb._compile_blocking_rule_sql("l.fn = r.fn", dial="postgres")
+    assert getattr(pg_rule, "base_dialect_str", None) == "postgres"
+    assert isinstance(sb._compile_blocking_rule_sql("l.fn = )("), _compat.BlockingRuleCreator)
+    assert (
+        'l."fn" = r."fn"'
+        in sb._build_blocking_rule_creator({"columns": "fn"}).get_blocking_rule("duckdb").blocking_rule_sql
+    )
+    assert (
+        'l."sn" = r."sn"'
+        in sb._build_blocking_rule_creator({"block_on": ["fn", "sn"]}).get_blocking_rule("duckdb").blocking_rule_sql
+    )
+
+
+def test_settings_comparisons_remaining_mutant_boundaries() -> None:
+    """Kill remaining settings/comparisons.py mutants on _unwrap_exact_null_casts, _dt_metrics, ordering, DOB empty lists, lat_col, and output name."""
+    import splink.comparison_level_library as cll
+
+    from fused_engine.splink_layer.settings import comparisons as sc
+
+    # line 54: _unwrap_exact_null_casts default tf=False
+    raw_cast = cl.CustomComparison(
+        [
+            cll.CustomLevel('CAST("zip_l" AS VARCHAR) IS NULL OR CAST("zip_r" AS VARCHAR) IS NULL').configure(
+                is_null_level=True
+            ),
+            cll.CustomLevel('CAST("zip_l" AS VARCHAR) = CAST("zip_r" AS VARCHAR)'),
+            cll.ElseLevel(),
+        ],
+        output_column_name="zip",
+    )
+    unwrapped = sc._unwrap_exact_null_casts(raw_cast, ["zip"]).create_comparison_dict("duckdb")
+    assert unwrapped["comparison_levels"][1].get("tf_adjustment_column") is None
+
+    # lines 120 & 122: _dt_metrics count=0 and empty non-list/tuple iterable
+    assert sc._dt_metrics(None, "day", 0) == ["day"]
+    assert sc._dt_metrics(set(), "day", 1) == []
+
+    # line 132: ForenameSurnameComparison sorts unsorted score_thresholds descending
+    fs_sorted = settings.build_splink_comparison(
+        "ForenameSurnameComparison", "fn", surname_col_name="sn", score_thresholds=[0.88, 0.92]
+    ).create_comparison_dict("duckdb")
+    fs_sqls = [str(lv["sql_condition"]) for lv in fs_sorted["comparison_levels"]]
+    assert next(i for i, s in enumerate(fs_sqls) if ">= 0.92" in s) < next(
+        i for i, s in enumerate(fs_sqls) if ">= 0.88" in s
+    )
+
+    # line 146: DateOfBirthComparison with empty lists uses ["month", "year", "year"]
+    dob_empty = settings.build_splink_comparison(
+        "DateOfBirthComparison", "dob", datetime_thresholds=[], datetime_metrics=[]
+    ).create_comparison_dict("duckdb")
+    assert any("<= 1 month" in str(lv.get("label_for_charts")) for lv in dob_empty["comparison_levels"])
+
+    # line 176: DistanceInKMAtThresholds uses explicit lat_col when given, else falls back to col
+    km_explicit = settings.build_splink_comparison(
+        "DistanceInKMAtThresholds", "col_a", lat_col="lat_x", long_col="lon_x"
+    ).create_comparison_dict("duckdb")
+    km_fallback = settings.build_splink_comparison(
+        "DistanceInKMAtThresholds", "lat_col", long_col="lon_x"
+    ).create_comparison_dict("duckdb")
+    assert any("lat_x_l" in str(lv["sql_condition"]) for lv in km_explicit["comparison_levels"])
+    assert any("lat_col_l" in str(lv["sql_condition"]) for lv in km_fallback["comparison_levels"])
+
+    # line 234: PostcodeComparison sorts descending km_thresholds ascending
+    pc_sorted = settings.build_splink_comparison(
+        "PostcodeComparison", "pc", lat_col="lat_x", long_col="lon_x", km_thresholds=[100, 10, 1]
+    ).create_comparison_dict("duckdb")
+    pc_sqls = [str(lv["sql_condition"]) for lv in pc_sorted["comparison_levels"]]
+    pc_idxs = [next(i for i, s in enumerate(pc_sqls) if tok in s) for tok in ("<= 1.0", "<= 10.0", "<= 100.0")]
+    assert pc_idxs == sorted(pc_idxs)
+
+    # line 316: _build_str_m_cmp uses comp.create_output_column_name() over raw column_name when quoted
+    quoted_jw = settings.build_splink_comparison("JaroWinklerAtThresholds", '"my_col"').create_comparison_dict("duckdb")
+    assert quoted_jw["output_column_name"] == "_my_col_"
