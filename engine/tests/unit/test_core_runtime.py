@@ -1189,6 +1189,7 @@ def test_job_file_log_context_filtering_and_cleanup(tmp_path: Path, monkeypatch:
     root = logging.getLogger()
     orig_handlers, orig_level = list(root.handlers), root.level
     try:
+        root.setLevel(logging.INFO)
         with flog.job_file_log_context(None, "j1") as lf_none:
             assert lf_none is None
         with flog.job_file_log_context(Path(":memory:"), "j1") as lf_mem:
