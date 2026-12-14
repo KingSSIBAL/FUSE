@@ -1816,3 +1816,668 @@ def test_mlcl_remaining_tokens_constraints_and_bigint_repair(tmp_path: Path, mon
             (2, 1),
             (3, 3),
         }
+
+
+def test_subgraph_topology_unit_boundaries() -> None:
+    """Cover incremental_subgraph.topology SQL helpers, formatting, and bounds."""
+    from fused_engine.cluster.incremental_subgraph import topology as topo_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        uid_l_sql, uid_r_sql = topo_mod._existing_edge_uid_sql(
+            {"source_dataset_l", "source_dataset_r"}, '"unique_id_l"', '"unique_id_r"', None, is_ms=True
+        )
+        con.execute(
+            "CREATE TABLE e_t (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR)"
+        )
+        con.execute("INSERT INTO e_t VALUES (NULL, 'FOO:1', NULL, 'BAR:2')")
+        assert con.execute(f"SELECT {uid_l_sql}, {uid_r_sql} FROM e_t e").fetchone() == ("foo:1", "bar:2")
+
+        ov_sql = topo_mod._overlay_edges_select_sql(source_canon_map=None, is_ms=False, threshold_weight=0.0)
+        assert "CAST(o.unique_id_l AS VARCHAR)" in ov_sql
+
+        assert (
+            topo_mod._format_topology_entry("c1", 2, 1, is_oversized=False, is_ktruss=False, conf=1.0)["density"] == 1.0
+        )
+        susp_none = topo_mod._format_suspicious_topology_item(
+            {"cluster_id": "c1", "size": 25, "density": None}, hb_limit=500, hb_edge_limit=5000
+        )
+        assert susp_none is not None
+        assert susp_none["density"] == 1.0
+        susp_dens = topo_mod._format_suspicious_topology_item(
+            {"cluster_id": "c1", "size": 4, "density": 0.3}, hb_limit=500, hb_edge_limit=5000
+        )
+        assert susp_dens is not None
+        assert "Low internal density" in str(susp_dens["reason"])
+
+        con.execute(
+            "CREATE TABLE cl_top (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO cl_top VALUES ('c_sg', 's1'), ('c_pair', 'p1'), ('c_pair', 'p2'), ('c_big', 'b1'), ('c_big', 'b2'), ('c_big', 'b3');"
+        )
+        res = topo_mod.compute_incremental_cluster_topology(
+            con,
+            "cl_top",
+            ["c_sg", "c_pair", "c_big"],
+            existing_edges_table="missing_edges",
+            hairball_node_cutoff=5,
+            max_vertices=2,
+        )
+        assert res["c_sg"]["is_oversized_hairball"] is False
+        assert res["c_pair"]["is_oversized_hairball"] is False
+        assert res["c_big"]["n_edges"] == 0
+        assert res["c_big"]["is_oversized_hairball"] is True
+    finally:
+        con.close()
+
+
+def test_subgraph_cid_mapping_claiming_and_singletons() -> None:
+    """Cover incremental_subgraph.cid_mapping claiming and singleton ID selection boundaries."""
+    from fused_engine.cluster.incremental_subgraph import cid_mapping as cid_mod
+
+    assert cid_mod._next_available_cid(["c1"], "c1", forbidden={"c1", "c1__s1"}) == "c1__s2"
+
+    # _claim_multi_cids: skips 1-node, claims 2- and 3-node, prioritizes any(m == orig), then min(members), then comp
+    comp_map = {
+        "c_single": ["s1"],
+        "c_z_self": ["b1", "b2"],
+        "c_a_steal": ["a1", "a2", "a3"],
+        "c_tie1": ["d1", "d2"],
+        "c_tie2": ["e1", "e2"],
+    }
+    orig_map = {"b1": "b1", "a1": "b1", "d1": "shared_c", "e1": "shared_c"}
+    claimed_multi, used_cids = cid_mod._claim_multi_cids(comp_map, orig_map, {"s1"}, reserved_cids=set())
+    assert "c_single" not in claimed_multi
+    assert claimed_multi["c_z_self"] == "b1"
+    assert claimed_multi["c_a_steal"] == "a1"
+    assert claimed_multi["c_tie1"] == "shared_c"
+    assert claimed_multi["c_tie2"] == "e1"
+    assert "shared_c" in used_cids
+
+    # _claim_singleton_cid boundaries
+    assert cid_mod._claim_singleton_cid("cx", [], {}, set(), set()) == "cx"
+    assert cid_mod._claim_singleton_cid("cx", ["a", "b"], {}, set(), set()) == "cx"
+    c_set = {"taken"}
+    assert cid_mod._claim_singleton_cid("cs", ["u1"], {"u1": "u1"}, claimed=c_set, singleton_ids={"u1"}) == "u1"
+    orig_hi = "".join(["z", "9"])
+    orig_eq = "".join(["u", "2"])
+    assert cid_mod._claim_singleton_cid("c2", ["u2"], {"u2": orig_eq}, claimed=c_set, singleton_ids={"u2"}) == "u2"
+    assert cid_mod._claim_singleton_cid("c3", ["a1"], {"a1": orig_hi}, claimed=c_set, singleton_ids=set()) == orig_hi
+    assert cid_mod._claim_singleton_cid("c4", ["z1"], {"z1": "a0"}, claimed=c_set, singleton_ids=set()) == "a0"
+    assert cid_mod._claim_singleton_cid("c5", ["u3"], {"u3": "other"}, claimed=c_set, singleton_ids={"other"}) == "u3"
+
+
+def test_subgraph_cid_mapping_hungarian_finalize_and_sql() -> None:
+    """Cover incremental_subgraph.cid_mapping Hungarian pass, _finalize_subgraph_assignments, and SQL checks."""
+    from fused_engine.cluster.incremental_subgraph import cid_mapping as cid_mod
+
+    # _apply_hungarian_pass empty guards
+    c2cid: dict[str, str] = {}
+    cl_set: set[str] = set()
+    cid_mod._apply_hungarian_pass([], {"c1": {"a"}}, c2cid, cl_set)
+    cid_mod._apply_hungarian_pass([("cp", ["a"])], {}, c2cid, cl_set)
+    assert c2cid == {}
+
+    # _map_components_to_cids: in_job_new_cids + competing singletons
+    mapped = cid_mod._map_components_to_cids(
+        {"k_new": ["n1"], "k_ex_other": ["b1"], "k_ex_self": ["a1"], "k_pair": ["p1", "p2"]},
+        node_to_orig_cid={"n1": "c_shared", "b1": "c_shared", "a1": "a1", "p1": "c_injob"},
+        new_node_ids={"n1"},
+        in_job_new_cids={"c_injob"},
+    )
+    assert mapped["k_ex_self"] == "a1"
+    assert mapped["k_ex_other"] == "c_shared"
+    assert mapped["k_new"] == "n1"
+    assert mapped["k_pair"] == "c_injob"
+
+    # _finalize_subgraph_assignments: missing cc_rows node, singleton, joined, merged vs unchanged
+    fin = cid_mod._finalize_subgraph_assignments(
+        [("u1", "k1"), ("u2", "k2"), ("u3", "k2")],
+        [("u0", []), ("u1", []), ("u2", [])],
+        {"u1": "u1", "u2": "old_c2", "u3": "old_c3"},
+        new_node_ids={"u0", "u2"},
+    )
+    assert next(r for r in fin if r["unique_id"] == "u0")["status"] == "singleton"
+    assert next(r for r in fin if r["unique_id"] == "u1")["status"] == "singleton"
+    assert next(r for r in fin if r["unique_id"] == "u2")["status"] == "joined"
+    assert any(r["unique_id"] == "u3" and r["status"] == "merged" for r in fin)
+    assert not any(r["unique_id"] == "u1" and r["status"] == "merged" for r in fin)
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert cid_mod._fetch_untouched_colliding_cids(con, "missing_cl", {"c1"}, set()) == set()
+        assert cid_mod._make_cid_exists_checker(con, "missing_cl") is None
+        con.execute(
+            "CREATE TABLE cl_chk (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_chk VALUES ('c1','1'),('c2','2')"
+        )
+        assert cid_mod._fetch_untouched_colliding_cids(con, "cl_chk", set(), set()) == set()
+        assert cid_mod._fetch_untouched_colliding_cids(con, "cl_chk", {"c1", "c2"}, set()) == {"c1", "c2"}
+        assert cid_mod._fetch_untouched_colliding_cids(con, "cl_chk", {"c1", "c2"}, {"c1"}) == {"c2"}
+        chk = cid_mod._make_cid_exists_checker(con, "cl_chk")
+        assert chk is not None
+        assert chk("c1") is True
+        assert chk("c99") is False
+    finally:
+        con.close()
+
+
+def test_subgraph_edges_unbacked_and_collect_real() -> None:
+    """Cover _unbacked_cluster_edges and _collect_real_intra_cluster_edges boundaries."""
+    from fused_engine.cluster.incremental_subgraph import edges as edges_mod
+
+    assert edges_mod._unbacked_cluster_edges([]) == []
+    assert edges_mod._unbacked_cluster_edges(["a"]) == []
+    assert len(edges_mod._unbacked_cluster_edges([f"n{i}" for i in range(32)])) == 496
+    assert len(edges_mod._unbacked_cluster_edges([f"n{i}" for i in range(33)])) == 33
+    assert edges_mod._unbacked_cluster_edges(["a", "b", "c", "d"], max_clique=4) == [
+        ("a", "b"),
+        ("a", "c"),
+        ("a", "d"),
+        ("b", "c"),
+        ("b", "d"),
+        ("c", "d"),
+    ]
+    assert edges_mod._unbacked_cluster_edges(["a", "b", "c", "d"], max_clique=3) == [
+        ("a", "b"),
+        ("b", "c"),
+        ("c", "d"),
+        ("d", "a"),
+    ]
+
+    u1_copy = "".join(["A", ":1"])
+    ex_by_uid: dict[str, list[dict[str, Any]]] = {
+        "missing:9": [{"target_uid": "A:1", "match_weight": 5.0}],
+        "A:1": [
+            {"target_uid": u1_copy, "match_weight": 9.0},
+            {"target_uid": "a:2"},
+            {"target_uid": "a:2", "match_weight": 1.0000005},
+            {"target_uid": "a:3", "match_weight": 1.0},
+            {"target_uid": "a:4", "match_weight": 0.99},
+            {"target_uid": "b:1", "match_weight": 5.0},
+        ],
+        "a:2": [{"target_uid": "a:1", "match_weight": 1.000002}],
+        "b:1": [{"target_uid": "A:1", "match_weight": 5.0}],
+    }
+    cmp_to_node = {"a:1": "A:1", "a:2": "a:2", "a:3": "a:3", "a:4": "a:4", "b:1": "b:1"}
+    orig_cid = {"A:1": "c1", "a:2": "c1", "a:3": "c1", "a:4": "c1", "b:1": "c2"}
+    res_same = edges_mod._collect_real_intra_cluster_edges(
+        ex_by_uid,
+        cmp_to_node,
+        node_to_orig_cid=orig_cid,
+        src_canon_map={"a": "a", "b": "b"},
+        is_ms=False,
+        threshold_weight=1.0,
+        same_cluster_only=True,
+    )
+    assert sorted(res_same) == [("A:1", "a:2", 1.000002), ("A:1", "a:3", 1.0)]
+    res_def = edges_mod._collect_real_intra_cluster_edges(
+        {"A:1": [{"target_uid": "a:2"}, {"target_uid": "b:1", "match_weight": 1.5}]},
+        cmp_to_node,
+        node_to_orig_cid=orig_cid,
+        src_canon_map={"a": "a", "b": "b"},
+        is_ms=False,
+        threshold_weight=1.0,
+    )
+    assert sorted(res_def) == [("A:1", "a:2", 1.0 + 1e-6), ("A:1", "b:1", 1.5)]
+
+
+def test_subgraph_edges_rebuild_non_rescored_and_lookup() -> None:
+    """Cover _rebuild_rescored_cluster_edges, _load_non_rescored_cluster_edges, _fetch_touched_cluster_nodes_and_edges, and _lookup_intra_edge_weights."""
+    from fused_engine.cluster.incremental_subgraph import edges as edges_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert edges_mod._fetch_touched_cluster_nodes_and_edges(con, "missing_cl", {"c1"}) == ({}, [])
+        con.execute("CREATE TABLE cl_e (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_e VALUES ('c1','u1')")
+        assert edges_mod._fetch_touched_cluster_nodes_and_edges(con, "cl_e", set()) == ({}, [])
+
+        con.execute(
+            "CREATE TABLE _fused_inc_edges_overlay (source_dataset_l VARCHAR, unique_id_l VARCHAR, qual_uid_l VARCHAR, "
+            "source_dataset_r VARCHAR, unique_id_r VARCHAR, qual_uid_r VARCHAR, match_weight DOUBLE);"
+        )
+        # 10 backed nodes (b0..b9) + 1 cross-cluster node (x1 in c2) + 2 unbacked nodes (ub1, ub2) + 1 singleton cluster c_sg
+        backed_ids = [f"b{i}" for i in range(10)]
+        for i in range(9):
+            con.execute(
+                "INSERT INTO _fused_inc_edges_overlay VALUES ('d', ?, ?, 'd', ?, ?, ?)",
+                [backed_ids[i], backed_ids[i], backed_ids[i + 1], backed_ids[i + 1], 0.0 if i == 0 else 2.0],
+            )
+        con.execute("INSERT INTO _fused_inc_edges_overlay VALUES ('d', 'b0', 'b0', 'd', 'x1', 'x1', 5.0)")
+        con.execute("INSERT INTO _fused_inc_edges_overlay VALUES ('d', 'lo1', 'lo1', 'd', 'lo2', 'lo2', -5.0)")
+        node_to_cid = {
+            **dict.fromkeys(backed_ids, "c1"),
+            "ub1": "c1",
+            "ub2": "c1",
+            "x1": "c2",
+            "sg": "c_sg",
+            "nb1": "c_nb",
+            "nb2": "c_nb",
+            "lo1": "c_lo",
+            "lo2": "c_lo",
+            "lo_ub": "c_lo",
+        }
+        non_res = edges_mod._load_non_rescored_cluster_edges(
+            con,
+            {
+                "c1": [*backed_ids, "ub1", "ub2"],
+                "c_sg": ["sg"],
+                "c_nb": ["nb1", "nb2"],
+                "c_lo": ["lo1", "lo2", "lo_ub"],
+            },
+            node_to_cid=node_to_cid,
+            existing_edges_table="missing_scored",
+            eff_uid_cols=(),
+            src_canon_map={},
+            is_ms=False,
+            threshold_weight=0.0,
+        )
+        assert ("b0", "x1") not in non_res
+        assert ("x1", "b0") not in non_res
+        assert ("b0", "b1") in non_res
+        assert ("nb1", "nb2") in non_res
+        assert ("lo_ub", "lo1") in non_res
+        ub1_anchors = {v if u == "ub1" else u for u, v in non_res if "ub1" in (u, v) and "ub2" not in (u, v)}
+        assert len(ub1_anchors) == 8
+
+        assert (
+            edges_mod._rebuild_rescored_cluster_edges(
+                con,
+                {"c1": ["b0", "b1"]},
+                node_to_cid=node_to_cid,
+                rescored_cmp_uids={"b1"},
+                existing_edges_table="missing_scored",
+                eff_uid_cols=(),
+                src_canon_map={},
+                is_ms=False,
+                threshold_weight=0.0,
+            )
+            == []
+        )
+        assert edges_mod._rebuild_rescored_cluster_edges(
+            con,
+            {"c1": ["b0", "b1", "b2"]},
+            node_to_cid=node_to_cid,
+            rescored_cmp_uids={"b2"},
+            existing_edges_table="missing_scored",
+            eff_uid_cols=(),
+            src_canon_map={},
+            is_ms=False,
+            threshold_weight=0.0,
+        ) == [("b0", "b1")]
+
+        # _collect_subgraph_pending with is_ms=False + src_canon_map and NaN/missing match_weight
+        tc, ni, pend = edges_mod._collect_subgraph_pending(
+            [("n1", [{"target_uid": "a:1", "match_weight": float("nan")}, {"target_uid": "a:1"}])],
+            {"A:1": "c1"},
+            is_ms=False,
+            source_canon_map={"a": "CanonA"},
+        )
+        assert tc == {"c1"}
+        assert ni == {"n1"}
+        assert pend == [("n1", "CanonA:1", "c1", 0.0)]
+
+        # _append_missing_fallback_edges + _lookup_intra_edge_weights
+        fb_out = edges_mod._append_missing_fallback_edges(
+            [("b", "a", 3.0)],
+            [("a", "b"), ("a", "c"), ("c", "d")],
+            {"a", "b", "c", "d"},
+            1.5,
+            backed_nodes={"a", "b", "c"},
+        )
+        assert fb_out == [("b", "a", 3.0), ("c", "d", 1.5)]
+
+        assert (
+            edges_mod._lookup_intra_edge_weights(
+                con, "missing_scored", [], {"b0": "c1"}, (), {}, is_ms=False, threshold_weight=0.0
+            )
+            == []
+        )
+        lw = edges_mod._lookup_intra_edge_weights(
+            con,
+            "missing_scored",
+            [("b0", "b1")],
+            {"b0": "c1", "b1": "c1"},
+            (),
+            {"d": "d"},
+            is_ms=False,
+            threshold_weight=0.0,
+        )
+        assert lw == [("b0", "b1", 0.0)]
+    finally:
+        con.close()
+
+
+def test_subgraph_edges_mlcl_incoming_and_negative(tmp_path: Path) -> None:
+    """Cover _norm_pair_key, _load_subgraph_mlcl_constraints, _apply_mlcl_*, _build_incoming_*, and _collect_subgraph_negative_edges."""
+    from fused_engine.cluster.incremental_subgraph import edges as edges_mod
+    from fused_engine.storage.models import Label, LabelSet
+
+    assert edges_mod._norm_pair_key("A:2", "a:1", is_ms=False, src_canon_map={"a": "a"}) == ("a:1", "a:2")
+    assert edges_mod._load_subgraph_mlcl_constraints(
+        None, ["a:1"], is_ms=False, source_canon_map=None, is_link_only=False, cfg=None
+    ) == (set(), [], [])
+    cl_k, act_cl, act_ml = edges_mod._load_subgraph_mlcl_constraints(
+        None,
+        ["A:1", "A:2"],
+        is_ms=False,
+        source_canon_map={"a": "a"},
+        is_link_only=False,
+        cfg=None,
+        preloaded_mlcl=([("a:2", "a:1"), ("a:1", "a:1")], [("a:1", "a:2"), ("a:2", "a:2")]),
+    )
+    assert cl_k == {("a:1", "a:1"), ("a:1", "a:2")}
+    assert act_cl == [("A:1", "A:2")]
+    assert act_ml == [("A:1", "A:2")]
+
+    with ProjectStore(tmp_path / "sg_mlcl") as st:
+        st.initialize_layout("SgMlcl")
+        with st.uow() as s:
+            s.add(LabelSet(id="ls1", name="h", kind="human"))
+            s.flush()
+            s.add(
+                Label(
+                    id="lbl1",
+                    label_set_id="ls1",
+                    uid_l="1",
+                    uid_r="2",
+                    src_l="a",
+                    src_r="a",
+                    clerical_match_score=1.0,
+                    reviewer="r",
+                    queue_source="al",
+                )
+            )
+        _, _, ml_sbl = edges_mod._load_subgraph_mlcl_constraints(
+            st, ["a:1", "a:2"], is_ms=True, source_canon_map={"a": "a"}, is_link_only=True, cfg=None
+        )
+        assert ml_sbl == []
+
+    # _apply_mlcl_to_weighted_edges & _apply_mlcl_to_unweighted_edges
+    assert edges_mod._apply_mlcl_to_weighted_edges(
+        [("a", "b", 5.0), ("c", "d", 4.0)], {("a", "b")}, [], is_ms=False, source_canon_map=None, threshold_weight=0.0
+    ) == [("c", "d", 4.0)]
+    assert edges_mod._apply_mlcl_to_weighted_edges(
+        [("a", "b", 10.0)], set(), [("c", "d")], is_ms=False, source_canon_map=None, threshold_weight=2.0
+    ) == [("a", "b", 10.0), ("c", "d", 100018.0)]
+    assert edges_mod._apply_mlcl_to_weighted_edges(
+        [], set(), [("c", "d")], is_ms=False, source_canon_map=None, threshold_weight=-5.0
+    ) == [("c", "d", 100005.0)]
+    assert edges_mod._apply_mlcl_to_weighted_edges(
+        [], set(), [("c", "d")], is_ms=False, source_canon_map=None, threshold_weight=10.0
+    ) == [("c", "d", 100010.0)]
+    assert edges_mod._apply_mlcl_to_unweighted_edges(
+        [("a", "b"), ("c", "d")], {("a", "b")}, [], is_ms=False, source_canon_map=None
+    ) == [("c", "d")]
+
+    ex_n, inc_e, inc_w = edges_mod._build_incoming_subgraph_edges(
+        [("n1", "a:1", "c1", 3.0), ("n2", "x:9", None, 2.0)], {"A:1": "c1"}, is_ms=False, source_canon_map={"a": "a"}
+    )
+    assert ex_n == {"A:1", "x:9"}
+    assert inc_e == [("n1", "A:1"), ("n2", "x:9")]
+    assert inc_w == [("n1", "A:1", 3.0), ("n2", "x:9", 2.0)]
+
+    neg = edges_mod._collect_subgraph_negative_edges(
+        {
+            "unknown": [{"target_uid": "b", "match_weight": -3.0}],
+            "a": [{}, {"target_uid": "a", "match_weight": -2.0}, {"target_uid": "b", "match_weight": -4.0}],
+        },
+        ["a", "b"],
+        is_ms=False,
+        source_canon_map=None,
+    )
+    assert neg == [("a", "b", -4.0)]
+
+
+def test_subgraph_recluster_ml_blocks_and_cc_cl_splits() -> None:
+    """Cover _build_consistent_ml_blocks, _split_cc_cluster_for_cl, and _enforce_cc_cl_splits."""
+    from fused_engine.cluster.incremental_subgraph import recluster as rec_mod
+
+    blocks = rec_mod._build_consistent_ml_blocks(
+        [("a", "a"), ("d", "a"), ("a", "c"), ("a", "x"), ("y", "x"), ("z1", "z2")], [("z", "z"), ("x", "c")]
+    )
+    assert blocks["a"] == blocks["c"] == blocks["d"]
+    assert blocks["x"] == blocks["y"] != blocks["a"]
+    assert blocks["z1"] == blocks["z2"] != blocks["x"]
+
+    blocks_chain = rec_mod._build_consistent_ml_blocks([("a", "b"), ("a", "c"), ("b", "c"), ("b", "d"), ("e", "f")], [])
+    assert blocks_chain["a"] == blocks_chain["d"]
+    assert blocks_chain["e"] == blocks_chain["f"] != blocks_chain["a"]
+
+    # _split_cc_cluster_for_cl: same ML block for u & v, cn is None, distinct block, weight diffs & tie breaks
+    w_adj: dict[str, dict[str, float]] = {
+        "b1": {"u": 5.0, "v": 2.0},
+        "b2": {"u": 2.0, "v": 1.0},
+        "b4": {"u": 2.0},
+        "b5": {"v": 2.0},
+    }
+    n2b = {"u": 0, "v": 0, "x_same": 0, "b1": 1, "b2": 2, "b4": 4}
+    su, sv = rec_mod._split_cc_cluster_for_cl(
+        ["u", "v", "x_same", "b1", "b2", "b4", "b5", "free_a", "z_free"], "u", "v", w_adj, n2b
+    )
+    assert "x_same" in su
+    assert "u" in su
+    assert "v" in sv
+    assert "b1" in su
+    assert "b2" in su
+    assert "b4" in su
+    assert "b5" in sv
+    assert "free_a" in su
+    assert "z_free" in sv
+
+    # Tie-breaker when block[0] > v and su_w > sv_w (must still go to su), and su_w < sv_w with block[0] < v (goes to sv)
+    su2, sv2 = rec_mod._split_cc_cluster_for_cl(
+        ["m", "m2", "a_low", "z_high"], "m", "m2", {"z_high": {"m": 4.0}, "a_low": {"m2": 4.0}}, {}
+    )
+    assert "z_high" in su2
+    assert "a_low" in sv2
+
+    # Multi-node block tie-breaker: block[0]='a_b2' < v='m' < block[1]='z_b2' with distinct float sum 1.5+1.5 == 3.0
+    su3, sv3 = rec_mod._split_cc_cluster_for_cl(
+        ["a_u", "m", "a_b2", "z_b2"],
+        "a_u",
+        "m",
+        {"a_b2": {"a_u": 1.5, "m": 3.0}, "z_b2": {"a_u": 1.5}},
+        {"a_b2": 9, "z_b2": 9},
+    )
+    assert "a_b2" in su3
+    assert "z_b2" in su3
+    assert "m" in sv3
+
+    split_rows = rec_mod._enforce_cc_cl_splits(
+        [("a", "c0"), ("b", "c0"), ("c", "c0")],
+        [("a", "a"), ("c", "a")],
+        [],
+        [("a", "a", 10.0), ("a", "b", float("nan")), ("a", "b", 1.0), ("a", "b", 5.0), ("b", "c", 1.0)],
+        threshold_weight=2.0,
+    )
+    smap = dict(split_rows)
+    assert smap["a"] == smap["b"] != smap["c"]
+    assert rec_mod._enforce_cc_cl_splits([("a", "c0")], [], [], []) == [("a", "c0")]
+
+    # Kill pos_w = max(fw - tau, 0.0) + 1.0 arithmetic mutants by pitting 2 sub-threshold edges vs 1 above-threshold edge
+    pos_rows = dict(
+        rec_mod._enforce_cc_cl_splits(
+            [(n, "c0") for n in ("u", "u2", "v", "x", "y")],
+            [("u", "v")],
+            [("u", "u2")],
+            [("x", "u", 1.0), ("x", "u2", 1.0), ("x", "v", 2.5), ("y", "u", 1.5), ("y", "u2", 1.5), ("y", "v", 3.5)],
+            threshold_weight=2.0,
+        )
+    )
+    assert pos_rows["x"] == pos_rows["u"]
+    assert pos_rows["y"] == pos_rows["v"]
+
+
+def test_subgraph_recluster_sbl_defaults_and_corr_fallback_margin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _assign_subgraph_sbl default is_ms/seed/empty-edges and correlation fallback_margin/use_sbl dispatch."""
+    from fused_engine.cluster.incremental_subgraph import edges as edges_mod
+    from fused_engine.cluster.incremental_subgraph import recluster as rec_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        # Empty eff_edges (intra-source filtered out by default is_ms=True)
+        ass_empty = rec_mod._assign_subgraph_sbl(
+            con, ["a:1", "a:2"], [("a:1", "a:2", 9.0)], [("a:1", []), ("a:2", [])], {}, {"a:1", "a:2"}
+        )
+        assert [r["status"] for r in ass_empty] == ["singleton", "singleton"]
+
+        # Default seed=42 matches explicit seed=42 on 8-way random tie (checking which b:* joined)
+        tie_edges = [("a:1", f"b:{i}", 5.0) for i in range(1, 9)]
+        tie_nodes = ["a:1", *(f"b:{i}" for i in range(1, 9))]
+        tie_recs: list[tuple[str, list[dict[str, Any]]]] = [(n, []) for n in tie_nodes]
+        ass_def = rec_mod._assign_subgraph_sbl(
+            con, tie_nodes, tie_edges, tie_recs, {}, set(tie_nodes), ties_method="random"
+        )
+        ass_42 = rec_mod._assign_subgraph_sbl(
+            con, tie_nodes, tie_edges, tie_recs, {}, set(tie_nodes), ties_method="random", seed=42
+        )
+        assert ass_def == ass_42
+        assert sum(1 for r in ass_def if r["status"] == "joined") == 2
+
+        # _recluster_induced_subgraph: verify use_sbl bool and correlation fallback_margin = max(1.0, 2.0 * eff_res)
+        con.execute(
+            "CREATE TABLE cl_fm (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_fm VALUES ('c1', 'u1'), ('c1', 'u2')"
+        )
+        seen_use_sbl: list[bool | None] = []
+        seen_margins: list[float] = []
+        orig_mlcl = edges_mod._load_subgraph_mlcl_constraints
+        orig_lookup = edges_mod._lookup_intra_edge_weights
+
+        def _spy_mlcl(*args: Any, **kwargs: Any) -> Any:
+            seen_use_sbl.append(kwargs.get("use_sbl"))
+            return orig_mlcl(*args, **kwargs)
+
+        def _spy_lookup(*args: Any, **kwargs: Any) -> Any:
+            seen_margins.append(float(kwargs.get("fallback_margin", 1e-6)))
+            return orig_lookup(*args, **kwargs)
+
+        monkeypatch.setattr(rec_mod, "_load_subgraph_mlcl_constraints", _spy_mlcl)
+        monkeypatch.setattr(rec_mod, "_lookup_intra_edge_weights", _spy_lookup)
+        for meth, cfg_in in (
+            ("connected_components", {}),
+            ("single_best_links", {}),
+            ("correlation_clustering", {}),
+            ("correlation_clustering", {"resolution": 0.6}),
+            ("correlation_clustering", {"resolution": 2.0}),
+        ):
+            rec_mod._recluster_induced_subgraph(
+                con,
+                [("n1", [{"target_uid": "u1", "match_weight": 5.0}])],
+                {"u1": "c1"},
+                "cl_fm",
+                method=meth,
+                cfg=cfg_in,
+                preloaded_mlcl=((), ()),
+            )
+        assert seen_use_sbl == [False, True, False, False, False]
+        assert seen_margins[1:] == pytest.approx([1.0, 1.2, 4.0])
+    finally:
+        con.close()
+
+
+def test_subgraph_recluster_dispatch_and_method_resolution(tmp_path: Path) -> None:
+    """Cover _assign_subgraph_*, method resolution, and _recluster_induced_subgraph paths."""
+    from fused_engine.cluster.incremental_subgraph import recluster as rec_mod
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(tmp_path / "rec_disp") as st:
+        st.initialize_layout("RecDisp")
+        with st.uow() as s:
+            s.add(
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    metrics_json={"cluster_metrics": {"method": "correlation_clustering"}},
+                )
+            )
+        assert rec_mod._resolve_model_cluster_method(st, None) == "correlation_clustering"
+        assert rec_mod._resolve_model_cluster_method(st, "v1") == "correlation_clustering"
+        assert (
+            rec_mod._resolve_incremental_clustering_method(
+                {"cluster_method": "single_best_links"}, st, None, is_link_only=False
+            )
+            == "single_best_links"
+        )
+        assert rec_mod._should_use_correlation_clustering(None, None, None) is False
+        assert rec_mod._should_use_correlation_clustering(None, None, "correlation_clustering") is True
+
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE cl_rec (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO cl_rec VALUES ('n_inc', 'u_untouched'), ('c1', 'a:1'), ('c1', 'a:2'), ('c1', 'a:ex');"
+            )
+            ass_cc = rec_mod._assign_subgraph_components(
+                con=con,
+                all_nodes=["u1", "u2"],
+                all_edges=[("u1", "u2")],
+                subgraph_records=[("u1", [])],
+                node_to_orig_cid={},
+                new_node_ids={"u1"},
+                active_cl=[("u1", "u2")],
+            )
+            assert ass_cc == [{"unique_id": "u1", "cluster_id": "u1", "status": "singleton"}]
+
+            ass_sbl = rec_mod._assign_subgraph_sbl(
+                con=con,
+                all_nodes=["a:1", "b:1"],
+                weighted_edges=[("a:1", "b:1", 2.0)],
+                subgraph_records=[("a:1", [])],
+                node_to_orig_cid={},
+                new_node_ids={"a:1"},
+                active_cl=[("a:1", "b:1")],
+                threshold_weight=None,
+            )
+            assert ass_sbl[0]["status"] == "singleton"
+
+            ass_corr = rec_mod._assign_subgraph_correlation(
+                con=con,
+                all_nodes=["u1", "u2"],
+                weighted_edges=[("u1", "u2", 5.0)],
+                subgraph_records=[("u1", [])],
+                node_to_orig_cid={},
+                new_node_ids={"u1"},
+                cl_pairs=(),
+                ml_pairs=(),
+            )
+            assert ass_corr[0]["status"] == "joined"
+
+            # _recluster_induced_subgraph: exclude_nodes + untouched CID collision + CC with active_cl
+            ass_excl, _ = rec_mod._recluster_induced_subgraph(
+                con=con,
+                subgraph_records=[("n_inc", [{"target_uid": "a:1", "match_weight": 5.0}])],
+                existing_clusters={"a:1": "c1"},
+                clusters_table="cl_rec",
+                exclude_nodes={"a:ex"},
+                preloaded_mlcl=([("a:1", "a:2")], []),
+            )
+            assert all(r["unique_id"] != "a:ex" for r in ass_excl)
+            assert next(r for r in ass_excl if r["unique_id"] == "n_inc")["cluster_id"] != "n_inc"
+
+            # SBL dispatch with is_link_only=False & source_canon_map=None
+            ass_sbl2, _ = rec_mod._recluster_induced_subgraph(
+                con,
+                [("n2", [{"target_uid": "a:1", "match_weight": 5.0}])],
+                {"a:1": "c1"},
+                "cl_rec",
+                is_link_only=False,
+                method="single_best_links",
+                preloaded_mlcl=((), ()),
+            )
+            assert len(ass_sbl2) >= 1
+
+            # Correlation dispatch with raw_res=None and raw_res=2.0
+            for raw_res in (None, 2.0):
+                ass_c, _ = rec_mod._recluster_induced_subgraph(
+                    con,
+                    [("n3", [{"target_uid": "a:1", "match_weight": 5.0}])],
+                    {"a:1": "c1"},
+                    "cl_rec",
+                    method="correlation_clustering",
+                    cfg={"resolution": raw_res} if raw_res is not None else {},
+                    preloaded_mlcl=((), ()),
+                )
+                assert any(r["unique_id"] == "n3" for r in ass_c)
+        finally:
+            con.close()
