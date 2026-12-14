@@ -964,3 +964,188 @@ def test_property_review_batch_cte_dedup_determinism_and_no_self_pairs(
         )
     finally:
         con.close()
+
+
+@pytest.mark.parametrize(
+    ("bs", "w0", "w1", "w2", "exp_q", "exp_ws"),
+    [
+        (5, -0.5, 0.5, 0.5, (0, 3, 2), (0.0, 0.5, 0.5)),
+        (5, 0.5, -0.5, 0.5, (3, 0, 2), (0.5, 0.0, 0.5)),
+        (5, 0.5, 0.5, -0.5, (3, 2, 0), (0.5, 0.5, 0.0)),
+        (5, 0.0, 0.0, 0.0, (5, 0, 0), (1.0, 0.0, 0.0)),
+        (0, 0.7, 0.2, 0.1, (0, 0, 0), (0.7, 0.2, 0.1)),
+        (-3, 0.7, 0.2, 0.1, (0, 0, 0), (0.7, 0.2, 0.1)),
+        (7, 1e308, 0.5e308, 0.25e308, (4, 2, 1), (4.0 / 7.0, 2.0 / 7.0, 1.0 / 7.0)),
+        (7, 1e150, 0.5e150, 0.25e150, (4, 2, 1), (4.0 / 7.0, 2.0 / 7.0, 1.0 / 7.0)),
+    ],
+)
+def test_apportion_batch_quotas_edge_weights_and_sizes(
+    bs: int, w0: float, w1: float, w2: float, exp_q: tuple[int, int, int], exp_ws: tuple[float, float, float]
+) -> None:
+    """Verify negative/zero/huge weights and non-positive batch_size handling in apportion_batch_quotas."""
+    quotas, ws = apportion_batch_quotas(bs, w0, w1, w2)
+    assert quotas == exp_q
+    assert ws == pytest.approx(exp_ws, rel=1e-12)
+
+
+def test_sampling_extensionless_parquet_seen_uids_and_seen_pairs(tmp_path: Path) -> None:
+    """Verify extensionless parquet read, default-src seen_uids, and default/None seen_pairs exclusion."""
+    con = duckdb.connect(":memory:")
+    try:
+        no_ext = tmp_path / "pool_no_ext"
+        pq.write_table(
+            pa.table(
+                {
+                    "source_dataset_l": ["other", "other", "other"],
+                    "unique_id_l": ["1", "3", "5"],
+                    "source_dataset_r": ["other", "other", "other"],
+                    "unique_id_r": ["2", "4", "6"],
+                    "match_weight": [0.2, 0.4, 0.6],
+                }
+            ),
+            no_ext,
+        )
+        assert (
+            sample_review_batch_cte(con, no_ext, batch_size=0, threshold_weight=0.0, seen_uids=[("a", "1", "extra")])
+            == []
+        )
+        assert sample_review_batch_cte(con, no_ext, batch_size=-2, threshold_weight=0.0) == []
+
+        seen_u: list[Any] = [("default", "1"), ("src_a", "2"), ("a", "99", "extra")]
+        res_u = sample_review_batch_cte(
+            con, no_ext, batch_size=10, threshold_weight=0.0, seen_uids=seen_u, dedup_pairs=True
+        )
+        got_u = {(r["source_dataset"], r["unique_id"]) for r in res_u}
+        assert ("other", "1") not in got_u
+        assert ("other", "2") in got_u
+
+        con.execute(
+            "CREATE TABLE pool_def (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO pool_def VALUES ('3', '4', 0.2), ('5', '6', 0.4);"
+        )
+        res_p = sample_review_batch_cte(
+            con,
+            "pool_def",
+            batch_size=10,
+            threshold_weight=0.0,
+            seen_pairs=[(None, "3", "", "4"), ("x", "y", "z")],
+            dedup_pairs=True,
+        )
+        assert {(r["unique_id"], r["best_candidate_id"]) for r in res_p} == {("5", "6")}
+    finally:
+        con.close()
+
+
+def test_sampling_batch_mix_zero_strata_spillover_and_fallback() -> None:
+    """Verify w_unc=0, w_str=0, w_sus=0, unc_share spillover, and fb=1/fb=2 fallback ordering."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE pool_mix (source_dataset_l VARCHAR, unique_id_l VARCHAR, "
+            "source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE);"
+        )
+        rows = [("a", f"u{i:02d}", "b", f"v{i:02d}", -2.0 + 0.2 * i) for i in range(20)]
+        con.executemany("INSERT INTO pool_mix VALUES (?, ?, ?, ?, ?)", rows)
+
+        b_no_unc = sample_review_batch_cte(
+            con,
+            "pool_mix",
+            batch_size=6,
+            mix_uncertain=0.0,
+            mix_random=0.5,
+            mix_suspicious=0.5,
+            suspicious_uids=["a:u00"],
+        )
+        assert {r["stratum"] for r in b_no_unc} == {"stratified", "suspicious"}
+
+        b_no_str = sample_review_batch_cte(
+            con,
+            "pool_mix",
+            batch_size=6,
+            mix_uncertain=0.5,
+            mix_random=0.0,
+            mix_suspicious=0.5,
+            suspicious_uids=["a:u00"],
+        )
+        assert {r["stratum"] for r in b_no_str} == {"uncertain", "suspicious"}
+
+        b_no_sus = sample_review_batch_cte(
+            con,
+            "pool_mix",
+            batch_size=6,
+            mix_uncertain=0.5,
+            mix_random=0.5,
+            mix_suspicious=0.0,
+            suspicious_uids=["a:u00"],
+        )
+        assert "suspicious" not in {r["stratum"] for r in b_no_sus}
+
+        b_only_sus = sample_review_batch_cte(
+            con, "pool_mix", batch_size=4, mix_uncertain=0.0, mix_random=0.0, mix_suspicious=1.0, dedup_pairs=True
+        )
+        assert len(b_only_sus) == 4
+        assert all(r["stratum"] == "stratified" for r in b_only_sus)
+
+        b_spill = sample_review_batch_cte(
+            con, "pool_mix", batch_size=10, mix_uncertain=0.8, mix_random=0.2, mix_suspicious=0.5, dedup_pairs=True
+        )
+        assert len(b_spill) == 10
+        assert sum(1 for r in b_spill if r["stratum"] == "uncertain") == 8
+        assert sum(1 for r in b_spill if r["stratum"] == "stratified") == 2
+
+        b_fb1 = sample_review_batch_cte(
+            con,
+            "pool_mix",
+            batch_size=10,
+            mix_uncertain=0.6,
+            mix_random=0.3,
+            mix_suspicious=0.1,
+            suspicious_uids=[f"a:u{i:02d}" for i in range(18)],
+            dedup_pairs=True,
+        )
+        assert len(b_fb1) == 10
+        assert sum(1 for r in b_fb1 if r["stratum"] == "suspicious") == 8
+    finally:
+        con.close()
+
+
+def test_materialize_round_candidates_nan_inf_and_default_source_anchors(tmp_path: Path) -> None:
+    """Verify min_weight=nan/+inf handling and default vs non-default anchor formatting."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE cand_mw (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO cand_mw VALUES ('1', '2', -3.5), ('1', '3', -4.5), ('1', '4', 5.0);"
+        )
+        nan_pq = tmp_path / "cand_nan.parquet"
+        materialize_round_candidates(con, "cand_mw", ["1"], nan_pq, min_weight=float("nan"))
+        assert con.execute(
+            f"SELECT unique_id_r FROM read_parquet('{nan_pq.as_posix()}') ORDER BY match_weight DESC"
+        ).fetchall() == [("4",), ("2",)]
+
+        inf_pq = tmp_path / "cand_inf.parquet"
+        materialize_round_candidates(con, "cand_mw", ["1"], inf_pq, min_weight=float("inf"))
+        assert con.execute(f"SELECT COUNT(*) FROM read_parquet('{inf_pq.as_posix()}')").fetchone() == (0,)
+
+        con.execute(
+            "CREATE TABLE cand_mix_src (source_dataset_l VARCHAR, unique_id_l VARCHAR, "
+            "source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO cand_mix_src VALUES "
+            "('default', '1', 'src_a', '2', 4.0), ('src_a', '3', 'default', '1', 3.0), "
+            "('src_a', '1', 'src_b', '4', 2.0), ('src_b', '5', 'src_a', '1', 1.0);"
+        )
+        mix_pq = tmp_path / "cand_mix_src.parquet"
+        materialize_round_candidates(con, "cand_mix_src", ["src_a:1", "default:1"], mix_pq, min_weight=-4.0)
+        anchors = con.execute(
+            f"SELECT anchor_uid, match_weight FROM read_parquet('{mix_pq.as_posix()}') ORDER BY match_weight DESC"
+        ).fetchall()
+        assert anchors == [("1", 4.0), ("1", 3.0), ("a:1", 2.0), ("a:1", 1.0)]
+
+        def_pq = tmp_path / "cand_def_comp.parquet"
+        materialize_round_candidates(con, "cand_mw", ["default:2", "default:4"], def_pq, min_weight=-4.0)
+        def_anchors = con.execute(
+            f"SELECT anchor_uid, unique_id_l, unique_id_r FROM read_parquet('{def_pq.as_posix()}') ORDER BY anchor_uid"
+        ).fetchall()
+        assert def_anchors == [("2", "1", "2"), ("4", "1", "4")]
+    finally:
+        con.close()

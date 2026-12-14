@@ -27,6 +27,7 @@ from fused_engine.review.oasis import (
     compute_oasis_f1_propensities,
     compute_oasis_f1_propensities_duckdb,
     estimate_active_inference_metrics,
+    estimate_active_inference_metrics_chunked,
     estimate_active_inference_metrics_duckdb,
     update_oasis_f1_propensities,
 )
@@ -1490,3 +1491,236 @@ def test_round_candidates_min_weight_anchors_and_round_seed(tmp_path: Path) -> N
     assert spy_prop3.call_count == 1
     assert spy_mat3.call_args.kwargs["min_weight"] == pytest.approx(-8.0 - 1e-6, abs=1e-12)
     assert spy_mat3.call_args.args[2] == ["src_a:7"]
+
+
+def test_oasis_propensities_exact_clamping_f1_override_and_chunk_boundary() -> None:
+    """Verify exact propensity clamping, f1_estimate override validation, and >65536 chunk slicing."""
+    probs = [-0.2, 0.5, 1.3]
+    got = compute_oasis_f1_propensities(probs, threshold_p=0.5, exploration_floor=0.0)
+    f1_0 = (2.0 * 1.5) / (2.0 + 1.5)
+    wp, wn = 1.0 - 0.5 * f1_0, 0.5 * f1_0
+    us = [wn * 0.01, wp * 0.5, wp * 0.01]
+    assert got == pytest.approx([u / sum(us) for u in us], rel=1e-12)
+
+    assert compute_oasis_f1_propensities([0.0, 0.0], f1_estimate=0.0) == pytest.approx([0.5, 0.5], rel=1e-12)
+    assert compute_oasis_f1_propensities([0.0, 0.0], f1_estimate=1.0) == pytest.approx([0.5, 0.5], rel=1e-12)
+    assert compute_oasis_f1_propensities([0.2, 0.8], f1_estimate=0.0, exploration_floor=0.0) == pytest.approx(
+        [0.0, 1.0], rel=1e-12
+    )
+    for bad_f1 in (-0.01, 1.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="f1_estimate"):
+            compute_oasis_f1_propensities([0.5], f1_estimate=bad_f1)
+
+    large = [0.4] * 65_536 + [0.6]
+    q_large = compute_oasis_f1_propensities(large, threshold_p=0.5, exploration_floor=0.1)
+    assert len(q_large) == 65_537
+    assert sum(q_large) == pytest.approx(1.0, rel=1e-9)
+    assert q_large[-1] > q_large[0]
+
+
+def test_oasis_duckdb_empty_validation_and_variance_parity() -> None:
+    """Verify DuckDB OASIS empty tables, bounds validation, f1_estimate override, and variance parity."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE pop_empty (id INT, match_probability DOUBLE)")
+        t_emp, n_emp = compute_oasis_f1_propensities_duckdb(con, "SELECT * FROM pop_empty")
+        assert n_emp == 0
+        assert con.execute(f"SELECT COUNT(*) FROM {t_emp}").fetchone() == (0,)
+
+        emp_m = estimate_active_inference_metrics_duckdb(con, "SELECT * FROM pop_empty", [], include_variance=True)
+        assert emp_m == {
+            "tp": 0.0,
+            "fp": 0.0,
+            "fn": 0.0,
+            "total_matches": 0.0,
+            "precision": 0.0,
+            "recall": 0.0,
+            "f1": 0.0,
+            "precision_var": 0.0,
+            "recall_var": 0.0,
+            "f1_var": 0.0,
+            "precision_ci_95_lower": 0.0,
+            "precision_ci_95_upper": 0.0,
+            "recall_ci_95_lower": 0.0,
+            "recall_ci_95_upper": 0.0,
+            "f1_ci_95_lower": 0.0,
+            "f1_ci_95_upper": 0.0,
+            "population_size": 0.0,
+            "sample_size": 0.0,
+        }
+        with pytest.raises(ValueError, match="empty population"):
+            estimate_active_inference_metrics_duckdb(con, "SELECT * FROM pop_empty", [(0.5, 1.0, 0.5)])
+
+        con.execute(
+            "CREATE TABLE pop_d (id INT, match_probability DOUBLE); "
+            "INSERT INTO pop_d VALUES (1, -0.3), (2, 0.5), (3, 1.2), (4, NULL), (5, CAST('nan' AS DOUBLE));"
+        )
+        for bad in (-0.01, 1.01, float("nan")):
+            with pytest.raises(ValueError, match="threshold_p"):
+                compute_oasis_f1_propensities_duckdb(con, "SELECT * FROM pop_d", threshold_p=bad)
+            with pytest.raises(ValueError, match="threshold_p"):
+                estimate_active_inference_metrics_duckdb(con, "SELECT * FROM pop_d", [], threshold_p=bad)
+            with pytest.raises(ValueError, match="exploration_floor"):
+                compute_oasis_f1_propensities_duckdb(con, "SELECT * FROM pop_d", exploration_floor=bad)
+            with pytest.raises(ValueError, match="f1_estimate"):
+                compute_oasis_f1_propensities_duckdb(con, "SELECT * FROM pop_d", f1_estimate=bad)
+
+        t_ov, n_ov = compute_oasis_f1_propensities_duckdb(
+            con, "SELECT * FROM pop_d", threshold_p=0.5, exploration_floor=0.0, order_by="id ASC", f1_estimate=0.4
+        )
+        assert n_ov == 3
+        got_ov = [r[0] for r in con.execute(f"SELECT propensity FROM {t_ov} ORDER BY row_idx").fetchall()]
+        assert got_ov == pytest.approx(
+            compute_oasis_f1_propensities([0.0, 0.5, 1.0], threshold_p=0.5, exploration_floor=0.0, f1_estimate=0.4),
+            rel=1e-12,
+        )
+
+        s_rows = [(0.0, 1.0, 0.5), (0.5, 0.0, 0.5), (1.0, 1.0, 0.5)]
+        d_res = estimate_active_inference_metrics_duckdb(
+            con, "SELECT * FROM pop_d", s_rows, threshold_p=0.5, include_variance=True
+        )
+        p_res = estimate_active_inference_metrics(
+            [0.0, 0.5, 1.0], [0, 1, 2], [1, 0, 1], [0.5, 0.5, 0.5], threshold_p=0.5, include_variance=True
+        )
+        assert d_res["population_size"] == 3.0
+        assert d_res["sample_size"] == 3.0
+        for k, v in p_res.items():
+            assert d_res[k] == pytest.approx(v, rel=1e-12, abs=1e-12)
+        assert "precision_var" not in estimate_active_inference_metrics_duckdb(con, "SELECT * FROM pop_d", s_rows)
+        assert estimate_active_inference_metrics_duckdb(con, "SELECT * FROM pop_d", [], threshold_p=0.0)[
+            "tp"
+        ] == pytest.approx(1.5)
+        assert estimate_active_inference_metrics_duckdb(con, "SELECT * FROM pop_d", [], threshold_p=1.0)[
+            "tp"
+        ] == pytest.approx(1.0)
+        t_zero, _ = compute_oasis_f1_propensities_duckdb(
+            con, "SELECT * FROM (VALUES (0.0), (0.0)) t(match_probability)", threshold_p=0.0, exploration_floor=1.0
+        )
+        assert [r[0] for r in con.execute(f"SELECT propensity FROM {t_zero}").fetchall()] == pytest.approx([0.5, 0.5])
+        t_one, _ = compute_oasis_f1_propensities_duckdb(
+            con, "SELECT * FROM (VALUES (0.0), (0.0)) t(match_probability)", threshold_p=1.0, exploration_floor=0.0
+        )
+        assert [r[0] for r in con.execute(f"SELECT propensity FROM {t_one}").fetchall()] == pytest.approx([0.5, 0.5])
+    finally:
+        con.close()
+
+
+def test_oasis_chunked_streaming_and_exact_analytical_variance_ci95() -> None:
+    """Verify chunked streaming, exact analytical variance/Wald CI95, degenerate zero-var cases, and extreme scale."""
+    assert estimate_active_inference_metrics_chunked([], [], include_variance=True) == {
+        "tp": 0.0,
+        "fp": 0.0,
+        "fn": 0.0,
+        "total_matches": 0.0,
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "precision_var": 0.0,
+        "recall_var": 0.0,
+        "f1_var": 0.0,
+        "precision_ci_95_lower": 0.0,
+        "precision_ci_95_upper": 0.0,
+        "recall_ci_95_lower": 0.0,
+        "recall_ci_95_upper": 0.0,
+        "f1_ci_95_lower": 0.0,
+        "f1_ci_95_upper": 0.0,
+    }
+    with pytest.raises(ValueError, match="empty population"):
+        estimate_active_inference_metrics_chunked([[]], [(0.5, 1.0, 0.5)])
+    with pytest.raises(ValueError, match="threshold_p"):
+        estimate_active_inference_metrics_chunked([[0.5]], [], threshold_p=1.1)
+
+    pop = [0.2, 0.3, 0.6, 0.8]
+    idxs = [0, 1, 2, 3]
+    lbls = [1, 0, 0, 1]
+    s_probs = [0.25, 0.5, 0.4, 0.8]
+    est_c = estimate_active_inference_metrics_chunked(
+        [pop[:2], pop[2:]],
+        [(pop[i], float(lbls[i]), s_probs[i]) for i in range(4)],
+        threshold_p=0.5,
+        include_variance=True,
+    )
+    est_m = estimate_active_inference_metrics(pop, idxs, lbls, s_probs, threshold_p=0.5, include_variance=True)
+    assert est_c == pytest.approx(est_m, rel=1e-12, abs=1e-12)
+
+    # Exact closed-form Delta-method variances & Wald 95% CI (z = 1.959963984540054)
+    z_tp = [0.0, 0.0, (0.0 - 0.6) / 0.4, (1.0 - 0.8) / 0.8]
+    z_fn = [(1.0 - 0.2) / 0.25, (0.0 - 0.3) / 0.5, 0.0, 0.0]
+    mt, mf = sum(z_tp) / 4.0, sum(z_fn) / 4.0
+    vt = sum((x - mt) ** 2 for x in z_tp) / 12.0
+    vf = sum((x - mf) ** 2 for x in z_fn) / 12.0
+    ctf = sum((a - mt) * (b - mf) for a, b in zip(z_tp, z_fn, strict=True)) / 12.0
+    tp, fp, fn = 1.4 + mt, 0.6 - mt, 0.5 + mf
+    den_p, den_r, den_f = tp + fp, tp + fn, 2.0 * tp + fp + fn
+    exp_vp = vt / (den_p * den_p)
+    gp, gf = fn / den_r, -tp / den_r
+    exp_vr = (gp * gp * vt + 2.0 * gp * gf * ctf + gf * gf * vf) / (den_r * den_r)
+    gt, gn = 2.0 * (tp + fp + fn) / den_f, (-2.0 * tp) / den_f
+    exp_vf1 = (gt * gt * vt + 2.0 * gt * gn * ctf + gn * gn * vf) / (den_f * den_f)
+    z975 = 1.959963984540054
+    assert est_m["precision_var"] == pytest.approx(exp_vp, rel=1e-12)
+    assert est_m["recall_var"] == pytest.approx(exp_vr, rel=1e-12)
+    assert est_m["f1_var"] == pytest.approx(exp_vf1, rel=1e-12)
+    assert est_m["precision_ci_95_lower"] == pytest.approx(max(0.0, est_m["precision"] - z975 * math.sqrt(exp_vp)))
+    assert est_m["precision_ci_95_upper"] == pytest.approx(min(1.0, est_m["precision"] + z975 * math.sqrt(exp_vp)))
+    assert est_m["recall_ci_95_lower"] == pytest.approx(max(0.0, est_m["recall"] - z975 * math.sqrt(exp_vr)))
+    assert est_m["recall_ci_95_upper"] == pytest.approx(min(1.0, est_m["recall"] + z975 * math.sqrt(exp_vr)))
+    assert est_m["f1_ci_95_lower"] == pytest.approx(max(0.0, est_m["f1"] - z975 * math.sqrt(exp_vf1)))
+    assert est_m["f1_ci_95_upper"] == pytest.approx(min(1.0, est_m["f1"] + z975 * math.sqrt(exp_vf1)))
+
+
+def test_oasis_degenerate_variances_extreme_scale_and_adaptive_update_exact() -> None:
+    """Verify n<2/s_z==0/zero-denom variances, CI [0,1] clamping, 1e308 scaling, and exact update_oasis_f1_propensities."""
+    # n=1 and s_z=0 return zero variance
+    one_row = estimate_active_inference_metrics([0.6, 0.4], [0], [1], [0.5], include_variance=True)
+    assert (one_row["precision_var"], one_row["recall_var"], one_row["f1_var"]) == (0.0, 0.0, 0.0)
+    zero_res = estimate_active_inference_metrics([0.0, 1.0], [0, 1], [0, 1], [0.5, 0.5], include_variance=True)
+    assert (zero_res["precision_var"], zero_res["recall_var"], zero_res["f1_var"]) == (0.0, 0.0, 0.0)
+    # m_p=0 (tp=0, fp=0, fn>0), m_r=0 (tp=0, fn=0, fp>0), m_f=0 (tp=0, fp=0, fn<=0), and 0 < m_r < 1
+    no_pos = estimate_active_inference_metrics([0.1, 0.2], [0, 1], [1, 0], [0.5, 0.5], include_variance=True)
+    assert no_pos["precision_var"] == 0.0
+    assert no_pos["recall_var"] == 0.0
+    assert no_pos["f1_var"] == 0.0
+    no_any = estimate_active_inference_metrics([0.1, 0.2], [0, 1], [0, 0], [0.5, 0.5], include_variance=True)
+    assert (no_any["precision_var"], no_any["recall_var"], no_any["f1_var"]) == (0.0, 0.0, 0.0)
+    no_fn = estimate_active_inference_metrics([0.8, 0.9], [0, 1], [0, 1], [0.5, 0.5], include_variance=True)
+    assert no_fn["recall_var"] == 0.0
+    assert no_fn["precision_var"] > 0.0
+    sub_one = estimate_active_inference_metrics([0.2, 0.6], [0, 1], [1, 0], [0.5, 0.5], include_variance=True)
+    assert sub_one["recall_var"] > 0.0
+    assert "precision_var" not in estimate_active_inference_metrics_chunked([[0.2, 0.8]], [(0.2, 1.0, 0.5)])
+    assert estimate_active_inference_metrics_chunked([[0.5]], [], threshold_p=0.0)["tp"] == pytest.approx(0.5)
+    assert estimate_active_inference_metrics_chunked([[0.5]], [], threshold_p=1.0)["fn"] == pytest.approx(0.5)
+    with pytest.raises(ValueError, match="threshold_p"):
+        estimate_active_inference_metrics_chunked([[0.5]], [], threshold_p=-0.01)
+    # Wide CI hits both 0.0 floor and 1.0 ceiling
+    wide = estimate_active_inference_metrics([0.5, 0.5], [0, 1], [1, 0], [0.05, 0.05], include_variance=True)
+    assert wide["precision_ci_95_lower"] == 0.0
+    assert wide["precision_ci_95_upper"] == 1.0
+    assert wide["f1_ci_95_lower"] == 0.0
+    assert wide["f1_ci_95_upper"] == 1.0
+
+    # step_val Mul_FloorDiv guard (n_samp=1, prob_f=2.0) and _classification_ratios scale > 1e150
+    step_ok = estimate_active_inference_metrics_chunked([[0.5]], [(0.5, 1.0, 2.0)])
+    assert step_ok["tp"] == pytest.approx(0.75)
+    huge_tp = estimate_active_inference_metrics([0.6, 0.4], [0], [1], [3.0e-309], threshold_p=0.5)
+    assert huge_tp["precision"] == pytest.approx(1.0)
+    assert huge_tp["recall"] == pytest.approx(1.0)
+    assert huge_tp["f1"] == pytest.approx(1.0)
+    huge_fp = estimate_active_inference_metrics([0.6, 0.4], [0], [0], [5.0e-309], threshold_p=0.5)
+    assert huge_fp["precision"] == pytest.approx(0.0)
+    assert huge_fp["f1"] == pytest.approx(0.0)
+    huge_fn = estimate_active_inference_metrics([0.4, 0.6], [0], [1], [5.0e-309], threshold_p=0.5)
+    assert huge_fn["recall"] == pytest.approx(0.0)
+    assert huge_fn["f1"] == pytest.approx(0.0)
+
+    # Exact update_oasis_f1_propensities return values & defaults when 0 < running_f1 < 1
+    probs_u = [0.2, 0.8, 0.6]
+    upd_q, run_f1 = update_oasis_f1_propensities(probs_u, [0, 1], [1, 0], [0.5, 0.5])
+    assert run_f1 == pytest.approx(1.2 / 3.6, rel=1e-12)
+    assert upd_q == pytest.approx(
+        compute_oasis_f1_propensities(probs_u, threshold_p=0.5, f1_estimate=run_f1), rel=1e-12
+    )
+    assert len(update_oasis_f1_propensities([0.2, 0.8], [0], [1], [0.5], max_population=2)[0]) == 2
+    with pytest.raises(ValueError, match="max_population"):
+        update_oasis_f1_propensities([0.2, 0.8, 0.6], [0], [1], [0.5], max_population=2)

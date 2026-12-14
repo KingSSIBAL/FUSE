@@ -19,6 +19,7 @@ from fused_engine.review.calibration import (
     certify_ltt_3zone_thresholds,
     compute_calibrated_confident_joint,
     detect_noisy_labels_confident_learning,
+    fit_asymmetric_beta_calibration,
     fit_noise_aware_beta_calibration,
 )
 from fused_engine.storage.models import Label, LabelSet, ModelVersion
@@ -26,6 +27,7 @@ from fused_engine.storage.store import ProjectStore
 from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
 _TOKEN = "pytest-cal-ltt-token"
@@ -441,3 +443,144 @@ async def test_calibrate_beta_passes_asymmetric_noise_to_reliability(
                 assert seen_etas == [(0.01, 0.25), (0.01, 0.25)]
         finally:
             set_active_store(None)
+
+
+def test_beta_calibration_weighted_exact_and_validation() -> None:
+    """Verify weighted asymmetric/symmetric Beta calibration exact outputs, extreme probs, and weight validation."""
+    assert fit_asymmetric_beta_calibration([], []) == (1.0, 1.0, 0.0, 0.0, 0.0)
+    rp_w = [0.05, 0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 0.9, 0.95]
+    y_w = [0, 0, 1, 0, 0, 1, 1, 0, 1, 1]
+    ws_w = [1.0, 10.0, 2.0, 5.0, 1.0, 10.0, 2.0, 5.0, 3.0, 4.0]
+    asym = fit_asymmetric_beta_calibration(rp_w, y_w, max_eta=0.25, weights=ws_w)
+    assert asym == pytest.approx((1.403090716, 1.572235858, 0.667751043, 0.0, 0.181791285), abs=1e-6)
+    sym = fit_noise_aware_beta_calibration(rp_w, y_w, max_eta=0.25, weights=ws_w)
+    assert sym == pytest.approx((asym[0], asym[1], asym[2], 0.5 * (asym[3] + asym[4])), abs=1e-9)
+
+    zero_eta = fit_asymmetric_beta_calibration(rp_w, y_w, max_eta=0.0, weights=ws_w)
+    assert zero_eta == pytest.approx((1.284701238, 0.62691913, 0.497974425, 0.0, 0.0), abs=1e-6)
+
+    ext = fit_noise_aware_beta_calibration([0.0, 1e-12, 0.2, 0.8, 1.0 - 1e-12, 1.0], [0, 0, 0, 1, 1, 1], max_eta=0.2)
+    assert ext == pytest.approx((1.913463588, 1.913052122, 0.000403783, 0.0), abs=1e-6)
+    def_eta = fit_asymmetric_beta_calibration(rp_w, [1, 1, 1, 0, 0, 1, 1, 0, 0, 0])
+    assert 0.0 <= def_eta[3] <= 0.30
+    assert 0.0 <= def_eta[4] <= 0.30
+
+    bad_calls: tuple[tuple[Callable[[], object], str], ...] = (
+        (lambda: fit_asymmetric_beta_calibration([0.5, 0.6], [1]), "length"),
+        (lambda: fit_asymmetric_beta_calibration([0.5], [1, 0]), "length"),
+        (lambda: fit_asymmetric_beta_calibration([0.5], [1], max_eta=-0.01), "max_eta"),
+        (lambda: fit_asymmetric_beta_calibration([0.5], [1], max_eta=0.5), "max_eta"),
+        (lambda: fit_asymmetric_beta_calibration([0.5, 0.6], [0, 1], weights=[1.0]), "equal length"),
+        (lambda: fit_asymmetric_beta_calibration([0.5, 0.6], [0, 1], weights=[1.0, 1.0, 1.0]), "equal length"),
+        (lambda: fit_asymmetric_beta_calibration([0.5, 0.6], [0, 1], weights=[1.0, 0.0]), "strictly positive"),
+        (lambda: fit_asymmetric_beta_calibration([0.5, 0.6], [0, 1], weights=[1.0, -1.0]), "strictly positive"),
+    )
+    for bad_call, pat in bad_calls:
+        with pytest.raises(ValueError, match=pat):
+            bad_call()
+
+
+def test_ltt_exact_binomial_boundaries_grid_steps_and_gap_selection() -> None:
+    """Verify exact delta/2 binomial cutoffs, grid_steps=2/3, 12-digit complement rounding, and gap minimization."""
+    # Binomial exact boundaries for alpha=0.05, delta=0.05 (delta_half=0.025): k=0 needs n>=72, k=1 needs n>=110
+    assert (
+        certify_ltt_3zone_thresholds(
+            [0.05] * 71 + [0.95] * 71, [0] * 71 + [1] * 71, upper_grid=(0.9,), lower_grid=(0.1,)
+        )
+        is None
+    )
+    assert certify_ltt_3zone_thresholds(
+        [0.05] * 72 + [0.95] * 72, [0] * 72 + [1] * 72, upper_grid=(0.9,), lower_grid=(0.1,)
+    ) == (0.1, 0.9)
+    assert (
+        certify_ltt_3zone_thresholds(
+            [0.05] * 109 + [0.95] * 109, [0] * 108 + [1] + [1] * 108 + [0], upper_grid=(0.9,), lower_grid=(0.1,)
+        )
+        is None
+    )
+    assert certify_ltt_3zone_thresholds(
+        [0.05] * 110 + [0.95] * 110, [0] * 109 + [1] + [1] * 109 + [0], upper_grid=(0.9,), lower_grid=(0.1,)
+    ) == (0.1, 0.9)
+
+    assert certify_ltt_3zone_thresholds([0.1] * 100 + [0.9] * 100, [0] * 100 + [1] * 100, grid_steps=2) == (0.5, 0.5)
+    assert certify_ltt_3zone_thresholds(
+        [0.2] * 100 + [0.8] * 100, [0] * 100 + [1] * 100, grid_steps=3
+    ) == pytest.approx((1.0 / 3.0, 2.0 / 3.0), abs=1e-12)
+
+    # 12-digit rounding on 1.0 - 0.6666666666664 == 0.3333333333336 -> 0.333333333334 (differs at 11 and 13)
+    res_r12 = certify_ltt_3zone_thresholds(
+        [0.3333333333338] * 100 + [0.9] * 100, [0] * 100 + [1] * 100, upper_grid=(0.6666666666664,)
+    )
+    assert res_r12 == pytest.approx((0.333333333334, 0.6666666666664), abs=1e-15)
+
+    # Gap minimization & lo == hi boundary
+    assert certify_ltt_3zone_thresholds(
+        [0.5] * 200, [0] * 100 + [1] * 100, alpha_fdr=0.65, alpha_fnr=0.65, upper_grid=(0.5,), lower_grid=(0.5,)
+    ) == (0.5, 0.5)
+    assert certify_ltt_3zone_thresholds(
+        [0.25] * 100 + [0.35] * 100 + [0.45] * 100 + [0.9] * 100,
+        [0] * 200 + [1] * 200,
+        upper_grid=(0.9, 0.45),
+        lower_grid=(0.25, 0.35),
+    ) == (0.35, 0.45)
+    assert certify_ltt_3zone_thresholds(
+        [0.1] * 100 + [0.3] * 100 + [0.8] * 100 + [0.9] * 100,
+        [0] * 100 + [1] * 100 + [0] * 100 + [1] * 100,
+        alpha_fdr=0.55,
+        alpha_fnr=0.55,
+        upper_grid=(0.9, 0.3),
+        lower_grid=(0.1, 0.8),
+    ) == (0.8, 0.9)
+    assert certify_ltt_3zone_thresholds(
+        [0.1] * 100 + [0.25] * 100 + [0.7] * 100 + [0.9] * 100,
+        [0] * 100 + [1] * 100 + [0] * 100 + [1] * 100,
+        alpha_fdr=0.55,
+        alpha_fnr=0.55,
+        upper_grid=(0.9, 0.25),
+        lower_grid=(0.1, 0.7),
+    ) == (0.1, 0.25)
+
+
+def test_ltt_weight_and_parameter_validation_and_betting_skip() -> None:
+    """Verify LTT validation errors, betting factor<=0 skip, and weights=None with max_weight=1 vs 2."""
+    # Betting mixture skips frac=1.0 when w==max_weight & err==1 (1 - 1/1 = 0 <= 0) while remaining fracs certify
+    assert certify_ltt_3zone_thresholds(
+        [0.05] * 200 + [0.95] * 200,
+        [0] * 200 + [0] + [1] * 199,
+        upper_grid=(0.9,),
+        lower_grid=(0.1,),
+        weights=[1.0] * 399 + [2.0],
+        max_weight=2.0,
+    ) == (0.1, 0.9)
+    # weights=None with max_weight=1.0 stays uniform (certifies at n=100), while max_weight=2.0 is non-uniform (None)
+    assert certify_ltt_3zone_thresholds(
+        [0.05] * 100 + [0.95] * 100, [0] * 100 + [1] * 100, upper_grid=(0.9,), lower_grid=(0.1,), max_weight=1.0
+    ) == (0.1, 0.9)
+    assert (
+        certify_ltt_3zone_thresholds(
+            [0.05] * 100 + [0.95] * 100, [0] * 100 + [1] * 100, upper_grid=(0.9,), lower_grid=(0.1,), max_weight=2.0
+        )
+        is None
+    )
+
+    bad_calls: tuple[tuple[Callable[[], object], str], ...] = (
+        (lambda: certify_ltt_3zone_thresholds([0.1, 0.9], [0]), "equal length"),
+        (lambda: certify_ltt_3zone_thresholds([0.1], [0, 1]), "equal length"),
+        (lambda: certify_ltt_3zone_thresholds([0.5], [1], alpha_fdr=-0.1), "alpha_fdr"),
+        (lambda: certify_ltt_3zone_thresholds([0.5], [1], alpha_fdr=1.1), "alpha_fdr"),
+        (lambda: certify_ltt_3zone_thresholds([0.5], [1], alpha_fnr=-0.1), "alpha_fnr"),
+        (lambda: certify_ltt_3zone_thresholds([0.5], [1], alpha_fnr=1.1), "alpha_fnr"),
+        (lambda: certify_ltt_3zone_thresholds([0.5], [1], delta=-0.1), "delta"),
+        (lambda: certify_ltt_3zone_thresholds([0.5], [1], delta=1.1), "delta"),
+        (lambda: certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], lower_grid=[]), "lower_grid"),
+        (lambda: certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], lower_grid=[0.0, 0.1]), "lower_grid"),
+        (lambda: certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], lower_grid=[0.1, 1.0]), "lower_grid"),
+        (lambda: certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], grid_steps=0), "grid_steps"),
+        (lambda: certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], max_weight=-1.0), "max_weight"),
+        (lambda: certify_ltt_3zone_thresholds([], [], weights=[], max_weight=-1.0), "max_weight"),
+        (lambda: certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], weights=[1.0, 1.0, 1.0]), "equal length"),
+        (lambda: certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], weights=[1.0, -0.5]), "strictly positive"),
+    )
+    for bad_call, pat in bad_calls:
+        with pytest.raises(ValueError, match=pat):
+            bad_call()
