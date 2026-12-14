@@ -189,13 +189,13 @@ def test_calibration_ltt_betting_and_grid_helpers_exact() -> None:
     assert cal_mod._resolve_ltt_weights([], None, 0) == ([], True, 1.0)
     with pytest.raises(ValueError, match="max_weight"):
         certify_ltt_3zone_thresholds([0.1, 0.9], [0, 1], max_weight=0.0)
-    _, is_u_eq, mw_eq = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2, max_weight=3.0)
+    _, is_u_eq, mw_eq = cal_mod._resolve_ltt_weights([0.5, 0.5 + 4e-10], None, 2, max_weight=3.0)
     assert is_u_eq is False  # PR43-80: max_weight >> max(ws) must remain non-uniform
     assert mw_eq == 3.0
-    _, is_u_true, mw_true = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2)
+    _, is_u_true, mw_true = cal_mod._resolve_ltt_weights([0.5, 0.5 + 4e-10], None, 2)
     assert is_u_true is True
-    assert mw_true == pytest.approx(0.5 + 8e-10)
-    _, is_u_diff, mw_diff = cal_mod._resolve_ltt_weights([0.5, 0.5 + 1.5e-9], None, 2, max_weight=1.0)
+    assert mw_true == pytest.approx(0.5 + 4e-10)
+    _, is_u_diff, mw_diff = cal_mod._resolve_ltt_weights([0.5, 0.5 + 8e-10], None, 2, max_weight=1.0)
     assert is_u_diff is False
     assert mw_diff == 1.0
 

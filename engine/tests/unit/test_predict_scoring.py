@@ -1900,3 +1900,72 @@ def test_pr43_106_generate_review_pool_custom_source_dataset_column(
     )
     score_pool_pairs(lnk, pool_v1, pool_v2, threshold_match_weight=None)
     assert compute_pool_flip_rate(con, pool_v1, pool_v2, threshold_weight=0.0) == (0, 0.0)
+
+
+def test_f029_pool_mode_bypasses_fast_path_when_floor_lowered(tmp_path: Path) -> None:
+    """F-029: Default mode='pool' must bypass fast-path when requested floor is below prior scored_floor."""
+    with ProjectStore(tmp_path / "proj_f029") as st:
+        st.initialize_layout("F029PoolFloor")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE norm_c (unique_id BIGINT, surname VARCHAR); "
+            "INSERT INTO norm_c VALUES (1, 'Smith'), (2, 'Smith'), (3, 'Jones')"
+        )
+        cmp = _sn_cmp()
+        rl = ["l.surname = r.surname"]
+        st.write_config({"blocking": rl, "comparisons": [cmp]})
+        mvc = {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": 0.5,
+            "blocking_rules_to_generate_predictions": rl,
+            "comparisons": [cmp],
+        }
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    Job(id="j_hi", kind="score_pool", status="running"),
+                    Job(id="j_lo", kind="score_pool", status="running"),
+                    Job(id="j_v2", kind="score_pool", status="running"),
+                    ModelVersion(version="v1", kind="em", applied=True, threshold_weight=0.0, settings_json=mvc),
+                    ModelVersion(
+                        version="v2",
+                        parent_version="v1",
+                        kind="labels",
+                        applied=False,
+                        threshold_weight=0.0,
+                        settings_json=mvc,
+                    ),
+                ]
+            )
+            s.commit()
+
+        # First run at an artificially high floor traps v1 scored_pairs and review_pool_v1 empty
+        pred_mod.run_predict_job(
+            JobContext(
+                "j_hi",
+                "score_pool",
+                {"mode": "pool", "model_version": "v1", "num_chunks": 1, "score_floor": 100.0},
+                st,
+                threading.Event(),
+            )
+        )
+        bhash = pred_mod.compute_blocking_hash(con, {"norm_c": "norm_c"}, rl)
+        pdir = st.project_dir / "pairs" / bhash / "pool"
+        sdir_v1 = st.project_dir / "pairs" / bhash / "scored" / "v1"
+        assert pq.read_metadata(pdir / "review_pool_v1.parquet").num_rows == 0
+        assert pred_mod.read_scored_floor(sdir_v1) == pytest.approx(100.0)
+
+        # Child model v2 in default mode='pool' with lowered floor (-8.0) must NOT reuse stale empty v1 pool
+        pred_mod.run_predict_job(
+            JobContext("j_v2", "score_pool", {"model_version": "v2", "num_chunks": 1}, st, threading.Event())
+        )
+        assert pq.read_metadata(pdir / "review_pool_v2.parquet").num_rows == 1
+        assert pred_mod.read_scored_floor(st.project_dir / "pairs" / bhash / "scored" / "v2") == pytest.approx(-8.0)
+
+        # Same model v1 re-run in default mode='pool' with lowered threshold/floor must rebuild scored_pairs & pool
+        pred_mod.run_predict_job(
+            JobContext("j_lo", "score_pool", {"model_version": "v1", "num_chunks": 1}, st, threading.Event())
+        )
+        assert pq.read_metadata(pdir / "review_pool_v1.parquet").num_rows == 1
+        assert pred_mod.read_scored_floor(sdir_v1) == pytest.approx(-8.0)
+        assert con.execute("SELECT COUNT(*) FROM scored_pairs").fetchone() == (1,)

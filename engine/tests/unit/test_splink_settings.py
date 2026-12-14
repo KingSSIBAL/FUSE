@@ -355,7 +355,6 @@ def test_widen_type_incompatible_families_and_value_preservation(
         ("TIMESTAMP", "INTEGER"),
         ("UUID", "VARCHAR"),
         ("STRUCT(a INT)", "VARCHAR"),
-        ("DATE[2]", "INT[2]"),
         ("BOOLEAN", "INTEGER"),
         ("BLOB", "VARCHAR"),
         ("BIT", "VARCHAR"),
@@ -370,6 +369,7 @@ def test_widen_type_incompatible_families_and_value_preservation(
         ("DATE", "TIMESTAMP", "TIMESTAMP"),
         ("INT[2]", "DOUBLE[3]", "DOUBLE[]"),
         ("INT[2][3]", "DOUBLE[2][4]", "DOUBLE[2][]"),
+        ("DATE[2]", "INT[2]", "VARCHAR[2]"),
         ("SQLNULL", "INTEGER", "INTEGER"),
         ("INTEGER", "NULL", "INTEGER"),
     ]
@@ -426,7 +426,7 @@ def test_widen_type_nested_composite_and_runtime_preservation(ephemeral_duckdb_c
         ("STRUCT(u UNION(a INT, b VARCHAR))", "STRUCT(u UNION(a BIGINT, b VARCHAR))", "VARCHAR"),
         ("STRUCT(a INT, b DATE)", "STRUCT(a BIGINT, c VARCHAR)", "STRUCT(a BIGINT, b DATE, c VARCHAR)"),
         ("UNION(a INT, b VARCHAR)", "UNION(a BIGINT, b VARCHAR)", "VARCHAR"),
-        ("UNION(a INT, b VARCHAR)[]", "UNION(a BIGINT, b VARCHAR)[]", "VARCHAR"),
+        ("UNION(a INT, b VARCHAR)[]", "UNION(a BIGINT, b VARCHAR)[]", "VARCHAR[]"),
         ("UNION(a INT, b VARCHAR)", "UNION(a INTEGER, b TEXT)", "UNION(a INTEGER, b VARCHAR)"),
         ("UNION(a INT, b VARCHAR)[]", "UNION(a INTEGER, b TEXT)[]", "UNION(a INTEGER, b VARCHAR)[]"),
     ]
@@ -467,6 +467,32 @@ def test_widen_type_nested_composite_and_runtime_preservation(ephemeral_duckdb_c
     assert rows[1][5] == "2"
     assert rows[0][6] == 7
     assert rows[1][6] == "ok"
+
+
+def test_f015_widen_type_preserves_array_dims_on_incompatible_elements(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """F-015: widen_type preserves matching array dimensions as VARCHAR[...] when element types are incompatible."""
+    con = ephemeral_duckdb_con
+    assert slt_scoring.widen_type(con, "INTEGER[]", "VARCHAR[]") == "VARCHAR[]"
+    assert slt_scoring.widen_type(con, "DATE[2]", "INT[2]") == "VARCHAR[2]"
+    assert slt_scoring.widen_type(con, "INT[2]", "VARCHAR[3]") == "VARCHAR[]"
+    assert slt_scoring.widen_type(con, "INT[][3]", "VARCHAR[][3]") == "VARCHAR[][3]"
+    assert slt_scoring.widen_type(con, "INT[]", "VARCHAR") == "VARCHAR"
+
+    con.execute(
+        "CREATE TABLE arr_a AS SELECT 1 AS unique_id, [101, 102]::INTEGER[] AS tags; "
+        "CREATE TABLE arr_b AS SELECT 2 AS unique_id, ['102', 'abc']::VARCHAR[] AS tags;"
+    )
+    temp_views: list[str] = []
+    try:
+        views = slt_scoring.prepare_widened_multisource_views(con, {"a": "arr_a", "b": "arr_b"}, temp_views)
+        inter = con.execute(
+            f"SELECT list_intersect(l.tags, r.tags) FROM {views['a']} l CROSS JOIN {views['b']} r"
+        ).fetchone()
+        assert inter == (["102"],)
+    finally:
+        slt_scoring.drop_temp_views(con, temp_views)
 
 
 def test_widen_type_null_base_arrays_and_union_proj_exprs(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:

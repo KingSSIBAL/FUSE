@@ -690,7 +690,7 @@ def _fetch_fd_group_batch_rows(
     fd_tbl: str,
     batch_tbl: str,
     batch_where: str,
-    extra_col_vals: Mapping[str, set[Any]] | None = None,
+    extra_col_vals: Mapping[str, Mapping[Any, Any]] | None = None,
 ) -> list[tuple[tuple[Any, ...], int]]:
     q_batch, q_fd = su.escape_identifier(batch_tbl), su.escape_identifier(fd_tbl)
     q_cols = ", ".join(su.escape_identifier(c) for c in g_cols)
@@ -718,7 +718,7 @@ def _fetch_fd_group_batch_rows(
     params: list[Any] = []
     if extra_col_vals:
         for col_idx, col in enumerate(g_cols):
-            if vals := sorted(extra_col_vals.get(col) or (), key=_canon_tie_key):
+            if vals := sorted((extra_col_vals.get(col) or {}).values(), key=_canon_tie_key):
                 qc = su.escape_identifier(col)
                 ph = ", ".join("?" for _ in vals)
                 if col_idx == 0:
@@ -740,7 +740,7 @@ def _merge_fd_batch_rows(
     rows: Sequence[tuple[tuple[Any, ...], int]],
     g_map: dict[tuple[Any, ...], tuple[tuple[Any, ...], int]],
     shared_cols: set[str],
-    discovered: dict[str, set[Any]],
+    discovered: dict[str, dict[Any, Any]],
 ) -> bool:
     grew = False
     for tup, freq in rows:
@@ -750,9 +750,9 @@ def _merge_fd_batch_rows(
             grew = True
         elif freq > g_map[fk][1]:
             g_map[fk] = (tup, freq)
-        for col, val in zip(g_cols, tup, strict=True):
+        for col, val, fval in zip(g_cols, tup, fk, strict=True):
             if col in shared_cols and val is not None:
-                discovered[col].add(val)
+                discovered[col].setdefault(fval, val)
     return grew
 
 
@@ -765,7 +765,7 @@ def _load_batch_fd_indices(
     loaded: dict[tuple[str, ...], dict[tuple[Any, ...], tuple[tuple[Any, ...], int]]] = {
         g_cols: {} for g_cols in fd_tables
     }
-    discovered: dict[str, set[Any]] = {c: set() for c in shared_cols}
+    discovered: dict[str, dict[Any, Any]] = {c: {} for c in shared_cols}
     for g_cols, (fd_tbl, _) in fd_tables.items():
         rows = _fetch_fd_group_batch_rows(cur, g_cols, fd_tbl, batch_tbl, batch_where)
         _merge_fd_batch_rows(g_cols, rows, loaded[g_cols], shared_cols, discovered)

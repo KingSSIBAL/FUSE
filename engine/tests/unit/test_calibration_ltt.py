@@ -129,6 +129,60 @@ def test_pr43_119_soft_labels_and_negative_sentinels_handled_canonically() -> No
             fn_call()
 
 
+def test_f016_ltt_scale_invariant_uniformity_for_small_importance_weights() -> None:
+    """F-016: Small non-uniform importance weights (<1e-9) must not be misclassified as uniform."""
+    # Small non-uniform weights without max_weight must fail closed rather than falling back to uniform binomial
+    with pytest.raises(ValueError, match="max_weight is required"):
+        certify_ltt_3zone_thresholds([0.05, 0.95], [0, 1], weights=[1e-12, 1e-10])
+
+    # 198 low-weight clean matches + 2 high-weight (100x) errors -> true weighted FDR > 50%; must NOT certify
+    probs = [0.05] * 200 + [0.95] * 200
+    labels = [0] * 200 + [1] * 198 + [0] * 2
+    small_nonuniform = [1e-12] * 200 + [1e-12] * 198 + [1e-10] * 2
+    assert (
+        certify_ltt_3zone_thresholds(
+            probs,
+            labels,
+            alpha_fdr=0.05,
+            alpha_fnr=0.05,
+            delta=0.05,
+            upper_grid=(0.9,),
+            lower_grid=(0.1,),
+            weights=small_nonuniform,
+            max_weight=1e-10,
+        )
+        is None
+    )
+
+    # Small uniform weights with max_weight >> w0 must also remain non-uniform (w / M = 0.01 cannot certify at n=200)
+    clean_probs = [0.05] * 200 + [0.95] * 200
+    clean_labels = [0] * 200 + [1] * 200
+    assert (
+        certify_ltt_3zone_thresholds(
+            clean_probs,
+            clean_labels,
+            alpha_fdr=0.05,
+            alpha_fnr=0.05,
+            delta=0.05,
+            upper_grid=(0.9,),
+            lower_grid=(0.1,),
+            weights=[1e-12] * 400,
+            max_weight=1e-10,
+        )
+        is None
+    )
+
+    # Truly uniform small weights without max_weight certify identically to unit weights (scale invariance)
+    res_unit = certify_ltt_3zone_thresholds(
+        clean_probs, clean_labels, upper_grid=(0.9,), lower_grid=(0.1,), weights=[1.0] * 400
+    )
+    res_small = certify_ltt_3zone_thresholds(
+        clean_probs, clean_labels, upper_grid=(0.9,), lower_grid=(0.1,), weights=[1e-12] * 400
+    )
+    assert res_small is not None
+    assert res_small == res_unit
+
+
 def test_pr43_56_asymmetric_noise_beta_calibration_removes_prevalence_bias() -> None:
     """PR43-56: Asymmetric clerical noise (eta_10=0.25, eta_01=0.01) must not bias calibrated prevalence downward."""
     rng = random.Random(202610)

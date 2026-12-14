@@ -2833,3 +2833,31 @@ def test_pr43_06_carried_samples_survive_fix_m_clamp_and_reconcile_interleavings
     assert len(_c.get_carried_em_samples(l_rec)[("fn", 0, "m")]) == 3
     u_after = float(l_rec._settings_obj.comparisons[0]._comparison_levels_excluding_null[0].u_probability or 0.0)
     assert u_after == pytest.approx(u_before, abs=1e-12)
+
+
+def test_f014_match_weights_histogram_filters_nan_and_inf(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """F-014: generate_splink_match_weights_histogram must filter NaN and +/-Inf without crashing or leaking NaN JSON."""
+    import json
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE mwh_mixed (match_weight DOUBLE); "
+        "INSERT INTO mwh_mixed VALUES (-3.0), (-1.0), (0.5), (2.0), (4.5), "
+        "(CAST('nan' AS DOUBLE)), (CAST('inf' AS DOUBLE)), (CAST('-inf' AS DOUBLE)), (NULL);"
+    )
+    spec = training.generate_splink_match_weights_histogram(con, "mwh_mixed")
+    assert isinstance(spec, dict)
+    assert json.dumps(spec, allow_nan=False, default=float)
+    vals = spec.get("data", {}).get("values", [])
+    assert vals
+    for row in vals:
+        for v in row.values():
+            if isinstance(v, float):
+                assert math.isfinite(v)
+
+    con.execute(
+        "CREATE TABLE mwh_only_nonfinite (match_weight DOUBLE); "
+        "INSERT INTO mwh_only_nonfinite VALUES (CAST('nan' AS DOUBLE)), (CAST('inf' AS DOUBLE)), (CAST('-inf' AS DOUBLE)), (NULL);"
+    )
+    with pytest.raises(ValueError, match="zero non-null match weights"):
+        training.generate_splink_match_weights_histogram(con, "mwh_only_nonfinite")

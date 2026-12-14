@@ -1375,3 +1375,27 @@ def test_student_t_975_strict_monotonicity_small_df() -> None:
     assert pooled["ci_95_low"] is not None
     assert pooled["ci_95_high"] is not None
     assert pooled["ci_95_low"] < 0.2 < 0.4 < pooled["ci_95_high"]
+
+
+def test_f017_overlapping_fd_groups_with_list_and_struct_columns(temp_project_store: Any) -> None:
+    """F-017: Overlapping FD groups containing DuckDB LIST/STRUCT values must not crash preview_golden_records."""
+    from fused_engine.export import preview_golden_records
+    from fused_engine.schemas import SurvivorshipConfig
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        """
+        CREATE TABLE clusters AS
+        SELECT 'c1' AS cluster_id, 'u1' AS unique_id, ['alpha', 'beta'] AS tags, {'city': 'Manila', 'code': 1000} AS meta, 'NCR' AS region
+        UNION ALL SELECT 'c1', 'u2', ['alpha', 'beta'], {'city': 'Manila', 'code': 1000}, 'CEB'
+        UNION ALL SELECT 'c2', 'u3', ['alpha', 'beta'], {'city': 'Manila', 'code': 1000}, 'NCR'
+        UNION ALL SELECT 'c3', 'u4', ['alpha', 'beta'], {'city': 'Manila', 'code': 1000}, 'NCR'
+        UNION ALL SELECT 'c4', 'u5', ['gamma'], {'city': 'Cebu', 'code': 6000}, 'CEB'
+        """
+    )
+    surv = SurvivorshipConfig(enabled=True, default_strategy="fd_mpd", fd_groups=[["tags", "meta"], ["meta", "region"]])
+    res = preview_golden_records(con, temp_project_store, surv, limit=5)
+    by_cid = {item["cluster_id"]: item["golden_record"] for item in res["preview"]}
+    assert by_cid["c1"]["tags"] == ["alpha", "beta"]
+    assert by_cid["c1"]["meta"] == {"city": "Manila", "code": 1000}
+    assert by_cid["c1"]["region"] == "NCR"
