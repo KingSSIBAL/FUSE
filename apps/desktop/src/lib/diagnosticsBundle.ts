@@ -148,24 +148,31 @@ function shouldRejectCrossLineUnclosed(
   return isOpeningPosition(s, closeStart, isSingleQuote) && !isSqlClosingFollower(s, closeEnd);
 }
 
-function countRemainingSingleQuotesOnLine(
-  s: string,
-  start: number,
-  lineEnd: number,
-  allowBackslash: boolean,
-): number {
+function isEPrefixBefore(s: string, quotePos: number): boolean {
+  const prev = codeAt(s, quotePos - 1);
+  return (prev === 101 || prev === 69) && !isWordCode(codeAt(s, quotePos - 2));
+}
+
+function countRemainingSingleQuotesOnLine(s: string, closePos: number, lineEnd: number): number {
   let count = 0;
-  let j = start;
+  let allowBs = isEPrefixBefore(s, closePos);
+  let j = closePos + 1;
   while (j < lineEnd) {
     const c = s.charCodeAt(j);
-    if (c === 92 && allowBackslash) {
+    if (c === 92 && allowBs) {
       j += 2;
     } else if (c === 92 && codeAt(s, j + 1) === 39 && isWordCode(codeAt(s, j + 2))) {
       j += 2;
     } else if (c === 39) {
       if (codeAt(s, j + 1) === 39) j += 2;
-      else if (isWordCode(codeAt(s, j - 1)) && isWordCode(codeAt(s, j + 1))) j += 1;
-      else {
+      else if (
+        isWordCode(codeAt(s, j - 1)) &&
+        isWordCode(codeAt(s, j + 1)) &&
+        !isAdjacentSqlKeyword(s, j + 1)
+      ) {
+        j += 1;
+      } else {
+        allowBs = !allowBs && isEPrefixBefore(s, j);
         count += 1;
         j += 1;
       }
@@ -176,10 +183,10 @@ function countRemainingSingleQuotesOnLine(
   return count;
 }
 
-function shouldRejectCrossLineSingleQuote(s: string, closePos: number, allowBackslash: boolean): boolean {
+function shouldRejectCrossLineSingleQuote(s: string, closePos: number): boolean {
   const closeEnd = closePos + 1;
   const lineEnd = lineEndFrom(s, closeEnd);
-  if (countRemainingSingleQuotesOnLine(s, closeEnd, lineEnd, allowBackslash) % 2 === 1) return true;
+  if (countRemainingSingleQuotesOnLine(s, closePos, lineEnd) % 2 === 1) return true;
   return shouldRejectCrossLineUnclosed(s, closePos, closeEnd, true);
 }
 
@@ -198,7 +205,7 @@ function scanSingleQuote(s: string, quotePos: number, allowBackslash: boolean, s
       i += 2;
     } else if (c === 39) {
       if (codeAt(s, i + 1) === 39) i += 2;
-      else if (firstNl !== null && shouldRejectCrossLineSingleQuote(s, i, allowBackslash)) return firstNl;
+      else if (firstNl !== null && shouldRejectCrossLineSingleQuote(s, i)) return firstNl;
       else return i + 1;
     } else {
       i += 1;
@@ -219,7 +226,7 @@ function buildDollarTagIndex(s: string): DollarTagIndex {
         const list = positions.get(tag);
         if (list) list.push(i);
         else positions.set(tag, [i]);
-        i = end;
+        i = end - 1;
         continue;
       }
     }
@@ -243,7 +250,15 @@ function scanDollarTag(s: string, idx: number, tagEnd: number, state: SqlScanSta
   if (firstNl === null) return closeEnd;
   const lineEnd = lineEndFrom(s, closeEnd);
   let rem = 0;
-  for (let k = cur + 1; k < list.length && (list[k] ?? lineEnd) < lineEnd; k += 1) rem += 1;
+  let minNext = closeEnd;
+  for (let k = cur + 1; k < list.length; k += 1) {
+    const p = list[k];
+    if (p === undefined || p >= lineEnd) break;
+    if (p >= minNext) {
+      rem += 1;
+      minNext = p + tag.length;
+    }
+  }
   if (rem % 2 === 1 || shouldRejectCrossLineUnclosed(s, closePos, closeEnd, false)) return firstNl;
   return closeEnd;
 }

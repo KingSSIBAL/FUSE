@@ -84,6 +84,11 @@ describe('scrubDiagnosticText parity with diagnostics.rs (P2-A8-01)', () => {
       ["WHERE x = 'line1\n' AND y = 1", "WHERE x = '?' AND y = 1"],
       ['a $$unclosed\r\nb $tag$x', "a '?'\r\nb '?'"],
       ['a $tag$unclosed\nKEEP', "a '?'\nKEEP"],
+      ['SELECT $foo$secret$a$foo$, keep_col', "SELECT '?', keep_col"],
+      ['SELECT $$$secret$$, keep_col', "SELECT '?', keep_col"],
+      ['a $$unclosed\nb $$$$ c', "a '?'\nb '?' c"],
+      ["a E'unclosed\nb ' AND secret\\' AND x = 'ok'", "a '?'\nb '?' AND x = '?'"],
+      ["a 'unclosed\nb 'secret'AS alias", "a '?'\nb '?'AS alias"],
     ];
     for (const [raw, expected] of cases) {
       expect(scrubDiagnosticText(raw)).toBe(expected);
