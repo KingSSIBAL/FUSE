@@ -6,7 +6,7 @@ import contextlib
 import json
 import threading
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
 import pyarrow as pa
@@ -33,7 +33,7 @@ from fused_engine.export import execute_clusters_export_job, run_export_job
 from fused_engine.jobs.context import JobContext
 from fused_engine.schemas import BridgeResolveRequest, ExportRequest, IncrementalMatchRequest
 from fused_engine.sqlutil import drop_rel
-from fused_engine.storage.models import BridgeResolution, Job, Meta, ModelVersion
+from fused_engine.storage.models import BridgeResolution, ClusterTombstone, Job, Meta, ModelVersion
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -3298,3 +3298,420 @@ def test_delta_stage_mutants_and_macro_materialization(tmp_path: Path, monkeypat
         names = [s.get("name") for s in st.read_config()["sources"] if isinstance(s, dict)]
         assert "other" in names
         assert "ex_rb" not in names
+
+
+@pytest.mark.asyncio
+async def test_outputs_bridges_list_filters_join_status_and_fields(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Kill list_bridge_items mutants on version filter, outerjoin, status filter, continue/break, and source_dataset."""
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(Job(id="j_plain", kind="incremental_match", status="done", params_json={}))
+        s.flush()
+        s.add(
+            BridgeResolution(
+                id="br_nomv_init",
+                incremental_job_id="j_plain",
+                uid="u_nomv",
+                src="crm",
+                candidate_cluster_ids_json=["c1", "c2"],
+                status="pending",
+            )
+        )
+        s.commit()
+
+    r_no_active = await client.get("/api/v1/outputs/bridges", params={"model_version": "v0001"})
+    assert r_no_active.status_code == 200
+    assert len(r_no_active.json()) == 1
+    assert r_no_active.json()[0]["source_dataset"] == "crm"
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=True),
+                ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, applied=False),
+                Job(id="j_a", kind="incremental_match", status="done", params_json={"model_version": "v0001"}),
+                Job(id="j_b", kind="incremental_match", status="done", params_json={"model_version": "v0002"}),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(
+                    id="br_b_first",
+                    incremental_job_id="j_b",
+                    uid="u_b",
+                    src="erp",
+                    candidate_cluster_ids_json=["c1"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_a_second",
+                    incremental_job_id="j_a",
+                    uid="u_a",
+                    src="crm",
+                    candidate_cluster_ids_json=["c1"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_aborted",
+                    incremental_job_id="j_a",
+                    uid="u_ab",
+                    src="crm",
+                    candidate_cluster_ids_json=["c1"],
+                    status="aborted",
+                ),
+                BridgeResolution(
+                    id="br_resolved",
+                    incremental_job_id="j_a",
+                    uid="u_rs",
+                    src="crm",
+                    candidate_cluster_ids_json=["c1"],
+                    status="resolved",
+                ),
+            ]
+        )
+        s.commit()
+
+    r_default = await client.get("/api/v1/outputs/bridges")
+    assert {it["id"] for it in r_default.json()} == {"br_a_second", "br_nomv_init"}
+
+    r_v2 = await client.get("/api/v1/outputs/bridges", params={"model_version": "v0002"})
+    assert [it["id"] for it in r_v2.json()] == ["br_b_first"]
+
+    with temp_project_store.get_sqlite_session() as s:
+        mv1, mv2 = s.get(ModelVersion, "v0001"), s.get(ModelVersion, "v0002")
+        assert mv1 is not None
+        assert mv2 is not None
+        mv1.applied, mv2.applied = False, True
+        s.commit()
+
+    r_v1 = await client.get("/api/v1/outputs/bridges", params={"model_version": "v0001"})
+    assert [it["id"] for it in r_v1.json()] == ["br_a_second"]
+
+
+def _seed_resolve_guard_bridges(store: ProjectStore) -> None:
+    con = store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'u1');"
+    )
+    with store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                Job(
+                    id="j_st",
+                    kind="incremental_match",
+                    status="done",
+                    params_json={
+                        "model_version": "v0001",
+                        "directly_attached": 1,
+                        "new_singletons": 1,
+                        "bridge_items_queued": 2,
+                    },
+                ),
+                Job(id="j_nomv_none", kind="incremental_match", status="done", params_json={}),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(
+                    id="br_m_w",
+                    incremental_job_id="j_st",
+                    uid="u1",
+                    src="s",
+                    candidate_cluster_ids_json=[{"id": "c1", "weight": 1.0}, {"id": "c2", "weight": 5.0}],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_nc_ni",
+                    incremental_job_id="j_st",
+                    uid="u2",
+                    src="s",
+                    candidate_cluster_ids_json=["c1", "c2"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_zero_q",
+                    incremental_job_id="j_nomv_none",
+                    uid="u3",
+                    src="s",
+                    candidate_cluster_ids_json=["c1", "c2"],
+                    status="superseded",
+                ),
+                BridgeResolution(
+                    id="br_done",
+                    incremental_job_id="j_st",
+                    uid="u4",
+                    src="s",
+                    candidate_cluster_ids_json=["c1"],
+                    status="resolved",
+                ),
+            ]
+        )
+        s.commit()
+
+
+@pytest.mark.asyncio
+async def test_outputs_bridges_resolve_defaults_stats_locks_and_cache(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill resolve_bridge mutants on 500 detail, defaults, resolved/superseded guards, stats, locks, and cache."""
+    _seed_resolve_guard_bridges(temp_project_store)
+    apply_calls: list[tuple[str, str | None]] = []
+
+    def _rec_apply(*args: Any, **kwargs: Any) -> Any:
+        apply_calls.append((str(args[4]), kwargs.get("model_version")))
+        return lambda _ok: None
+
+    inv_calls: list[str] = []
+    lock_events: list[str] = []
+
+    class _RecLock:
+        def __init__(self, tag: str, inner: Any) -> None:
+            self._tag, self._inner = tag, inner
+
+        def __enter__(self) -> None:
+            lock_events.append(f"{self._tag}:enter")
+            self._inner.__enter__()
+
+        def __exit__(self, *args: Any) -> Any:
+            lock_events.append(f"{self._tag}:exit")
+            return self._inner.__exit__(*args)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridges_router, "apply_bridge_resolution_to_clusters", _rec_apply)
+        r_done = await client.post("/api/v1/outputs/bridges/br_done/resolve", json={"action": "attach"})
+        assert r_done.status_code == 409
+        assert apply_calls == []
+
+        mp.setattr(
+            bridges_router,
+            "apply_bridge_resolution_to_clusters",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("apply_boom")),
+        )
+        r_500 = await client.post("/api/v1/outputs/bridges/br_m_w/resolve", json={"action": "attach"})
+        assert r_500.status_code == 500
+        assert "Failed to persist bridge resolution to cluster store: apply_boom" in r_500.text
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridges_router, "apply_bridge_resolution_to_clusters", _rec_apply)
+        mp.setattr(bridges_router, "invalidate_cache_sync", inv_calls.append)
+        mp.setattr(temp_project_store, "_sqlite_lock", _RecLock("sql", temp_project_store._sqlite_lock))
+        mp.setattr(temp_project_store, "_lock", _RecLock("mem", temp_project_store._lock))
+        assert (
+            await client.post("/api/v1/outputs/bridges/br_m_w/resolve", json={"action": "merge"})
+        ).status_code == 200
+        assert apply_calls[-1] == ("c1", "v0001")
+        assert inv_calls == ["tables", "dashboard", "outputs", "charts"]
+        assert lock_events[:2] == ["sql:enter", "mem:enter"]
+        assert lock_events[-2:] == ["mem:exit", "sql:exit"]
+
+        bridges_router.resolve_bridge(
+            "br_nc_ni",
+            BridgeResolveRequest.model_construct(action=cast("Any", "".join(["new_", "cluster"]))),
+            temp_project_store,
+        )
+        from sqlalchemy.orm import Session
+
+        orig_get = Session.get
+        mp.setattr(
+            Session,
+            "get",
+            lambda self, ent, ident, *a, **kw: (
+                None if ent is Job and ident == "j_nomv_none" else orig_get(self, ent, ident, *a, **kw)
+            ),
+        )
+        assert (
+            await client.post("/api/v1/outputs/bridges/br_zero_q/resolve", json={"action": "attach"})
+        ).status_code == 200
+        assert apply_calls == [("c1", "v0001"), ("bridge_br_nc_ni", "v0001"), ("c1", None)]
+
+    with temp_project_store.get_sqlite_session() as s:
+        job_after = s.get(Job, "j_st")
+        assert job_after is not None
+        assert job_after.params_json is not None
+        assert job_after.params_json["directly_attached"] == 2
+        assert job_after.params_json["new_singletons"] == 2
+        assert job_after.params_json["bridge_items_queued"] == 0
+
+
+@pytest.mark.asyncio
+async def test_outputs_bridges_resolve_retries_zero_clamp_and_none_finalize(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill @retriable_uow retry mutants on active-job/load-bridge, bridge_items_queued zero clamp, and finalize=None error path."""
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            Job(
+                id="j_zero",
+                kind="incremental_match",
+                status="done",
+                params_json={"model_version": "v0001", "bridge_items_queued": 0},
+            )
+        )
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(
+                    id="br_q0",
+                    incremental_job_id="j_zero",
+                    uid="u5",
+                    src="s",
+                    candidate_cluster_ids_json=["c1"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_nf",
+                    incremental_job_id="j_zero",
+                    uid="u6",
+                    src="s",
+                    candidate_cluster_ids_json=["c1"],
+                    status="pending",
+                ),
+            ]
+        )
+        s.commit()
+
+    orig_sess = temp_project_store.get_sqlite_session
+    sess_calls = 0
+
+    def _flaky_sess() -> Any:
+        nonlocal sess_calls
+        sess_calls += 1
+        if sess_calls in (1, 3):
+            raise OperationalError("SELECT", {}, Exception("database is locked"))
+        return orig_sess()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridges_router, "apply_bridge_resolution_to_clusters", lambda *_a, **_kw: None)
+        mp.setattr(temp_project_store, "get_sqlite_session", _flaky_sess)
+        mp.setattr("fused_engine.storage.database.time.sleep", lambda _s: None)
+        assert (
+            await client.post("/api/v1/outputs/bridges/br_q0/resolve", json={"action": "attach"})
+        ).status_code == 200
+        assert sess_calls == 5
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridges_router, "apply_bridge_resolution_to_clusters", lambda *_a, **_kw: None)
+        mp.setattr(
+            bridges_router,
+            "_commit_bridge_resolved",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("none_fin")),
+        )
+        with pytest.raises(RuntimeError, match="none_fin"):
+            bridges_router.resolve_bridge("br_nf", BridgeResolveRequest(action="attach"), temp_project_store)
+
+    with temp_project_store.get_sqlite_session() as s:
+        job_zero = s.get(Job, "j_zero")
+        assert job_zero is not None
+        assert job_zero.params_json is not None
+        assert job_zero.params_json["bridge_items_queued"] == 0
+
+
+@pytest.mark.asyncio
+async def test_outputs_bridges_merge_tombstones_direct_commit_and_rewrite_order(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill merge tombstone, non-interned IDs, <= Job.id, != br_row.id, and direct _commit_bridge_resolved mutants."""
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(version="v0001", kind="em", blocking_hash="0" * 16, applied=False),
+                ModelVersion(version="v0002", kind="em", blocking_hash="0" * 16, applied=True),
+                Job(id="j_v1", kind="incremental_match", status="done", params_json={"model_version": "v0001"}),
+                Job(id="j_v2", kind="incremental_match", status="done", params_json={"model_version": "v0002"}),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(
+                    id="br_m_hy",
+                    incremental_job_id="j_v2",
+                    uid="uh1",
+                    src="s",
+                    candidate_cluster_ids_json=["cluster-1", "cluster-2", "cluster-3"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_v1_early",
+                    incremental_job_id="j_v1",
+                    uid="uh2",
+                    src="s",
+                    candidate_cluster_ids_json=["cluster-1", "cluster-3"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_v2_peer",
+                    incremental_job_id="j_v2",
+                    uid="uh3",
+                    src="s",
+                    candidate_cluster_ids_json=["cluster-1", "cluster-9"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_self_only",
+                    incremental_job_id="j_v2",
+                    uid="uh4",
+                    src="s",
+                    candidate_cluster_ids_json=["cluster-2"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_def_cands",
+                    incremental_job_id="j_v2",
+                    uid="uh5",
+                    src="s",
+                    candidate_cluster_ids_json=["c1", "c2"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_expl_cands",
+                    incremental_job_id="j_v2",
+                    uid="uh6",
+                    src="s",
+                    candidate_cluster_ids_json=["c1", "c2"],
+                    status="pending",
+                ),
+            ]
+        )
+        s.commit()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(bridges_router, "apply_bridge_resolution_to_clusters", lambda *_a, **_kw: None)
+        target_hy = "".join(["cluster-", "2"])
+        r_m = await client.post(
+            "/api/v1/outputs/bridges/br_m_hy/resolve", json={"action": "merge", "target_cluster_id": target_hy}
+        )
+        assert r_m.status_code == 200
+        r_self = await client.post(
+            "/api/v1/outputs/bridges/br_self_only/resolve", json={"action": "merge", "target_cluster_id": target_hy}
+        )
+        assert r_self.status_code == 200
+
+    with temp_project_store.get_sqlite_session() as s:
+        br_m = s.get(BridgeResolution, "br_m_hy")
+        br_v1 = s.get(BridgeResolution, "br_v1_early")
+        br_v2 = s.get(BridgeResolution, "br_v2_peer")
+        assert br_m is not None
+        assert br_m.candidate_cluster_ids_json == ["cluster-1", "cluster-2", "cluster-3"]
+        assert br_v1 is not None
+        assert br_v1.candidate_cluster_ids_json == ["cluster-1", "cluster-3"]
+        assert br_v2 is not None
+        assert br_v2.candidate_cluster_ids_json == ["cluster-2", "cluster-9"]
+
+        tombstones = s.query(ClusterTombstone).all()
+        assert {(t.old_cluster_id, t.new_cluster_id, t.event_type, t.batch_id) for t in tombstones} == {
+            ("cluster-1", "cluster-2", "merge", "bridge_br_m_hy"),
+            ("cluster-3", "cluster-2", "merge", "bridge_br_m_hy"),
+        }
+
+    bridges_router._commit_bridge_resolved(temp_project_store, "br_def_cands", "".join(["mer", "ge"]), "c1")
+    bridges_router._commit_bridge_resolved(temp_project_store, "br_expl_cands", "merge", "c1", cand_cids=["c1", "c3"])
+    with temp_project_store.get_sqlite_session() as s:
+        t_all = s.query(ClusterTombstone).all()
+        assert {(t.old_cluster_id, t.new_cluster_id, t.batch_id) for t in t_all if t.batch_id != "bridge_br_m_hy"} == {
+            ("c2", "c1", "bridge_br_def_cands"),
+            ("c3", "c1", "bridge_br_expl_cands"),
+        }
