@@ -1552,3 +1552,268 @@ def test_survivorship_chunk_boundaries_and_fd_singleton_count(
     assert meta_1001["golden_clusters_count"] == 1001
     assert chunk_bounds == [(1, 1000), (1001, 1001)]
     su.drop_rel(con, tmp_1001)
+
+
+def test_imputation_z975_tail_and_gibbs_sweeps_kills() -> None:
+    """Kill imputation.py mutants in _Z_975, _student_t_two_sided_tail, _validate_rubin_inputs >256, and Gibbs sweeps/w0."""
+    from fused_engine.export import imputation as imp_mod
+
+    assert imp_mod._student_t_975(None) == pytest.approx(1.959963984540054)
+    assert imp_mod._student_t_975(1e7) == pytest.approx(1.959963984540054)
+
+    assert imp_mod._student_t_two_sided_tail(10.0, 2e6) == pytest.approx(
+        imp_mod._reg_inc_beta(5.0, 0.5, 10.0 / (10.0 + 4e12)), rel=1e-12
+    )
+    exp_small_df = math.exp(
+        math.lgamma(0.5e-6 + 0.5)
+        - math.lgamma(0.5e-6 + 1.0)
+        - 0.5 * math.log(math.pi)
+        + 0.5e-6 * (math.log(1e-6) - 2.0 * math.log(2e6) - math.log1p(1e-6 / 4e12))
+    )
+    assert imp_mod._student_t_two_sided_tail(1e-6, 2e6) == pytest.approx(exp_small_df, rel=1e-13)
+
+    exp_log1p = math.exp(
+        math.lgamma(50.5)
+        - math.lgamma(51.0)
+        - 0.5 * math.log(math.pi)
+        + 50.0 * (math.log(100.0) - 2.0 * math.log(1.1e7) - math.log1p(100.0 / 1.21e14))
+    )
+    assert imp_mod._student_t_two_sided_tail(100.0, 1.1e7) == pytest.approx(exp_log1p, rel=1e-14)
+
+    pooled_257 = pool_rubin_rules([1.0] * 257, [0.5] * 257)
+    assert pooled_257["q_bar"] == pytest.approx(1.0)
+
+    p3 = imp_mod._gibbs_sample_component_partition([("a", "b", 0.6), ("b", "c", 0.6), ("a", "c", 0.6)], 0, "a")
+    assert p3 == [("a", "a"), ("b", "a")]
+    p4 = imp_mod._gibbs_sample_component_partition(
+        [("a", "b", 0.6), ("b", "c", 0.6), ("c", "d", 0.6), ("a", "d", 0.6)], 2, "a"
+    )
+    assert p4 == [("a", "a"), ("b", "a"), ("c", "c"), ("d", "c")]
+
+
+def test_imputation_gibbs_unobs_logs_msn2_and_k1_estimands() -> None:
+    """Kill imputation.py mutants in _gibbs_choose_cluster unobs/logs, m_sn<=2, and k==1 size_var."""
+    import random
+
+    import duckdb
+
+    from fused_engine.export import imputation as imp_mod
+
+    class _FixedRng(random.Random):
+        def __init__(self, r: float) -> None:
+            super().__init__(0)
+            self._r = r
+
+        def random(self) -> float:
+            return self._r
+
+    w_c_unobs = math.exp(5.0)
+    w_mid = (w_c_unobs + 0.5 * 1.0) / (w_c_unobs + 1.0)
+    assert imp_mod._gibbs_choose_cluster(
+        0, [1, 1], [{1: 5.0}, {0: 5.0}], [{1: 2}, {0: 2}], [0, 1], {1: 1}, -2.0, _FixedRng(w_mid)
+    ) == ("new", -1)
+
+    ws_exact = math.exp(-0.2 + 2.0 * math.log(2.0))
+    wc_sm = math.exp(-2.0)
+    wtot = wc_sm + ws_exact + 1.0
+    assert imp_mod._gibbs_choose_cluster(
+        0,
+        [1, 1, 2, 2],
+        [{1: -2.0}, {0: -2.0}, {}, {}],
+        [{1: 1}, {0: 1}, {}, {}],
+        [0, 1, 2, 3],
+        {1: 1, 2: 2, 3: 2},
+        -0.1,
+        _FixedRng((wc_sm + 0.65 * ws_exact) / wtot),
+    ) == ("sz", [2, 3])
+
+    part_2sn = imp_mod._gibbs_sample_component_partition(
+        [("u1", "u2", 1.0), ("u3", "u4", 1.0), ("u2", "u3", 0.99)], 7, "u1"
+    )
+    assert dict(part_2sn) == {"u1": "u1", "u2": "u1", "u3": "u3", "u4": "u3"}
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP TABLE comp_k1 (node VARCHAR, root VARCHAR); INSERT INTO comp_k1 VALUES ('u1', 'u1'), ('u2', 'u1'), ('u3', 'u1')"
+        )
+        assert imp_mod._mi_imputation_estimands_sql(con, "comp_k1", 3) == pytest.approx((2.0 / 3.0, 0.0, 3.0, 0.0, 1))
+    finally:
+        con.close()
+
+
+def test_imputation_mi_seed_df_mv_canon_and_lower_pfx(temp_project_store: Any) -> None:
+    """Kill imputation.py mutants in seed+m, mean_k //, raw_mv, src_canon_map, and lower_pfx."""
+    import threading
+
+    from fused_engine.export import imputation as imp_mod
+    from fused_engine.export import run_export_job
+    from fused_engine.jobs.context import JobContext
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
+    con.execute("INSERT INTO clusters VALUES ('c1', 'u1', 'A'), ('c2', 'u2', 'B')")
+    con.execute("CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)")
+    con.execute("INSERT INTO scored_pairs VALUES ('u1', 'u2', 0.5)")
+    cfg = temp_project_store.read_config()
+    cfg["seed"] = 1
+    temp_project_store.write_config(cfg)
+
+    out_s7 = run_export_job(
+        JobContext(
+            "j_mi_s7",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_s7.parquet",
+                "mi_imputations": 3,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    con.execute("CREATE TEMP TABLE mi_n (node VARCHAR); INSERT INTO mi_n VALUES ('u1'), ('u2')")
+    e_tbl = imp_mod._materialize_mi_edges_temp(con, temp_project_store, None, False, "unique_id", None, "mi_n")
+    exp_imps: dict[int, int] = {}
+    for m_idx in (1, 2, 3):
+        imp_mod._run_mi_components_sql(con, e_tbl, 1 + m_idx, "c_ref", "es_ref", "hk_ref")
+        exp_imps[m_idx] = 1 if con.execute("SELECT COUNT(*) FROM c_ref").fetchone() == (2,) else 2
+    got_imps = {
+        int(r[0]): r[1]
+        for r in con.execute(
+            f"SELECT imputation_id, COUNT(DISTINCT cluster_id) FROM read_parquet('{out_s7.as_posix()}') GROUP BY 1"
+        ).fetchall()
+    }
+    assert got_imps == exp_imps == {1: 1, 2: 2, 3: 1}
+
+    pooled_s7 = json.loads(out_s7.with_name(f"{out_s7.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled_s7["mean_cluster_size"]["df"] == pytest.approx(1.0 / 3.0)
+
+    # raw_mv="v0002" must select v0002 scored_v0002 (p=1.0), NOT fall back to v0001 (p=0.0)
+    con.execute("DROP TABLE scored_pairs")
+    con.execute(
+        "CREATE TABLE scored_v0001 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE); INSERT INTO scored_v0001 VALUES ('u1', 'u2', 0.0)"
+    )
+    con.execute(
+        "CREATE TABLE scored_v0002 (unique_id_l VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE); INSERT INTO scored_v0002 VALUES ('u1', 'u2', 1.0)"
+    )
+    con.execute("CREATE TABLE clusters_v0002 AS SELECT cluster_id, unique_id, name FROM clusters")
+    out_v2 = run_export_job(
+        JobContext(
+            "j_mi_v2_only",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_v2_only.parquet",
+                "model_version": "v0002",
+                "mi_imputations": 2,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    pooled_v2 = json.loads(out_v2.with_name(f"{out_v2.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled_v2["duplicate_rate"]["q_bar"] == pytest.approx(0.5)
+
+    # Composite uppercase prefix + source_canon_map
+    con.execute("DROP TABLE scored_v0001; DROP TABLE scored_v0002; DROP TABLE clusters_v0002")
+    con.execute("CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR, name VARCHAR)")
+    con.execute("INSERT INTO clusters VALUES ('c1', 'SRC_A:u1', 'Alice'), ('c2', 'SRC_B:u2', 'Alicia')")
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE)"
+    )
+    con.execute("INSERT INTO scored_pairs VALUES ('SRC_A', 'u1', 'SRC_B', 'u2', 1.0)")
+    cfg["link_mode"] = "link_only"
+    cfg["sources"] = [{"name": "src_a"}, {"name": "src_b"}]
+    temp_project_store.write_config(cfg)
+    out_pfx = run_export_job(
+        JobContext(
+            "j_mi_pfx",
+            "export",
+            {
+                "export_type": "posterior_mi",
+                "format": "parquet",
+                "destination_path": "mi_pfx.parquet",
+                "mi_imputations": 2,
+            },
+            temp_project_store,
+            threading.Event(),
+        )
+    )
+    pooled_pfx = json.loads(out_pfx.with_name(f"{out_pfx.name}.rubin_pooled.json").read_text(encoding="utf-8"))
+    assert pooled_pfx["duplicate_rate"]["q_bar"] == pytest.approx(0.5)
+
+
+def test_survivorship_sources_enrich_coerce_conflicts_and_chunk_1000(
+    temp_project_store: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill survivorship.py mutants in _available_sources, _resolve_survivorship_input_tables, _build_source_enrich_branches, _coerce_arrow_col, conflicts, and max_rk==1000."""
+    from fused_engine import sqlutil as su
+    from fused_engine.export import survivorship as surv_mod
+    from fused_engine.schemas import SurvivorshipConfig
+
+    con = temp_project_store.get_duckdb_connection()
+    assert surv_mod._available_sources_from_cfg_and_table(con, {"sources": [{"name": "cfg_only"}]}, None, ()) == [
+        "cfg_only"
+    ]
+
+    con.execute(
+        "CREATE TABLE src_az (a_id VARCHAR, __hidden VARCHAR, z_attr VARCHAR); INSERT INTO src_az VALUES ('1', 'h', 'Z')"
+    )
+    _, attrs_az = surv_mod._build_source_enrich_branches(
+        con, {"unique_id_column_name": "a_id"}, {"az": "src_az"}, use_comp=False, src_canon_map={}
+    )
+    assert attrs_az == ["z_attr"]
+
+    con.execute("CREATE TABLE src_b2 (unique_id VARCHAR, name VARCHAR); INSERT INTO src_b2 VALUES ('2', 'Bob')")
+    con.execute(
+        "CREATE OR REPLACE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'AZ:1'), ('c1', 'B2:2')"
+    )
+    con.execute(
+        "CREATE TABLE scored_v0001 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR); INSERT INTO scored_v0001 VALUES ('az', '1', 'b2', '2')"
+    )
+    cfg_enr = {
+        "sources": [
+            {"name": "az", "table": "src_az", "unique_id_column_name": "a_id"},
+            {"name": "b2", "table": "src_b2"},
+        ],
+        "link_mode": "link_only",
+    }
+    temp_project_store.write_config(cfg_enr)
+    with surv_mod._enriched_clusters_relation(con, temp_project_store, "clusters", cfg_enr, None) as (eff_tbl, _):
+        got_vals = con.execute(f"SELECT z_attr, name FROM {eff_tbl} ORDER BY unique_id").fetchall()
+    assert got_vals == [("Z", None), (None, "Bob")]
+
+    assert surv_mod._coerce_arrow_col([1, 2.5, "x"]) == ["1", "2.5", "x"]
+
+    con.execute(
+        "CREATE OR REPLACE TEMP TABLE _gw_conf (__cid VARCHAR, name VARCHAR, __cid_rk BIGINT); INSERT INTO _gw_conf VALUES ('c1', 'Alice', 1), ('c1', 'Bob', 1)"
+    )
+    _, conf_n = surv_mod._resolve_golden_chunk(
+        con, "_gw_conf", ["name"], ["name"], "unique_id", SurvivorshipConfig(enabled=True), {}, 1, 1, False
+    )
+    assert conf_n == 1
+
+    con.execute(
+        """
+        CREATE OR REPLACE TABLE clusters AS
+        SELECT 'mc_' || printf('%04d', i) AS cluster_id, 'u_' || (2 * i)::VARCHAR AS unique_id, 'a' AS source_dataset, 'N_' || i::VARCHAR AS name FROM range(1000) t(i)
+        UNION ALL
+        SELECT 'mc_' || printf('%04d', i) AS cluster_id, 'u_' || (2 * i + 1)::VARCHAR AS unique_id, 'b' AS source_dataset, 'N_' || i::VARCHAR AS name FROM range(1000) t(i)
+        """
+    )
+    temp_project_store.write_config({"survivorship": SurvivorshipConfig(enabled=True).model_dump(mode="json")})
+    bounds_1000: list[tuple[int, int]] = []
+    orig_chunk = surv_mod._resolve_golden_chunk
+
+    def _spy_chunk_1000(*args: Any, **kwargs: Any) -> tuple[list[dict[str, Any]], int]:
+        bounds_1000.append((int(args[7]), int(args[8])))
+        return orig_chunk(*args, **kwargs)
+
+    monkeypatch.setattr(surv_mod, "_resolve_golden_chunk", _spy_chunk_1000)
+    tmp_1000, meta_1000 = surv_mod._materialize_golden_records_temp(con, temp_project_store, None, False, None)
+    assert meta_1000["golden_clusters_count"] == 1000
+    assert bounds_1000 == [(1, 1000)]
+    su.drop_rel(con, tmp_1000)

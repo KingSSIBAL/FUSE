@@ -942,3 +942,159 @@ def test_clusters_and_labels_extra_dispatch_paths(tmp_path: Path) -> None:
             )
         )
         assert out_exec_g.is_file()
+
+
+def test_clusters_views_and_retry_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill remaining clusters.py mutants in scored_pair_info, threshold lookup, retries, and weighted view resolution."""
+    import sqlite3
+
+    import fused_engine.export.clusters as cl_mod
+    import fused_engine.export.core as core_mod
+
+    con_mem = duckdb.connect(":memory:")
+    try:
+        con_mem.execute(
+            "CREATE TABLE sp_only2 (source_dataset_l VARCHAR, source_dataset_r VARCHAR); INSERT INTO sp_only2 VALUES ('a', 'b')"
+        )
+        assert cl_mod._scored_source_has_multiple_datasets(con_mem, "sp_only2") is True
+
+        con_mem.execute("CREATE TABLE sp_kw (unique_id_l VARCHAR, unique_id_r VARCHAR)")
+        assert cl_mod.scored_pair_info(con=con_mem, use_composite=False, scored_src="sp_kw") is not None
+        assert cl_mod._resolve_export_clusters_table(con_mem, "v9999") is None
+    finally:
+        con_mem.close()
+
+    with ProjectStore(tmp_path / "proj_kill_cl") as st:
+        st.initialize_layout("KillCl")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, person_id VARCHAR); INSERT INTO clusters VALUES ('c1', 'SRC_A:1'), ('c1', 'SRC_B:2')"
+        )
+        con.execute(
+            "CREATE TABLE scored_v0001 (source_dataset_l VARCHAR, unique_id_l VARCHAR, person_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, person_id_r VARCHAR, match_weight DOUBLE)"
+        )
+        con.execute("INSERT INTO scored_v0001 VALUES ('SRC_A', '99', '1', 'SRC_B', '99', '2', 3.0)")
+        st.write_config(
+            {
+                **st.read_config(),
+                "link_mode": "link_only",
+                "active_model_version": "v0002",
+                "sources": [{"name": "src_a"}, {"name": "src_b"}],
+            }
+        )
+
+        with st.get_sqlite_session() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v0001", kind="em", threshold_weight=1.5, applied=True),
+                    ModelVersion(version="v0002", kind="em", threshold_weight=5.0, applied=False),
+                    Job(id="j_retry_save", kind="export", status="running"),
+                    Synonym(
+                        id="syn_glob",
+                        category="org",
+                        term="glob_term",
+                        canonical="G",
+                        variants_json=[],
+                        scope="global",
+                        created_at=datetime.now(UTC),
+                    ),
+                ]
+            )
+            s.commit()
+
+        assert core_mod.collect_lineage_libraries(st, {}) == []
+        assert cl_mod._lookup_export_model_threshold(st, "v0001", "v0001") == ("v0001", 1.5)
+
+        orig_sess = st.get_sqlite_session
+        save_calls = {"n": 0}
+
+        def _flaky_save_sess() -> Any:
+            save_calls["n"] += 1
+            if save_calls["n"] == 1:
+                raise sqlite3.OperationalError("database is locked")
+            return orig_sess()
+
+        monkeypatch.setattr(st, "get_sqlite_session", _flaky_save_sess)
+        cl_mod._save_export_resolved_path(st, "j_retry_save", st.project_dir / "exports" / "saved.csv")
+        monkeypatch.undo()
+        assert save_calls["n"] == 2
+
+        for mv, expected_w in ((None, None), ("v0001", 3.0), ("v0002", None)):
+            v_w = cl_mod._create_weighted_clusters_export_view(con, st, "clusters", mv)
+            assert v_w is not None
+            assert con.execute(f"SELECT min_weight FROM {v_w}").fetchone() == (expected_w,)
+            su.drop_rel(con, v_w)
+
+
+def test_clusters_excel_dispatch_and_core_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill remaining clusters.py and core.py mutants in excel limits, prevalidated_dest, view cleanup, and traversal/part guards."""
+    import ntpath
+    from pathlib import PurePosixPath
+    from types import SimpleNamespace
+    from typing import cast
+
+    import fused_engine.export.clusters as cl_mod
+    import fused_engine.export.core as core_mod
+
+    with ProjectStore(tmp_path / "proj_kill_core") as st:
+        st.initialize_layout("KillCore")
+        con = st.get_duckdb_connection()
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters VALUES ('c1', '1'), ('c2', '2')"
+        )
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_cl_once", kind="export", status="running"))
+            s.commit()
+
+        assert (
+            cl_mod._check_excel_cluster_row_limit(
+                con, "clusters", {"format": "csv", "export_type": "".join(["ex", "cel"])}
+            )
+            is True
+        )
+        assert cl_mod._check_excel_cluster_row_limit(con, "clusters", {"format": "csv", "export_type": "abc"}) is False
+        monkeypatch.setattr(export_mod, "EXCEL_MAX_DATA_ROWS", 2)
+        assert cl_mod._check_excel_cluster_row_limit(con, "clusters", {"format": "xlsx"}) is True
+
+        monkeypatch.setattr(export_mod, "EXCEL_MAX_DATA_ROWS", 0)
+        with pytest.raises(ValueError, match="EXCEL_ROW_LIMIT_EXCEEDED"):
+            cl_mod._prepare_clusters_export_view(
+                con, st, {"format": "xlsx", "where_clause": "min_weight IS NULL"}, None
+            )
+        monkeypatch.undo()
+        for (vn,) in con.execute(
+            "SELECT view_name FROM duckdb_views() WHERE view_name LIKE '_fused_exp_clusters_%'"
+        ).fetchall():
+            su.drop_rel(con, vn)
+
+        dest_calls: list[Any] = []
+        orig_res_dest = core_mod.resolve_export_destination
+
+        def _spy_res_dest(p: Any, store: Any, **kw: Any) -> Path:
+            dest_calls.append(p)
+            return orig_res_dest(p, store, **kw)
+
+        monkeypatch.setattr(core_mod, "resolve_export_destination", _spy_res_dest)
+        out_cl = cl_mod.execute_clusters_export_job(
+            JobContext(
+                "j_cl_once", "export", {"format": "csv", "destination_path": "cl_once.csv"}, st, threading.Event()
+            )
+        )
+        monkeypatch.undo()
+        assert out_cl.is_file()
+        assert dest_calls == []
+        assert (
+            con.execute("SELECT view_name FROM duckdb_views() WHERE view_name LIKE '_fused_exp_clusters_%'").fetchall()
+            == []
+        )
+
+        with pytest.raises(ValueError, match="traversal"):
+            core_mod._check_export_traversal("foo\\..\\bar.csv", cast("Path", PurePosixPath("foo\\..\\bar.csv")))
+        with pytest.raises(ValueError, match="Invalid export filename"):
+            core_mod._validate_export_parts("sub/..", Path("sub/.."), ())
+        monkeypatch.setattr(ntpath, "isabs", lambda _p: True)
+        monkeypatch.setattr(core_mod, "os", SimpleNamespace(name="mac", sep=os.sep, path=os.path))
+        assert (
+            core_mod._resolve_disk_store_export("/abs/x.csv", Path("rel_mac/x.csv"), st)
+            == (st.project_dir / "exports" / "rel_mac" / "x.csv").resolve()
+        )
