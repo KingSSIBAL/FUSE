@@ -66,7 +66,8 @@ function Assert-InstallerCompliance {
         [string]$Directory = "",
         [string]$MsiPath = "",
         [string]$NsisExePath = "",
-        [switch]$CheckRuntime = $false
+        [switch]$CheckRuntime = $false,
+        [switch]$RequireSevenZip = $false
     )
 
     if (-not [string]::IsNullOrWhiteSpace($Directory)) {
@@ -152,10 +153,50 @@ function Assert-InstallerCompliance {
                 }
             }
             Write-Host "Verified NSIS payload via 7-Zip: $NsisExePath"
+        } elseif ($RequireSevenZip -or ($env:CI -eq "true") -or ($env:GITHUB_ACTIONS -eq "true")) {
+            throw "7-Zip not found on PATH; cannot verify NSIS installer payload for $NsisExePath"
         } else {
             Write-Warning "7-Zip not found on PATH; verified NSIS PE header/size and relied on staging compliance check for $NsisExePath"
         }
     }
+}
+
+function Find-VersionedInstaller {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string[]]$BundleRoots,
+        [Parameter(Mandatory = $true)][ValidateSet("nsis", "msi")][string]$Subdir,
+        [Parameter(Mandatory = $true)][string]$Extension,
+        [Parameter(Mandatory = $true)][string[]]$AcceptedVersions
+    )
+
+    $patterns = @(
+        $AcceptedVersions |
+            Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+            Select-Object -Unique |
+            ForEach-Object {
+                $esc = [regex]::Escape($_)
+                "(?i)(?:^|[_-])$esc(?:$|[_]|-(?!rc\d)|(?=\.$Extension$))"
+            }
+    )
+    $candidates = @(
+        $BundleRoots |
+            ForEach-Object { Join-Path $_ $Subdir } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
+            ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter "*.$Extension" -File } |
+            Where-Object {
+                $name = $_.Name
+                ($patterns | Where-Object { $name -match $_ } | Select-Object -First 1) -ne $null
+            }
+    )
+    if ($candidates.Count -eq 0) {
+        return $null
+    }
+    if ($candidates.Count -gt 1) {
+        $paths = ($candidates | ForEach-Object { $_.FullName }) -join ", "
+        throw "Multiple .$Extension installers matched version(s) [$($AcceptedVersions -join ', ')]: $paths"
+    }
+    return $candidates[0]
 }
 
 function Write-Sha256Sidecar([string]$FilePath) {
@@ -195,7 +236,7 @@ $MsiOut = Join-Path $ResolvedDistDir "FUSE-$Version-win-x64.msi"
 
 if ($VerifyOnly) {
     $dirArg = if (Test-Path -LiteralPath $ResolvedStageDir -PathType Container) { $ResolvedStageDir } else { "" }
-    Assert-InstallerCompliance -Directory $dirArg -MsiPath $MsiOut -NsisExePath $NsisOut -CheckRuntime:([bool]$dirArg)
+    Assert-InstallerCompliance -Directory $dirArg -MsiPath $MsiOut -NsisExePath $NsisOut -CheckRuntime:([bool]$dirArg) -RequireSevenZip
     Write-Host "Installer verification succeeded for FUSE $Version."
     exit 0
 }
@@ -230,6 +271,7 @@ try {
             Copy-Item -LiteralPath $stagedExe -Destination (Join-Path $localReleaseDir "FUSE.exe") -Force
         }
 
+        $wixVersion = $null
         $tauriBundleArgs = @("--config", "src-tauri/tauri.installer.conf.json")
         if ($Version -match '^(\d+\.\d+\.\d+)-rc([1-9]\d*)$') {
             $wixVersion = "$($Matches[1]).$($Matches[2])"
@@ -252,27 +294,18 @@ try {
             (Join-Path $TauriDir "target\release\bundle"),
             (Join-Path $ProjectRoot "target\release\bundle")
         )
-        $nsisBuilt = $bundleRoots |
-            ForEach-Object { Join-Path $_ "nsis" } |
-            Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
-            ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter "*.exe" -File } |
-            Sort-Object LastWriteTimeUtc -Descending |
-            Select-Object -First 1
-        $msiBuilt = $bundleRoots |
-            ForEach-Object { Join-Path $_ "msi" } |
-            Where-Object { Test-Path -LiteralPath $_ -PathType Container } |
-            ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter "*.msi" -File } |
-            Sort-Object LastWriteTimeUtc -Descending |
-            Select-Object -First 1
+        $nsisBuilt = Find-VersionedInstaller -BundleRoots $bundleRoots -Subdir "nsis" -Extension "exe" -AcceptedVersions @($Version)
+        $msiVersions = if ($wixVersion) { @($Version, $wixVersion) } else { @($Version) }
+        $msiBuilt = Find-VersionedInstaller -BundleRoots $bundleRoots -Subdir "msi" -Extension "msi" -AcceptedVersions $msiVersions
 
-        if (-not $nsisBuilt) { throw "Produced NSIS .exe installer not found under target/release/bundle/nsis" }
-        if (-not $msiBuilt) { throw "Produced WiX .msi installer not found under target/release/bundle/msi" }
+        if (-not $nsisBuilt) { throw "Produced NSIS .exe installer for version '$Version' not found under target/release/bundle/nsis" }
+        if (-not $msiBuilt) { throw "Produced WiX .msi installer for version '$Version' not found under target/release/bundle/msi" }
 
         New-Item -ItemType Directory -Path $ResolvedDistDir -Force | Out-Null
         Copy-Item -LiteralPath $nsisBuilt.FullName -Destination $NsisOut -Force
         Copy-Item -LiteralPath $msiBuilt.FullName -Destination $MsiOut -Force
 
-        Assert-InstallerCompliance -MsiPath $MsiOut -NsisExePath $NsisOut
+        Assert-InstallerCompliance -MsiPath $MsiOut -NsisExePath $NsisOut -RequireSevenZip
         Write-Sha256Sidecar -FilePath $NsisOut
         Write-Sha256Sidecar -FilePath $MsiOut
         Write-Host "Built and verified installers:`n  $NsisOut`n  $MsiOut"

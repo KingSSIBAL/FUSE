@@ -1,5 +1,18 @@
 {
   "schema_version": 1,
+  "git_commit": "5b0930b7efa6e5544e5cec43f53814d5510865af",
+  "source_sha256": {
+    "engine/src/fused_engine/api/routers/dashboard_stats/__init__.py": "ac1d1ef4a64193fd36eac9fa737bf4db7efea7dfef53f7ee57a8346a226db954",
+    "engine/src/fused_engine/api/routers/dashboard_stats/survey_ci.py": "ce957407b8d6614d9b302c033b5469840424b25ba812408fdf0637666941b117",
+    "engine/src/fused_engine/cluster/incremental_drift.py": "56b5bac985acf24d979088e40ee218702bf7f9abb6bca0ad0c1213b23e564a4a",
+    "engine/src/fused_engine/cluster/incremental_persist/telemetry.py": "10e8c2718b481cee67593bd3ca54cc46c0854a239c564cddbaa0fdb2b9ad2aa3",
+    "engine/src/fused_engine/export/imputation.py": "0d926c1ac08018ce6868426daf9d30981221f79e9a24dd251db2bb275345f6f7",
+    "engine/src/fused_engine/normalize/org_signature.py": "9e9e554341398d74769727b9060827f4cdc56ee43e7218c96f424d46595f4b74",
+    "engine/src/fused_engine/review/calibration.py": "6edb84a28d4e0c9197de295130287f16fd1593831a62ad0ce65d7bbaf8476c0e",
+    "engine/src/fused_engine/review/oasis.py": "711656445b077103e0a0d2c3495d18b7e738ec04a93ade94fdc97715ef57e7f2",
+    "engine/src/fused_engine/splink_layer/em/estimation.py": "98d46bc8047e29d9035d12af24fa043bd4239f9f73ea2130d391504dc43f37a1",
+    "tools/verify_math_mc.py": "ca3827ca25ad92d1f5b53e3fa48de45918e97fd4525fd562f7a2e556c43faabd"
+  },
   "generated_at_utc": "2026-12-08T19:20:53.681018+00:00",
   "seed_base": 20260700,
   "replications": 10000,
