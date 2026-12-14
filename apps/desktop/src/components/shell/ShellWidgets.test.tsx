@@ -21,15 +21,13 @@ import * as clipboardMod from '@/lib/clipboard';
 import { exportSupportBundle } from '@/lib/diagnosticsBundle';
 import { showToast } from '@/lib/toast';
 
-const { isTauriSpy, saveDialogSpy } = vi.hoisted(() => ({
+const { isTauriSpy } = vi.hoisted(() => ({
   isTauriSpy: vi.fn(() => false),
-  saveDialogSpy: vi.fn<() => Promise<string | null>>(async () => null),
 }));
 vi.mock('@tauri-apps/api/core', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@tauri-apps/api/core')>()),
   isTauri: isTauriSpy,
 }));
-vi.mock('@tauri-apps/plugin-dialog', () => ({ save: saveDialogSpy }));
 
 function resetWidgetsEnv(): void {
   isTauriSpy.mockReturnValue(false);
@@ -471,16 +469,14 @@ describe('exportSupportBundle & useGlobalHotkeys shortcuts', () => {
     expect(infoSpy).toHaveBeenCalledTimes(1);
 
     isTauriSpy.mockReturnValue(true);
-    saveDialogSpy.mockResolvedValueOnce(null);
+    cmdSpy.mockResolvedValueOnce({ status: 'ok', data: null });
     expect(await exportSupportBundle()).toBeNull();
-    expect(cmdSpy).not.toHaveBeenCalled();
+    expect(cmdSpy).toHaveBeenCalledWith(null);
 
-    saveDialogSpy.mockResolvedValueOnce('C:\\diag.zip');
     cmdSpy.mockResolvedValueOnce({ status: 'error', error: 'disk full' });
     expect(await exportSupportBundle()).toBeNull();
     expect(errSpy).toHaveBeenCalledWith('Failed to export support bundle: disk full');
 
-    saveDialogSpy.mockResolvedValueOnce('C:\\diag.zip');
     cmdSpy.mockResolvedValueOnce({ status: 'ok', data: 'C:\\diag.zip' });
     expect(await exportSupportBundle()).toBe('C:\\diag.zip');
     expect(okSpy).toHaveBeenCalledWith('Exported PII-redacted support bundle to C:\\diag.zip');

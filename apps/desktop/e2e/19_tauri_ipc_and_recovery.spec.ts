@@ -304,7 +304,11 @@ test.describe('Tauri Desktop Shell IPC, Crash Recovery & Native Disk Exports', (
           }
 
           if (cmd === 'export_diagnostics_bundle') {
-            const outputPath = typeof args['outputPath'] === 'string' ? args['outputPath'] : '';
+            const outputPath =
+              typeof args['outputPath'] === 'string' ? args['outputPath'] : nextSaveDialogPath;
+            if (!outputPath) {
+              return { __ipcOk: true, data: null };
+            }
             if (!outputPath.toLowerCase().endsWith('.zip')) {
               return { __ipcOk: false, error: 'Output path must be a file with a .zip extension' };
             }
@@ -455,12 +459,10 @@ test.describe('Tauri Desktop Shell IPC, Crash Recovery & Native Disk Exports', (
         timeout: 15_000,
       });
 
-      const saveCall = ipcCalls.find((c) => c.cmd === 'plugin:dialog|save');
       const bundleCall = ipcCalls.find((c) => c.cmd === 'export_diagnostics_bundle');
-      expect(saveCall).toBeDefined();
       expect(bundleCall).toEqual({
         cmd: 'export_diagnostics_bundle',
-        args: { outputPath: bundleZipPath },
+        args: { outputPath: null },
       });
       expect(fs.existsSync(bundleZipPath)).toBe(true);
 

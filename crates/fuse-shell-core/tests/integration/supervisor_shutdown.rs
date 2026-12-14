@@ -77,6 +77,9 @@ fn test_supervisor_drop_skips_http_shutdown_when_child_already_exited() -> TestR
     let _env_lock = ENV_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(real_py) = require_python_interpreter()? else {
+        return Ok(());
+    };
     let dir = unique_temp_dir("exited_child_drop")?;
     let logs_dir = dir.join("logs");
     let data_dir = dir.join("data");
@@ -91,21 +94,30 @@ fn test_supervisor_drop_skips_http_shutdown_when_child_already_exited() -> TestR
     })?;
     let canary_port = canary_srv.port();
 
-    let fast_exit = write_platform_script(
-        &dir,
-        "fast_exit",
-        &format!(
-            "@echo off\r\necho FUSED_READY {{\"port\": {canary_port}, \"pid\": 1234}}\r\nexit /b 0\r\n"
-        ),
-        &format!(
-            "#!/bin/sh\necho 'FUSED_READY {{\"port\": {canary_port}, \"pid\": 1234}}'\nexit 0\n"
+    let base_py_out = Command::new(&real_py)
+        .args(["-c", "import pathlib,sys; print(pathlib.Path(sys.base_prefix)/('python.exe' if sys.platform=='win32' else 'bin/python3'))"])
+        .output()?;
+    let direct_py = PathBuf::from(String::from_utf8_lossy(&base_py_out.stdout).trim());
+    let exec_py = if direct_py.is_file() {
+        direct_py
+    } else {
+        real_py
+    };
+    let fast_exit_mod = dir.join("fused_engine.py");
+    fs::write(
+        &fast_exit_mod,
+        format!(
+            "import json, os, sys\n\
+             sys.stdout.write('FUSED_READY ' + json.dumps({{'port': {canary_port}, 'pid': os.getpid()}}) + '\\n')\n\
+             sys.stdout.flush()\n"
         ),
     )?;
 
     let res = (|| -> TestResult {
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
-        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &fast_exit);
+        let _py_g = EnvVarGuard::set("FUSED_PYTHON_PATH", &exec_py);
+        let _pypath_g = EnvVarGuard::set("PYTHONPATH", &dir);
         let mut sup = Supervisor::start()?;
         let deadline = Instant::now() + Duration::from_secs(2);
         while sup.is_child_alive() && Instant::now() < deadline {

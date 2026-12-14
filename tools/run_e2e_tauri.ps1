@@ -144,6 +144,7 @@ $DriverPsi.EnvironmentVariables["FUSE_LOG_DIR"] = $LogDir
 $DriverPsi.EnvironmentVariables["FUSED_DATA_DIR"] = $DataDir
 $DriverPsi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = $Wv2Dir
 $DriverPsi.EnvironmentVariables["FUSE_RESOURCES_DIR"] = $ResourcesDir
+$DriverPsi.EnvironmentVariables["FUSE_NONINTERACTIVE"] = "1"
 $DriverPsi.EnvironmentVariables["CI"] = "1"
 
 $DriverProc = $null
@@ -182,6 +183,7 @@ try {
         FUSE_LOG_DIR             = $env:FUSE_LOG_DIR
         WEBVIEW2_USER_DATA_FOLDER = $env:WEBVIEW2_USER_DATA_FOLDER
         FUSE_RESOURCES_DIR       = $env:FUSE_RESOURCES_DIR
+        FUSE_NONINTERACTIVE      = $env:FUSE_NONINTERACTIVE
         CI                       = $env:CI
     }
     try {
@@ -192,6 +194,7 @@ try {
         $env:FUSE_LOG_DIR = $LogDir
         $env:WEBVIEW2_USER_DATA_FOLDER = $Wv2Dir
         $env:FUSE_RESOURCES_DIR = $ResourcesDir
+        $env:FUSE_NONINTERACTIVE = "1"
         $env:CI = "1"
 
         $PrevPref = $ErrorActionPreference

@@ -4,7 +4,7 @@
 #![deny(clippy::unwrap_used)]
 
 use super::redact::ScrubContext;
-use super::zip::write_deflate_zip;
+use super::zip::{is_symlink_or_reparse_metadata, reject_symlink_or_reparse, write_deflate_zip};
 use crate::format_utc_now;
 use crate::supervisor::{loopback_agent, EngineEndpoint, SupervisorError};
 use serde_json::Value;
@@ -155,6 +155,93 @@ pub fn is_valid_diagnostics_zip_path(output_path: &Path) -> bool {
         return false;
     }
     !output_path.is_dir()
+}
+
+/// Validate that `output_path` is a safe `.zip` destination residing strictly inside `allowed_root`
+/// with zero symlink/reparse traversal along `allowed_root` or any existing component beneath it.
+///
+/// # Errors
+/// Returns `SupervisorError::DiagnosticsSubprocess` if `output_path` is not a valid absolute `.zip`
+/// path, escapes `allowed_root`, or traverses a symlink/reparse point.
+pub fn resolve_confined_diagnostics_output_path(
+    output_path: &Path,
+    allowed_root: &Path,
+) -> Result<PathBuf, SupervisorError> {
+    if !is_valid_diagnostics_zip_path(output_path) || !output_path.is_absolute() {
+        return Err(SupervisorError::DiagnosticsSubprocess(
+            "Output path must be an absolute file path with a .zip extension".to_string(),
+        ));
+    }
+    if !allowed_root.is_absolute() || is_unc_path(allowed_root) {
+        return Err(SupervisorError::DiagnosticsSubprocess(
+            "Approved diagnostics export directory must be a local absolute path".to_string(),
+        ));
+    }
+    let root_meta = fs::symlink_metadata(allowed_root).map_err(|err| {
+        SupervisorError::DiagnosticsSubprocess(format!(
+            "Approved diagnostics export directory is unavailable: {err}"
+        ))
+    })?;
+    if !root_meta.is_dir() || is_symlink_or_reparse_metadata(&root_meta) {
+        return Err(SupervisorError::DiagnosticsSubprocess(
+            "Approved diagnostics export directory must be a non-symlink directory".to_string(),
+        ));
+    }
+    let canon_root = fs::canonicalize(allowed_root)?;
+    reject_symlink_or_reparse(output_path)?;
+
+    let parent = output_path.parent().ok_or_else(|| {
+        SupervisorError::DiagnosticsSubprocess(
+            "Output path is missing parent directory".to_string(),
+        )
+    })?;
+    let mut existing = parent;
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if !meta.is_dir() || is_symlink_or_reparse_metadata(&meta) {
+                    return Err(SupervisorError::DiagnosticsSubprocess(
+                        "Output parent path must be a non-symlink directory".to_string(),
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(next) = existing.parent() else {
+                    return Err(SupervisorError::DiagnosticsSubprocess(
+                        "Output path escapes approved diagnostics export directory".to_string(),
+                    ));
+                };
+                existing = next;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+
+    let canon_ancestor = fs::canonicalize(existing)?;
+    if !canon_ancestor.starts_with(&canon_root) {
+        return Err(SupervisorError::DiagnosticsSubprocess(
+            "Output path must reside inside the approved diagnostics export directory".to_string(),
+        ));
+    }
+
+    let mut walk = existing;
+    while fs::canonicalize(walk).ok().as_deref() != Some(canon_root.as_path()) {
+        let meta = fs::symlink_metadata(walk)?;
+        if is_symlink_or_reparse_metadata(&meta) {
+            return Err(SupervisorError::DiagnosticsSubprocess(
+                "Output path traverses a symlink or reparse directory".to_string(),
+            ));
+        }
+        let Some(next) = walk.parent() else {
+            return Err(SupervisorError::DiagnosticsSubprocess(
+                "Output path escapes approved diagnostics export directory".to_string(),
+            ));
+        };
+        walk = next;
+    }
+
+    Ok(output_path.to_path_buf())
 }
 
 fn is_timeout_error(err: &ureq::Error) -> bool {
@@ -474,5 +561,170 @@ mod tests {
         let valid = is_valid_diagnostics_zip_path(&dir_zip);
         let _ = fs::remove_dir_all(&dir);
         assert!(!valid);
+    }
+
+    fn create_test_junction(link: &Path, target: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other("mklink /J failed"));
+            }
+            Ok(())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+    }
+
+    #[test]
+    fn resolve_confined_diagnostics_output_path_enforces_root_and_rejects_symlinks(
+    ) -> io::Result<()> {
+        let root_parent = unique_unit_dir("confined_diag")?;
+        let res = (|| -> io::Result<()> {
+            let approved = root_parent.join("approved");
+            let outside = root_parent.join("outside");
+            let nested_real = approved.join("real").join("deep");
+            fs::create_dir_all(&nested_real)?;
+            fs::create_dir_all(&outside)?;
+
+            // Valid direct child, existing regular file, and nested non-existent subdir.
+            let direct = approved.join("bundle.zip");
+            assert_eq!(
+                resolve_confined_diagnostics_output_path(&direct, &approved).ok(),
+                Some(direct.clone())
+            );
+            fs::write(&direct, b"old")?;
+            assert_eq!(
+                resolve_confined_diagnostics_output_path(&direct, &approved).ok(),
+                Some(direct)
+            );
+            let nested_new = approved.join("out").join("sub").join("bundle.zip");
+            assert_eq!(
+                resolve_confined_diagnostics_output_path(&nested_new, &approved).ok(),
+                Some(nested_new)
+            );
+
+            // Relative path, invalid extension, outside approved root, and file-as-parent rejected.
+            assert!(
+                resolve_confined_diagnostics_output_path(Path::new("relative.zip"), &approved)
+                    .is_err()
+            );
+            assert!(
+                resolve_confined_diagnostics_output_path(&approved.join("bad.txt"), &approved)
+                    .is_err()
+            );
+            assert!(resolve_confined_diagnostics_output_path(
+                &outside.join("escape.zip"),
+                &approved
+            )
+            .is_err());
+            let blocker = approved.join("not_a_dir");
+            fs::write(&blocker, b"x")?;
+            assert!(resolve_confined_diagnostics_output_path(
+                &blocker.join("bundle.zip"),
+                &approved
+            )
+            .is_err());
+
+            // Invalid/relative/UNC/missing/file approved_root rejected with specific diagnostics errors.
+            let rel_root_err = resolve_confined_diagnostics_output_path(
+                &approved.join("ok.zip"),
+                Path::new("rel"),
+            )
+            .expect_err("relative approved_root must fail");
+            assert!(rel_root_err.to_string().contains("local absolute path"));
+
+            let unc_root_err = resolve_confined_diagnostics_output_path(
+                &approved.join("ok.zip"),
+                Path::new(r"\\server\share"),
+            )
+            .expect_err("UNC approved_root must fail");
+            assert!(unc_root_err.to_string().contains("local absolute path"));
+
+            let missing_root_err = resolve_confined_diagnostics_output_path(
+                &approved.join("ok.zip"),
+                &root_parent.join("missing_root"),
+            )
+            .expect_err("missing approved_root must fail");
+            assert!(missing_root_err.to_string().contains("unavailable"));
+
+            let file_root_err =
+                resolve_confined_diagnostics_output_path(&approved.join("ok.zip"), &blocker)
+                    .expect_err("file approved_root must fail");
+            assert!(file_root_err.to_string().contains("non-symlink directory"));
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root_parent);
+        res
+    }
+
+    #[test]
+    fn resolve_confined_diagnostics_output_path_rejects_symlink_and_reparse_traversals(
+    ) -> io::Result<()> {
+        let root_parent = unique_unit_dir("confined_diag_links")?;
+        let res = (|| -> io::Result<()> {
+            let approved = root_parent.join("approved");
+            let outside = root_parent.join("outside");
+            let nested_real = approved.join("real").join("deep");
+            fs::create_dir_all(&nested_real)?;
+            fs::create_dir_all(&outside)?;
+
+            // Symlink/junction approved_root, junction parent, intra-root junction ancestor, and dangling reparse target rejected.
+            let root_link = root_parent.join("root_link");
+            create_test_junction(&root_link, &approved)?;
+            let link_root_err =
+                resolve_confined_diagnostics_output_path(&root_link.join("ok.zip"), &root_link)
+                    .expect_err("junction approved_root must fail");
+            assert!(link_root_err.to_string().contains("non-symlink directory"));
+
+            let out_link = approved.join("escape_link");
+            create_test_junction(&out_link, &outside)?;
+            assert!(resolve_confined_diagnostics_output_path(
+                &out_link.join("bundle.zip"),
+                &approved
+            )
+            .is_err());
+
+            let intra_link = approved.join("intra_link");
+            create_test_junction(&intra_link, &approved.join("real"))?;
+            assert!(resolve_confined_diagnostics_output_path(
+                &intra_link.join("deep").join("bundle.zip"),
+                &approved
+            )
+            .is_err());
+
+            // Dangling junction at exact target path bypasses is_dir() and must be caught by reject_symlink_or_reparse.
+            let ephemeral_target = root_parent.join("ephemeral_target");
+            fs::create_dir_all(&ephemeral_target)?;
+            let target_link = approved.join("reparse_target.zip");
+            create_test_junction(&target_link, &ephemeral_target)?;
+            fs::remove_dir(&ephemeral_target)?;
+            let target_link_err = resolve_confined_diagnostics_output_path(&target_link, &approved)
+                .expect_err("dangling reparse point at target path must fail");
+            assert!(matches!(
+                target_link_err,
+                SupervisorError::DiagnosticsIo(ref e) if e.kind() == io::ErrorKind::PermissionDenied
+            ));
+
+            let _ = fs::remove_dir(&target_link);
+            let _ = fs::remove_dir(&intra_link);
+            let _ = fs::remove_dir(&out_link);
+            let _ = fs::remove_dir(&root_link);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&root_parent);
+        res
     }
 }

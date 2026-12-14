@@ -149,6 +149,7 @@ function New-StagedAppStartInfo([string]$ExePath, [string]$WorkDir, [string]$Log
     $Info.EnvironmentVariables["FUSED_DATA_DIR"] = $DataDir
     $Info.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = $Wv2DataDir
     $Info.EnvironmentVariables["FUSE_RESOURCES_DIR"] = Join-Path $WorkDir "resources"
+    $Info.EnvironmentVariables["FUSE_NONINTERACTIVE"] = "1"
     $Info.EnvironmentVariables["PYTHONUTF8"] = "1"
     $Info.EnvironmentVariables["PYTHONNOUSERSITE"] = "1"
     return $Info
@@ -335,6 +336,8 @@ function Invoke-WebDriverSmokeTest([string]$StagedExe, [string]$StageDir, [strin
     $DriverPsi.EnvironmentVariables["FUSED_DATA_DIR"] = $WdData
     $DriverPsi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = $WdWv2
     $DriverPsi.EnvironmentVariables["FUSE_RESOURCES_DIR"] = Join-Path $StageDir "resources"
+    $DriverPsi.EnvironmentVariables["FUSE_NONINTERACTIVE"] = "1"
+    $DriverPsi.EnvironmentVariables["FUSE_DIAGNOSTICS_EXPORT_DIR"] = $WdSmokeDir
 
     $DriverProc = [System.Diagnostics.Process]::Start($DriverPsi)
     $SessionId = $null

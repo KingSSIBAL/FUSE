@@ -165,6 +165,8 @@ fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResul
 
     let res = (|| -> TestResult {
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _exp_unset = EnvVarGuard::remove("FUSE_DIAGNOSTICS_EXPORT_DIR");
+        let _ni_g = EnvVarGuard::set("FUSE_NONINTERACTIVE", "1");
         let (_app, webview) = build_mock_app()?;
 
         for bad_path in [
@@ -206,8 +208,11 @@ fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResul
         )?
         .map_err(|e| format!("Expected valid export_diagnostics_bundle to succeed, got {e}"))?;
 
-        let returned_path: String = ok_resp.deserialize()?;
-        assert_eq!(Path::new(&returned_path), valid_zip);
+        let returned_path: Option<String> = ok_resp.deserialize()?;
+        assert_eq!(
+            returned_path.as_deref().map(Path::new),
+            Some(valid_zip.as_path())
+        );
         assert!(
             valid_zip.is_file(),
             "Diagnostics bundle .zip must exist on disk"
@@ -220,6 +225,107 @@ fn test_ipc_export_diagnostics_bundle_valid_zip_and_invalid_paths() -> TestResul
             .ok_or("missing rust_panic.log")?;
         assert!(!panic_entry.contains("IpcCanaryUser"));
         assert!(!panic_entry.contains("ipc.canary@secret.org"));
+        Ok(())
+    })();
+
+    let _ = fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn test_ipc_export_diagnostics_bundle_rejects_unapproved_and_symlink_paths() -> TestResult {
+    let _env_lock = ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = unique_temp_dir("export_diag_guard")?;
+    let logs_dir = dir.join("logs");
+    fs::create_dir_all(&logs_dir)?;
+
+    let res = (|| -> TestResult {
+        let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
+        let _exp_unset = EnvVarGuard::remove("FUSE_DIAGNOSTICS_EXPORT_DIR");
+        let (_app, webview) = build_mock_app()?;
+
+        // Interactive mode (even with ambient CI=1) must refuse webview-supplied outputPath.
+        {
+            let _ni_unset = EnvVarGuard::remove("FUSE_NONINTERACTIVE");
+            let _ci_set = EnvVarGuard::set("CI", "1");
+            let interactive_resp = invoke_ipc(
+                &webview,
+                "export_diagnostics_bundle",
+                InvokeBody::Json(serde_json::json!({
+                    "outputPath": dir.join("out/sneaky.zip").to_string_lossy(),
+                })),
+            )?;
+            assert!(
+                matches!(interactive_resp, Err(serde_json::Value::String(ref m)) if m.contains("FUSE_NONINTERACTIVE")),
+                "Expected interactive refusal Err, got {interactive_resp:?}"
+            );
+            assert!(!dir.join("out/sneaky.zip").exists());
+        }
+
+        let _ni_g = EnvVarGuard::set("FUSE_NONINTERACTIVE", "1");
+
+        // Headless mode requires an explicit outputPath rather than blocking on a native dialog.
+        let missing_resp = invoke_ipc(
+            &webview,
+            "export_diagnostics_bundle",
+            InvokeBody::Json(serde_json::json!({ "outputPath": null })),
+        )?;
+        assert!(
+            matches!(missing_resp, Err(serde_json::Value::String(ref m)) if m.contains("outputPath")),
+            "Expected missing outputPath Err, got {missing_resp:?}"
+        );
+
+        // Unapproved host path outside the approved diagnostics root must be rejected.
+        let outside_dir = unique_temp_dir("export_diag_outside")?;
+        let outside_zip = outside_dir.join("arbitrary_overwrite.zip");
+        let outside_resp = invoke_ipc(
+            &webview,
+            "export_diagnostics_bundle",
+            InvokeBody::Json(serde_json::json!({
+                "outputPath": outside_zip.to_string_lossy(),
+            })),
+        )?;
+        let _ = fs::remove_dir_all(&outside_dir);
+        assert!(
+            matches!(outside_resp, Err(serde_json::Value::String(ref m)) if m.contains("approved diagnostics export directory")),
+            "Expected confinement Err, got {outside_resp:?}"
+        );
+        assert!(!outside_zip.exists());
+
+        #[cfg(windows)]
+        {
+            let junction_dir = dir.join("junction_out");
+            let target_dir = dir.join("real_target");
+            fs::create_dir_all(&target_dir)?;
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &junction_dir.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            assert!(status.success(), "mklink /J should succeed");
+            let junction_zip = junction_dir.join("via_junction.zip");
+            let j_resp = invoke_ipc(
+                &webview,
+                "export_diagnostics_bundle",
+                InvokeBody::Json(serde_json::json!({
+                    "outputPath": junction_zip.to_string_lossy(),
+                })),
+            )?;
+            let _ = fs::remove_dir(&junction_dir);
+            assert!(
+                matches!(j_resp, Err(serde_json::Value::String(_))),
+                "Expected Err for junction output path, got {j_resp:?}"
+            );
+            assert!(!target_dir.join("via_junction.zip").exists());
+        }
         Ok(())
     })();
 

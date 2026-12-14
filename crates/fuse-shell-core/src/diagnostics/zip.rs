@@ -103,7 +103,71 @@ fn create_unique_tmp_file_with(
     ))
 }
 
+/// Return `true` when `meta` represents a symbolic link or Windows reparse point (e.g. NTFS junction).
+pub(crate) fn is_symlink_or_reparse_metadata(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn reject_symlink_or_reparse(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) if is_symlink_or_reparse_metadata(&meta) => Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to write diagnostics bundle through symlink or reparse point: {}",
+                path.display()
+            ),
+        )),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn ensure_safe_parent_dir(output_path: &Path) -> io::Result<()> {
+    let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return Ok(());
+    };
+    let mut existing = parent;
+    loop {
+        match fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if is_symlink_or_reparse_metadata(&meta) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "refusing to write diagnostics bundle into symlink or reparse directory: {}",
+                            existing.display()
+                        ),
+                    ));
+                }
+                break;
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let Some(next) = existing.parent().filter(|p| !p.as_os_str().is_empty()) else {
+                    break;
+                };
+                existing = next;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    fs::create_dir_all(parent)?;
+    reject_symlink_or_reparse(parent)
+}
+
 fn write_atomic_file(output_path: &Path, data: &[u8]) -> io::Result<()> {
+    reject_symlink_or_reparse(output_path)?;
     let file_name = output_path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "missing output filename"))?
@@ -121,6 +185,7 @@ fn write_atomic_file(output_path: &Path, data: &[u8]) -> io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
+        reject_symlink_or_reparse(output_path)?;
         rename_with_retry_using(RENAME_MAX_ATTEMPTS, RENAME_RETRY_BASE_DELAY, || {
             fs::rename(&tmp_path, output_path)
         })
@@ -138,9 +203,8 @@ pub(super) fn write_deflate_zip(
     entries: &[(String, Vec<u8>)],
     epoch_secs: u64,
 ) -> io::Result<()> {
-    if let Some(parent) = output_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
-    }
+    reject_symlink_or_reparse(output_path)?;
+    ensure_safe_parent_dir(output_path)?;
     let (dos_time, dos_date) = dos_datetime_from_epoch(epoch_secs);
     let mut archive = Vec::new();
     let mut cd_entries = Vec::with_capacity(entries.len());
@@ -507,6 +571,78 @@ mod tests {
         };
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         assert_eq!(calls, 1);
+    }
+
+    fn create_dir_reparse_link(link: &Path, target: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd.exe")
+                .args([
+                    "/c",
+                    "mklink",
+                    "/J",
+                    &link.to_string_lossy(),
+                    &target.to_string_lossy(),
+                ])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()?;
+            if !status.success() {
+                return Err(io::Error::other("mklink /J failed"));
+            }
+            Ok(())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link)
+        }
+    }
+
+    #[test]
+    fn write_deflate_zip_rejects_symlink_or_reparse_target_and_parent_dirs() -> io::Result<()> {
+        let dir = unique_zip_dir("reparse_reject")?;
+        let res = (|| -> io::Result<()> {
+            let real_dir = dir.join("real_target");
+            fs::create_dir_all(&real_dir)?;
+            let junction_parent = dir.join("junction_parent");
+            create_dir_reparse_link(&junction_parent, &real_dir)?;
+
+            // Direct junction parent must be rejected without writing into target.
+            let under_junction = junction_parent.join("bundle.zip");
+            let err_parent = write_deflate_zip(&under_junction, &[], 1_784_468_738)
+                .expect_err("junction parent directory must be rejected");
+            assert_eq!(err_parent.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!real_dir.join("bundle.zip").exists());
+
+            // Non-existent nested subdir under a junction ancestor must be rejected before create_dir_all.
+            let nested_under_junction = junction_parent.join("nested").join("bundle.zip");
+            let err_nested = write_deflate_zip(&nested_under_junction, &[], 1_784_468_738)
+                .expect_err("nested path under junction ancestor must be rejected");
+            assert_eq!(err_nested.kind(), io::ErrorKind::PermissionDenied);
+            assert!(!real_dir.join("nested").exists());
+
+            // Reparse point at the exact output path must be rejected before writing.
+            let target_reparse = dir.join("reparse_bundle.zip");
+            create_dir_reparse_link(&target_reparse, &real_dir)?;
+            let err_target = write_deflate_zip(&target_reparse, &[], 1_784_468_738)
+                .expect_err("reparse point at target path must be rejected");
+            assert_eq!(err_target.kind(), io::ErrorKind::PermissionDenied);
+
+            // Non-NotFound symlink_metadata errors (e.g. NUL byte in path or parent) must propagate, not be swallowed.
+            let bad_target = reject_symlink_or_reparse(Path::new("bad\0target.zip"))
+                .expect_err("invalid NUL path must fail symlink_metadata check");
+            assert_eq!(bad_target.kind(), io::ErrorKind::InvalidInput);
+            let bad_parent = ensure_safe_parent_dir(Path::new("bad\0parent/bundle.zip"))
+                .expect_err("invalid NUL parent must fail ensure_safe_parent_dir");
+            assert_eq!(bad_parent.kind(), io::ErrorKind::InvalidInput);
+
+            // Cleanly remove reparse points before remove_dir_all.
+            let _ = fs::remove_dir(&target_reparse);
+            let _ = fs::remove_dir(&junction_parent);
+            Ok(())
+        })();
+        let _ = fs::remove_dir_all(&dir);
+        res
     }
 
     fn zip_proptest_config() -> proptest::prelude::ProptestConfig {
