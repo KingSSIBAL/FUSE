@@ -4356,3 +4356,460 @@ def test_em_probabilities_raw_prob_fixed_bound_ulp_kwonly_and_clamp(
     }
     res_tc = em_prob._clamp_subfloor_levels(comp_tight_cap)
     assert [lv["m_probability"] for lv in res_tc["comparison_levels"][1:]] == pytest.approx([eps, eps], abs=1e-12)
+
+
+def test_em_estimation_shard_survivors(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill remaining estimation.py mutants: _Rule alias, 0.25 probe step, src_col, estimate_u cleanup, else_cv, strict zip, pv>0, and OOF raw_src."""
+    import splink.blocking_analysis as ba
+
+    from fused_engine.splink_layer.em import estimation as em_est
+
+    assert em_est._Rule.__value__ == (str | _compat.BlockingRuleCreator)
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE es_t1 (unique_id INT, origin VARCHAR, fn VARCHAR); "
+        "INSERT INTO es_t1 VALUES (1, 'a', 'Ada'), (2, 'a', 'Ada'), (3, 'a', 'Bob'); "
+        "CREATE TABLE es_t2 (unique_id INT, origin VARCHAR, fn VARCHAR); "
+        "INSERT INTO es_t2 VALUES (10, 'b', 'Ada'); "
+        "CREATE TABLE es_oof_o (unique_id_l INT, origin_l VARCHAR, unique_id_r INT, origin_r VARCHAR, clerical_match_score DOUBLE); "
+        "INSERT INTO es_oof_o VALUES (1, 'a', 2, 'a', 1.0), (1, 'a', 3, 'a', 0.0);"
+    )
+    lnk1 = predict.create_splink_linker(
+        con, "es_t1", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    lnk2 = predict.create_splink_linker(
+        con,
+        {"a": "es_t1", "b": "es_t2"},
+        {"link_type": "link_only", "source_dataset_column_name": "origin", "comparisons": [cl.ExactMatch("fn")]},
+        validate_settings=False,
+    )
+
+    seen_src_cols: list[str | None] = []
+    orig_cnt = ba.count_comparisons_from_blocking_rules
+
+    def _spy_cnt(arg0: Any, *args: Any, **kwargs: Any) -> Any:
+        seen_src_cols.append(kwargs.get("source_dataset_column_name"))
+        return orig_cnt(arg0, *args, **kwargs)
+
+    monkeypatch.setattr(ba, "count_comparisons_from_blocking_rules", _spy_cnt)
+    training.probe_em_rule_pair_count(lnk1, "l.fn = r.fn", 1.0)
+    training.probe_em_rule_pair_count(lnk2, "l.fn = r.fn", 1.0)
+    assert seen_src_cols == [None, "origin"]
+
+    seen_props: list[float] = []
+
+    def _spy_prop(*_a: Any, **k: Any) -> list[dict[str, float]]:
+        seen_props.append(float(k["record_sample_proportion"]))
+        return [{"cumulative_comparison_count": 0.0, "total_possible_comparison_count": 1.0}]
+
+    monkeypatch.setattr(ba, "count_comparisons_from_blocking_rules", _spy_prop)
+    assert training.probe_em_rule_pair_count(lnk1, "l.fn = r.fn", 0.1) == pytest.approx(0.0)
+    assert seen_props == [0.1, 0.25, 1.0]
+    monkeypatch.undo()
+
+    before_splink = {
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'"
+        ).fetchall()
+    }
+    em_est.estimate_u_using_random_sampling(lnk1, max_pairs=50, seed=7)
+    after_splink = {
+        r[0]
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'"
+        ).fetchall()
+    }
+    assert after_splink <= before_splink
+
+    assert em_est._comp_cv_case_sql({"comparison_levels": [{"sql_condition": "z_l = z_r"}]}, [2]) == (
+        "CASE WHEN (z_l = z_r) THEN 2 ELSE 0 END"
+    )
+
+    comp_2: dict[str, Any] = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": "a", "m_probability": 0.8},
+            {"sql_condition": "ELSE", "m_probability": 0.2},
+        ],
+    }
+    with pytest.raises(ValueError, match="zip"):
+        em_est._shrink_comparison_m_dict(
+            comp_2,
+            [1],
+            [0.5, 0.5],
+            has_mu=True,
+            level_counts={("fn", 1): 1.0},
+            comp_counts={"fn": 1.0},
+            pos_cnt=1,
+            alpha_0=10.0,
+        )
+    res_neg = em_est._shrink_comparison_m_dict(
+        comp_2,
+        [1, 0],
+        [-0.2, 0.8],
+        has_mu=True,
+        level_counts={("fn", 1): 1.0},
+        comp_counts={"fn": 1.0},
+        pos_cnt=1,
+        alpha_0=10.0,
+    )
+    assert [lv["m_probability"] for lv in res_neg["comparison_levels"]] == pytest.approx(
+        [(1.0 + 10.0 * (0.5 / 1.3)) / 11.0, (10.0 * (0.8 / 1.3)) / 11.0], abs=1e-12
+    )
+
+    seen_oof_src: list[str] = []
+
+    def _spy_oof(_c: Any, _te: Any, _ec: Any, _u: Any, src_col: str, _cn: Any, _nf: Any) -> tuple[str, int]:
+        seen_oof_src.append(src_col)
+        return ("p", 1)
+
+    monkeypatch.setattr(em_est, "_oof_partition_labels", _spy_oof)
+    lnk_o = predict.create_splink_linker(
+        con,
+        "es_t1",
+        {"link_type": "dedupe_only", "source_dataset_column_name": "origin", "comparisons": [cl.ExactMatch("fn")]},
+        validate_settings=False,
+    )
+    em_est.build_oof_scored_labels_table(lnk_o, "es_oof_o")
+    monkeypatch.setattr(_compat, "linker_uid_and_src_cols", lambda *_a, **_k: ("unique_id", None))
+    em_est.build_oof_scored_labels_table(lnk_o, "es_oof_o")
+    assert seen_oof_src == ["origin", "source_dataset"]
+
+
+def test_em_blocking_prob_and_prior_shard_survivors(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill remaining blocking_analysis.py, probabilities.py, and prior.py mutants."""
+    import splink
+    import splink.blocking_analysis as ba
+
+    from fused_engine.splink_layer.em import blocking_analysis as em_ba
+    from fused_engine.splink_layer.em import prior as em_prior
+    from fused_engine.splink_layer.em import probabilities as em_prob
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ba_u0 (id INT, unique_id INT, fn VARCHAR); INSERT INTO ba_u0 VALUES (1, 10, 'Ada'); "
+        "CREATE TABLE ba_u1 (unique_id INT, fn VARCHAR); INSERT INTO ba_u1 VALUES (20, 'Ada'); "
+        "CREATE TABLE ba_a0 (unique_id INT, z VARCHAR, a VARCHAR, tag VARCHAR); INSERT INTO ba_a0 VALUES (1, 'K', 'no', 'ok'); "
+        "CREATE TABLE ba_a1 (unique_id INT, z VARCHAR, a VARCHAR, tag VARCHAR); INSERT INTO ba_a1 VALUES (10, 'K', 'K', 'ok'); "
+        "CREATE TABLE ba_a2 (unique_id INT, z VARCHAR, a VARCHAR, tag VARCHAR); INSERT INTO ba_a2 VALUES (20, 'no', 'K', 'ok'); "
+        "CREATE TABLE ba_t0 (unique_id INT, tags VARCHAR[]); INSERT INTO ba_t0 VALUES (1, ['k1']); "
+        "CREATE TABLE ba_t1 (unique_id INT, tags VARCHAR[]); INSERT INTO ba_t1 VALUES (2, ['k1']); "
+        "CREATE TABLE ba_t2 (unique_id INT, tags VARCHAR[]); INSERT INTO ba_t2 VALUES (3, ['k1']);"
+    )
+    api = splink.DuckDBAPI(connection=con)
+    s_u, uid_u = em_ba._register_ba_sdfs(
+        con,
+        api,
+        ["ba_u0", "ba_u1"],
+        {
+            "cfg": {
+                "sources": [{"name": "ba_u0", "unique_id_col": "id"}, {"name": "ba_u1", "unique_id_col": "unique_id"}]
+            }
+        },
+    )
+    _compat.drop_sdfs(*s_u, force=True)
+    assert uid_u == "__fuse_uid"
+
+    seen_arg0: list[Any] = []
+    orig_cnt = ba.count_comparisons_from_blocking_rules
+
+    def _spy_cnt(arg0: Any, *args: Any, **kwargs: Any) -> Any:
+        seen_arg0.append(arg0)
+        return orig_cnt(arg0, *args, **kwargs)
+
+    monkeypatch.setattr(ba, "count_comparisons_from_blocking_rules", _spy_cnt)
+    res_1 = training.count_splink_comparisons_from_blocking_rules(con, ["ba_u0"], ["l.fn = r.fn"])
+    res_2 = training.count_splink_comparisons_from_blocking_rules(
+        con, ["ba_u0", "ba_u1"], ["l.fn = r.fn"], link_type="link"
+    )
+    monkeypatch.undo()
+    assert not isinstance(seen_arg0[0], list)
+    assert len(res_1) == 1
+    assert res_2[0]["marginal_comparison_count"] == 1
+
+    seen_ordered: list[Any] = []
+    orig_asym = em_ba._multi_link_asymmetric_sql
+
+    def _spy_asym(ordered: Any, ejc: Any, arr_cols: Any, all_cols: Any, n_largest: int) -> str:
+        seen_ordered.append(list(ordered))
+        return orig_asym(ordered, ejc, arr_cols, all_cols, n_largest)
+
+    monkeypatch.setattr(em_ba, "_multi_link_asymmetric_sql", _spy_asym)
+    assert training.compute_splink_n_largest_blocks(
+        con, ["ba_a0", "ba_a1", "ba_a2"], "l.z = r.a", "l.tag = 'ok' AND r.tag = 'ok'", 1, link_type="link_only"
+    ) == [("K", 3)]
+    assert seen_ordered[0][0][3].endswith("WHERE tag = 'ok'")
+    monkeypatch.undo()
+
+    from fused_engine.splink_layer.settings import create_custom_blocking_rule as orig_brc
+
+    def _fake_brc(sql_cond: str, arrays_to_explode: Any = None) -> Any:
+        real = orig_brc(sql_cond, arrays_to_explode=arrays_to_explode)
+        real_br = real.get_blocking_rule("duckdb")
+        fake_br = SimpleNamespace(_equi_join_conditions=real_br._equi_join_conditions, array_columns_to_explode=None)
+        return SimpleNamespace(arrays_to_explode=["tags"], get_blocking_rule=lambda _d: fake_br)
+
+    monkeypatch.setattr(em_ba, "create_custom_blocking_rule", _fake_brc, raising=True)
+    assert training.compute_splink_n_largest_blocks(
+        con, ["ba_t0", "ba_t1", "ba_t2"], "l.tags = r.tags", "1=1", 1, link_type="link_only", arrays_to_explode=None
+    ) == [("k1", 3)]
+    monkeypatch.undo()
+
+    with pytest.raises(ValueError, match="Fixed m probabilities"):
+        em_prob._parse_fixed_values([SimpleNamespace(_m_probability=1.0)], 3, "c")
+    with pytest.raises(ValueError, match=r"must sum to 1\.0"):
+        em_prob._validate_fixed_levels([SimpleNamespace(_m_probability=1.0 + 1e-9, _fix_m_probability=True)], "c")
+
+    class _OpaqueRule:
+        sql_condition = "1 = 0"
+
+        def __str__(self) -> str:
+            return "opaque_rule"
+
+    monkeypatch.setattr(em_prior, "_resolve_prior_rules", lambda *_a, **_k: [_OpaqueRule()])
+    assert training.estimate_probability_two_random_records_match(con, "ba_u0", "l.fn = r.fn") == pytest.approx(
+        1e-9, abs=1e-15
+    )
+
+
+def test_splink_charts_specs_and_settings_edge_cases(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Cover remaining charts.py branches in normalize_splink_chart_spec, chart_comparisons_from_records, and generate_charts_for_settings."""
+    from fused_engine.splink_layer import charts as splink_charts
+
+    assert splink_charts.normalize_splink_chart_spec(
+        SimpleNamespace(
+            to_dict=lambda: {
+                "mark": {"color": "RED", "fill": "gray"},
+                "encoding": {"color": {"scale": {"range": ["green", {"value": "black"}, "#112233"]}}},
+                "layer": [{"mark": {"stroke": "grey"}}],
+            }
+        )
+    ) == {
+        "mark": {"color": "#D55E00", "fill": "#94a3b8"},
+        "encoding": {"color": {"scale": {"range": ["#0072B2", {"value": "#e2e8f0"}, "#112233"]}}},
+        "layer": [{"mark": {"stroke": "#94a3b8"}}],
+    }
+    assert splink_charts.normalize_splink_chart_spec(SimpleNamespace(chart_dict={"mark": {"color": "green"}})) == {
+        "mark": {"color": "#0072B2"}
+    }
+    with pytest.raises(TypeError, match="Cannot convert"):
+        splink_charts.normalize_splink_chart_spec(42)
+
+    assert splink_charts.chart_comparisons_from_records([]) is None
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ch_t (unique_id INT, fn VARCHAR); INSERT INTO ch_t VALUES (1, 'Ada'), (2, 'Ada'), (3, 'Bob'); "
+        "CREATE TABLE ch_l (unique_id_l INT, unique_id_r INT, clerical_match_score DOUBLE); INSERT INTO ch_l VALUES (1, 2, 1.0), (1, 3, 0.0);"
+    )
+    ba_recs = training.count_splink_comparisons_from_blocking_rules(con, ["ch_t"], ["l.fn = r.fn"])
+    cmp_chart = splink_charts.chart_comparisons_from_records(ba_recs)
+    assert isinstance(cmp_chart, dict)
+    assert "data" in cmp_chart
+
+    lnk = predict.create_splink_linker(
+        con, "ch_t", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    lnk = training.estimate_u_using_random_sampling(lnk, max_pairs=10, seed=42)
+    eval_recs = training.evaluate_thresholds_from_labels(lnk, "ch_l")
+    for kind in ("precision_recall", "roc", "accuracy", "threshold_selection"):
+        spec = splink_charts.build_splink_accuracy_chart_from_records(eval_recs, kind)
+        assert isinstance(spec, dict)
+        assert "$schema" in spec
+
+    default_charts = splink_charts.generate_charts_for_settings({"link_type": "dedupe_only", "comparisons": []})
+    assert {"m_u_parameters_chart", "match_weights_chart", "parameter_estimate_comparisons_chart"} == set(
+        default_charts
+    )
+
+    scalars, structs = splink_charts._collect_chart_cols(
+        {
+            "comparisons": [
+                {
+                    "output_column_name": "addr",
+                    "comparison_levels": [
+                        "non_dict_skip",
+                        {"sql_condition": None},
+                        {"sql_condition": "addr_l.city = addr_r.city AND addr_l.City = addr_r.city"},
+                        {"sql_condition": "tbl.fn_l = tbl.fn_r"},
+                        {"sql_condition": "_l.ignored = _r.ignored"},
+                        {"sql_condition": "((("},
+                    ],
+                }
+            ]
+        },
+        "unique_id",
+    )
+    assert scalars == ["addr", "fn"]
+    assert structs == {"addr": ["city"]}
+
+    struct_charts = splink_charts.generate_charts_for_settings(
+        {
+            "link_type": "dedupe_only",
+            "comparisons": [
+                {
+                    "output_column_name": "addr",
+                    "comparison_levels": [
+                        {"sql_condition": '"addr_l"."city" IS NULL OR "addr_r"."city" IS NULL', "is_null_level": True},
+                        {
+                            "sql_condition": '"addr_l"."city" = "addr_r"."city"',
+                            "m_probability": 0.9,
+                            "u_probability": 0.1,
+                        },
+                        {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                    ],
+                }
+            ],
+        }
+    )
+    assert isinstance(struct_charts["m_u_parameters_chart"], dict)
+
+
+def test_splink_charts_completeness_profile_and_unlinkables_edges(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Cover remaining charts.py branches in completeness, profile sampling/empty, match weights SQL, and unlinkables con=None/sampling."""
+    from fused_engine.splink_layer import charts as splink_charts
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ch_row (__row INT, fn VARCHAR); INSERT INTO ch_row VALUES (1, 'Ada'), (2, 'Bob'); "
+        "CREATE TABLE ch_empty (unique_id INT, fn VARCHAR); "
+        "CREATE TABLE ch_mw (match_weight DOUBLE); INSERT INTO ch_mw VALUES (-1.0), (2.5); "
+        "CREATE TABLE ch_un (unique_id INT, fn VARCHAR); "
+        "INSERT INTO ch_un SELECT i, CASE WHEN i % 2 = 0 THEN 'Ada' ELSE 'Bob' END FROM range(1, 15) t(i);"
+    )
+    with pytest.raises(ValueError, match="At least one table name"):
+        splink_charts.generate_splink_completeness_chart(con, [])
+    with pytest.raises(ValueError, match="display_names must match"):
+        splink_charts.generate_splink_completeness_chart(con, ["ch_row"], display_names=["a", "b"])
+    assert splink_charts._strip_internal_row_col([("__row", "INT")]) == [("__row", "INT")]
+
+    comp_single = splink_charts.generate_splink_completeness_chart(con, ["ch_row"])
+    assert {r.get("column_name") for r in comp_single["data"]["values"]} == {"fn"}
+    assert (
+        con.execute("SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_comp_%'").fetchall()
+        == []
+    )
+
+    assert splink_charts._profile_sample_cols(["fn", "age"], "fn || ' ' || fn") == ["fn"]
+    assert splink_charts._profile_sample_cols(["fn", "age"], "1 + 1") == ["fn", "age"]
+    assert splink_charts._profile_sample_cols(["fn", "age"], "(((") == ["fn", "age"]
+    with pytest.raises(ValueError, match="is empty"):
+        splink_charts.generate_splink_profile_column_chart(con, "ch_empty", "fn")
+
+    mw_spec = splink_charts.generate_splink_match_weights_histogram(con, "SELECT match_weight FROM ch_mw")
+    assert isinstance(mw_spec, dict)
+    assert mw_spec["data"]["values"]
+
+    lnk = predict.create_splink_linker(
+        con, "ch_un", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    sampled_un = splink_charts.generate_unlinkables_chart(lnk, x_col="match_weight", max_rows=5, seed=9)
+    assert isinstance(sampled_un, dict)
+    assert "$schema" in sampled_un
+    fake_un_lnk = SimpleNamespace(
+        _db_api=None,
+        _input_tables_dict={},
+        evaluation=SimpleNamespace(unlinkables_chart=lambda x_col="match_weight": {"mark": "bar", "x": x_col}),
+    )
+    assert splink_charts.generate_unlinkables_chart(cast("Any", fake_un_lnk), x_col="match_probability") == {
+        "mark": "bar",
+        "x": "match_probability",
+    }
+
+
+def test_type_align_widen_types_and_complex_types(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Cover remaining type_align.py branches in _resolve_tbl, array dims, STRUCT/MAP/UNION/NULL widening, and fallbacks."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE src_hit (id INT);")
+
+    assert type_align._resolve_tbl(con, "norm_hit") == "src_hit"
+    assert type_align._resolve_tbl(con, "norm_missing") == "norm_missing"
+    assert type_align._array_dim_suffix("", "[3]") is None
+    assert type_align._array_dim_suffix("[]", "[][]") is None
+    assert type_align._array_dim_suffix("[3]", "[3]") == "[3]"
+    assert type_align._array_dim_suffix("[3]", "[5]") == "[]"
+    assert type_align._parse_dtype("BAD(((") is None
+    assert type_align._canonical_typeof(con, "NO_SUCH_TYPE") is None
+
+    assert type_align.widen_type(con, "SQLNULL", "INT") == "INT"
+    assert type_align.widen_type(con, "INT", "SQLNULL") == "INT"
+    assert type_align.widen_type(con, "INT[]", "INT") == "VARCHAR"
+    assert type_align.widen_type(con, "SQLNULL[]", "INT[]") == "INT[]"
+    assert type_align.widen_type(con, "SQLNULL[]", "NULL[]") == "VARCHAR[]"
+    assert type_align.widen_type(con, "INT[]", "DATE[]") == "VARCHAR[]"
+    assert type_align.widen_type(con, "INT[3]", "BIGINT[3]") == "BIGINT[3]"
+    assert type_align.widen_type(con, "INT[3]", "BIGINT[5]") == "BIGINT[]"
+
+    assert type_align.widen_type(con, "STRUCT(a INT, b VARCHAR)", "STRUCT(a BIGINT, c DOUBLE)") == (
+        "STRUCT(a BIGINT, b VARCHAR, c DOUBLE)"
+    )
+    assert type_align.widen_type(con, "STRUCT(a INT)", "STRUCT(a DATE)") == "VARCHAR"
+    assert type_align.widen_type(con, "STRUCT(a INT)", "STRUCT(INT)") == "VARCHAR"
+    assert type_align.widen_type(con, "STRUCT(x INT[])", "STRUCT(x BIGINT[])") == "STRUCT(x BIGINT[])"
+    assert type_align.widen_type(con, "STRUCT(x INT[2])", "STRUCT(x INT[3])") == "VARCHAR"
+    assert type_align.widen_type(con, "STRUCT(x INT[])", "STRUCT(x INT)") == "VARCHAR"
+    assert type_align.widen_type(con, "MAP(VARCHAR, INT)", "MAP(VARCHAR, BIGINT)") == "MAP(VARCHAR, BIGINT)"
+    assert type_align.widen_type(con, "MAP(INT, VARCHAR)", "MAP(DATE, VARCHAR)") == "VARCHAR"
+    assert type_align.widen_type(con, "MAP(INT)", "MAP(INT, VARCHAR)") == "VARCHAR"
+    assert type_align.widen_type(con, "UNION(a INT, b VARCHAR)", "UNION(a INTEGER, b VARCHAR)") == (
+        "UNION(a INTEGER, b VARCHAR)"
+    )
+    assert type_align.widen_type(con, "UNION(a INT, b VARCHAR)", "UNION(a INT, c DOUBLE)") == "VARCHAR"
+    assert type_align.widen_type(con, "UNION(a INT, b VARCHAR)", "INT") == "VARCHAR"
+
+    assert (
+        type_align._dt_compatible(con, exp.DataType.build("NULL", dialect="duckdb"), exp.DataType.build("INT")) is True
+    )
+    assert type_align._bases_compatible(con, "BAD(((", "BAD(((") is True
+    assert type_align._bases_compatible(con, "BAD(((", "OTHER(((") is False
+    assert type_align.widen_type(con, "FOO(1)", "FOO(2)") == "VARCHAR"
+
+
+def test_type_align_multisource_uid_widening_and_view_cache(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Cover remaining type_align.py branches in _widened_uid_overrides and prepare_widened_multisource_views."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ta_a (pk_a INT, fn VARCHAR); INSERT INTO ta_a VALUES (1, 'Ada'); "
+        "CREATE TABLE ta_b (pk_b BIGINT, fn VARCHAR); INSERT INTO ta_b VALUES (2, 'Bob'); "
+        "CREATE TABLE ta_shared (unique_id INT, source_dataset VARCHAR, fn VARCHAR); "
+        "INSERT INTO ta_shared VALUES (1, 's1', 'Ada');"
+    )
+    assert type_align._widened_uid_overrides(con, {"a": "ta_a"}, {"a": [("pk_a", "INTEGER")]}, None, "unique_id") == (
+        {},
+        None,
+    )
+    assert type_align.prepare_widened_multisource_views(con, {"a": "ta_a", "b": "ta_missing"}, []) == {
+        "a": "ta_a",
+        "b": "ta_missing",
+    }
+
+    temp_views: list[str] = []
+    wide = type_align.prepare_widened_multisource_views(
+        con,
+        {"a": "ta_a", "b": "ta_b"},
+        temp_views,
+        cfg={"sources": [{"name": "a", "unique_id_col": "pk_a"}, {"name": "b", "unique_id_col": "pk_b"}]},
+        uid_col="unique_id",
+    )
+    assert len(temp_views) == 2
+    assert dict(type_align.describe_cols_types(con, wide["a"]))["unique_id"] == "BIGINT"
+
+    shared_views: list[str] = []
+    cached = type_align.prepare_widened_multisource_views(con, {"s1": "ta_shared", "s2": "ta_shared"}, shared_views)
+    assert cached["s1"] == cached["s2"]
+    assert len(shared_views) == 1
+    type_align.drop_temp_views(con, [*temp_views, *shared_views])
+    assert (
+        con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fuse_wide_v_%'"
+        ).fetchall()
+        == []
+    )
