@@ -338,40 +338,51 @@ class ProjectStore:
     ) -> None:
         apply_governor_limits(self, con=con, estimated_spill_bytes=estimated_spill_bytes)
 
+    def _create_duckdb_connection(self) -> duckdb.DuckDBPyConnection:
+        if not self.in_memory and not self._spills_cleaned:
+            self.clean_orphan_spills()
+        con = duckdb.connect(":memory:")
+        try:
+            self.apply_governor_limits(con)
+            load_bundled_extensions(con)
+            con.execute("SET allow_community_extensions = false;")
+            try:
+                register_sql_macros(con)
+            except Exception as exc:
+                logger.warning("Failed to register DuckDB SQL macros: %s", exc)
+            mounted = self.hydrate_views(con) if not self.in_memory else []
+        except Exception:
+            try:
+                con.close()
+            except Exception as close_exc:
+                logger.debug("DuckDB close cleanup failed after init error: %s", close_exc)
+            raise
+        self._duckdb_con = con
+        if not self.in_memory:
+            self._hydrated_views = set(mounted)
+        return con
+
     def get_duckdb_connection(self) -> duckdb.DuckDBPyConnection:
         with self._lock:
             self._ensure_open()
             if self._duckdb_con is not None:
                 return self._duckdb_con
+        # Slow init hydrates views -> clear_table_counts() -> uow(), so preserve F-062 _sqlite_lock -> _lock -> _duckdb_lock.
+        with self._sqlite_lock, self._lock:
+            self._ensure_open()
+            if self._duckdb_con is not None:
+                return self._duckdb_con
             with self._duckdb_lock:
-                if not self.in_memory and not self._spills_cleaned:
-                    self.clean_orphan_spills()
-                con = duckdb.connect(":memory:")
-                try:
-                    self.apply_governor_limits(con)
-                    load_bundled_extensions(con)
-                    con.execute("SET allow_community_extensions = false;")
-                    try:
-                        register_sql_macros(con)
-                    except Exception as exc:
-                        logger.warning("Failed to register DuckDB SQL macros: %s", exc)
-                    mounted = self.hydrate_views(con) if not self.in_memory else []
-                except Exception:
-                    try:
-                        con.close()
-                    except Exception as close_exc:
-                        logger.debug("DuckDB close cleanup failed after init error: %s", close_exc)
-                    raise
-                self._duckdb_con = con
-                if not self.in_memory:
-                    self._hydrated_views = set(mounted)
-                return con
+                return self._create_duckdb_connection()
 
     def get_duckdb_cursor(self) -> duckdb.DuckDBPyConnection:
-        with self._lock:
-            con = self.get_duckdb_connection()
-            with self._duckdb_lock:
-                return con.cursor()
+        while True:
+            with self._lock:
+                self._ensure_open()
+                if self._duckdb_con is not None:
+                    with self._duckdb_lock:
+                        return self._duckdb_con.cursor()
+            self.get_duckdb_connection()
 
     def hydrate_views(self, con: duckdb.DuckDBPyConnection | None = None) -> list[str]:
         return hydrate_views(self, con)

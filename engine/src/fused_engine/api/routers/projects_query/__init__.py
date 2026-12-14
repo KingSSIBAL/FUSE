@@ -407,7 +407,12 @@ def _copy_store_relations(src_cur: DuckCon, dst_con: duckdb.DuckDBPyConnection) 
     ).fetchall()
     for (tname,) in tables:
         name = str(tname)
-        dst_con.register(name, src_cur.table(name).to_arrow_table())
+        if name.startswith(("__splink__", "__fuse_tmp_")):
+            continue
+        try:
+            dst_con.register(name, src_cur.table(name).to_arrow_table())
+        except duckdb.Error as exc:
+            logger.warning("Skipping SQL Console base table %s that failed to snapshot: %s", name, exc)
     rows = src_cur.execute(
         "SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main' AND NOT internal"
     ).fetchall()

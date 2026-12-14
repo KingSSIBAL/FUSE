@@ -2811,3 +2811,50 @@ async def test_w1b_sql_console_duckdb_sandbox_blocks_external_access_even_withou
     finally:
         set_active_store(prev_store)
         mem_store.close()
+
+
+@pytest.mark.asyncio
+async def test_w1b_sql_console_skips_internal_and_vanishing_base_tables(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify SQL Console skips __splink__/__fuse_tmp_ scratch tables and ignores transient base-table drop races."""
+    import duckdb
+
+    import fused_engine.api.routers.projects_query as pq_router
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE __splink__scratch (x INT); INSERT INTO __splink__scratch VALUES (1)")
+    con.execute("CREATE TABLE __fuse_tmp_stage (x INT); INSERT INTO __fuse_tmp_stage VALUES (2)")
+    con.execute("CREATE TABLE user_tbl (x INT); INSERT INTO user_tbl VALUES (9)")
+    con.execute("CREATE TABLE vanishing_tbl (x INT); INSERT INTO vanishing_tbl VALUES (3)")
+
+    assert (await client.post("/api/v1/queries/execute", json={"sql": "SELECT x FROM user_tbl"})).json()["rows"] == [
+        {"x": 9}
+    ]
+    assert (
+        await client.post("/api/v1/queries/execute", json={"sql": "SELECT * FROM __splink__scratch"})
+    ).status_code == 400
+    assert (
+        await client.post("/api/v1/queries/execute", json={"sql": "SELECT * FROM __fuse_tmp_stage"})
+    ).status_code == 400
+
+    orig_get_cur = temp_project_store.get_duckdb_cursor
+
+    class _VanishingCursor:
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+
+        def table(self, name: str) -> Any:
+            if name == "vanishing_tbl":
+                raise duckdb.CatalogException("Table with name vanishing_tbl does not exist!")
+            return self._inner.table(name)
+
+        def __getattr__(self, attr: str) -> Any:
+            return getattr(self._inner, attr)
+
+    monkeypatch.setattr(temp_project_store, "get_duckdb_cursor", lambda: _VanishingCursor(orig_get_cur()))
+    with monkeypatch.context():
+        r_resilient = await client.post("/api/v1/queries/execute", json={"sql": "SELECT x FROM user_tbl"})
+    assert r_resilient.status_code == 200
+    assert r_resilient.json()["rows"] == [{"x": 9}]
+    assert pq_router._copy_store_relations is not None

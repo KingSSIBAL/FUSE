@@ -11,7 +11,7 @@ import tempfile
 import threading
 import time
 import uuid
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -2230,8 +2230,6 @@ def test_locking_staleness_and_udfs_edge_cases(tmp_path: Path) -> None:
 
 def test_w1b_metadata_writes_route_through_uow_begin_immediate(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify write_config, update_table_count, clear_table_counts, and stage mutations serialize via store.uow()."""
-    from contextlib import contextmanager
-
     with ProjectStore.open_project(tmp_path / "uow_meta_proj") as st:
         uow_calls = 0
         orig_uow = st.uow
@@ -2259,3 +2257,66 @@ def test_w1b_metadata_writes_route_through_uow_begin_immediate(tmp_path: Path, m
 
         st.invalidate_downstream_stages("ingest", reason="edited")
         assert uow_calls == 5
+
+
+def _race_duck_cursor(store: ProjectStore, bar: threading.Barrier) -> None:
+    bar.wait(timeout=5.0)
+    with suppress(store_mod.ProjectStoreClosedError):
+        cur = store.get_duckdb_cursor()
+        cur.close()
+
+
+def _race_uow_writes(store: ProjectStore, bar: threading.Barrier) -> None:
+    bar.wait(timeout=5.0)
+    with suppress(store_mod.ProjectStoreClosedError):
+        for i in range(6):
+            with store.uow() as s:
+                s.add(mdl.AuditLog(actor="race", action="uow", target=str(i)))
+
+
+def _race_cfg_writes(store: ProjectStore, bar: threading.Barrier) -> None:
+    bar.wait(timeout=5.0)
+    with suppress(store_mod.ProjectStoreClosedError):
+        for i in range(6):
+            store.write_config({**store.read_config(), "race_iter": i})
+
+
+def _race_conn_or_close(store: ProjectStore, bar: threading.Barrier, close_now: bool) -> None:
+    bar.wait(timeout=5.0)
+    if close_now:
+        store.close()
+    else:
+        _ = store.get_duckdb_connection()
+
+
+def test_w1b_lazy_duckdb_hydration_and_sqlite_uow_no_deadlock(tmp_path: Path) -> None:
+    """Verify unhydrated disk get_duckdb_connection()/get_duckdb_cursor() never deadlocks with uow()/write_config()/close()."""
+    import concurrent.futures
+
+    for round_idx in range(4):
+        proj_dir = tmp_path / f"lazy_hydrate_race_{round_idx}"
+        with ProjectStore.open_project(proj_dir, project_name="RaceProj", hydrate=False) as seed_st:
+            pq.write_table(pa.table({"id": [1, 2]}), seed_st.cache_dir / "clusters_v1.parquet")
+            scored_dir = seed_st.pairs_dir / "scored" / "v1"
+            scored_dir.mkdir(parents=True, exist_ok=True)
+            pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), scored_dir / "part_0.parquet")
+            seed_st.update_table_count("clusters", 2)
+            seed_st.update_table_count("scored_pairs", 1)
+
+        st = ProjectStore.open_project(proj_dir, hydrate=False)
+        assert st._duckdb_con is None
+        barrier = threading.Barrier(4)
+        close_now = round_idx >= 2
+        try:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+                futs = [
+                    pool.submit(_race_duck_cursor, st, barrier),
+                    pool.submit(_race_uow_writes, st, barrier),
+                    pool.submit(_race_cfg_writes, st, barrier),
+                    pool.submit(_race_conn_or_close, st, barrier, close_now),
+                ]
+                for fut in futs:
+                    fut.result(timeout=10.0)
+        finally:
+            if not st.is_closed:
+                st.close()

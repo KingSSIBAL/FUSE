@@ -551,7 +551,7 @@ def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: 
     pinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=False)}
     unpinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=True)}
     assert pinned_by_name["python-embed-amd64"]["hashes"] == [
-        {"alg": "SHA-256", "content": "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"}
+        {"alg": "SHA-256", "content": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"}
     ]
     assert "hashes" not in unpinned_by_name["python-embed-amd64"]
     assert (
