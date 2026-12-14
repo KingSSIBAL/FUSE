@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | :--- | :--- |
-| `0.8.x` | :white_check_mark: Yes |
-| `< 0.8.0` | :x: No |
+| `0.9.x` | :white_check_mark: Yes |
+| `< 0.9.0` | :x: No |
 
 ### `1.0.x` GA Support Policy
 
@@ -85,7 +85,7 @@ Instead, report vulnerabilities confidentially using **GitHub Private Vulnerabil
 
 1. Navigate to the repository's **Security** tab on GitHub.
 2. Select **Advisories** and click **Report a vulnerability**.
-3. Provide a clear description of the issue, affected version (`0.8.x`), reproduction steps or proof of concept, and potential impact.
+3. Provide a clear description of the issue, affected version (`0.9.x`), reproduction steps or proof of concept, and potential impact.
 
 ### Disclosure SLA
 

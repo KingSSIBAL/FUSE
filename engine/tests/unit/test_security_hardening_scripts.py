@@ -222,6 +222,28 @@ def test_release_yml_supports_rc_semver_prerelease_and_release_branch_ancestry()
     assert "release_args+=(--prerelease)" in raw
 
 
+def test_release_yml_enforces_zero_egress_firewall_audit() -> None:
+    """release.yml audits zero-egress via mpssvc, auditpol WFP failure logs, and -RequireFirewallAudit between build and verify."""
+    wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/release.yml").read_text(encoding="utf-8"))
+    steps: list[dict[str, object]] = wf["jobs"]["build-portable"]["steps"]
+    names = [str(step.get("name", "")) for step in steps]
+
+    build_idx = names.index("Build portable Windows x64 distribution, installers, and smoke/E2E gates")
+    audit_idx = names.index("Audit zero-egress via Windows Firewall and ETW (NFR-S1)")
+    verify_idx = names.index("Verify release artifacts, GPL-3.0 compliance, checksums, and signatures")
+    assert build_idx < audit_idx < verify_idx
+
+    assert "tools/build_portable.ps1" in str(steps[build_idx]["run"])
+    audit_run = str(steps[audit_idx]["run"])
+    assert "mpssvc" in audit_run
+    assert "Running" in audit_run
+    assert "throw" in audit_run
+    assert 'auditpol /set /subcategory:"Filtering Platform Packet Drop" /failure:enable' in audit_run
+    assert 'auditpol /set /subcategory:"Filtering Platform Connection" /failure:enable' in audit_run
+    assert "tools/smoke_zero_egress.ps1 -StageDir dist\\FUSE -RequireFirewallAudit" in audit_run
+    assert "$LASTEXITCODE" in audit_run
+
+
 def test_deny_toml_advisories_and_security_md_10x_policy() -> None:
     """deny.toml enforces workspace unmaintained + all unsound advisories; SECURITY.md keeps 0.8.x parity and adds 1.0.x sections."""
     deny = tomllib.loads((_REPO_ROOT / "apps/desktop/src-tauri/deny.toml").read_text(encoding="utf-8"))

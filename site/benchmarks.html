@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Benchmark Suite &amp; Evaluation Protocol — FUSE Research Portal</title>
-  <meta name="description" content="Reproducible offline Splink 5 benchmark presets (fake_1000, febrl3, febrl3_link_and_dedupe, febrl4, historical_50k, transactions_origin_destination), 50M-pair ground-truth combinatorial guards, oracle active-learning simulation, and commodity hardware calibration in FUSE v0.8.0.">
+  <meta name="description" content="Reproducible offline Splink 5 benchmark presets (fake_1000, febrl3, febrl3_link_and_dedupe, febrl4, historical_50k, transactions_origin_destination), 50M-pair ground-truth combinatorial guards, oracle active-learning simulation, and commodity hardware calibration in FUSE v0.9.0.">
   <meta name="author" content="Reijel C. Agub">
   <link rel="preload" href="assets/fonts/inter-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="assets/fonts/jetbrains-mono-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
@@ -87,7 +87,7 @@
           <circle cx="12" cy="12" r="3.4" fill="currentColor"/>
         </svg>
         <span>FUSE</span>
-        <span class="version-pill">v0.8.0</span>
+        <span class="version-pill">v0.9.0</span>
       </a>
 
       <nav class="site-nav" aria-label="Research portal navigation">
@@ -157,7 +157,7 @@
 
         <div class="table-wrap" tabindex="0" role="region" aria-label="Comparative matrix of the six bundled offline Splink 5 benchmark presets">
           <table class="data-table">
-            <caption>Table 4.1. Summary of offline benchmark presets bundled in FUSE <code>v0.8.0</code>.</caption>
+            <caption>Table 4.1. Summary of offline benchmark presets bundled in FUSE <code>v0.9.0</code>.</caption>
             <thead>
               <tr>
                 <th scope="col">Preset identifier</th>
@@ -459,9 +459,9 @@ l."email" = r."email"</code></pre>
           </table>
         </div>
 
-        <h3>Empirical constrained-RAM scale baselines (<code>v0.8.0</code>)</h3>
+        <h3>Empirical constrained-RAM scale baselines (<code>v0.9.0</code>)</h3>
         <p>Measured directly with <code>tools/bench_10m_scale.py</code> on Windows x64 (16 logical CPUs, Python 3.12.10, DuckDB 1.5.6, Splink 5.0.0) exercising Stacks A–F: compound conjunctive ARCS RCNP meta-blocking with Parquet-spilled <code>SEMI JOIN</code> pruning (Stack A; Papadakis et al., 2014, 2016), Leiden CPM correlation clustering + k-Truss / 60-step Lanczos Fiedler / MaxST diagnostics (Stack D; Cohen, 2008; Wang &amp; Cheng, 2012; Traag et al., 2019), Hungarian incremental ID stability (Stack E; Kuhn, 1955), and Unary-FD MPD golden-record export (Stack F; Bohannon et al., 2005). Nothing is extrapolated across scales. On the financial linkage preset <code>transactions_origin_destination</code> (90,652 rows), adding tiered sentinel Jaro-Winkler memo levels (<code>0.92 / 0.85 / 0.75</code>) yields unsupervised Pairwise <code>F₁ = 0.9027</code>, Extended <code>B³ F₁ = 0.9725</code>, and <code>PR-AUC = 0.9050</code>.</p>
-        <div class="table-wrap" tabindex="0" role="region" aria-label="Empirical v0.8.0 scale benchmark measurements across 100k, 1M, and 10M synthetic rows">
+        <div class="table-wrap" tabindex="0" role="region" aria-label="Empirical v0.9.0 scale benchmark measurements across 100k, 1M, and 10M synthetic rows">
           <table class="data-table">
             <caption>Table 4.3. Direct empirical measurements recorded with <code>tools/bench_10m_scale.py</code> under explicit DuckDB RAM caps (Peak RSS budget <code>≤ 1.35×</code> cap).</caption>
             <thead>
@@ -739,7 +739,7 @@ l."email" = r."email"</code></pre>
 
   <footer class="site-footer">
     <div class="site-footer-inner">
-      <p><strong>FUSE v0.8.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
+      <p><strong>FUSE v0.9.0</strong> · Offline Desktop Entity-Resolution Workbench · Created by <strong>Reijel C. Agub</strong> (<code>@KingSSIBAL</code>) · Licensed under <code>GPL-3.0-or-later</code>.</p>
       <div class="site-footer-links">
         <a href="index.html">Paper &amp; Architecture</a>
         <a href="methodology.html">Statistical Methodology</a>
