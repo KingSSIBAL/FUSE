@@ -1,4 +1,5 @@
 import React from 'react';
+import { ErrorBoundary } from 'react-error-boundary';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { render, renderHook, act, waitFor, screen } from '@testing-library/react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
@@ -10,7 +11,7 @@ import { useJobProgressStore } from '@/state/useJobProgressStore';
 import { useJobStore } from '@/state/useJobStore';
 import { useReviewStore } from '@/state/useReviewStore';
 import { useUIStore } from '@/state/useUIStore';
-import { orvalFetch } from '@/api/client';
+import { orvalFetch, setActiveApiClient } from '@/api/client';
 import { EngineProvider, useEngine } from './EngineContext';
 
 type TauriListenCb = (ev: { payload: unknown }) => void;
@@ -330,6 +331,47 @@ describe('EngineContext provider binding, error guard, and newer-sidecar race (F
     await waitFor(() => {
       expect(screen.getByTestId('child-orval-state').textContent).toBe('ok:0');
     });
+  });
+});
+
+describe('EngineContext pure render derivation (W1B)', () => {
+  beforeEach(resetAll);
+  afterEach(resetAll);
+
+  it('does not leak activeApiClient during an uncommitted render phase and clears on unmount', async () => {
+    setActiveApiClient(null);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/health', () => HttpResponse.json(buildHealthResponse())),
+      http.get('http://127.0.0.1:8001/api/v1/outputs/tombstones', () =>
+        HttpResponse.json({ total: 0, items: [], drift_telemetry: null }),
+      ),
+    );
+    const ThrowOnOnlineRender = (): null => {
+      const { status } = useEngine();
+      if (status === 'online') throw new Error('Abort render before commit');
+      return null;
+    };
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    try {
+      const { unmount } = render(
+        <ErrorBoundary fallback={<div data-testid="render-aborted">aborted</div>}>
+          <QueryClientProvider client={qc}>
+            <EngineProvider>
+              <ThrowOnOnlineRender />
+            </EngineProvider>
+          </QueryClientProvider>
+        </ErrorBoundary>,
+      );
+      expect(await screen.findByTestId('render-aborted')).toBeInstanceOf(HTMLElement);
+      await expect(orvalFetch('/api/v1/outputs/tombstones', { method: 'GET' })).rejects.toThrow(
+        'Engine client not initialized',
+      );
+      unmount();
+    } finally {
+      errSpy.mockRestore();
+      setActiveApiClient(null);
+    }
   });
 
   it('throws when useEngine is called outside EngineProvider', () => {

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { act, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { axe } from 'vitest-axe';
 import { http, HttpResponse } from 'msw';
 import { open } from '@tauri-apps/plugin-dialog';
 import { isTauri } from '@tauri-apps/api/core';
@@ -500,6 +501,28 @@ describe('FilePickerIngest keyboard triggers and stale failure guards', () => {
     expect(errSpy).not.toHaveBeenCalled();
     expect(screen.getByText('stale_fail')).toBeInstanceOf(HTMLElement);
     expect(useUIStore.getState().projectMetadata?.hasSources).toBe(true);
+  });
+
+  it('renders dropzone as semantic button, activates via user keyboard Tab/Enter/Space, and passes vitest-axe', async () => {
+    const user = userEvent.setup();
+    seedProj('proj_a11y', { hasSources: false });
+    server.use(
+      http.get('*/api/v1/projects/config', () => HttpResponse.json(buildProjectConfig({ sources: [] }))),
+      mockDefaultPreview(),
+    );
+
+    const { container } = renderWithProviders(<FilePickerIngest />);
+    const dropzone = await screen.findByRole('button', { name: /Upload data files dropzone/i });
+    expect(dropzone.tagName).toBe('BUTTON');
+    expect(dropzone.getAttribute('type')).toBe('button');
+    expect(await axe(container)).toHaveNoViolations();
+
+    vi.mocked(open).mockResolvedValue(null);
+    dropzone.focus();
+    expect(document.activeElement).toBe(dropzone);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(open).toHaveBeenCalledTimes(2);
   });
 });
 

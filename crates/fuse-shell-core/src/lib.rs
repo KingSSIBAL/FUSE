@@ -21,12 +21,13 @@ pub use close_guard::{
 };
 pub use diagnostics::{
     build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, is_valid_diagnostics_zip_path,
-    ENGINE_LOG_TAIL_BYTES,
+    resolve_confined_diagnostics_output_path, ENGINE_LOG_TAIL_BYTES,
 };
 pub use paths::{
-    configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, resolve_data_dir,
-    resolve_env_or_config_dir, resolve_logs_dir, resolve_portable_data_dir,
-    resolve_portable_temp_dir, resolve_python_path, resolve_resources_dir, PORTABLE_FLAG_FILE,
+    configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, is_noninteractive,
+    parse_env_flag, resolve_data_dir, resolve_diagnostics_export_dir, resolve_env_or_config_dir,
+    resolve_logs_dir, resolve_portable_data_dir, resolve_portable_temp_dir, resolve_python_path,
+    resolve_resources_dir, DIAGNOSTICS_EXPORT_DIR_ENV, NONINTERACTIVE_ENV, PORTABLE_FLAG_FILE,
 };
 pub use sidecar_http::{
     cancel_and_drain_jobs, check_health, fetch_active_jobs, try_fetch_active_jobs, ActiveJobSummary,

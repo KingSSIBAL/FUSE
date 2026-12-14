@@ -1,5 +1,4 @@
 import { isTauri } from '@tauri-apps/api/core';
-import { save } from '@tauri-apps/plugin-dialog';
 import { commands } from '../bindings';
 import { showToast } from './toast';
 
@@ -332,20 +331,9 @@ export async function exportSupportBundle(): Promise<string | null> {
     return null;
   }
   try {
-    const picked = await save({
-      title: 'Export PII-Redacted Support Bundle',
-      defaultPath: `fuse-diagnostics-${new Date().toISOString().slice(
-        0,
-        10
-      )}.zip`,
-      filters: [{
-        name: 'ZIP Archive',
-        extensions: ['zip']
-      }]
-    });
-    if (!picked || typeof picked !== 'string') return null;
-    const res = await commands.exportDiagnosticsBundle(picked);
+    const res = await commands.exportDiagnosticsBundle(null);
     if (res.status === 'error') { showToast.error(`Failed to export support bundle: ${res.error}`); return null; }
+    if (!res.data) return null;
     showToast.success(`Exported PII-redacted support bundle to ${res.data}`);
     return res.data;
   } catch (err: unknown) {

@@ -100,6 +100,44 @@ pub fn parse_handshake_line(line: &str) -> Option<Result<ReadyPayload, Superviso
     })
 }
 
+/// Validate a parsed `FUSED_READY` handshake against the spawned child PID (and, in Windows
+/// debug builds where `.venv` launchers trampoline `python.exe`, the sidecar's Job Object PIDs).
+fn validate_handshake_payload(
+    payload: &ReadyPayload,
+    expected_pid: u32,
+    job_pids: Option<&[u32]>,
+) -> Result<(), SupervisorError> {
+    if payload.port == 0 {
+        return Err(SupervisorError::InvalidHandshake(
+            "sidecar reported port 0".to_string(),
+        ));
+    }
+    if payload.pid == 0 {
+        return Err(SupervisorError::InvalidHandshake(
+            "sidecar reported pid 0".to_string(),
+        ));
+    }
+    let pid_matches =
+        payload.pid == expected_pid || job_pids.is_some_and(|pids| pids.contains(&payload.pid));
+    if !pid_matches {
+        return Err(SupervisorError::InvalidHandshake(format!(
+            "sidecar reported pid {} which does not match spawned child pid {expected_pid}",
+            payload.pid
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(all(windows, debug_assertions))]
+fn query_debug_job_pids(job: Option<&win32job::Job>) -> Option<Vec<u32>> {
+    job.and_then(|j| j.query_process_id_list().ok())
+        .map(|pids| {
+            pids.into_iter()
+                .filter_map(|p| u32::try_from(p).ok())
+                .collect()
+        })
+}
+
 /// Sidecar supervisor managing child process lifecycle and RAII `win32job::Job` (`C-13`).
 pub struct Supervisor {
     pub endpoint: EngineEndpoint,
@@ -278,6 +316,8 @@ impl Supervisor {
 
         let endpoint = Self::await_handshake(
             &mut child,
+            #[cfg(all(windows, debug_assertions))]
+            Some(&job),
             &stdout_rx,
             &stderr_rx,
             &token,
@@ -303,6 +343,7 @@ impl Supervisor {
 
     fn await_handshake(
         child: &mut Child,
+        #[cfg(all(windows, debug_assertions))] job: Option<&win32job::Job>,
         stdout_rx: &Receiver<String>,
         stderr_rx: &Receiver<String>,
         token: &str,
@@ -324,6 +365,11 @@ impl Supervisor {
                 Ok(line) => {
                     if let Some(parsed) = parse_handshake_line(&line) {
                         let payload = parsed?;
+                        #[cfg(all(windows, debug_assertions))]
+                        let job_pids = query_debug_job_pids(job);
+                        #[cfg(not(all(windows, debug_assertions)))]
+                        let job_pids: Option<Vec<u32>> = None;
+                        validate_handshake_payload(&payload, child.id(), job_pids.as_deref())?;
                         return Ok(EngineEndpoint {
                             port: payload.port,
                             token: token.to_owned(),
@@ -439,6 +485,137 @@ mod tests {
             .spawn()?;
         kill_and_wait(&mut child);
         assert!(matches!(child.try_wait(), Ok(Some(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn validate_handshake_payload_rejects_zero_port_zero_pid_and_mismatched_pid() {
+        let zero_port = ReadyPayload {
+            port: 0,
+            pid: 4242,
+            version: "0.9.0".to_string(),
+        };
+        assert!(matches!(
+            validate_handshake_payload(&zero_port, 4242, None),
+            Err(SupervisorError::InvalidHandshake(msg)) if msg.contains("port 0")
+        ));
+
+        let zero_pid = ReadyPayload {
+            port: 8123,
+            pid: 0,
+            version: "0.9.0".to_string(),
+        };
+        assert!(matches!(
+            validate_handshake_payload(&zero_pid, 0, Some(&[0])),
+            Err(SupervisorError::InvalidHandshake(msg)) if msg.contains("pid 0")
+        ));
+
+        let mismatched = ReadyPayload {
+            port: 8123,
+            pid: 9999,
+            version: "0.9.0".to_string(),
+        };
+        assert!(matches!(
+            validate_handshake_payload(&mismatched, 4242, None),
+            Err(SupervisorError::InvalidHandshake(msg)) if msg.contains("9999") && msg.contains("4242")
+        ));
+        assert!(matches!(
+            validate_handshake_payload(&mismatched, 4242, Some(&[4242, 4243])),
+            Err(SupervisorError::InvalidHandshake(_))
+        ));
+
+        let matching = ReadyPayload {
+            port: 8123,
+            pid: 4242,
+            version: "0.9.0".to_string(),
+        };
+        assert!(validate_handshake_payload(&matching, 4242, None).is_ok());
+
+        let job_member = ReadyPayload {
+            port: 8123,
+            pid: 4243,
+            version: "0.9.0".to_string(),
+        };
+        assert!(validate_handshake_payload(&job_member, 4242, Some(&[4242, 4243])).is_ok());
+    }
+
+    #[test]
+    fn await_handshake_rejects_port_zero_and_mismatched_pid_and_accepts_child_pid(
+    ) -> Result<(), std::io::Error> {
+        #[cfg(windows)]
+        let mut child = Command::new("ping")
+            .args(["-n", "10", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        #[cfg(not(windows))]
+        let mut child = Command::new("sleep")
+            .arg("10")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+
+        let child_pid = child.id();
+        let (_err_tx, err_rx) = channel::<String>();
+
+        let (tx_zero, rx_zero) = channel::<String>();
+        let _ = tx_zero.send(format!(
+            r#"FUSED_READY {{"port": 0, "pid": {child_pid}, "version": "0.9.0"}}"#
+        ));
+        let res_zero = Supervisor::await_handshake(
+            &mut child,
+            #[cfg(all(windows, debug_assertions))]
+            None,
+            &rx_zero,
+            &err_rx,
+            "tok",
+            Duration::from_secs(1),
+            None,
+        );
+        assert!(matches!(
+            res_zero,
+            Err(SupervisorError::InvalidHandshake(ref msg)) if msg.contains("port 0")
+        ));
+
+        let wrong_pid = child_pid.saturating_add(1).max(1);
+        let (tx_bad_pid, rx_bad_pid) = channel::<String>();
+        let _ = tx_bad_pid.send(format!(
+            r#"FUSED_READY {{"port": 51234, "pid": {wrong_pid}, "version": "0.9.0"}}"#
+        ));
+        let res_bad_pid = Supervisor::await_handshake(
+            &mut child,
+            #[cfg(all(windows, debug_assertions))]
+            None,
+            &rx_bad_pid,
+            &err_rx,
+            "tok",
+            Duration::from_secs(1),
+            None,
+        );
+        assert!(matches!(
+            res_bad_pid,
+            Err(SupervisorError::InvalidHandshake(ref msg)) if msg.contains(&wrong_pid.to_string())
+        ));
+
+        let (tx_ok, rx_ok) = channel::<String>();
+        let _ = tx_ok.send(format!(
+            r#"FUSED_READY {{"port": 51234, "pid": {child_pid}, "version": "0.9.0"}}"#
+        ));
+        let res_ok = Supervisor::await_handshake(
+            &mut child,
+            #[cfg(all(windows, debug_assertions))]
+            None,
+            &rx_ok,
+            &err_rx,
+            "tok",
+            Duration::from_secs(1),
+            None,
+        );
+        kill_and_wait(&mut child);
+        let ep = res_ok.expect("matching child pid and nonzero port must succeed");
+        assert_eq!(ep.port, 51234);
+        assert_eq!(ep.pid, child_pid);
+        assert_eq!(ep.base_url, "http://127.0.0.1:51234/api/v1");
         Ok(())
     }
 }

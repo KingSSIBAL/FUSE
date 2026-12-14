@@ -155,6 +155,7 @@ export function spawnSecondInstanceWindows(
         FUSED_DATA_DIR: ctx.dataDir,
         WEBVIEW2_USER_DATA_FOLDER: ctx.webview2Dir,
         FUSE_RESOURCES_DIR: ctx.resourcesDir,
+        FUSE_NONINTERACTIVE: '1',
         CI: '1',
       },
     });

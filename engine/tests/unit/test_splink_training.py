@@ -10,6 +10,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
+import duckdb
 import pytest
 import splink.comparison_library as cl
 import sqlglot
@@ -24,8 +25,6 @@ from tests.conftest import capped_examples
 if TYPE_CHECKING:
     from collections.abc import Sequence
     from pathlib import Path
-
-    import duckdb
 
 
 def _pw_metrics(
@@ -2523,9 +2522,14 @@ def test_pr43_09_66_prior_recall_error_propagates_and_fallback_and_rsp(
     with pytest.raises(ValueError, match="recall must be at least"):
         training.estimate_probability_two_random_records_match(con, "pr43_09", "l.fn = r.fn", recall=0.5)
 
-    # PR43-66: fallback is 0.0001 on unexpected runtime failure
+    # W1B: unexpected runtime/schema errors propagate; only degenerate count errors fall back to 0.0001.
     monkeypatch.setattr(
         em_prior, "_run_prior_linker_estimate", lambda *_a, **_k: (_ for _ in ()).throw(RuntimeError("boom"))
+    )
+    with pytest.raises(RuntimeError, match="boom"):
+        training.estimate_probability_two_random_records_match(con, "pr43_09", "l.fn = r.fn")
+    monkeypatch.setattr(
+        em_prior, "_run_prior_linker_estimate", lambda *_a, **_k: (_ for _ in ()).throw(ZeroDivisionError("zero denom"))
     )
     assert training.estimate_probability_two_random_records_match(con, "pr43_09", "l.fn = r.fn") == pytest.approx(
         0.0001
@@ -3503,14 +3507,25 @@ def test_em_prior_validation_denom_and_error_fallbacks(
         1
     ] == pytest.approx(1.0 - 1e-9, abs=1e-15)
 
-    monkeypatch.setattr(
-        em_prior,
-        "_run_prior_linker_estimate",
-        lambda *_a, **_k: (_ for _ in ()).throw(ValueError("unrelated value error")),
-    )
-    assert training.estimate_probability_two_random_records_match(con, "p_two_pr", "l.fn = r.fn") == pytest.approx(
-        0.0001
-    )
+    monkeypatch.undo()
+    with pytest.raises(_compat.SplinkException, match="missing_col") as binder_exc:
+        training.estimate_probability_two_random_records_match(con, "p_two_pr", "l.missing_col = r.missing_col")
+    assert isinstance(binder_exc.value.__cause__, duckdb.BinderException)
+
+    for bug_exc in (TypeError("bad arg type"), ValueError("unrelated value error"), KeyError("missing")):
+        monkeypatch.setattr(
+            em_prior, "_run_prior_linker_estimate", lambda *_a, _e=bug_exc, **_k: (_ for _ in ()).throw(_e)
+        )
+        with pytest.raises(type(bug_exc)):
+            training.estimate_probability_two_random_records_match(con, "p_two_pr", "l.fn = r.fn")
+
+    for deg_exc in (ZeroDivisionError("zero pairs"), IndexError("empty records")):
+        monkeypatch.setattr(
+            em_prior, "_run_prior_linker_estimate", lambda *_a, _e=deg_exc, **_k: (_ for _ in ()).throw(_e)
+        )
+        assert training.estimate_probability_two_random_records_match(con, "p_two_pr", "l.fn = r.fn") == pytest.approx(
+            0.0001
+        )
 
     rule_obj = SimpleNamespace(sql_condition="1 = 0")
     monkeypatch.setattr(em_prior, "_resolve_prior_rules", lambda *_a, **_k: [rule_obj])

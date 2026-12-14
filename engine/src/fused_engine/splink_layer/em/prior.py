@@ -220,17 +220,15 @@ def estimate_probability_two_random_records_match(
     rules = _resolve_prior_rules(cols, {c.lower(): c for c in cols}, deterministic_matching_rules)
     if not rules:
         return 1e-9
+    if all(re.search(r"\b1\s*=\s*0\b", getattr(r, "sql_condition", None) or str(r)) for r in rules):
+        return 1e-9
     uc, tgt, lt = _build_prior_targets(con, table_name, cols, {c.lower(): c for c in cols}, kw, non_empty_map)
     lnk: Any = None
     try:
         lnk, est = _run_prior_linker_estimate(con, tgt, lt, uc, rules, recall, rsp)
         return est
-    except Exception as exc:
-        if isinstance(exc, ValueError) and "recall must be at least" in str(exc):
-            raise
-        if re.search(r"\b1\s*=\s*0\b", " ".join(getattr(r, "sql_condition", None) or str(r) for r in rules)):
-            return 1e-9
-        logger.warning("Prior estimation failed: %s; falling back to 0.0001", exc)
+    except (ZeroDivisionError, IndexError) as exc:
+        logger.warning("Prior estimation degenerate count (%s); falling back to 0.0001", exc)
         return 0.0001
     finally:
         _cleanup_prior_linker(con, lnk, table_name, input_tables)

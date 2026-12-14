@@ -1,7 +1,57 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { act, cleanup, fireEvent, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { axe } from 'vitest-axe';
+import type { AboutModalProps } from './AboutModal';
+import type { DocumentationDrawerProps } from './DocumentationDrawer';
+
+type ModalFaultMode = { pending: Promise<void> | null; error: Error | null };
+const modalFaults: Record<'docs' | 'about' | 'sql', ModalFaultMode> = {
+  docs: { pending: null, error: null },
+  about: { pending: null, error: null },
+  sql: { pending: null, error: null },
+};
+
+function suspendOn(promise: Promise<void>): never {
+  // React 18 Suspense catches thrown thenables; typed as Error for @typescript-eslint/only-throw-error.
+  throw promise as unknown as Error;
+}
+
+vi.mock('./DocumentationDrawer', async () => {
+  const actual = await vi.importActual<typeof import('./DocumentationDrawer')>('./DocumentationDrawer');
+  return {
+    ...actual,
+    default: (props: DocumentationDrawerProps) => {
+      if (modalFaults.docs.pending) suspendOn(modalFaults.docs.pending);
+      if (modalFaults.docs.error) throw modalFaults.docs.error;
+      return actual.default(props);
+    },
+  };
+});
+
+vi.mock('./AboutModal', async () => {
+  const actual = await vi.importActual<typeof import('./AboutModal')>('./AboutModal');
+  return {
+    ...actual,
+    default: (props: AboutModalProps) => {
+      if (modalFaults.about.pending) suspendOn(modalFaults.about.pending);
+      if (modalFaults.about.error) throw modalFaults.about.error;
+      return actual.default(props);
+    },
+  };
+});
+
+vi.mock('./SqlConsoleModal', async () => {
+  const actual = await vi.importActual<typeof import('./SqlConsoleModal')>('./SqlConsoleModal');
+  return {
+    ...actual,
+    default: () => {
+      if (modalFaults.sql.pending) suspendOn(modalFaults.sql.pending);
+      if (modalFaults.sql.error) throw modalFaults.sql.error;
+      return actual.default();
+    },
+  };
+});
 import { server } from '@/test/setup';
 import {
   buildPagedJobsResponse,
@@ -19,6 +69,9 @@ import App from '@/App';
 import pkg from '../../../package.json';
 
 function setupShellEnv(): void {
+  modalFaults.docs = { pending: null, error: null };
+  modalFaults.about = { pending: null, error: null };
+  modalFaults.sql = { pending: null, error: null };
   localStorage.removeItem('fuse_intro_completed');
   localStorage.removeItem('fuse_reviewer_name');
   document.documentElement.classList.remove('reduce-motion', 'dark', 'light');
@@ -540,4 +593,107 @@ describe('TopBar, DocumentationDrawer & AboutModal navigation', () => {
     expect(reviewGuide.getAttribute('data-highlighted')).toBe('true');
     expect(screen.queryByText('Creator & lead engineer · Copyright © 2026 Reijel C. Agub')).toBeNull();
   });
+});
+
+describe('AppShell skip link, main landmark, and lazy modal boundaries', () => {
+  beforeEach(setupShellEnv);
+  afterEach(teardownShellEnv);
+
+  it('provides a focusable Skip to main content link targeting #main-content landmark and passes vitest-axe', async () => {
+    const { container } = renderWithProviders(
+      <AppShell>
+        <div>Accessible Stage Content</div>
+      </AppShell>,
+    );
+
+    const skipLink = screen.getByRole('link', { name: 'Skip to main content' });
+    expect(skipLink.getAttribute('href')).toBe('#main-content');
+    expect(skipLink.className).toContain('sr-only');
+    expect(skipLink.className).toContain('focus:not-sr-only');
+
+    const main = screen.getByRole('main');
+    expect(main.id).toBe('main-content');
+    expect(main.getAttribute('tabindex')).toBe('-1');
+
+    act(() => {
+      skipLink.focus();
+    });
+    expect(document.activeElement).toBe(skipLink);
+    expect(await axe(container)).toHaveNoViolations();
+  });
+
+  it('renders accessible non-null Suspense fallback while lazy modal resolves', async () => {
+    let resolveDocs!: () => void;
+    modalFaults.docs.pending = new Promise<void>((r) => {
+      resolveDocs = r;
+    });
+
+    renderWithProviders(
+      <AppShell>
+        <div>Stage Body Intact</div>
+      </AppShell>,
+    );
+
+    act(() => {
+      useUIStore.getState().openModal('docs');
+    });
+    const loadingStatus = await screen.findByRole('status', { name: 'Loading Documentation' });
+    expect(loadingStatus.getAttribute('aria-live')).toBe('polite');
+    expect(loadingStatus.textContent).toContain('Loading Documentation');
+
+    modalFaults.docs.pending = null;
+    await act(async () => {
+      resolveDocs();
+    });
+    expect(await screen.findByRole('region', { name: 'Offline documentation and glossary' })).toBeInstanceOf(HTMLElement);
+  }, 25_000);
+
+  it('catches lazy modal errors in modal ErrorBoundary and recovers via Retry and Close', async () => {
+    const user = userEvent.setup();
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const EngineContext = await import('@/context/EngineContext');
+    const engineSpy = vi.spyOn(EngineContext, 'useEngine').mockReturnValue({
+      status: 'online',
+      endpoint: { port: 8001, token: 'tok', baseUrl: 'http://127.0.0.1:8001/api/v1', version: '0.9.0' },
+      client: null,
+      error: null,
+      retryConnect: vi.fn(async () => {}),
+      isTauriMode: false,
+    });
+
+    try {
+      const { container } = renderWithProviders(
+        <AppShell>
+          <div>Stage Body Intact</div>
+        </AppShell>,
+      );
+
+      modalFaults.about.error = new Error('About modal failed');
+      act(() => {
+        useUIStore.getState().openModal('about');
+      });
+      const aboutAlert = await screen.findByRole('alert');
+      expect(aboutAlert.textContent).toContain('About modal failed');
+      expect(screen.getByText('Stage Body Intact')).toBeInstanceOf(HTMLElement);
+      expect(await axe(container)).toHaveNoViolations();
+
+      modalFaults.about.error = null;
+      await user.click(screen.getByRole('button', { name: 'Retry' }));
+      expect(await screen.findByText('Reijel C. Agub')).toBeInstanceOf(HTMLElement);
+
+      modalFaults.sql.error = new Error('SQL console failed');
+      act(() => {
+        useUIStore.getState().openModal('sql_console');
+      });
+      expect((await screen.findByRole('alert')).textContent).toContain('SQL console failed');
+      await user.click(screen.getByRole('button', { name: 'Close' }));
+      await waitFor(() => {
+        expect(useUIStore.getState().activeModal).toBeNull();
+      });
+      expect(screen.getByText('Stage Body Intact')).toBeInstanceOf(HTMLElement);
+    } finally {
+      engineSpy.mockRestore();
+      errSpy.mockRestore();
+    }
+  }, 25_000);
 });

@@ -18,15 +18,16 @@ pub use close_guard::{
 };
 pub use diagnostics::{
     build_diagnostics_bundle, build_diagnostics_bundle_with_timeout, is_valid_diagnostics_zip_path,
-    ENGINE_LOG_TAIL_BYTES,
+    resolve_confined_diagnostics_output_path, ENGINE_LOG_TAIL_BYTES,
 };
 #[cfg(feature = "ts-export")]
 pub use ipc::export_ts_bindings;
 pub use ipc::{export_diagnostics_bundle, get_engine_endpoint, restart_engine, specta_builder};
 pub use paths::{
-    configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, resolve_data_dir,
-    resolve_env_or_config_dir, resolve_logs_dir, resolve_portable_data_dir,
-    resolve_portable_temp_dir, resolve_python_path, resolve_resources_dir, PORTABLE_FLAG_FILE,
+    configure_webview2_env, detect_portable_root, find_drop_in_webview2_dir, is_noninteractive,
+    parse_env_flag, resolve_data_dir, resolve_diagnostics_export_dir, resolve_env_or_config_dir,
+    resolve_logs_dir, resolve_portable_data_dir, resolve_portable_temp_dir, resolve_python_path,
+    resolve_resources_dir, DIAGNOSTICS_EXPORT_DIR_ENV, NONINTERACTIVE_ENV, PORTABLE_FLAG_FILE,
 };
 pub use sidecar_http::{
     cancel_and_drain_jobs, fetch_active_jobs, try_fetch_active_jobs, ActiveJobSummary,
@@ -130,7 +131,7 @@ pub fn run() {
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 let app_for_dialog = window.app_handle().clone();
                 handle_close_requested(window, api, &close_guard, move |jobs| {
-                    if std::env::var_os("CI").is_some() {
+                    if is_noninteractive() {
                         return true;
                     }
                     let summary = jobs
@@ -168,7 +169,7 @@ pub fn run() {
                     "Failed to initialize FUSE engine",
                     &err,
                 );
-                if std::env::var_os("CI").is_none() {
+                if !is_noninteractive() {
                     tauri_plugin_dialog::DialogExt::dialog(app)
                         .message(format!("FUSE failed to start the Python engine:\n\n{err}"))
                         .title("FUSE Startup Error")

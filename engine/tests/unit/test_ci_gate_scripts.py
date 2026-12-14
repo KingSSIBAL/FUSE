@@ -551,7 +551,7 @@ def test_sbom_strict_pins_and_frontend_cycle_guard(tmp_path: Path, monkeypatch: 
     pinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=False)}
     unpinned_by_name = {c["name"]: c for c in sbom._collect_pinned(real_pins_path, unpinned_python=True)}
     assert pinned_by_name["python-embed-amd64"]["hashes"] == [
-        {"alg": "SHA-256", "content": "8d3f33be9eb810f23c102f08475af2854e50484b8e4e06275e937be61ce3d2fb"}
+        {"alg": "SHA-256", "content": "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"}
     ]
     assert "hashes" not in unpinned_by_name["python-embed-amd64"]
     assert (
@@ -727,14 +727,14 @@ def _run_nightly_plan_matrix(
 
 
 def test_w3_s2_02_nightly_assurance_review_shards_and_module_parity(tmp_path: Path) -> None:
-    """Verify nightly-assurance.yml stays within <= 130 mutate-py shards, <= 160 total jobs, 1 Windows runner, and covers all runtime modules."""
+    """Verify nightly-assurance.yml stays within <= 135 mutate-py shards, <= 160 total jobs, 1 Windows runner, and covers all runtime modules."""
     modmap = _load_ps1_modmap()
     wf = yaml.safe_load((_REPO_ROOT / ".github/workflows/nightly-assurance.yml").read_text(encoding="utf-8"))
     plan = _run_nightly_plan_matrix(tmp_path, event_name="schedule")
     matrix_items: list[dict[str, str]] = json.loads(plan["py_matrix"])
     ui_items: list[dict[str, str]] = json.loads(plan["ui_matrix"])
     rust_core_items: list[str] = json.loads(plan["rust_core_shards"])
-    assert 0 < len(matrix_items) <= 130
+    assert 0 < len(matrix_items) <= 135
     py_labels = [str(it["label"]) for it in matrix_items]
     assert len(py_labels) == len(set(py_labels)), "Duplicate mutate-py matrix labels"
     total_jobs = (

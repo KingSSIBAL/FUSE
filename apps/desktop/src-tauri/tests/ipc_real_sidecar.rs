@@ -252,6 +252,8 @@ fn test_ipc_real_sidecar_export_diagnostics_bundle_with_open_project_and_jobs() 
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", repo_resources_dir());
+        let _ni_g = EnvVarGuard::set("FUSE_NONINTERACTIVE", "1");
+        let _exp_unset = EnvVarGuard::remove("FUSE_DIAGNOSTICS_EXPORT_DIR");
         ensure_test_exe_resources_linked()?;
         let Some(real_py) = require_real_sidecar_python()? else {
             return Ok(());
@@ -370,6 +372,8 @@ fn test_ipc_real_sidecar_mid_session_kill_restart_and_watchdog_recovery() -> Tes
         let _log_g = EnvVarGuard::set("FUSE_LOG_DIR", &logs_dir);
         let _data_g = EnvVarGuard::set("FUSED_DATA_DIR", &data_dir);
         let _res_g = EnvVarGuard::set("FUSE_RESOURCES_DIR", repo_resources_dir());
+        let _ni_g = EnvVarGuard::set("FUSE_NONINTERACTIVE", "1");
+        let _exp_unset = EnvVarGuard::remove("FUSE_DIAGNOSTICS_EXPORT_DIR");
         ensure_test_exe_resources_linked()?;
         let Some(real_py) = require_real_sidecar_python()? else {
             return Ok(());

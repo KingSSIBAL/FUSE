@@ -8,6 +8,7 @@ import threading
 import time
 from typing import TYPE_CHECKING, Any, Literal
 
+import duckdb
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import text
 from sqlglot import exp
@@ -49,9 +50,12 @@ from fused_engine.sqlutil import (
     explain_prefix,
     fetch_arrow_page,
     is_explain_analyze,
+    register_sql_macros,
     resolve_resources_dir,
+    sql_str,
     validate_read_only_sql,
 )
+from fused_engine.storage.duckdb_runtime import load_bundled_extensions
 from fused_engine.storage.store import ProjectStore
 
 if TYPE_CHECKING:
@@ -382,6 +386,62 @@ def _build_bounded_query_sql(clean_sql: str, st: exp.Expression, limit: int, off
     return clean_sql
 
 
+def _mount_console_views(dst_con: duckdb.DuckDBPyConnection, views: list[tuple[str, str]]) -> None:
+    pending = views
+    while pending:
+        next_pending: list[tuple[str, str]] = []
+        for vname, vsql in pending:
+            try:
+                dst_con.execute(vsql)
+            except duckdb.Error:
+                next_pending.append((vname, vsql))
+        if len(next_pending) == len(pending):
+            logger.warning("Skipping SQL Console views that failed to mount: %s", [v for v, _ in next_pending])
+            return
+        pending = next_pending
+
+
+def _copy_store_relations(src_cur: DuckCon, dst_con: duckdb.DuckDBPyConnection) -> None:
+    tables = src_cur.execute(
+        "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main' AND table_type = 'BASE TABLE'"
+    ).fetchall()
+    for (tname,) in tables:
+        name = str(tname)
+        if name.startswith(("__splink__", "__fuse_tmp_")):
+            continue
+        try:
+            dst_con.register(name, src_cur.table(name).to_arrow_table())
+        except duckdb.Error as exc:
+            logger.warning("Skipping SQL Console base table %s that failed to snapshot: %s", name, exc)
+    rows = src_cur.execute(
+        "SELECT view_name, sql FROM duckdb_views() WHERE schema_name = 'main' AND NOT internal"
+    ).fetchall()
+    _mount_console_views(dst_con, [(str(vname), str(vsql)) for vname, vsql in rows if vsql])
+
+
+def _open_readonly_console_connection(store: ProjectStore) -> duckdb.DuckDBPyConnection:
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("PRAGMA autoinstall_known_extensions=false;")
+        con.execute("PRAGMA autoload_known_extensions=false;")
+        load_bundled_extensions(con)
+        store.apply_governor_limits(con)
+        con.execute("SET allow_community_extensions = false;")
+        with contextlib.suppress(Exception):
+            register_sql_macros(con)
+        with contextlib.closing(store.get_duckdb_cursor()) as src_cur:
+            _copy_store_relations(src_cur, con)
+        if not store.in_memory:
+            con.execute(f"SET allowed_directories = [{sql_str(store.project_dir.resolve())}];")
+        con.execute("SET enable_external_access = false;")
+        con.execute("SET lock_configuration = true;")
+    except Exception:
+        with contextlib.suppress(Exception):
+            con.close()
+        raise
+    return con
+
+
 @router.post(
     "/queries/execute", response_model=QueryExecuteResponse, response_class=CustomORJSONResponse, tags=["Queries"]
 )
@@ -397,5 +457,7 @@ def execute_query(req: QueryExecuteRequest, store: ProjectStore = Depends(get_cu
             str(exc),
             "Only read-only SELECT expressions and approved macros are permitted.",
         ) from exc
-    columns, rows, duration_ms = _run_duckdb_query_with_timeout(store.get_duckdb_cursor(), exec_sql, req.timeout_s)
+    columns, rows, duration_ms = _run_duckdb_query_with_timeout(
+        _open_readonly_console_connection(store), exec_sql, req.timeout_s
+    )
     return QueryExecuteResponse(columns=columns, rows=rows, row_count=len(rows), duration_ms=round(duration_ms, 2))

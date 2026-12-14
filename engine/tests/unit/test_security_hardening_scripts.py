@@ -105,6 +105,19 @@ def test_smoke_readonly_ntfs_does_not_inject_pythondontwritebytecode_for_desktop
     assert '$AppPsi.EnvironmentVariables.Remove("PYTHONDONTWRITEBYTECODE")' in src
 
 
+def test_smoke_readonly_ntfs_applies_explicit_write_deny_ace_without_synchronize() -> None:
+    """smoke_readonly_ntfs.ps1 denies write/delete-child ACEs without SYNCHRONIZE and removes deny ACE first in finally."""
+    src = (_REPO_ROOT / "tools/smoke_readonly_ntfs.ps1").read_text(encoding="utf-8")
+    assert '/deny "*${UserSid}:(OI)(CI)(WD,AD,WEA,WA,DC)"' in src
+    assert '/deny "*${UserSid}:(OI)(CI)(W)"' not in src
+    assert "(& icacls.exe $InstallDir | Out-String).Trim()" in src
+    finally_block = src.split("finally {", 1)[1]
+    remove_idx = finally_block.index('/remove:d "*$UserSid" /T /C /Q')
+    inherit_idx = finally_block.index("/inheritance:e /C /Q")
+    reset_idx = finally_block.index("/reset /T /C /Q")
+    assert remove_idx < inherit_idx < reset_idx
+
+
 def test_build_installers_ps1_hardens_msiexec_invocation() -> None:
     """build_installers.ps1 resolves msiexec.exe from SystemDirectory and avoids fragile backtick-quoted array args."""
     src = (_REPO_ROOT / "tools/build_installers.ps1").read_text(encoding="utf-8")
