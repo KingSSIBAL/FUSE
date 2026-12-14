@@ -4,6 +4,7 @@ import { useJobProgressStore } from './useJobProgressStore';
 import { useJobStore } from './useJobStore';
 import {
   useReviewStore,
+  initActiveProjectWatcher,
   generatePairKey,
   derivePairsFromRecordIds,
   formatTicketRecordId,
@@ -448,5 +449,139 @@ describe('useReviewStore fast-check properties: resolveRoundStabilization', () =
       ),
       { numRuns: 150 },
     );
+  });
+});
+
+describe('useReviewStore: watcher idempotence, roundResumeByKey & clearRoundResumeState', () => {
+  beforeEach(resetStores);
+
+  it('keeps watcher singleton and ignores non-project UI store updates', () => {
+    useUIStore.getState().setSelectedProject('proj_watch');
+    expect(initActiveProjectWatcher()).toBeUndefined();
+    useReviewStore.setState({ activeProjectId: 'manual_override' });
+    useUIStore.getState().setSidebarCollapsed(true);
+    expect(useReviewStore.getState().activeProjectId).toBe('manual_override');
+  });
+
+  it('initializes, prunes, and clears roundResumeByKey entries accurately', () => {
+    const rs = useReviewStore.getState();
+    rs.setRoundResumeState(':null', { resumedIdx: 1 });
+    rs.setRoundResumeState('fresh', { resumedIdx: 4 });
+    expect(useReviewStore.getState().roundResumeByKey['fresh']).toEqual({
+      resumedIdx: 4,
+      priorLabeled: null,
+      decidedIdx: null,
+    });
+
+    rs.setActiveRound('r1', 'ls1', ['default:1:default:2']);
+    expect(useReviewStore.getState().roundResumeByKey[':null']).toEqual({
+      resumedIdx: 1,
+      priorLabeled: null,
+      decidedIdx: null,
+    });
+
+    rs.setRoundResumeState('proj:r1', { resumedIdx: 3, priorLabeled: 1, decidedIdx: [0] });
+    rs.setRoundResumeState('other_key', { resumedIdx: 2, priorLabeled: 1, decidedIdx: [1] });
+    rs.setActiveRound('r1', 'ls1', ['default:1:default:2']);
+    expect(useReviewStore.getState().roundResumeByKey['proj:r1']).toBeDefined();
+
+    rs.setActiveRound('r2', 'ls1', ['default:1:default:2']);
+    expect(useReviewStore.getState().roundResumeByKey['proj:r1']).toBeUndefined();
+    expect(useReviewStore.getState().roundResumeByKey['other_key']).toBeDefined();
+
+    const refBefore = useReviewStore.getState().roundResumeByKey;
+    rs.clearRoundResumeState('missing_key');
+    expect(useReviewStore.getState().roundResumeByKey).toBe(refBefore);
+
+    rs.clearRoundResumeState('other_key');
+    expect(useReviewStore.getState().roundResumeByKey).toEqual({
+      ':null': { resumedIdx: 1, priorLabeled: null, decidedIdx: null },
+      fresh: { resumedIdx: 4, priorLabeled: null, decidedIdx: null },
+    });
+
+    rs.clearRoundResumeState();
+    expect(useReviewStore.getState().roundResumeByKey).toEqual({});
+  });
+});
+
+describe('useReviewStore: retryFailedSubmissions stale epoch, project, status & seq guards', () => {
+  beforeEach(resetStores);
+
+  it('aborts retry on epoch bump alone without resetting activeProjectId', async () => {
+    const p1 = { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default' };
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default' };
+    const e1 = useReviewStore.getState().recordDecision(p1, 'match');
+    const e2 = useReviewStore.getState().recordDecision(p2, 'match');
+    const pk1 = generatePairKey('1', '2');
+    useReviewStore.getState().markSubmissionFailed(pk1, 'err1', e1.timestamp);
+    useReviewStore.getState().markSubmissionFailed(generatePairKey('3', '4'), 'err2', e2.timestamp);
+
+    const seen: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      seen.push(entry.uid_l);
+      useUIStore.getState().resetUIStore();
+      throw new Error('epoch_boom');
+    });
+    expect(seen).toEqual(['1']);
+    expect(useReviewStore.getState().pendingSubmissions[pk1]?.retryCount).toBe(1);
+    expect(useReviewStore.getState().submissionErrors).toHaveLength(2);
+    expect(useReviewStore.getState().isPersisting).toBe(true);
+  });
+
+  it('aborts retry on activeProjectId change alone and skips non-failed items or stale seq', async () => {
+    const p1 = { uid_l: '1', uid_r: '2', src_l: 'default', src_r: 'default' };
+    const p2 = { uid_l: '3', uid_r: '4', src_l: 'default', src_r: 'default' };
+    const pk1 = generatePairKey('1', '2');
+    const pk2 = generatePairKey('3', '4');
+
+    const failBoth = (): void => {
+      const e1 = useReviewStore.getState().recordDecision(p1, 'match');
+      const e2 = useReviewStore.getState().recordDecision(p2, 'match');
+      useReviewStore.getState().markSubmissionFailed(pk1, 'e1', e1.timestamp);
+      useReviewStore.getState().markSubmissionFailed(pk2, 'e2', e2.timestamp);
+    };
+
+    failBoth();
+    const seenResolve: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      seenResolve.push(entry.uid_l);
+      useReviewStore.setState({ activeProjectId: 'proj_changed_a' });
+    });
+    expect(seenResolve).toEqual(['1']);
+    expect(useReviewStore.getState().isPersisting).toBe(true);
+
+    resetStores();
+    failBoth();
+    const seenStatus: string[] = [];
+    await useReviewStore.getState().retryFailedSubmissions(async (entry) => {
+      seenStatus.push(entry.uid_l);
+      useReviewStore.setState((s) => ({
+        pendingSubmissions: { ...s.pendingSubmissions, [pk2]: { ...s.pendingSubmissions[pk2]!, status: 'pending' } },
+      }));
+    });
+    expect(seenStatus).toEqual(['1']);
+
+    resetStores();
+    const e1 = useReviewStore.getState().recordDecision(p1, 'match');
+    useReviewStore.getState().markSubmissionFailed(pk1, 'e1', e1.timestamp);
+    let releaseFirst!: () => void;
+    let releaseSecond!: () => void;
+    const run1 = useReviewStore.getState().retryFailedSubmissions(
+      () => new Promise<void>((r) => {
+        releaseFirst = r;
+      }),
+    );
+    useReviewStore.setState({ isPersisting: false });
+    const run2 = useReviewStore.getState().retryFailedSubmissions(
+      () => new Promise<void>((r) => {
+        releaseSecond = r;
+      }),
+    );
+    releaseFirst();
+    await run1;
+    expect(useReviewStore.getState().isPersisting).toBe(true);
+    releaseSecond();
+    await run2;
+    expect(useReviewStore.getState().isPersisting).toBe(false);
   });
 });
