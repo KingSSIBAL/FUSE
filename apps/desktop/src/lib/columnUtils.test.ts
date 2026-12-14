@@ -318,3 +318,94 @@ describe('useProjectColumns discovery fallback and error propagation', () => {
     });
   });
 });
+
+describe('columnUtils mutation edge cases', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    registerProjectIdGetter(() => null);
+  });
+
+  it('safely handles null staleHandler without throwing', () => {
+    registerStaleHandler(null as unknown as Parameters<typeof registerStaleHandler>[0]);
+    expect(() => markDownstreamStale('normalize', 'no-op')).not.toThrow();
+  });
+
+  it('safely handles null projectIdGetter in useProjectColumns when projectId is omitted', () => {
+    registerProjectIdGetter(null as unknown as () => string | null);
+    expect(getRegisteredProjectId()).toBeUndefined();
+    const client = new ApiClient(ENDPOINT);
+    const { wrapper } = makeWrapper();
+    const { result } = renderHook(() => useProjectColumns(client), { wrapper });
+    expect(result.current).toEqual([]);
+  });
+
+  it('handles missing sources/tables/columns payloads, empty source names, standalone src_ tables, and schema failure', async () => {
+    const client = new ApiClient(ENDPOINT);
+    const { wrapper } = makeWrapper();
+    const schemaCalls: string[] = [];
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/projects/config', () =>
+        HttpResponse.json({ sources: [{ name: '', columns: ['alpha'] }] }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/tables', () =>
+        HttpResponse.json({ tables: [{ name: 'src_solo' }, { name: 'broken_tbl' }] }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/tables/:tableName/schema', ({ params }) => {
+        const tbl = String(params.tableName);
+        schemaCalls.push(tbl);
+        if (tbl === 'src_solo') return HttpResponse.json({ table_name: tbl });
+        return new HttpResponse(null, { status: 500 });
+      }),
+    );
+
+    const { result } = renderHook(() => useProjectColumns(client, false, 'p_edges'), { wrapper });
+    await waitFor(() => expect(result.current).toEqual(['alpha']));
+    expect(schemaCalls.sort()).toEqual(['broken_tbl', 'src_solo']);
+  });
+
+  it('handles empty config and tables objects without probing default', async () => {
+    const client = new ApiClient(ENDPOINT);
+    const { wrapper } = makeWrapper();
+    const schemaCalls: string[] = [];
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/projects/config', () => HttpResponse.json({})),
+      http.get('http://127.0.0.1:8001/api/v1/tables', () => HttpResponse.json({})),
+      http.get('http://127.0.0.1:8001/api/v1/tables/:tableName/schema', ({ params }) => {
+        schemaCalls.push(String(params.tableName));
+        return HttpResponse.json({ columns: [] });
+      }),
+    );
+
+    const { result } = renderHook(() => useProjectColumns(client, false, 'p_empty_objs'), { wrapper });
+    await waitFor(() => expect(result.current).toEqual([]));
+    expect(schemaCalls).toEqual([]);
+  });
+
+  it('propagates the underlying ApiError from failed discovery instead of generic fallback error', async () => {
+    const client = new ApiClient(ENDPOINT);
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      React.createElement(QueryClientProvider, { client: qc }, children);
+
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/projects/config', () =>
+        HttpResponse.json({ title: 'ConfigDown', detail: 'cfg fail' }, { status: 503 }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/tables', () =>
+        HttpResponse.json({ title: 'TablesDown', detail: 'tbl fail' }, { status: 503 }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/tables/default/schema', () =>
+        HttpResponse.json({ title: 'SchemaDown', detail: 'unique schema err' }, { status: 503 }),
+      ),
+    );
+
+    renderHook(() => useProjectColumns(client, false, 'p_err_prop'), { wrapper });
+    await waitFor(() => {
+      const state = qc.getQueryState(getProjectColumnsQueryKey('p_err_prop', false));
+      expect(state?.status).toBe('error');
+      expect(state?.error?.message).toContain('unique schema err');
+    });
+  });
+});

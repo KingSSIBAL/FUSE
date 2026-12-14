@@ -8,6 +8,7 @@ import { useJobProgressStore } from './useJobProgressStore';
 import { useJobStore } from './useJobStore';
 import { useReviewStore, generatePairKey } from './useReviewStore';
 import { useUIStore, persistLinkModeChange, persistSeedChange, setActiveQueryClient } from './useUIStore';
+import { closeActiveWorkspace, isProjectScopedQueryKey } from './workspacePersistence';
 
 function resetStores(): void {
   useJobProgressStore.getState().resetProgress();
@@ -181,5 +182,213 @@ describe('workspacePersistence: cross-store project races (F-065, F-066, F-088)'
     const clearWait = waitForJob(dummyClient, 'job_clear_wait', () => false, 60_000);
     useJobStore.getState().clearJobs();
     await expect(clearWait).resolves.toBeUndefined();
+  });
+});
+
+function setupWorkspacePersistenceMutTest(): void {
+  resetStores();
+  vi.spyOn(showToast, 'success').mockReturnValue('ok');
+  vi.spyOn(showToast, 'error').mockReturnValue('err');
+  vi.spyOn(showToast, 'problem').mockReturnValue('err');
+  vi.spyOn(showToast, 'info').mockReturnValue('info');
+  useUIStore.getState().setSelectedProject('proj_mut', {
+    id: 'proj_mut',
+    name: 'Proj Mut',
+    path: 'C:/proj_mut',
+    linkMode: 'dedupe_only',
+    seed: 42,
+    activeModelVersion: 1,
+    isModelApplied: true,
+    hasSources: true,
+    isProfiled: true,
+    isNormalized: true,
+    hasModel: true,
+    hasPredictions: true,
+    hasClusters: true,
+    labelCount: 0,
+  });
+  useUIStore.getState().setStageStatus('matching', 'done');
+  useUIStore.getState().setStageStatus('review', 'done');
+  useUIStore.getState().setStageStatus('outputs', 'done');
+}
+
+describe('workspacePersistence mutation-killing key & offline edge cases', () => {
+  beforeEach(setupWorkspacePersistenceMutTest);
+
+  afterEach(() => {
+    setActiveQueryClient(null);
+    vi.restoreAllMocks();
+  });
+
+  it('covers all isProjectScopedQueryKey branches', () => {
+    expect(isProjectScopedQueryKey([123])).toBe(false);
+    expect(isProjectScopedQueryKey(['system', 'info'])).toBe(false);
+    expect(isProjectScopedQueryKey(['projects', 'list'])).toBe(false);
+    expect(isProjectScopedQueryKey(['projects', 'config'])).toBe(true);
+    expect(isProjectScopedQueryKey(['jobs', '1'])).toBe(true);
+    expect(isProjectScopedQueryKey(['/api/v1/tables'])).toBe(true);
+    expect(isProjectScopedQueryKey(['/api/v1/health'])).toBe(false);
+    expect(isProjectScopedQueryKey(['custom', '/api/v1/tables'])).toBe(true);
+    expect(isProjectScopedQueryKey(['custom', '/api/v1/health'])).toBe(false);
+    expect(isProjectScopedQueryKey(['custom', 'not-api'])).toBe(false);
+    expect(isProjectScopedQueryKey(['custom', 99])).toBe(false);
+    expect(isProjectScopedQueryKey(['/api/v1/'])).toBe(true);
+    expect(isProjectScopedQueryKey(['foo/api/v1/'])).toBe(false);
+  });
+
+  it('closeActiveWorkspace cancels only project-scoped queries and resets review store', async () => {
+    const qc = new QueryClient();
+    qc.setQueryData(['jobs'], 1);
+    qc.setQueryData(['system'], 2);
+    const jobsQuery = qc.getQueryCache().find({ queryKey: ['jobs'] });
+    const sysQuery = qc.getQueryCache().find({ queryKey: ['system'] });
+    const cancelSpy = vi.spyOn(qc, 'cancelQueries');
+    const resetReviewSpy = vi.spyOn(useReviewStore.getState(), 'resetReviewStore');
+
+    const ok = await closeActiveWorkspace(null, qc);
+    expect(ok).toBe(true);
+    expect(resetReviewSpy).toHaveBeenCalledTimes(1);
+    const pred = cancelSpy.mock.calls[0]?.[0]?.predicate;
+    expect(jobsQuery).toBeDefined();
+    expect(sysQuery).toBeDefined();
+    if (jobsQuery && sysQuery) {
+      expect(pred?.(jobsQuery)).toBe(true);
+      expect(pred?.(sysQuery)).toBe(false);
+    }
+    expect(qc.getQueryData(['jobs'])).toBeUndefined();
+    expect(qc.getQueryData(['system'])).toBe(2);
+  });
+
+  it('handles offline (client === null) persistLinkModeChange and persistSeedChange and null projectMetadata', async () => {
+    await persistLinkModeChange(null, 'link_only', null);
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
+    expect(useUIStore.getState().stageStatuses.matching.status).toBe('stale');
+
+    await persistSeedChange(null, 99, null);
+    expect(useUIStore.getState().projectMetadata?.seed).toBe(99);
+
+    useUIStore.setState({ projectMetadata: null });
+    const failingClient = mockReqClient(() => Promise.reject(new Error('boom')));
+    await persistLinkModeChange(failingClient, 'link_and_dedupe', null);
+    expect(useUIStore.getState().projectMetadata).toBeNull();
+    await persistSeedChange(failingClient, 77, null);
+    expect(useUIStore.getState().projectMetadata).toBeNull();
+  });
+});
+
+describe('workspacePersistence mutation-killing race & rollback cases', () => {
+  beforeEach(setupWorkspacePersistenceMutTest);
+
+  afterEach(() => {
+    setActiveQueryClient(null);
+    vi.restoreAllMocks();
+  });
+
+  it('handles req1 succeeding while req2 in-flight then req2 failing (rolls back to req1 baseline and invalidates)', async () => {
+    const qc = new QueryClient();
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+    let res1!: (v: unknown) => void;
+    let rej2!: (e: Error) => void;
+
+    const p1 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { res1 = r; })), 'link_only', qc);
+    const p2 = persistLinkModeChange(mockReqClient(() => new Promise((_, j) => { rej2 = j; })), 'link_and_dedupe', qc);
+
+    res1({ ok: true });
+    await p1;
+    expect(invSpy).not.toHaveBeenCalled();
+
+    rej2(new Error('req2 failed'));
+    await p2;
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
+    expect(invSpy).toHaveBeenCalled();
+  });
+
+  it('handles out-of-order success: req2 resolves before req1 (req1 does not overwrite req2)', async () => {
+    const qc = new QueryClient();
+    let res1!: (v: unknown) => void;
+    let res2!: (v: unknown) => void;
+
+    const p1 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { res1 = r; })), 'link_only', qc);
+    const p2 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { res2 = r; })), 'link_and_dedupe', qc);
+
+    res2({ ok: true });
+    await p2;
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_and_dedupe');
+
+    res1({ ok: true });
+    await p1;
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_and_dedupe');
+  });
+
+  it('ignores stale completion after workspace switch to same project id (epoch change) and clears baseline when inFlight returns to 0', async () => {
+    const qc = new QueryClient();
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+    let res1!: (v: unknown) => void;
+
+    const p1 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { res1 = r; })), 'link_only', qc);
+    // Switch away then back to same project -> increments projectStateEpoch
+    const meta = useUIStore.getState().projectMetadata!;
+    useUIStore.getState().setSelectedProject(null);
+    useUIStore.getState().setSelectedProject('proj_mut', {
+      ...meta,
+      linkMode: 'dedupe_only',
+    });
+    res1({ ok: true });
+    await p1;
+    expect(invSpy).not.toHaveBeenCalled();
+  });
+
+  it('clears baseline after success and failure so subsequent requests snapshot fresh metadata and restores outputs stage', async () => {
+    const qc = new QueryClient();
+    const okToast = vi.spyOn(showToast, 'success');
+
+    // 1. Single failing request restores outputs stage status ('done') and clears baseline
+    await persistLinkModeChange(mockReqClient(() => Promise.reject(new Error('err1'))), 'link_only', qc);
+    expect(useUIStore.getState().stageStatuses.outputs.status).toBe('done');
+
+    // External metadata update after failure -> next failing request must roll back to 'link_only', NOT old 'dedupe_only'
+    useUIStore.getState().updateProjectMetadata({ linkMode: 'link_only' });
+    await persistLinkModeChange(mockReqClient(() => Promise.reject(new Error('err2'))), 'link_and_dedupe', qc);
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_only');
+
+    // 2. Single succeeding request clears baseline; external update then failing request rolls back to external value
+    okToast.mockClear();
+    await persistLinkModeChange(mockReqClient(() => Promise.resolve({ ok: true })), 'dedupe_only', qc);
+    expect(okToast).toHaveBeenCalledTimes(1);
+    useUIStore.getState().updateProjectMetadata({ linkMode: 'link_and_dedupe' });
+    await persistLinkModeChange(mockReqClient(() => Promise.reject(new Error('err3'))), 'link_only', qc);
+    expect(useUIStore.getState().projectMetadata?.linkMode).toBe('link_and_dedupe');
+  });
+
+  it('does not show success toast when superseded req1 succeeds after req2 fails, nor invalidate when req1 resolves after req2 succeeded', async () => {
+    const qc = new QueryClient();
+    const invSpy = vi.spyOn(qc, 'invalidateQueries');
+    const okToast = vi.spyOn(showToast, 'success');
+
+    // Case A: req2 fails first, then req1 succeeds -> seq !== slot.seq so NO success toast
+    let res1!: (v: unknown) => void;
+    let rej2!: (e: Error) => void;
+    const p1 = persistLinkModeChange(mockReqClient(() => new Promise((r) => { res1 = r; })), 'link_only', qc);
+    const p2 = persistLinkModeChange(mockReqClient(() => new Promise((_, j) => { rej2 = j; })), 'link_and_dedupe', qc);
+    rej2(new Error('fail2'));
+    await p2;
+    okToast.mockClear();
+    res1({ ok: true });
+    await p1;
+    expect(okToast).not.toHaveBeenCalled();
+
+    // Case B: req2 succeeds first, then req1 succeeds -> seq < appliedSeq so NO extra invalidation or toast
+    let resA!: (v: unknown) => void;
+    let resB!: (v: unknown) => void;
+    const pA = persistLinkModeChange(mockReqClient(() => new Promise((r) => { resA = r; })), 'dedupe_only', qc);
+    const pB = persistLinkModeChange(mockReqClient(() => new Promise((r) => { resB = r; })), 'link_and_dedupe', qc);
+    resB({ ok: true });
+    await pB;
+    invSpy.mockClear();
+    okToast.mockClear();
+    resA({ ok: true });
+    await pA;
+    expect(invSpy).not.toHaveBeenCalled();
+    expect(okToast).not.toHaveBeenCalled();
   });
 });

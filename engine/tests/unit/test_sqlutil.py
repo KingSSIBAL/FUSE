@@ -1368,3 +1368,122 @@ def test_pr43_64_safe_identifier_and_ingest_schema_length_cap() -> None:
             SourceUniqueIdUpdateResponse(source_name="src", unique_id_col=bad_id)
         with pytest.raises(ValidationError):
             ProjectConfigDetailResponse(name="p", unique_id_column_name=bad_id)
+
+
+def test_coercion_mutation_edge_cases() -> None:
+    import hashlib
+    import math
+    from unittest.mock import MagicMock, patch
+
+    import pyarrow as pa
+
+    from fused_engine.sqlutil.coercion import derive_table_sample_seed, fetch_arrow_page, iter_rows, sigmoid
+
+    # sigmoid negative branch + exact clamping at +/-500
+    assert math.isclose(sigmoid(-2.0), math.exp(-2.0) / (1.0 + math.exp(-2.0)), rel_tol=1e-12)
+    assert math.isclose(sigmoid(0.0), 0.5, rel_tol=1e-12)
+    assert math.isclose(sigmoid(-1000.0, clamp=10.0), math.exp(-10.0) / (1.0 + math.exp(-10.0)), rel_tol=1e-12)
+    assert math.isclose(sigmoid(1000.0, clamp=10.0), 1.0 / (1.0 + math.exp(-10.0)), rel_tol=1e-12)
+    assert math.isclose(sigmoid(500.0), 1.0 / (1.0 + math.exp(-500.0)), rel_tol=1e-12)
+
+    # iter_rows default chunk_size=10_000
+    cur = MagicMock()
+    cur.fetchmany.side_effect = [[(1,)], []]
+    con = MagicMock()
+    con.execute.return_value = cur
+    assert list(iter_rows(con, "SELECT 1")) == [(1,)]
+    cur.fetchmany.assert_called_with(10_000)
+
+    # interval formatting via public fetch_arrow_page: 2-tuple, negative months/ns, singular vs plural
+    iv_col = MagicMock()
+    iv_col.to_pylist.return_value = [(1, 500), (-13, -1, -1_000_000_000), (-26, -2, 0), (0, 0, 0)]
+    iv_tbl = MagicMock()
+    iv_tbl.schema = pa.schema([pa.field("iv", pa.month_day_nano_interval())])
+    iv_tbl.column.return_value = iv_col
+    iv_tbl.set_column.side_effect = lambda _i, name, col: pa.table({name: col})
+    iv_cur = MagicMock()
+    iv_cur.execute.return_value.to_arrow_table.return_value = iv_tbl
+    _, iv_rows = fetch_arrow_page(iv_cur, "SELECT iv")
+    assert [r["iv"] for r in iv_rows] == [
+        "1 day 00:00:00.5",
+        "-1 year -1 month -1 day -00:00:01",
+        "-2 years -2 months -2 days",
+        "00:00:00",
+    ]
+
+    # derive_table_sample_seed: index <= 0 returns base, index > 0 matches exact blake2b little-endian 31-bit
+    assert derive_table_sample_seed(42, 0) == 42
+    assert derive_table_sample_seed(42, -3) == 42
+    expected_1 = int.from_bytes(hashlib.blake2b(b"42:1", digest_size=4).digest(), "little") & 0x7FFFFFFF
+    assert derive_table_sample_seed(42, 1) == expected_1
+    assert 0 <= expected_1 <= 0x7FFFFFFF
+
+    # Collision branch: when derived == base, increments by 1 masked to 31-bit
+    fake_digest = MagicMock()
+    fake_digest.digest.return_value = (0x7FFFFFFF).to_bytes(4, "little")
+    with patch("fused_engine.sqlutil.coercion.hashlib.blake2b", return_value=fake_digest):
+        assert derive_table_sample_seed(0x7FFFFFFF, 1) == 0
+    fake_digest2 = MagicMock()
+    fake_digest2.digest.return_value = (123).to_bytes(4, "little")
+    with patch("fused_engine.sqlutil.coercion.hashlib.blake2b", return_value=fake_digest2):
+        assert derive_table_sample_seed(123, 1) == 124
+
+
+def test_identifiers_mutation_edge_cases() -> None:
+    from fused_engine.sqlutil.identifiers import (
+        canon_src_sql,
+        format_join_key_expr,
+        preferred_uid_from_cfg,
+        reconcile_link_type,
+        unquote_identifier,
+    )
+
+    # unquote_identifier edge cases (L31)
+    assert unquote_identifier("a") == "a"
+    assert unquote_identifier('""') == ""
+    assert unquote_identifier("[col]") == "col"
+    assert unquote_identifier('"a""b"') == 'a"b'
+
+    # canon_src_sql fast-path vs non-fast-path (L72)
+    assert canon_src_sql("'default'") == "'default'"
+    assert canon_src_sql("'default'", lower=False) != "'default'"
+    assert canon_src_sql("'default'", default_empty="other") != "'default'"
+    assert canon_src_sql("'default'", source_canon_map={"default": "x"}) != "'default'"
+
+    # reconcile_link_type (L128-L131)
+    assert reconcile_link_type({"link_type": "dedupe_only"}, {"link_mode": "link_only"}, 2) == "link_only"
+    assert reconcile_link_type({"link_type": "dedupe_only"}, {"link_mode": "link_only"}, 1) == "dedupe_only"
+    assert reconcile_link_type("link_only", {"link_mode": "dedupe_only"}, 2) == "link_only"
+    assert reconcile_link_type({"link_type": None}, {"link_mode": "link_and_dedupe"}, 2) == "link_and_dedupe"
+    assert reconcile_link_type({}, {}, 2) == "dedupe_only"
+
+    # preferred_uid_from_cfg (L281-L289)
+    assert preferred_uid_from_cfg({"unique_id_column_name": "custom_id"}) == "custom_id"
+    assert (
+        preferred_uid_from_cfg({"unique_id_column_name": "unique_id", "sources": [{"unique_id_col": "rec_no"}]})
+        == "rec_no"
+    )
+    assert (
+        preferred_uid_from_cfg(
+            {"unique_id_column_name": "unique_id", "sources": [{"unique_id_col": "a"}, {"unique_id_col": "b"}]}
+        )
+        == "unique_id"
+    )
+    assert preferred_uid_from_cfg({"sources": [{"unique_id_col": "  "}, {"unique_id_col": "only_one"}]}) == "only_one"
+    assert preferred_uid_from_cfg({"sources": []}) is None
+
+    # format_join_key_expr (L297-L307)
+    assert (
+        format_join_key_expr("uid", "src", "jk", "l", multi_source=True, quoted_alias=True)
+        == 'concat(CAST("src" AS VARCHAR), \'-__-\', CAST("uid" AS VARCHAR)) AS "join_key_l"'
+    )
+    assert (
+        format_join_key_expr("uid", "src", "jk", "r", multi_source=True, quoted_alias=False)
+        == 'concat(CAST("src" AS VARCHAR), \'-__-\', CAST("uid" AS VARCHAR)) AS join_key_r'
+    )
+    assert format_join_key_expr("join_key_l", "src", "jk", "l", multi_source=True) == '"jk"'
+    assert format_join_key_expr("uid", None, "jk", "l", multi_source=True) == '"jk"'
+    assert format_join_key_expr("uid", None, None, "l", multi_source=True) == '"uid" AS "join_key_l"'
+    assert format_join_key_expr("uid", None, "jk", "l", multi_source=False) == '"uid" AS "join_key_l"'
+    assert format_join_key_expr("join_key_l", None, "jk", "l", multi_source=False) == '"jk"'
+    assert format_join_key_expr(None, None, None, "l", multi_source=False) is None
