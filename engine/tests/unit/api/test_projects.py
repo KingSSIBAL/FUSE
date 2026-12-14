@@ -1216,3 +1216,288 @@ async def test_f028_link_mode_change_invalidates_normalize_stage_and_purges_norm
     assert stages["training"]["status"] == "stale"
     assert not table_exists(con, "norm_a")
     assert not (temp_project_store.cache_dir / "norm_a.parquet").exists()
+
+
+@pytest.mark.asyncio
+async def test_project_path_resolution_open_query_param_and_active_job_guards(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _resolve_project_path edges, open via query param, reopen active project, and active-job 409 guards."""
+    monkeypatch.setenv("FUSED_DATA_DIR", str(tmp_path))
+    assert (
+        await client.post("/api/v1/projects/create", json={"name": "NullByte", "path": "bad\x00dir"})
+    ).status_code == 400
+    assert (
+        await client.post("/api/v1/projects/create", json={"name": "TooLong", "path": "p" * 4097})
+    ).status_code == 400
+
+    r_rel_proj = await client.post("/api/v1/projects/create", json={"name": "RelProj", "path": "projects/sub_one"})
+    assert r_rel_proj.status_code == 200
+    assert (tmp_path / "projects" / "sub_one" / "project.sqlite").is_file()
+
+    r_reopen_same = await client.post("/api/v1/projects/open", params={"path": "projects/sub_one"})
+    assert r_reopen_same.status_code == 200
+    assert r_reopen_same.json()["name"] == "RelProj"
+
+    empty_dir = tmp_path / "no_sqlite_dir"
+    empty_dir.mkdir()
+    assert (await client.post("/api/v1/projects/open", json={"path": str(empty_dir)})).status_code == 404
+    assert (await client.post("/api/v1/projects/open", json={"path": "   "})).status_code == 422
+
+    active_store = get_optional_store()
+    assert active_store is not None
+    with active_store.get_sqlite_session() as sess:
+        sess.add(Job(id="j_blk_1", kind="predict", status="running"))
+        sess.commit()
+    try:
+        r_blk = await client.post("/api/v1/projects/close")
+        assert r_blk.status_code == 409
+        assert r_blk.json()["code"] == "ACTIVE_JOB_RUNNING"
+        assert (
+            await client.post("/api/v1/projects/open", json={"path": str(temp_project_store.project_dir)})
+        ).status_code == 409
+    finally:
+        with active_store.get_sqlite_session() as sess:
+            if (j := sess.get(Job, "j_blk_1")) is not None:
+                j.status = "done"
+                sess.commit()
+        await client.post("/api/v1/projects/close")
+        set_active_store(None)
+
+
+@pytest.mark.asyncio
+async def test_project_status_disk_in_memory_and_stages(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Verify /projects/status for closed/disk/in-memory stores and /projects/stages stale flags."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    set_active_store(None)
+    try:
+        assert (await client.get("/api/v1/projects/status")).json()["is_open"] is False
+    finally:
+        set_active_store(temp_project_store)
+
+    pq.write_table(pa.table({"unique_id": ["1", "2"]}), temp_project_store.sources_dir / "src_a.parquet")
+    pq.write_table(pa.table({"col": ["x"]}), temp_project_store.cache_dir / "profile_a.parquet")
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add_all(
+            [Job(id="j_st_run", kind="profile", status="queued"), Job(id="j_st_done", kind="profile", status="done")]
+        )
+        sess.commit()
+
+    st_disk = (await client.get("/api/v1/projects/status")).json()
+    assert st_disk["is_open"] is True
+    assert st_disk["sqlite_size_bytes"] > 0
+    assert st_disk["duckdb_size_bytes"] > 0
+    assert st_disk["sources_count"] == 1
+    assert st_disk["sources_size_bytes"] > 0
+    assert (st_disk["active_jobs_count"], st_disk["total_jobs_count"]) == (1, 2)
+    assert st_disk["disk_free_bytes"] > 0
+    assert st_disk["disk_total_bytes"] > 0
+
+    temp_project_store.mark_stage_done("ingest")
+    temp_project_store.mark_stage_done("blocking")
+    temp_project_store.invalidate_downstream_stages("ingest", reason="seed updated")
+    stages = (await client.get("/api/v1/projects/stages")).json()["stages"]
+    assert stages["ingest"]["stale"] is False
+    assert stages["blocking"]["stale"] is True
+    assert stages["blocking"]["reason"] == "seed updated"
+
+    mem = ProjectStore(":memory:", in_memory=True)
+    mem.initialize_layout("MemStat")
+    mem.update_config(lambda c: c.update({"sources": [{"name": "a"}, {"name": "b"}]}))
+    set_active_store(mem)
+    try:
+        st_mem = (await client.get("/api/v1/projects/status")).json()
+        assert st_mem["in_memory"] is True
+        assert st_mem["sources_count"] == 2
+        assert st_mem["sqlite_size_bytes"] == 0
+    finally:
+        set_active_store(temp_project_store)
+        mem.close()
+
+
+@pytest.mark.asyncio
+async def test_project_settings_bounds_and_config_parsing(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify /projects/settings bounds, clear-overrides, seed stale invalidation, and /projects/config parsing."""
+    from fused_engine.libraries import SynonymStore
+
+    assert (await client.put("/api/v1/projects/settings", json={"governor_memory_limit_mb": 255})).status_code == 400
+    assert (
+        await client.put("/api/v1/projects/settings", json={"governor_memory_limit_mb": 1_048_577})
+    ).status_code == 400
+    assert (await client.put("/api/v1/projects/settings", json={"governor_threads": 0})).status_code == 400
+    assert (await client.put("/api/v1/projects/settings", json={"governor_threads": 257})).status_code == 400
+    temp_project_store.mark_stage_done("training")
+    assert (
+        await client.put(
+            "/api/v1/projects/settings",
+            json={"governor_memory_limit_mb": 256, "governor_threads": 1, "seed": 2_147_483_647},
+        )
+    ).status_code == 200
+    assert temp_project_store.get_stage_state()["training"]["status"] == "stale"
+    assert (
+        await client.put(
+            "/api/v1/projects/settings",
+            json={"governor_memory_limit_mb": None, "governor_threads": None, "name": "Renamed"},
+        )
+    ).status_code == 200
+
+    temp_project_store.update_config(
+        lambda c: c.update(
+            {
+                "governor_memory_limit_mb": True,
+                "governor_threads": "bad_int",
+                "deterministic_matching_rules": ["  exact  ", "", 99],
+            }
+        )
+    )
+    SynonymStore(temp_project_store).create_synonym(category="name", term="bob", canonical="robert", variants=None)
+    cfg = (await client.get("/api/v1/projects/config")).json()
+    assert cfg["governor_memory_limit_mb"] is None
+    assert cfg["governor_threads"] is None
+    assert cfg["deterministic_matching_rules"] == ["exact"]
+    assert cfg["libraries"][0]["term"] == "bob"
+
+
+@pytest.mark.asyncio
+async def test_recent_projects_registry_cleanup_and_closed_summary_flags(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify /projects deduplication, dirty recent_projects.json cleanup, closed artifact flags, and env dir fallbacks."""
+    import json
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.storage.models import Label, LabelSet, ModelVersion
+
+    data_dir = tmp_path / "data_root"
+    monkeypatch.setenv("FUSED_DATA_DIR", str(data_dir))
+
+    p_closed = tmp_path / "closed_proj"
+    with ProjectStore.open_project(p_closed, project_name="ClosedRich") as st:
+        pq.write_table(pa.table({"unique_id": ["1", "2", "3"]}), st.sources_dir / "people.parquet")
+        (st.sources_dir / "corrupt.parquet").write_text("not_parquet", encoding="utf-8")
+        pq.write_table(pa.table({"col": ["a"]}), st.cache_dir / "profile_people.parquet")
+        pq.write_table(pa.table({"unique_id": ["1"]}), st.cache_dir / "norm_people.parquet")
+        pq.write_table(pa.table({"cluster_id": ["c1"], "unique_id": ["1"]}), st.cache_dir / "clusters_v1.parquet")
+        sdir = st.pairs_dir / "h1" / "scored" / "v1"
+        sdir.mkdir(parents=True, exist_ok=True)
+        pq.write_table(
+            pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [2.0]}), sdir / "s.parquet"
+        )
+        st.update_config(lambda c: c.update({"sources": [{"name": "people"}]}))
+        st.mark_stage_done("normalize")
+        with st.get_sqlite_session() as sess:
+            sess.add(LabelSet(id="ls_c", name="H", kind="human"))
+            sess.flush()
+            sess.add(
+                Label(
+                    label_set_id="ls_c",
+                    uid_l="1",
+                    src_l="people",
+                    uid_r="2",
+                    src_r="people",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                )
+            )
+            sess.add(ModelVersion(version="v1", kind="em", blocking_hash="h1", applied=True, settings_json={}))
+            sess.commit()
+
+    p_second = tmp_path / "closed_proj_2"
+    with ProjectStore.open_project(p_second, project_name="ClosedSecond") as st2:
+        st2.update_config(
+            lambda c: c.update({"sources": [{"name": "s1", "row_count": 5}, {"name": "s2", "row_count": -3}]})
+        )
+
+    reg = data_dir / "recent_projects.json"
+    reg.parent.mkdir(parents=True, exist_ok=True)
+    reg.write_text(
+        json.dumps(
+            [
+                "",
+                123,
+                str(tmp_path / "missing_dir"),
+                {"path": str(p_closed)},
+                str(p_closed),
+                str(p_second),
+                str(temp_project_store.project_dir),
+            ]
+        ),
+        encoding="utf-8",
+    )
+
+    items = (await client.get("/api/v1/projects")).json()
+    by_name = {it["name"]: it for it in items}
+    assert len(items) == 3
+    rich = by_name["ClosedRich"]
+    assert (rich["row_count"], rich["label_count"]) == (3, 1)
+    assert (rich["has_sources"], rich["is_profiled"], rich["is_normalized"]) == (True, True, True)
+    assert (rich["has_model"], rich["active_model_version"], rich["is_model_applied"]) == (True, "v1", True)
+    assert (rich["has_predictions"], rich["has_clusters"]) == (True, True)
+    assert by_name["ClosedSecond"]["row_count"] == 5
+
+    cleaned = json.loads(reg.read_text(encoding="utf-8"))
+    assert len(cleaned) == 3
+
+    monkeypatch.delenv("FUSED_DATA_DIR", raising=False)
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata_probe"))
+    assert (await client.get("/api/v1/projects/datasets")).status_code == 200
+    assert (await client.get("/api/v1/projects")).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_projects_summary_preset_dir_blocking_hash_and_null_updated_at(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _preset_base_dir pytest/APPDATA branches, active_blocking_hash prediction gate, missing cache_dir, and NULL updated_at fallback."""
+    import json
+    import shutil
+    import sqlite3
+
+    captured_paths: list[Path] = []
+
+    def _capture_open(p: Path, **_kw: Any) -> ProjectStore:
+        captured_paths.append(p)
+        raise ProjectLockError("probe")
+
+    monkeypatch.delenv("FUSED_DATA_DIR", raising=False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "test_probe")
+    with patch("fused_engine.api.routers.projects_crud.ProjectStore.open_project", side_effect=_capture_open):
+        r1 = await client.post("/api/v1/projects/datasets/fake_1000/load", json={"create_or_switch": True})
+        assert r1.status_code == 409
+    assert captured_paths[-1].parent.name == "fuse_presets"
+
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    appd = tmp_path / "fake_appdata"
+    monkeypatch.setenv("APPDATA", str(appd))
+    with patch("fused_engine.api.routers.projects_crud.ProjectStore.open_project", side_effect=_capture_open):
+        r2 = await client.post("/api/v1/projects/datasets/fake_1000/load", json={"create_or_switch": True})
+        assert r2.status_code == 409
+    assert captured_paths[-1].parent == appd / "FUSE" / "presets"
+
+    temp_project_store.update_config(lambda c: c.update({"active_blocking_hash": "missing_hash_1234"}))
+    shutil.rmtree(temp_project_store.cache_dir, ignore_errors=True)
+    st = (await client.get("/api/v1/projects/status")).json()
+    assert st["has_predictions"] is False
+    assert st["has_clusters"] is False
+
+    p_null = tmp_path / "null_upd_proj"
+    with ProjectStore.open_project(p_null, project_name="NullUpd"):
+        pass
+    with sqlite3.connect(p_null / "project.sqlite") as con:
+        con.execute("DELETE FROM meta")
+        con.commit()
+    data_dir = tmp_path / "reg_null"
+    data_dir.mkdir()
+    (data_dir / "recent_projects.json").write_text(json.dumps([str(p_null)]), encoding="utf-8")
+    monkeypatch.setenv("FUSED_DATA_DIR", str(data_dir))
+    projs = (await client.get("/api/v1/projects")).json()
+    null_entry = next(p for p in projs if p["name"] == "null_upd_proj")
+    assert null_entry["updated_at"] is not None

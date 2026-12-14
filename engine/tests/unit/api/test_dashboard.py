@@ -4014,3 +4014,401 @@ async def test_f035_dashboard_errors_preserves_benchmark_errors_when_nan_weight_
     assert body["total_errors"] == 2
     got = {(e["left_id"], e["right_id"], e["error_type"]) for e in body["errors"]}
     assert got == {("1", "2", "false_negative"), ("2", "3", "false_positive")}
+
+
+@pytest.mark.asyncio
+async def test_dashboard_kpis_oasis_mcc_clamping_fbeta_and_sources_metadata(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify KPI assembly for oasis_metrics, MCC clamping, f0_5/f2 fbeta fallback, label_set_kind, and __row stripping."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_m ( __row BIGINT, unique_id VARCHAR, name VARCHAR ); INSERT INTO src_m VALUES (1, '1', 'Ada')"
+    )
+    temp_project_store.update_config(
+        lambda c: c.update({"sources": [{"name": "m", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_k1", name="Clerical", kind="clerical"))
+        s.flush()
+        s.add(
+            ModelVersion(
+                version="v_oasis_1",
+                kind="em",
+                blocking_hash="a" * 16,
+                threshold_weight=1.25,
+                label_set_id="ls_k1",
+                applied=True,
+                metrics_json={
+                    "precision": 0.8,
+                    "recall": 0.6,
+                    "f1": 0.6857,
+                    "f1_ci95": float("nan"),
+                    "mcc": 1.75,
+                    "pr_auc": 0.77,
+                    "b3_precision": 0.81,
+                    "b3_recall": 0.62,
+                    "b3_f1": 0.7,
+                    "oasis_precision": 0.82,
+                    "oasis_recall": 0.71,
+                    "oasis_f1": 0.76,
+                    "oasis_tp": 14.5,
+                    "oasis_fp": 3.2,
+                    "oasis_fn": 5.8,
+                    "oasis_total_matches": 20.3,
+                    "oasis_sample_size": 30,
+                    "oasis_population_size": 400,
+                },
+            )
+        )
+        s.add(
+            ModelVersion(
+                version="v_oasis_neg",
+                kind="em",
+                blocking_hash="a" * 16,
+                threshold_weight=0.0,
+                applied=False,
+                metrics_json={
+                    "precision": 0.5,
+                    "recall": 0.5,
+                    "f1": 0.5,
+                    "f0_5": 0.61,
+                    "f2": 0.62,
+                    "f1_ci95": 0.04,
+                    "mcc": -1.5,
+                    "oasis_f1": 0.0,
+                    "oasis_tp": -3.0,
+                    "oasis_fp": -1.0,
+                    "oasis_fn": -2.0,
+                    "oasis_total_matches": -5.0,
+                    "oasis_sample_size": -4,
+                    "oasis_population_size": -9,
+                },
+            )
+        )
+        s.commit()
+
+    k1 = (await client.get("/api/v1/dashboard/kpis", params={"model_version": "v_oasis_1"})).json()
+    assert k1["source_name"] == "m"
+    assert k1["source_columns"] == ["unique_id", "name"]
+    assert k1["label_set_kind"] == "clerical"
+    assert k1["evaluation_source"] == "model_metrics"
+    assert k1["effective_sample_size"] is None
+    assert k1["f1_ci95"] is None
+    assert k1["mcc"] == pytest.approx(1.0)
+    assert k1["pr_auc"] == pytest.approx(0.77)
+    assert k1["b3_precision"] == pytest.approx(0.81)
+    assert k1["b3_recall"] == pytest.approx(0.62)
+    assert k1["b3_f1"] == pytest.approx(0.7)
+    assert k1["f0_5"] == pytest.approx(0.75, abs=0.01)
+    assert k1["f2"] == pytest.approx(0.6316, abs=0.01)
+    assert k1["oasis_metrics"] == {
+        "precision": pytest.approx(0.82),
+        "recall": pytest.approx(0.71),
+        "f1": pytest.approx(0.76),
+        "tp": pytest.approx(14.5),
+        "fp": pytest.approx(3.2),
+        "fn": pytest.approx(5.8),
+        "total_matches": pytest.approx(20.3),
+        "sample_size": 30,
+        "population_size": 400,
+    }
+
+    k2 = (await client.get("/api/v1/dashboard/kpis", params={"model_version": "v_oasis_neg"})).json()
+    assert k2["mcc"] == pytest.approx(-1.0)
+    assert k2["f0_5"] == pytest.approx(0.61)
+    assert k2["f2"] == pytest.approx(0.62)
+    assert k2["f1_ci95"] == pytest.approx(0.04)
+    assert k2["oasis_metrics"] == {
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "tp": 0.0,
+        "fp": 0.0,
+        "fn": 0.0,
+        "total_matches": 0.0,
+        "sample_size": 0,
+        "population_size": 0,
+    }
+
+
+@pytest.mark.asyncio
+async def test_dashboard_truth_none_holdout_empty_training_mode_and_cursor_fallback(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify truth_col=__none__ clears stale metrics, mode=holdout empty returns truth_col, mode=training skips truth, and cursor failure."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_t (unique_id VARCHAR, gt VARCHAR); INSERT INTO src_t VALUES ('1','g1'),('2','g1')")
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1','2',3.0)"
+    )
+    con.execute(
+        "CREATE TABLE clusters_v_t1 (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v_t1 VALUES ('c1','1'),('c1','2')"
+    )
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v_t1",
+                kind="em",
+                blocking_hash="b" * 16,
+                threshold_weight=0.0,
+                applied=True,
+                metrics_json={"f1": 0.91, "precision": 0.91, "recall": 0.91},
+            )
+        )
+        s.add(LabelSet(id="ls_t1", name="Human", kind="human"))
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_t1",
+                uid_l="1",
+                src_l="t",
+                uid_r="2",
+                src_r="t",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="random",
+            )
+        )
+        s.commit()
+
+    temp_project_store.update_config(
+        lambda c: c.update({"sources": [{"name": "t", "unique_id_col": "unique_id", "truth_col": "__none__"}]})
+    )
+    k_none = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "auto"})).json()
+    assert k_none["truth_col"] is None
+    assert k_none["evaluation_source"] == "clerical_labels"
+    assert k_none["effective_sample_size"] == pytest.approx(1.0)
+
+    temp_project_store.update_config(
+        lambda c: c.update({"sources": [{"name": "t", "unique_id_col": "unique_id", "truth_col": "gt"}]})
+    )
+    k_ho_empty = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})).json()
+    assert k_ho_empty["evaluation_source"] == "none"
+    assert k_ho_empty["truth_col"] == "gt"
+    assert k_ho_empty["f1"] == 0.0
+    assert k_ho_empty["labels_count"] == 0
+
+    c_train = (await client.get("/api/v1/dashboard/curves", params={"evaluation_mode": "training"})).json()
+    assert len(c_train["precision_recall"]) >= 1
+    k_train = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "training"})).json()
+    assert k_train["evaluation_source"] == "clerical_labels"
+
+    monkeypatch.setattr(
+        temp_project_store, "get_duckdb_cursor", lambda: (_ for _ in ()).throw(RuntimeError("duck down"))
+    )
+    k_err_auto = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "auto"})).json()
+    assert k_err_auto["labels_count"] == 1
+    assert k_err_auto["total_records"] == 0
+    k_err_ho = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})).json()
+    assert k_err_ho["labels_count"] == 0
+
+
+@pytest.mark.asyncio
+async def test_dashboard_routes_compare_models_cluster_metrics_errors_and_report_guards(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify compare-models HTTP routes, cluster-metrics DuckDB error fallback, errors mv=None, and report blind/error flags."""
+    from fused_engine.api.routers import dashboard as dash_router
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE clusters_v_duck_only (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO clusters_v_duck_only VALUES ('c1','1'),('c2','2')"
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v_cmp_1",
+                kind="em",
+                blocking_hash="c" * 16,
+                threshold_weight=0.0,
+                applied=True,
+                metrics_json={
+                    "f1": 0.7,
+                    "cluster_metrics": {
+                        "total_clusters": 4,
+                        "singletons": 2,
+                        "multi_record_clusters": 2,
+                        "max_cluster_size": 3,
+                    },
+                },
+                settings_json={"probability_two_random_records_match": 0.001, "comparisons": []},
+            )
+        )
+        s.add(
+            ModelVersion(
+                version="v_cmp_2",
+                kind="em",
+                blocking_hash="c" * 16,
+                threshold_weight=0.5,
+                applied=False,
+                metrics_json={"f1": 0.85},
+                settings_json={"probability_two_random_records_match": 0.002, "comparisons": []},
+            )
+        )
+        s.commit()
+
+    r_cmp = await client.get(
+        "/api/v1/dashboard/compare-models", params={"left_version": "v_cmp_1", "right_version": "v_cmp_2"}
+    )
+    assert r_cmp.status_code == 200
+    assert r_cmp.json()["metric_deltas"]["f1"] == pytest.approx(0.15)
+    assert (
+        await client.get(
+            "/api/v1/dashboard/compare-models", params={"left_version": "missing", "right_version": "v_cmp_2"}
+        )
+    ).status_code == 404
+    assert (
+        await client.get(
+            "/api/v1/dashboard/compare-models", params={"left_version": "v_cmp_1", "right_version": "missing"}
+        )
+    ).status_code == 404
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dash_router, "get_model_version", lambda _s, _v: None)
+        r_cm_duck = await client.get("/api/v1/dashboard/cluster-metrics", params={"model_version": "v_duck_only"})
+        assert r_cm_duck.status_code == 200
+        assert r_cm_duck.json()["total_clusters"] == 2
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dash_router,
+            "resolve_version_clusters_table",
+            lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("cluster lookup boom")),
+        )
+        r_cm_fb = await client.get("/api/v1/dashboard/cluster-metrics", params={"model_version": "v_cmp_1"})
+        assert r_cm_fb.status_code == 200
+        assert r_cm_fb.json()["total_clusters"] == 4
+
+    with monkeypatch.context() as mp:
+        mp.setattr(dash_router, "get_model_version", lambda _s, _v: None)
+        r_errs_none = await client.get("/api/v1/dashboard/errors")
+        assert r_errs_none.status_code == 200
+        assert r_errs_none.json()["run_id"] == "active"
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls_ho_blind", name="BlindHO", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_ho_blind",
+                label_set_id="ls_ho_blind",
+                model_in_version="v_cmp_1",
+                status="in_progress",
+                record_ids_json=["1:2"],
+                metrics_delta_json={"kind": "holdout_4band", "cutpoints": [-4.0, 0.0, 4.0], "N_h": [1, 0, 0, 0]},
+            )
+        )
+        s.commit()
+
+    r_rep_locked = await client.get("/api/v1/dashboard/report", params={"include_error_pairs": "true"})
+    assert r_rep_locked.status_code == 409
+    assert r_rep_locked.json()["code"] == "HOLDOUT_BLIND_LOCKED"
+
+    r_rep_safe = await client.get("/api/v1/dashboard/report", params={"include_error_pairs": "false"})
+    assert r_rep_safe.status_code == 200
+    rep_body = r_rep_safe.json()
+    assert rep_body["blind_holdout_locked"] is True
+    assert rep_body["holdout_metrics"] is None
+    assert rep_body["error_pairs"] == []
+    assert rep_body["total_errors"] == 0
+
+
+@pytest.mark.asyncio
+async def test_dashboard_stale_holdout_auto_vs_holdout_and_report_error_collection(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify skip_stale=(mode=='auto') across kpis/curves/errors and report error fallback when DuckDB fails."""
+    from fused_engine.api.routers import dashboard as dash_router
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s (unique_id VARCHAR, name VARCHAR); INSERT INTO src_s VALUES ('1','Ada'),('2','Ada')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1','2',5.0)"
+    )
+    temp_project_store.update_config(
+        lambda c: c.update({"sources": [{"name": "s", "unique_id_col": "unique_id"}], "link_mode": "dedupe_only"})
+    )
+    pb = {"s:::1:::s:::2": 3}
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v_stale_1",
+                kind="em",
+                blocking_hash="new_bhash_1111",
+                threshold_weight=0.0,
+                applied=True,
+                metrics_json={"f1": 0.44},
+            )
+        )
+        s.add(LabelSet(id="ls_ho_st", name="StaleHO", kind="holdout"))
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_ho_st",
+                label_set_id="ls_ho_st",
+                model_in_version="v_stale_1",
+                status="completed",
+                record_ids_json=list(pb),
+                metrics_delta_json={
+                    "kind": "holdout_4band",
+                    "blocking_hash": "old_bhash_0000",
+                    "cutpoints": [-4.0, 0.0, 4.0],
+                    "N_h": [0, 0, 0, 10],
+                    "pair_band": pb,
+                },
+            )
+        )
+        s.flush()
+        s.add(
+            Label(
+                label_set_id="ls_ho_st",
+                round_id="rr_ho_st",
+                uid_l="1",
+                src_l="s",
+                uid_r="2",
+                src_r="s",
+                clerical_match_score=0.0,
+                reviewer="u",
+                queue_source="holdout",
+            )
+        )
+        s.commit()
+
+    k_ho = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "holdout"})).json()
+    assert k_ho["evaluation_source"] == "holdout"
+    assert k_ho["holdout_stale"] is True
+    assert k_ho["holdout_stale_reason"]
+
+    k_auto = (await client.get("/api/v1/dashboard/kpis", params={"evaluation_mode": "auto"})).json()
+    assert k_auto["evaluation_source"] == "model_metrics"
+    assert k_auto["holdout_stale"] is False
+
+    c_ho = (await client.get("/api/v1/dashboard/curves", params={"evaluation_mode": "holdout"})).json()
+    assert len(c_ho["precision_recall"]) >= 1
+    c_auto = (await client.get("/api/v1/dashboard/curves", params={"evaluation_mode": "auto"})).json()
+    assert c_auto["precision_recall"] == []
+
+    e_ho = (await client.get("/api/v1/dashboard/errors", params={"evaluation_mode": "holdout"})).json()
+    assert e_ho["total_errors"] == 1
+    e_auto = (await client.get("/api/v1/dashboard/errors", params={"evaluation_mode": "auto"})).json()
+    assert e_auto["total_errors"] == 0
+
+    r_rep_tr = await client.get(
+        "/api/v1/dashboard/report", params={"evaluation_mode": "training", "include_error_pairs": "true"}
+    )
+    assert r_rep_tr.status_code == 200
+    assert r_rep_tr.json()["holdout_metrics"] is not None
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            dash_router, "collect_dashboard_errors", lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("err boom"))
+        )
+        r_rep_err_fb = await client.get(
+            "/api/v1/dashboard/report", params={"evaluation_mode": "holdout", "include_error_pairs": "true"}
+        )
+        assert r_rep_err_fb.status_code == 200
+        assert r_rep_err_fb.json()["error_pairs"] == []
