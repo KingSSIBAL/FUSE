@@ -3102,3 +3102,177 @@ def test_ingest_pipeline_convert_errors_and_mem_rollback(tmp_path: Path) -> None
         ):
             pipe.ingest_source("mem_src", csv_m, unique_id_col="id")
         assert spy_rep.call_count == 1
+
+
+def test_ingest_pipeline_mutation_kills(tmp_path: Path) -> None:
+    """Kill remaining pipeline.py mutants in _step_done, _rollback_ingest, _preserve_insertion_order, and convert."""
+    import fused_engine.ingest.pipeline as ing_pipe
+
+    seen_eta: list[int | None] = []
+    ctx_eta = SimpleNamespace(
+        record_checkpoint=lambda *_a: None,
+        report_progress=lambda **kw: seen_eta.append(kw["eta_s"]),
+        check_cancelled=lambda: None,
+    )
+    ing_pipe._step_done(ctx_eta, "extra", "k", "out", 1, 0.0, 4)
+    assert seen_eta == [None]
+
+    with ProjectStore(":memory:", in_memory=True) as st:
+        st.initialize_layout("PipeKills")
+        pipe = IngestPipeline(st)
+        missing_pq = tmp_path / "missing.parquet"
+        ing_pipe._rollback_ingest(
+            store=st, source_name="s1", target_pq=missing_pq, backup_pq=None, existed=False, replaced=False
+        )
+        pipe._catalog_source("s1", tmp_path / "s1.csv", missing_pq, "id", 0, ["id"], {"id": "BIGINT"})
+        assert st.read_config()["sources"][0]["file_size_bytes"] == 0
+
+        class _WeakKey:
+            pass
+
+        con = st.get_duckdb_connection()
+        k1 = _WeakKey()
+        with ing_pipe._preserve_insertion_order(con, scope_key=k1):
+            with ing_pipe._preserve_insertion_order(con, scope_key=k1):
+                with ing_pipe._preserve_insertion_order(con, scope_key=k1):
+                    assert ing_pipe._PRESERVE_ORDER_WEAK_REFS[k1] == 3
+                assert ing_pipe._PRESERVE_ORDER_WEAK_REFS[k1] == 2
+            assert ing_pipe._PRESERVE_ORDER_WEAK_REFS[k1] == 1
+
+
+def test_ingest_pipeline_copy_and_convert_kills(tmp_path: Path) -> None:
+    """Kill remaining pipeline.py mutants in _copy_tabular_to_parquet and _convert_to_parquet."""
+    import fused_engine.ingest.pipeline as ing_pipe
+
+    with ProjectStore(":memory:", in_memory=True) as st:
+        st.initialize_layout("PipeCopyKills")
+        pipe = IngestPipeline(st)
+        con = st.get_duckdb_connection()
+
+        csv_2col = tmp_path / "two.csv"
+        csv_2col.write_text("id,val\n1,a\n", encoding="utf-8")
+        out_pq = tmp_path / "two.parquet"
+        seen_sql: list[str] = []
+        orig_exec = con.execute
+
+        def _cap_exec(sql: str, *args: Any, **kwargs: Any) -> Any:
+            seen_sql.append(sql)
+            return orig_exec(sql, *args, **kwargs)
+
+        proxy = MagicMock(wraps=con)
+        proxy.execute.side_effect = _cap_exec
+        ing_pipe._copy_tabular_to_parquet(
+            proxy, csv_2col, SourceFormat.CSV, None, ",", "utf-8", ["file_row_number", "val"], out_pq
+        )
+        assert any("parallel=false" in s for s in seen_sql)
+
+        ing_pipe._copy_tabular_to_parquet(con, csv_2col, SourceFormat.CSV, None, ",", "utf-8", ["id"], out_pq)
+        assert pq.read_table(str(out_pq)).column_names == ["id"]
+
+        proxy_nl = MagicMock(wraps=con)
+        proxy_nl.execute.side_effect = duckdb.InvalidInputException("newline error only")
+        with pytest.raises(duckdb.InvalidInputException):
+            ing_pipe._copy_tabular_to_parquet(proxy_nl, csv_2col, SourceFormat.CSV, None, ",", "utf-8", ["id"], out_pq)
+        assert proxy_nl.execute.call_count == 1
+
+        z_src = tmp_path / "z_src.csv"
+        z_src.write_bytes("id,val\n1,a\n".encode("utf-16-be"))
+        a_out = tmp_path / "a_out.parquet"
+        pipe._convert_to_parquet(z_src, a_out)
+        assert a_out.exists()
+        assert not (tmp_path / "a_out.utf8.csv").exists()
+
+        u8_src = tmp_path / "u8.csv"
+        u8_src.write_text("id,val\n1,a\n", encoding="utf-8")
+        for enc, msg in (("windows-1252", "invalid unicode"), ("utf-8", "other syntax error")):
+            with (
+                patch.object(ing_pipe, "sniff_csv_charset", return_value=enc),
+                patch.object(pipe, "_convert_once", side_effect=CorruptedFileError(msg)) as spy_co,
+                pytest.raises(CorruptedFileError),
+            ):
+                pipe._convert_to_parquet(u8_src, tmp_path / "fail.parquet")
+            assert spy_co.call_count == 1
+
+
+def test_ingest_preview_mutation_kills(tmp_path: Path) -> None:
+    """Kill remaining preview.py mutants in _resolve_preview_ref and _preview_file_once."""
+    import fused_engine.ingest.preview as ing_prev
+
+    with ProjectStore(tmp_path / "proj") as st:
+        st.initialize_layout("PrevKills")
+        raw_csv = tmp_path / "raw.csv"
+        raw_csv.write_text("id,name\n1,Ada\n2,Bob\n", encoding="utf-8")
+        st.update_config(lambda c: c.update({"sources": [{"name": "raw_csv", "file_path": str(raw_csv)}]}))
+        temps: list[Path] = []
+        cur = st.get_duckdb_cursor()
+        try:
+            with (
+                patch.object(ing_prev, "ensure_excel_extension") as spy_xlsx,
+                patch.object(ing_prev, "maybe_transcode_csv", return_value=(raw_csv, "utf-8", None)) as spy_mt,
+            ):
+                ref = _resolve_preview_ref(store=st, cur=cur, source_name="raw_csv", temp_files=temps)
+            assert ref is not None
+            spy_xlsx.assert_not_called()
+            assert spy_mt.call_args.kwargs["max_bytes"] == 4 * 1024 * 1024
+        finally:
+            cur.close()
+
+        pq_file = tmp_path / "two.parquet"
+        pq.write_table(pa.table({"id": [1, 2], "name": ["Ada", "Bob"]}), str(pq_file))
+        for fpath, expect_count in ((raw_csv, False), (pq_file, True)):
+            sql_log: list[str] = []
+            real_cur = st.get_duckdb_cursor()
+            orig_exec = real_cur.execute
+
+            def _log_exec(sql: str, *args: Any, _orig: Any = orig_exec, _log: list[str] = sql_log, **kw: Any) -> Any:
+                _log.append(sql)
+                return _orig(sql, *args, **kw)
+
+            proxy_cur = MagicMock(wraps=real_cur)
+            proxy_cur.execute.side_effect = _log_exec
+            try:
+                with patch.object(st, "get_duckdb_cursor", return_value=proxy_cur):
+                    pv = get_source_preview(st, limit=10, offset=0, file_path=fpath)
+                assert pv.total_rows == 2
+                has_count = any("SELECT COUNT(*)" in s for s in sql_log)
+                assert has_count is expect_count
+            finally:
+                real_cur.close()
+
+
+def test_ingest_views_formats_encoding_mutation_kills(tmp_path: Path) -> None:
+    """Kill remaining mutants in views.py, formats.py, and encoding.py."""
+    import fused_engine.ingest.formats as ing_fmt
+    import fused_engine.ingest.views as ing_views
+
+    with ProjectStore(tmp_path / "disk_proj") as st:
+        st.initialize_layout("DiskViews")
+        assert ing_views._to_project_rel_posix(st, st.sources_dir / "a.parquet") == "sources/a.parquet"
+        assert resolve_target_source(store=st, source_name="default", cfg={}) == "default"
+
+        con = st.get_duckdb_connection()
+        con.execute("CREATE TABLE null_uid AS SELECT CAST(NULL AS BIGINT) AS id")
+        with pytest.raises(FuseProblemError) as exc_uid:
+            validate_unique_id_column(con, "null_uid", "id")
+        assert "1 NULL and 0 duplicate values across 1 rows" in exc_uid.value.detail
+
+        non_interned = "".join(["__", "none", "__"])
+        assert ing_views._resolve_truth_col(non_interned, {}, ["id"]) == "__none__"
+
+        cause = RuntimeError("root_cause")
+        with pytest.raises(FuseProblemError) as exc_prob:
+            ing_fmt._prob("BAD_CODE", "bad detail", "fix it", exc=cause)
+        assert exc_prob.value.__cause__ is cause
+
+        csv_f = tmp_path / "enc.csv"
+        csv_f.write_text("id,val\n1,a\n", encoding="utf-8")
+        assert maybe_transcode_csv(path=csv_f, fmt=SourceFormat.CSV, enc="utf-8") == (csv_f, "utf-8", None)
+
+        with (
+            patch("fused_engine.ingest.encoding.sniff_csv_charset", return_value="windows-1252"),
+            patch.object(ing_fmt, "inspect_source", side_effect=CorruptedFileError("invalid unicode")) as spy_ins,
+            pytest.raises(CorruptedFileError),
+            open_source_sql(con, csv_f),
+        ):
+            pass
+        assert spy_ins.call_count == 1
