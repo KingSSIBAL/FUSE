@@ -585,3 +585,88 @@ describe('useReviewStore: retryFailedSubmissions stale epoch, project, status & 
     expect(useReviewStore.getState().isPersisting).toBe(false);
   });
 });
+
+describe('useReviewStore: fresh module initialization, toggleHideScores & edge guards', () => {
+  beforeEach(resetStores);
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+    vi.resetModules();
+  });
+
+  it('initializes defaults, microtask project watcher, toggleHideScores, resume state, and submission actions on fresh import', async () => {
+    vi.resetModules();
+    const { useReviewStore: freshReview, initActiveProjectWatcher: freshInit } = await import('./useReviewStore');
+    const { useUIStore: freshUI } = await import('./useUIStore');
+
+    expect(freshReview.getState().isPersisting).toBe(false);
+    expect(freshReview.getState().hideScores).toBe(true);
+
+    await new Promise<void>((r) => {
+      queueMicrotask(r);
+    });
+    expect(freshInit()).toBeUndefined();
+    freshUI.getState().setSelectedProject('proj_micro');
+    expect(freshReview.getState().activeProjectId).toBe('proj_micro');
+
+    freshReview.getState().toggleHideScores();
+    expect(freshReview.getState().hideScores).toBe(false);
+    const staged = freshReview.getState().recordDecision({ uid_l: '10', uid_r: '20' }, 'match');
+    expect(staged.scores_visible).toBe(true);
+    freshReview.getState().toggleHideScores();
+    expect(freshReview.getState().hideScores).toBe(true);
+
+    freshReview.getState().setRoundResumeState('k1', { resumedIdx: 3 });
+    expect(freshReview.getState().roundResumeByKey['k1']?.resumedIdx).toBe(3);
+    freshReview.getState().clearRoundResumeState('k1');
+    expect(freshReview.getState().roundResumeByKey['k1']).toBeUndefined();
+
+    const pk = freshReview.getState().getPairKey('10', '20');
+    freshReview.getState().markSubmissionFailed(pk, 'err_fresh', staged.timestamp);
+    expect(freshReview.getState().pendingSubmissions[pk]?.status).toBe('failed');
+    freshReview.getState().markSubmissionPersisted(pk, 'lbl_fresh', staged.timestamp);
+    expect(freshReview.getState().pendingSubmissions[pk]).toBeUndefined();
+  });
+
+  it('skips microtask watcher setup safely when queueMicrotask is undefined', async () => {
+    vi.resetModules();
+    vi.stubGlobal('queueMicrotask', undefined);
+    const { useReviewStore: freshReview, initActiveProjectWatcher: freshInit } = await import('./useReviewStore');
+    const { useUIStore: freshUI } = await import('./useUIStore');
+
+    freshUI.getState().setSelectedProject('proj_no_micro');
+    expect(freshReview.getState().activeProjectId).toBeNull();
+
+    const unsub = freshInit();
+    expect(typeof unsub).toBe('function');
+    freshUI.getState().setSelectedProject('proj_manual_watch');
+    expect(freshReview.getState().activeProjectId).toBe('proj_manual_watch');
+    unsub?.();
+  });
+
+  it('toggles hideScores, handles localStorage errors/empty values, and checks getActivePair boundaries', () => {
+    useReviewStore.setState({ reviewerId: 'fallback_rev' });
+    expect(useReviewStore.getState().hideScores).toBe(true);
+    useReviewStore.getState().toggleHideScores();
+    expect(useReviewStore.getState().hideScores).toBe(false);
+
+    vi.spyOn(Storage.prototype, 'getItem').mockImplementationOnce(() => {
+      throw new Error('storage blocked');
+    });
+    const pair = { uid_l: '1', uid_r: '2', src_l: 's', src_r: 's' };
+    const e1 = useReviewStore.getState().recordDecision(pair, 'match');
+    expect(e1.reviewer).toBe('fallback_rev');
+    expect(e1.scores_visible).toBe(true);
+
+    localStorage.setItem('fuse_reviewer_name', '');
+    const e2 = useReviewStore.getState().recordDecision(pair, 'non_match');
+    expect(e2.reviewer).toBe('fallback_rev');
+
+    useReviewStore.getState().setCandidatePairs([pair]);
+    expect(useReviewStore.getState().getActivePair()).toEqual(pair);
+    useReviewStore.setState({ activePairIndex: -1 });
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+    useReviewStore.setState({ activePairIndex: 1 });
+    expect(useReviewStore.getState().getActivePair()).toBeNull();
+  });
+});
