@@ -1846,3 +1846,257 @@ def test_pr43_75_prior_shift_bits_link_only_and_non_tiny_lambda() -> None:
     assert compute_prior_shift_bits(100, 200, prior_match_prob=0.20) == pytest.approx(math.log2(4.0 / 9.0), abs=1e-6)
     with pytest.raises(ValueError, match="prior_match_prob"):
         compute_prior_shift_bits(100, 200, prior_match_prob=1.0)
+
+
+def test_incremental_common_weight_and_prefix_helpers() -> None:
+    """Cover incremental_common _finite_match_weight, _match_weight_to_prob, _strip_src_pfx, and _lower_pfx."""
+    from fused_engine.cluster import incremental_common as ic_mod
+
+    class _BadFloatInt(int):
+        def __float__(self) -> float:
+            raise TypeError("bad_float")
+
+    assert ic_mod._finite_match_weight(None) is None
+    assert ic_mod._finite_match_weight(True) is None
+    assert ic_mod._finite_match_weight(object()) is None
+    assert ic_mod._finite_match_weight("not_a_float") is None
+    assert ic_mod._finite_match_weight(_BadFloatInt(1)) is None
+    assert ic_mod._finite_match_weight(float("inf")) is None
+    assert ic_mod._finite_match_weight("2.5") == 2.5
+
+    assert ic_mod._match_weight_to_prob(0.5) == 1.0 / (1.0 + math.pow(2.0, -0.5))
+    assert ic_mod._match_weight_to_prob(-2.0) == pytest.approx(0.2)
+    assert ic_mod._match_weight_to_prob(-1024.0) == 0.0
+    assert ic_mod._match_weight_to_prob(-1025.0) == 0.0
+    assert ic_mod._match_weight_to_prob(-1023.0) > 0.0
+    assert ic_mod._match_weight_to_prob(1075.0) == 1.0
+    with pytest.raises(ValueError, match="finite"):
+        ic_mod._match_weight_to_prob(float("nan"))
+
+    assert ic_mod._strip_src_pfx("NORM_a") == "a"
+    assert ic_mod._strip_src_pfx("norma") == "norma"
+    assert ic_mod._strip_src_pfx("norm__") == "_"
+    assert ic_mod._strip_src_pfx("SRC_b") == "b"
+
+    assert ic_mod._lower_pfx("A:1") == "a:1"
+    assert ic_mod._lower_pfx(uid="A:1", is_ms=True) == "a:1"
+    assert ic_mod._lower_pfx("Foo:1", is_ms=False) == "Foo:1"
+    assert ic_mod._lower_pfx("SRC_X:1", is_ms=False) == "x:1"
+    assert ic_mod._lower_pfx("NORM_A:1", is_ms=False) == "a:1"
+    cmap_a = {"a_other": "Z", "SrcA": "CanonA"}
+    assert ic_mod._lower_pfx("SRCA:1", is_ms=False, source_canon_map=cmap_a) == "canona:1"
+    assert ic_mod._lower_pfx("SRCB:1", is_ms=False, source_canon_map={"srcb": "CanonB"}) == "canonb:1"
+    cmap_b = {"alias_b": "MidB"}
+    assert ic_mod._lower_pfx("MIDB:1", is_ms=False, source_canon_map=cmap_b) == "midb:1"
+    assert ic_mod._lower_pfx("AAA:1", is_ms=False, source_canon_map=cmap_b) == "AAA:1"
+    assert ic_mod._lower_pfx("ZZZ:1", is_ms=False, source_canon_map=cmap_b) == "ZZZ:1"
+
+
+def test_incremental_common_sql_and_config_helpers() -> None:
+    """Cover _normalize_uid_col_sql, _qualify_uid_sql, and _configured_* helpers."""
+    import duckdb
+
+    from fused_engine.cluster import incremental_common as ic_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE uid_t (u VARCHAR, s VARCHAR); INSERT INTO uid_t VALUES ('FOO:1', NULL), ('SRC_A:2', '')"
+        )
+        s_def = ic_mod._normalize_uid_col_sql("u")
+        s_lp = ic_mod._normalize_uid_col_sql(col_expr="u", lower_pfx=True, is_ms=False)
+        s_ms = ic_mod._normalize_uid_col_sql(col_expr="u", lower_pfx=False, is_ms=True)
+        s_both = ic_mod._normalize_uid_col_sql(col_expr="u", lower_pfx=True, is_ms=True)
+        assert con.execute(f"SELECT {s_def} FROM uid_t").fetchall() == [("FOO:1",), ("A:2",)]
+        assert con.execute(f"SELECT {s_lp} FROM uid_t").fetchall() == [("FOO:1",), ("a:2",)]
+        assert con.execute(f"SELECT {s_ms} FROM uid_t").fetchall() == [("FOO:1",), ("A:2",)]
+        assert con.execute(f"SELECT {s_both} FROM uid_t").fetchall() == [("foo:1",), ("a:2",)]
+
+        q_def = ic_mod._qualify_uid_sql(col_expr="u", src_expr="s", source_canon_map=None, lower_pfx=True)
+        assert con.execute(f"SELECT {q_def} FROM uid_t").fetchall() == [("foo:1",), ("a:2",)]
+        q_nostrip = ic_mod._qualify_uid_sql("u", "'a'", None, strip_same_src_pfx=False)
+        assert con.execute(f"SELECT {q_nostrip} FROM (VALUES ('a:1')) t(u)").fetchone() == ("a:a:1",)
+    finally:
+        con.close()
+
+    bad_cfg: dict[str, Any] = {
+        "sources": ["not_a_map", {"name": "src_a", "alias": "al_a", "table": "norm_t", "unique_id_col": "pk1"}]
+    }
+    assert ic_mod._configured_uid_cols(bad_cfg) == ("pk1",)
+    assert ic_mod._configured_source_uid_map(bad_cfg) == {"a": "pk1", "al_a": "pk1", "t": "pk1"}
+    assert ic_mod._configured_source_canon_map(bad_cfg) == {"a": "a", "al_a": "a", "t": "a"}
+
+
+def test_incremental_common_ci_get_uid_order_and_extract() -> None:
+    """Cover _ci_get, _lookup_src_uid_ci, _record_uid_order, and _extract_uid branches."""
+    from fused_engine.cluster import incremental_common as ic_mod
+
+    assert ic_mod._ci_get({"a": "  ", "b": "ok"}, "a", "b") == "ok"
+    assert ic_mod._ci_get({"A": "ok", "B": "  "}, "b", "a") == "ok"
+    assert ic_mod._ci_get({"a": 0}, "a") == 0
+    assert ic_mod._ci_get({"A": None, "B": 0}, "a", "b") == 0
+    assert ic_mod._ci_get({"a": "", "B": "  "}, "a", "b") is None
+
+    assert ic_mod._lookup_src_uid_ci(None, "a", "a") is None
+    assert ic_mod._lookup_src_uid_ci({"a": "pk"}, "", "") is None
+    assert ic_mod._lookup_src_uid_ci({"A_0": "w1", "SrcA": "uid_a", "Z_9": "w2"}, "SrcA", "SrcA") == "uid_a"
+    assert ic_mod._lookup_src_uid_ci({"raw_s": "uid_r"}, "alias", "raw_s") == "uid_r"
+
+    sumap = {"a": "a_pk", "b": "b_pk"}
+    scmap = {"a": "a", "b": "b"}
+    assert ic_mod._record_uid_order({"source_dataset": None, "unique_id": "1"}, ("x",), sumap, scmap)[0] == (
+        "unique_id",
+        "x",
+        "id",
+    )
+    assert ic_mod._record_uid_order({"source_dataset": "  ", "unique_id": "1"}, ("x",), sumap, scmap)[0] == (
+        "unique_id",
+        "x",
+        "id",
+    )
+    assert ic_mod._record_uid_order(
+        {"source_dataset": "c", "unique_id": "1"}, ("b_pk", "extra_pk", "a_pk"), sumap, scmap
+    )[0] == ("extra_pk", "unique_id", "id", "b_pk", "a_pk")
+    assert ic_mod._record_uid_order(
+        {"source_dataset": "a", "unique_id": "1"}, ("a_pk", "b_pk", "extra_pk"), sumap, scmap
+    ) == (("a_pk", "unique_id", "extra_pk", "id", "b_pk"), "a_pk")
+
+    assert ic_mod._extract_uid({"unique_id": "u1"}, uid_cols=("", "unique_id")) == "u1"
+    assert ic_mod._extract_uid({"UNIQUE_ID": "u9"}) == "u9"
+    assert ic_mod._configured_source_canon_map({"sources": [{}]}) == {}
+
+
+def test_incremental_common_qualify_bridge_and_arrow_cancel() -> None:
+    """Cover _register_arrow_temp_table, _check_con_cancelled, _clusters_uid_sql, _qualify_uid, and bridge helpers."""
+    import duckdb
+    import pyarrow as pa
+
+    from fused_engine.cluster import incremental_common as ic_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        reg_names: list[str] = []
+        orig_reg = con.register
+
+        class _ConProxy:
+            def __getattr__(self, name: str) -> Any:
+                return getattr(con, name)
+
+            def register(self, view_name: str, python_object: Any) -> Any:
+                reg_names.append(view_name)
+                return orig_reg(view_name, python_object)
+
+        ic_mod._register_arrow_temp_table(
+            _ConProxy(),  # type: ignore[arg-type]
+            "tmp_arr",
+            {"x": ["1"]},
+            pa.schema([("x", pa.string())]),
+        )
+        assert len(reg_names) == 1
+        assert len(reg_names[0].split("_arrow_")[-1]) == 8
+
+        class _CancelCtx:
+            def check_cancelled(self) -> None:
+                raise RuntimeError("cancelled_ok")
+
+        class _ConWithCtx:
+            _ctx = _CancelCtx()
+
+        with pytest.raises(RuntimeError, match="cancelled_ok"):
+            ic_mod._check_con_cancelled(_ConWithCtx())  # type: ignore[arg-type]
+        ic_mod._check_con_cancelled(con)
+
+        assert ic_mod._clusters_uid_sql({"unique_id"}) == 'CAST("unique_id" AS VARCHAR)'
+        assert "CASE WHEN" in ic_mod._clusters_uid_sql({"unique_id"}, source_canon_map={"a": "a"})
+        con.execute(
+            "CREATE TABLE cl_s (source_dataset VARCHAR, unique_id VARCHAR); INSERT INTO cl_s VALUES (NULL, 'FOO:1')"
+        )
+        sql_sd = ic_mod._clusters_uid_sql({"source_dataset", "unique_id"}, lower_pfx=True)
+        assert con.execute(f"SELECT {sql_sd} FROM cl_s").fetchone() == ("foo:1",)
+    finally:
+        con.close()
+
+    assert ic_mod._qualify_uid("1", "  ", True) == "1"
+    assert ic_mod._qualify_uid("src_alias:1", "a", True, {"alias": "a"}) == "a:1"
+    assert ic_mod._qualify_uid("SRC_X:1", "", True) == "X:1"
+    assert ic_mod._qualify_uid("Foo:1", "", True) == "Foo:1"
+    assert ic_mod._qualify_uid("norm_a:1", "", True) == "a:1"
+    assert ic_mod._qualify_uid("alias:1", None, True, {"alias": "CanonA"}) == "CanonA:1"
+
+    assert ic_mod._uid_cmp_key("A:1", is_ms=True, src_canon_map=None) == "a:1"
+    assert ic_mod._uid_cmp_key("A:1", is_ms=False, src_canon_map={"a": "A"}) == "a:1"
+    assert ic_mod._resolved_target_uid({"target_uid": "1", "target_source_dataset": "b"}, False, {"a": "a"}) == "b:1"
+    assert ic_mod._is_cross_source_pair("a:1", "2") is True
+    assert ic_mod._is_cross_source_pair("a:1:x", "a:2:y") is False
+    assert ic_mod._is_cross_source_pair("a:1:x", "b:1:y") is True
+    assert ic_mod._bare_from_qualified("A:1", "a", "raw", is_ms=True) == "1"
+    assert ic_mod._bare_from_qualified("b:1", "a", "raw", is_ms=True) == "raw"
+    assert ic_mod._bare_from_qualified("z:1", "a", "raw", is_ms=True) == "raw"
+    assert ic_mod._bridge_src_and_bare_uid("a:b:1", {}, {"a": "a"}, is_ms=True) == ("a", "b:1")
+    assert ic_mod._bridge_src_and_bare_uid("a:1", {}, {}, is_ms=False) == ("delta", "a:1")
+
+
+def test_incremental_common_discovery_multisource_and_model_version(tmp_path: Path) -> None:
+    """Cover _discover_existing_entity_tables, _effective_source_canon_map, _has_multisource_edges, and model version helpers."""
+    from fused_engine.cluster import incremental_common as ic_mod
+    from fused_engine.storage.models import ModelVersion
+    from fused_engine.storage.store import ProjectStore
+
+    with ProjectStore(tmp_path / "ic_disc") as st:
+        st.initialize_layout("IcDisc")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE norm_a (unique_id VARCHAR); "
+                "CREATE TABLE src_a (unique_id VARCHAR); "
+                "CREATE TABLE src_b (unique_id VARCHAR); "
+                "CREATE TABLE custom_t (unique_id VARCHAR);"
+            )
+            st.write_config({**st.read_config(), "sources": ["bad", {"name": "", "table": "custom_t"}]})
+            tbls = ic_mod._discover_existing_entity_tables(con, st, None)
+            assert tbls == ["norm_a", "custom_t", "src_b"]
+            ecmap = ic_mod._effective_source_canon_map(con, st, None)
+            assert ecmap["a"] == "a"
+            assert ecmap["b"] == "b"
+
+            con.execute("CREATE TABLE e_one_src (source_dataset_l VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR)")
+            assert ic_mod._has_multisource_edges(con, st, {}, "e_one_src", explicit_single_dedupe=False) is False
+            con.execute(
+                "CREATE TABLE e_row2 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR); "
+                "INSERT INTO e_row2 VALUES ('a', '1', 'a', '2'), ('a', '2', 'b', '3');"
+            )
+            assert ic_mod._has_multisource_edges(con, st, {}, "e_row2", explicit_single_dedupe=True) is True
+            con.execute(
+                "DELETE FROM e_row2 WHERE source_dataset_r = 'b'; INSERT INTO e_row2 VALUES ('b', '4', 'b', '5');"
+            )
+            assert ic_mod._has_multisource_edges(con, st, {}, "e_row2", explicit_single_dedupe=True) is False
+            assert ic_mod._has_multisource_edges(con, st, {}, "e_row2", explicit_single_dedupe=False) is True
+
+            con.execute(
+                "CREATE TABLE cl_plain (cluster_id VARCHAR, unique_id VARCHAR); INSERT INTO cl_plain VALUES ('c1', '1')"
+            )
+            st.write_config({**st.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}]})
+            assert ic_mod._detect_multisource(con, st, "cl_plain", "missing_edges") is False
+        finally:
+            con.close()
+
+        with st.uow() as s:
+            s.add_all(
+                [
+                    ModelVersion(version="v0001", kind="em", applied=False, threshold_weight=0.0, settings_json={}),
+                    ModelVersion(version="v0002", kind="em", applied=True, threshold_weight=0.0, settings_json={}),
+                ]
+            )
+        assert ic_mod._resolve_active_model_version(st) == "v0002"
+        assert ic_mod._should_mount_active_clusters(st, "".join(["clus", "ters"])) is True
+        assert ic_mod._should_mount_active_clusters(st, "a_clusters") is False
+        assert ic_mod._should_mount_active_clusters(st, "clusters_v0001", model_version="v0002") is True
+        assert ic_mod._should_mount_active_clusters(st, "clusters_v0001") is False
+        assert ic_mod._should_mount_active_clusters(st, "clusters_v0003") is False
+
+        class _CfgOnlyStore:
+            def read_config(self) -> dict[str, Any]:
+                return {"active_model_version": "v0009"}
+
+        assert ic_mod._resolve_active_model_version(_CfgOnlyStore()) == "v0009"  # type: ignore[arg-type]
+        assert ic_mod._resolve_active_model_version(None) is None
