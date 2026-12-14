@@ -2499,3 +2499,606 @@ def test_pipeline_truth_priority_preserve_order_id_ref_and_job_submit(tmp_path: 
             pytest.raises(CorruptedFileError, match="no columns"),
         ):
             pipe.ingest_source("bad_hdr", gt_re, unique_id_col="id")
+
+
+def test_ingest_formats_constants_quotes_xml_and_errors(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in formats.py for constants, column quotes, expat XML parsing, and XLSX fallbacks."""
+    import fused_engine.ingest as ing_pkg
+    import fused_engine.ingest.formats as ing_fmt
+
+    assert ing_fmt._MAX_WORKBOOK_XML_BYTES == 16 * 1024 * 1024
+    assert sanitize_column_name("") == "column_0"
+    assert sanitize_column_name('""', 5) == "column_5"
+    assert sanitize_column_name('"ab"') == "ab"
+    assert sanitize_column_name("'a\"") == "'a\""
+    assert sanitize_column_names(["x", "x", "x", "x"]) == ["x", "x_2", "x_3", "x_4"]
+
+    assert ing_fmt._store_temp_dir(SimpleNamespace(temp_dir=tmp_path / "td")) is None
+    nested_td = tmp_path / "nested_a" / "nested_b" / "td"
+    assert ing_fmt._store_temp_dir(SimpleNamespace(in_memory=False, temp_dir=nested_td)) == nested_td
+    assert nested_td.is_dir()
+
+    upper_xls = tmp_path / "UPPER.XLS"
+    upper_xls.write_bytes(b"plain text")
+    with pytest.raises(LegacyExcelFormatError):
+        detect_file_format(upper_xls)
+
+    odd_xml = (
+        b'<workbook><sheets> <a name="TrapA"/><z name="TrapZ"/><sheet name="Real" sheetId="1"/></sheets></workbook>'
+    )
+    assert len(odd_xml) % 2 == 1
+    xlsx_odd = tmp_path / "odd_tags.xlsx"
+    _make_xlsx_with_workbook_xml(xlsx_odd, odd_xml)
+    with monkeypatch.context() as mp:
+        mp.setattr(ing_pkg, "_MAX_WORKBOOK_XML_BYTES", len(odd_xml))
+        assert get_xlsx_sheets(xlsx_odd) == ["Real"]
+    xlsx_odd_over = tmp_path / "odd_over.xlsx"
+    _make_xlsx_with_workbook_xml(xlsx_odd_over, odd_xml + b" ")
+    with monkeypatch.context() as mp:
+        mp.setattr(ing_pkg, "_MAX_WORKBOOK_XML_BYTES", len(odd_xml))
+        with pytest.raises(CorruptedFileError, match="exceeds 16 MiB limit"):
+            get_xlsx_sheets(xlsx_odd_over)
+
+    xlsx_trunc = tmp_path / "trunc.xlsx"
+    _make_xlsx_with_workbook_xml(xlsx_trunc, b'<workbook><sheets><sheet name="A"')
+    with pytest.raises(CorruptedFileError, match="Failed to inspect XLSX"):
+        get_xlsx_sheets(xlsx_trunc)
+
+
+def test_ingest_formats_read_sql_and_describe_fallbacks(tmp_path: Path) -> None:
+    """Kill mutants in build_read_sql, _is_xlsx_cell_error, _describe_read_cols, and inspect_source."""
+    import fused_engine.ingest.formats as ing_fmt
+
+    sample = tmp_path / "sample.dat"
+    sample.write_bytes(b"a,b\n1,2\n")
+    pos = sample.resolve().as_posix()
+    assert "delim='\\t'" in build_read_sql(sample, SourceFormat("ts" + "v"))
+    assert "encoding='windows-1252'" in build_read_sql(sample, SourceFormat.CSV, encoding="windows-1252")
+    assert "read_xlsx" in build_read_sql(sample, SourceFormat("xl" + "sx"))
+    assert f"read_parquet('{pos}')" == build_read_sql(sample, SourceFormat("par" + "quet"))
+
+    wrapped_err = RuntimeError("outer")
+    wrapped_err.__cause__ = ValueError("could not convert cell")
+    assert ing_fmt._is_xlsx_cell_error(wrapped_err) is True
+
+    csv_f = tmp_path / "d.csv"
+    csv_f.write_text("id,name\n1,Ada\n", encoding="utf-8")
+    con = duckdb.connect(":memory:")
+    try:
+        ensure_excel_extension(con)
+        spy_csv = MagicMock(wraps=con)
+        spy_csv.execute.side_effect = duckdb.InvalidInputException("could not convert")
+        with pytest.raises(CorruptedFileError):
+            inspect_source(spy_csv, csv_f)
+        assert spy_csv.execute.call_count == 1
+
+        two_sheet = tmp_path / "two_sheets.xlsx"
+        _make_xlsx_with_workbook_xml(
+            two_sheet,
+            b'<workbook><sheets><sheet name="First" sheetId="1"/><sheet name="Second" sheetId="2"/></sheets></workbook>',
+        )
+        orig_exec = con.execute
+
+        def _fail_non_cell_xlsx(sql: str, *args: Any, **kwargs: Any) -> Any:
+            if sql.startswith("DESCRIBE FROM"):
+                raise duckdb.InvalidInputException("bad archive structure")
+            return orig_exec(sql, *args, **kwargs)
+
+        spy_xlsx = MagicMock(wraps=con)
+        spy_xlsx.execute.side_effect = _fail_non_cell_xlsx
+        with pytest.raises(CorruptedFileError, match="bad archive structure"):
+            inspect_source(spy_xlsx, two_sheet)
+        assert sum("DESCRIBE FROM" in str(c.args[0]) for c in spy_xlsx.execute.call_args_list) == 1
+
+        seen_sql: list[str] = []
+
+        def _cell_err_then_ok(sql: str, *args: Any, **kwargs: Any) -> Any:
+            seen_sql.append(sql)
+            if sql.startswith("DESCRIBE FROM") and "all_varchar=true" not in sql:
+                raise duckdb.ConversionException("failed to parse cell")
+            if sql.startswith("DESCRIBE FROM"):
+                return SimpleNamespace(fetchall=lambda: [("id", "VARCHAR")])
+            return orig_exec(sql, *args, **kwargs)
+
+        spy_ok = MagicMock(wraps=con)
+        spy_ok.execute.side_effect = _cell_err_then_ok
+        _, cols, sel_sheet, _, _ = inspect_source(spy_ok, two_sheet)
+        assert (cols, sel_sheet) == (["id"], "First")
+        assert any("sheet='First'" in s and "all_varchar=true" in s for s in seen_sql)
+    finally:
+        con.close()
+
+
+def test_ingest_formats_open_source_sql_and_transcode_cap(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill mutants in inspect_source max_bytes and open_source_sql encoding/BOM/non-utf8 guards."""
+    csv_f = tmp_path / "d2.csv"
+    csv_f.write_text("id,name\n1,Ada\n", encoding="utf-8")
+    bom_f = tmp_path / "bom_only.csv"
+    bom_f.write_bytes(b"\xef\xbb\xbfid\n1\n")
+    con = duckdb.connect(":memory:")
+    try:
+        with patch("fused_engine.ingest.encoding.maybe_transcode_csv", wraps=maybe_transcode_csv) as spy_tr:
+            inspect_source(con, csv_f)
+            assert spy_tr.call_args.kwargs["max_bytes"] == 262_144
+
+        with (
+            patch(
+                "fused_engine.ingest.formats.inspect_source",
+                side_effect=CorruptedFileError("invalid unicode byte sequence"),
+            ) as spy_insp,
+            monkeypatch.context() as mp,
+        ):
+            mp.setattr("fused_engine.ingest.encoding.sniff_csv_charset", lambda _p: "latin-1")
+            with pytest.raises(CorruptedFileError, match="invalid unicode"), open_source_sql(con, csv_f):
+                pass
+            assert spy_insp.call_count == 1
+
+        with (
+            patch(
+                "fused_engine.ingest.formats.inspect_source", side_effect=CorruptedFileError("column mismatch")
+            ) as spy_nonu8,
+            pytest.raises(CorruptedFileError, match="column mismatch"),
+            open_source_sql(con, csv_f),
+        ):
+            pass
+        assert spy_nonu8.call_count == 1
+
+        with (
+            patch("fused_engine.ingest.encoding.sniff_csv_charset", return_value="utf-8"),
+            patch(
+                "fused_engine.ingest.formats.inspect_source", side_effect=CorruptedFileError("invalid unicode")
+            ) as spy_bom,
+            pytest.raises(CorruptedFileError, match="invalid unicode"),
+            open_source_sql(con, bom_f),
+        ):
+            pass
+        assert spy_bom.call_count == 1
+    finally:
+        con.close()
+
+
+def test_ingest_encoding_bom_and_chunk_boundaries(tmp_path: Path) -> None:
+    """Kill mutants in encoding.py for BOM checks, UTF-8 prefix checks, and 1 MiB chunk sizing."""
+    import fused_engine.ingest.encoding as ing_enc
+
+    bom_3 = tmp_path / "bom3.bin"
+    bom_3.write_bytes(b"\xef\xbb\xbf")
+    bom_4 = tmp_path / "bom4.bin"
+    bom_4.write_bytes(b"\xef\xbb\xbfA")
+    no_bom = tmp_path / "nobom.bin"
+    no_bom.write_bytes(b"ABC")
+    assert ing_enc._has_utf8_bom(bom_3) is True
+    assert ing_enc._has_utf8_bom(bom_4) is True
+    assert ing_enc._has_utf8_bom(no_bom) is False
+    assert ing_enc._has_utf8_bom(tmp_path / "missing_bom.bin") is False
+
+    cause_err = RuntimeError("wrapper")
+    cause_err.__cause__ = ValueError("invalid unicode byte")
+    assert ing_enc._is_utf8_byte_error(cause_err) is True
+    assert ing_enc._decode_utf8_prefix(b"ok") is True
+    assert ing_enc._decode_utf8_prefix(b"\xc3") is True
+    assert ing_enc._decode_utf8_prefix(b"\xc3\x28") is False
+
+    big_u8 = tmp_path / "over_1mib.csv"
+    payload = b"a\n" * 524_289
+    big_u8.write_bytes(payload)
+    dst_full = tmp_path / "over_1mib.out"
+    cancel_calls = 0
+
+    def _count_cancel() -> None:
+        nonlocal cancel_calls
+        cancel_calls += 1
+
+    _transcode_utf16be_to_utf8(big_u8, dst_full, max_bytes=None, encoding="utf-8", check_cancelled=_count_cancel)
+    assert cancel_calls == 2
+    assert dst_full.stat().st_size == len(payload)
+
+
+def test_ingest_encoding_exact_limit_bom_chunk2_and_temp_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill remaining encoding.py mutants for max_bytes exact limit, chunk-2 BOM preservation, and NamedTemporaryFile."""
+    import fused_engine.ingest.encoding as ing_enc
+
+    payload = b"a\n" * 524_289
+    big_u8 = tmp_path / "over_1mib_eq.csv"
+    big_u8.write_bytes(payload)
+    dst_eq = tmp_path / "over_1mib_eq.out"
+    cancel_eq = 0
+
+    def _count_cancel_eq() -> None:
+        nonlocal cancel_eq
+        cancel_eq += 1
+
+    _transcode_utf16be_to_utf8(
+        big_u8, dst_eq, max_bytes=len(payload), encoding="utf-8", check_cancelled=_count_cancel_eq
+    )
+    assert cancel_eq == 2
+    assert dst_eq.stat().st_size == len(payload)
+
+    chunk2_bom = tmp_path / "chunk2_bom.bin"
+    chunk2_bom.write_bytes(b"a" * (1 << 20) + "\ufeffb".encode())
+    dst_c2 = tmp_path / "chunk2_bom.out"
+    _transcode_utf16be_to_utf8(chunk2_bom, dst_c2, max_bytes=None, encoding="utf-8")
+    assert dst_c2.read_text(encoding="utf-8") == ("a" * (1 << 20)) + "\ufeffb"
+
+    u16_src = tmp_path / "u16_exists.csv"
+    u16_src.write_bytes(b"\xfe\xff" + "id\n1\n".encode("utf-16-be"))
+    seen_exists: list[bool] = []
+    orig_trans = ing_enc._transcode_utf16be_to_utf8
+
+    def _check_exists_before_write(
+        src: Path, dst: Path, max_bytes: int | None = None, *, encoding: str = "utf-16-be", check_cancelled: Any = None
+    ) -> None:
+        seen_exists.append(dst.exists())
+        orig_trans(src, dst, max_bytes=max_bytes, encoding=encoding, check_cancelled=check_cancelled)
+
+    monkeypatch.setattr(ing_enc, "_transcode_utf16be_to_utf8", _check_exists_before_write)
+    _, _, tmp_created = maybe_transcode_csv(u16_src, SourceFormat.CSV, "utf-16be", temp_dir=tmp_path)
+    assert seen_exists == [True]
+    if tmp_created is not None:
+        tmp_created.unlink(missing_ok=True)
+
+
+def test_ingest_views_paths_uid_truth_and_caches(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in views.py for path resolution, uid/truth checks, and cache invalidation."""
+    import fused_engine.ingest.views as ing_views
+
+    assert ing_views._to_project_rel_posix(SimpleNamespace(project_dir=tmp_path), tmp_path / "a.csv").endswith("a.csv")
+    rel_disk = ing_views.get_effective_sources_dir(SimpleNamespace(in_memory=False, sources_dir=Path("z_rel_sources")))
+    assert rel_disk == Path("z_rel_sources")
+    if rel_disk.exists():
+        rel_disk.rmdir()
+
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    tilde_csv = tmp_path / "tilde_ing.csv"
+    tilde_csv.write_text("id,name\n1,Ada\n", encoding="utf-8")
+    assert ing_views._resolve_ingest_source_path("s", "~/tilde_ing.csv") == tilde_csv.resolve()
+    assert resolve_unique_id_col("ID", ["ID", "name"]) == "ID"
+
+    with duckdb.connect(":memory:") as con:
+        con.execute(
+            'CREATE TABLE t_uid10 ("ID" INT); INSERT INTO t_uid10 VALUES (1),(1),(1),(1),(2),(NULL),(NULL),(NULL),(NULL),(NULL);'
+        )
+        with pytest.raises(FuseProblemError) as exc_uid:
+            validate_unique_id_column(con, "t_uid10", "ID")
+        assert "5 NULL and 3 duplicate values across 10 rows" in exc_uid.value.detail
+
+    assert ing_views._resolve_truth_col("Truth", {}, ["id", "Truth"]) == "Truth"
+    with pytest.raises(ValueError, match="missing"):
+        ing_views._resolve_truth_col("Truth", {}, ["id"])
+
+    with ProjectStore(tmp_path / "p_views_edge") as st:
+        st.initialize_layout("ViewsEdge")
+        pq.write_table(pa.table({"id": [1]}), st.sources_dir / "alpha.parquet")
+        assert resolve_target_source(SimpleNamespace(), "default", cfg={"sources": []}) == "default"
+        assert resolve_target_source(st, "default", cfg={"sources": [{"name": "a"}, {"name": "b"}]}) == "default"
+        assert resolve_target_source(st, "default", cfg={"sources": []}) == "alpha"
+        assert (
+            resolve_target_source(
+                SimpleNamespace(in_memory=True, project_dir=st.project_dir), "default", cfg={"sources": []}
+            )
+            == "default"
+        )
+
+        norm_pq = st.cache_dir / "norm_alpha.parquet"
+        norm_pq.write_bytes(b"keep")
+        invalidate_source_caches(SimpleNamespace(cache_dir=st.cache_dir), st.get_duckdb_connection(), "alpha")
+        assert norm_pq.exists()
+
+        spy_cur = MagicMock(wraps=st.get_duckdb_cursor())
+        monkeypatch.setattr(st, "get_duckdb_cursor", lambda: spy_cur)
+        register_source_view(st, "alpha", st.sources_dir / "alpha.parquet")
+        spy_cur.close.assert_called()
+        assert not norm_pq.exists()
+
+
+def test_ingest_preview_paths_types_and_bounds(tmp_path: Path) -> None:
+    """Kill surviving mutants in preview.py for catalog paths, types, 300-row limit, and empty-column guards."""
+    import fused_engine.ingest.preview as ing_prev
+
+    assert ing_prev._resolve_catalog_file_path(SimpleNamespace(), "rel.csv") == Path("rel.csv")
+    assert ing_prev._resolve_catalog_file_path(SimpleNamespace(in_memory=True), "rel.csv") == Path("rel.csv")
+
+    with ProjectStore(tmp_path / "p_prev_edge") as st:
+        st.initialize_layout("PrevEdge")
+        csv_305 = tmp_path / "rows_305.csv"
+        csv_305.write_text("id,name\n" + "".join(f"{i},n{i}\n" for i in range(305)), encoding="utf-8")
+        pv_300 = get_source_preview(st, file_path=csv_305, limit=300, offset=0)
+        assert pv_300.types == {"id": "BIGINT", "name": "VARCHAR"}
+        assert pv_300.total_rows == 305
+
+        csv_5 = tmp_path / "rows_5.csv"
+        csv_5.write_text("id,name\n1,a\n2,b\n3,c\n4,d\n5,e\n", encoding="utf-8")
+        with patch.object(ing_prev, "open_source_sql", wraps=open_source_sql) as spy_open:
+            pv_5 = get_source_preview(st, file_path=csv_5, limit=10, offset=0)
+            assert spy_open.call_args.kwargs["max_bytes"] == 4 * 1024 * 1024
+        assert pv_5.total_rows == 5
+
+        with patch("fused_engine.ingest.preview._fetch_preview_rows", return_value=([], {}, [])):
+            con0 = st.get_duckdb_connection()
+            con0.execute("CREATE OR REPLACE VIEW src_empty_cols AS SELECT 1 AS id")
+            pv_emp = get_source_preview(st, "empty_cols")
+            assert pv_emp.total_rows == 0
+
+
+def _write_two_sheet_xlsx(path: Path) -> None:
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            '<Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/></Types>',
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+            '<sheet name="FirstSheet" sheetId="1" r:id="rId1"/><sheet name="SecondSheet" sheetId="2" r:id="rId2"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>'
+            '<Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>col1</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>from_first</t></is></c></row></sheetData></worksheet>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet2.xml",
+            '<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>col2</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>from_second</t></is></c></row></sheetData></worksheet>',
+        )
+
+
+def test_ingest_preview_xlsx_multisheet_and_non_utf8_guards(tmp_path: Path) -> None:
+    """Kill mutants in preview.py for multi-sheet XLSX selection and non-utf8 fallback guards."""
+    import fused_engine.ingest.preview as ing_prev
+
+    two_sh_xlsx = tmp_path / "two_vis.xlsx"
+    _write_two_sheet_xlsx(two_sh_xlsx)
+
+    with ProjectStore(tmp_path / "p_prev_xlsx") as st:
+        st.initialize_layout("PrevXLSX")
+        st.write_config({**st.read_config(), "sources": [{"name": "unm_two", "file_path": str(two_sh_xlsx)}]})
+        ref_two = _resolve_preview_ref(st, st.get_duckdb_connection(), "unm_two")
+        assert ref_two is not None
+        assert "FirstSheet" in ref_two
+
+        with (
+            patch.object(ing_prev, "_fetch_preview_rows", side_effect=duckdb.Error("bad xlsx body")) as spy_fp,
+            pytest.raises(duckdb.Error, match="bad xlsx body"),
+        ):
+            get_source_preview(st, file_path=two_sh_xlsx, limit=5)
+        assert spy_fp.call_count == 1
+
+        with (
+            patch.object(
+                ing_prev,
+                "_fetch_preview_rows",
+                side_effect=[
+                    duckdb.ConversionException("failed to parse cell"),
+                    (["col1"], {"col1": "VARCHAR"}, [{"col1": "from_first"}]),
+                ],
+            ),
+            patch.object(ing_prev, "build_read_sql", wraps=build_read_sql) as spy_brs,
+        ):
+            pv_first = get_source_preview(st, file_path=two_sh_xlsx, limit=5)
+        assert pv_first.rows == [{"col1": "from_first"}]
+        assert spy_brs.call_args.kwargs["sheet"] == "FirstSheet"
+
+        csv_plain = tmp_path / "plain_enc.csv"
+        csv_plain.write_text("id,name\n1,Ada\n", encoding="utf-8")
+        with (
+            patch.object(ing_prev, "_preview_file_once", side_effect=duckdb.Error("invalid unicode")) as spy_pfo,
+            pytest.raises(duckdb.Error, match="invalid unicode"),
+        ):
+            get_source_preview(st, file_path=csv_plain, encoding="utf-8")
+        assert spy_pfo.call_count == 1
+
+
+def test_ingest_pipeline_timings_catalog_and_steps(tmp_path: Path) -> None:
+    """Kill pipeline.py mutants for monotonic naming, duration_ms, __row omission, catalog indices, and _step_done."""
+    from sqlalchemy import select
+
+    import fused_engine.ingest.pipeline as ing_pipe
+    from fused_engine.storage.models import JobCheckpoint
+
+    two_sh_xlsx = tmp_path / "two_vis_pipe.xlsx"
+    _write_two_sheet_xlsx(two_sh_xlsx)
+
+    with ProjectStore(tmp_path / "p_pipe_extra") as st:
+        st.initialize_layout("PipeExtra")
+        snap_src = tmp_path / "snap_m.parquet"
+        snap_src.write_bytes(b"pq")
+        with patch("time.monotonic", return_value=1.234):
+            bak = _snapshot_existing_parquet(snap_src, tmp_path, "snap")
+        assert bak.name == ".snap_1234.parquet.bak"
+        bak.unlink()
+
+        spy_con = MagicMock(wraps=st.get_duckdb_connection())
+        with patch("time.monotonic", return_value=22.345678):
+            ing_pipe._copy_xlsx_to_parquet(spy_con, two_sh_xlsx, "FirstSheet", ["col1"], tmp_path / "out_stg.parquet")
+        assert any("__xlsx_stg_2345678" in str(c.args[0]) for c in spy_con.execute.call_args_list if c.args)
+        assert "__row" not in pq.read_schema(tmp_path / "out_stg.parquet").names
+
+        alpha_csv = tmp_path / "alpha.csv"
+        alpha_csv.write_text("Alpha,beta\n1,a\n2,b\n", encoding="utf-8")
+        zebra_csv = tmp_path / "zebra.csv"
+        zebra_csv.write_text("Alpha,beta\n10,z\n", encoding="utf-8")
+        pipe = IngestPipeline(st)
+        pipe.ingest_source("zebra", zebra_csv, unique_id_col="Alpha")
+        pipe.ingest_source("alpha", alpha_csv, unique_id_col="Alpha")
+        st.mark_stage_done("normalize")
+        with st.get_sqlite_session() as s:
+            s.add(Job(id="j_time", kind="import", status="running"))
+            s.commit()
+        ctx_t = JobContext("j_time", "import", {}, st, threading.Event())
+        ticks = iter([10.0, 10.5, 21.5, 21.5, 21.5, 21.5])
+        with patch("fused_engine.ingest.pipeline.time", SimpleNamespace(monotonic=lambda: next(ticks))):
+            res_a = pipe.ingest_source("alpha", alpha_csv, unique_id_col="Alpha", job_ctx=ctx_t)
+        assert res_a.duration_ms == 11500
+        assert st.get_stage_state()["normalize"]["status"] == "stale"
+        srcs = st.read_config()["sources"]
+        assert [s["name"] for s in srcs] == ["zebra", "alpha"]
+        assert srcs[1]["columns"] == ["Alpha", "beta"]
+        with st.get_sqlite_session() as s:
+            cps = {
+                (cp.step, cp.chunk_key): (cp.output_path, cp.duration_ms)
+                for cp in s.scalars(select(JobCheckpoint).where(JobCheckpoint.job_id == "j_time")).all()
+            }
+        assert cps[("register", "alpha")] == ("project.sqlite", 11500)
+
+        check_spy = MagicMock(side_effect=JobCancelledException("cancelled"))
+        ctx_s = SimpleNamespace(
+            record_checkpoint=lambda *_a: None, report_progress=lambda **_kw: None, check_cancelled=check_spy
+        )
+        with pytest.raises(JobCancelledException):
+            ing_pipe._step_done(ctx_s, "synthesize_view", "alpha", "src_alpha", 2, 0.0, 2)
+        assert check_spy.call_count == 1
+        check_spy.reset_mock()
+        ing_pipe._step_done(ctx_s, "register", "alpha", "project.sqlite", 2, 0.0, 3)
+        check_spy.assert_not_called()
+
+
+def test_ingest_pipeline_parallel_retry_and_preserve_order(tmp_path: Path) -> None:
+    """Kill pipeline.py mutants in _copy_tabular_to_parquet and _preserve_insertion_order."""
+    import fused_engine.ingest.pipeline as ing_pipe
+
+    con = duckdb.connect(":memory:")
+    try:
+        csv_f = tmp_path / "tab.csv"
+        csv_f.write_text("id,val\n1,a\n", encoding="utf-8")
+        out_pq = tmp_path / "tab.parquet"
+
+        class _WeakObj:
+            pass
+
+        k1, k2 = _WeakObj(), _WeakObj()
+        with ing_pipe._preserve_insertion_order(con, scope_key=k1):
+            assert k1 in ing_pipe._PRESERVE_ORDER_WEAK_REFS
+            with (
+                ing_pipe._preserve_insertion_order(con, scope_key=k1),
+                ing_pipe._preserve_insertion_order(con, scope_key=k1),
+            ):
+                assert ing_pipe._PRESERVE_ORDER_WEAK_REFS[k1] == 3
+            with ing_pipe._preserve_insertion_order(con, scope_key=k2):
+                assert ing_pipe._PRESERVE_ORDER_WEAK_REFS[k2] == 1
+        assert k1 not in ing_pipe._PRESERVE_ORDER_WEAK_REFS
+
+        with ing_pipe._preserve_insertion_order(con, scope_key=k1):
+            ing_pipe._PRESERVE_ORDER_WEAK_REFS.clear()
+
+        seen_parallel: list[str] = []
+        orig_exec = con.execute
+
+        def _fail_quoted_newline(sql: str, *args: Any, **kwargs: Any) -> Any:
+            if "DESCRIBE FROM" in sql:
+                seen_parallel.append(sql)
+                if "parallel=true" in sql:
+                    raise duckdb.InvalidInputException("quoted value has newline")
+            return orig_exec(sql, *args, **kwargs)
+
+        proxy_par = MagicMock(wraps=con)
+        proxy_par.execute.side_effect = _fail_quoted_newline
+        ing_pipe._copy_tabular_to_parquet(proxy_par, csv_f, SourceFormat.CSV, None, ",", "utf-8", ["id", "val"], out_pq)
+        assert len(seen_parallel) == 2
+        assert "parallel=true" in seen_parallel[0]
+        assert "parallel=false" in seen_parallel[1]
+
+        ev_can = threading.Event()
+        ev_can.set()
+        ctx_can = SimpleNamespace(is_cancelled=ev_can.is_set)
+        for err_msg in ("parallel new lines", "parallel error only", "newline error only"):
+            proxy_err = MagicMock(wraps=con)
+            proxy_err.execute.side_effect = duckdb.InvalidInputException(err_msg)
+            with pytest.raises(duckdb.InvalidInputException):
+                ing_pipe._copy_tabular_to_parquet(
+                    proxy_err, csv_f, SourceFormat.CSV, None, ",", "utf-8", ["id", "val"], out_pq, job_ctx=ctx_can
+                )
+        proxy_int = MagicMock(wraps=con)
+        proxy_int.execute.side_effect = duckdb.InterruptException("user interrupt")
+        with pytest.raises(duckdb.InterruptException):
+            ing_pipe._copy_tabular_to_parquet(
+                proxy_int, csv_f, SourceFormat.CSV, None, ",", "utf-8", ["id", "val"], out_pq
+            )
+        proxy_frn = MagicMock(wraps=con)
+        proxy_frn.execute.side_effect = duckdb.InvalidInputException("parallel new lines")
+        with pytest.raises(duckdb.InvalidInputException):
+            ing_pipe._copy_tabular_to_parquet(
+                proxy_frn, csv_f, SourceFormat.CSV, None, ",", "utf-8", ["file_row_number", "val"], out_pq
+            )
+        assert proxy_frn.execute.call_count == 1
+    finally:
+        con.close()
+
+
+def test_ingest_pipeline_convert_errors_and_mem_rollback(tmp_path: Path) -> None:
+    """Kill pipeline.py mutants in _convert_once, _convert_to_parquet, in-memory checkpoint, and rollback."""
+    from sqlalchemy import select
+
+    import fused_engine.ingest.pipeline as ing_pipe
+    from fused_engine.storage.models import JobCheckpoint
+
+    with ProjectStore(":memory:", in_memory=True) as mem_st:
+        mem_st.initialize_layout("MemPipe")
+        pipe = IngestPipeline(mem_st)
+        csv_m = tmp_path / "mem.csv"
+        csv_m.write_text("id,name\n1,Ada\n", encoding="utf-8")
+        with (
+            patch.object(ing_pipe, "_copy_tabular_to_parquet", side_effect=duckdb.InterruptException("stop")),
+            pytest.raises(duckdb.InterruptException),
+        ):
+            pipe._convert_once(mem_st.get_duckdb_connection(), csv_m, "utf-8", tmp_path / "m.parquet")
+
+        with (
+            patch.object(ing_pipe, "_copy_tabular_to_parquet", side_effect=duckdb.Error("bad syntax")),
+            pytest.raises(CorruptedFileError),
+        ):
+            pipe._convert_once(mem_st.get_duckdb_connection(), csv_m, "utf-8", tmp_path / "m.parquet")
+
+        ev_c2 = threading.Event()
+        ev_c2.set()
+        ctx_c2 = SimpleNamespace(is_cancelled=ev_c2.is_set)
+        with (
+            patch.object(ing_pipe, "_copy_tabular_to_parquet", side_effect=duckdb.Error("other")),
+            pytest.raises(duckdb.Error),
+        ):
+            pipe._convert_once(mem_st.get_duckdb_connection(), csv_m, "utf-8", tmp_path / "m.parquet", job_ctx=ctx_c2)
+
+        with (
+            patch.object(ing_pipe, "sniff_csv_charset", return_value="latin-1"),
+            patch.object(pipe, "_convert_once", side_effect=CorruptedFileError("invalid unicode")) as spy_co,
+            pytest.raises(CorruptedFileError),
+        ):
+            pipe._convert_to_parquet(csv_m, tmp_path / "m2.parquet")
+        assert spy_co.call_count == 1
+
+        with mem_st.get_sqlite_session() as sess:
+            sess.add(Job(id="j_mem", kind="import", status="running"))
+            sess.commit()
+        ctx_mem = JobContext("j_mem", "import", {}, mem_st, threading.Event())
+        res_mem = pipe.ingest_source("mem_src", csv_m, unique_id_col="id", job_ctx=ctx_mem)
+        with mem_st.get_sqlite_session() as sess:
+            reg_cp = sess.scalars(
+                select(JobCheckpoint).where(JobCheckpoint.job_id == "j_mem", JobCheckpoint.step == "register")
+            ).one()
+            assert reg_cp.output_path == str(res_mem.parquet_path).replace("\\", "/")
+
+        with (
+            patch.object(su, "replace_atomic", side_effect=OSError("atomic fail")) as spy_rep,
+            pytest.raises(OSError, match="atomic fail"),
+        ):
+            pipe.ingest_source("mem_src", csv_m, unique_id_col="id")
+        assert spy_rep.call_count == 1
