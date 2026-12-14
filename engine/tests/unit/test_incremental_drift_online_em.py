@@ -2100,3 +2100,186 @@ def test_incremental_common_discovery_multisource_and_model_version(tmp_path: Pa
 
         assert ic_mod._resolve_active_model_version(_CfgOnlyStore()) == "v0009"  # type: ignore[arg-type]
         assert ic_mod._resolve_active_model_version(None) is None
+
+
+def test_drift_hungarian_components_ties_and_thresholds() -> None:
+    """Kill mutants in _cluster_overlaps, _decompose_bipartite_components, _greedy_match_component, and _solve_hungarian_component."""
+    from fused_engine.cluster import incremental_drift as drift_mod
+
+    assert drift_mod._cluster_overlaps({"a", "b", "c", "d"}, {"a": [0], "b": [0, 1], "c": [0], "d": [2]}) == {
+        0: 3,
+        1: 1,
+        2: 1,
+    }
+
+    comps_merge = drift_mod._decompose_bipartite_components([(0, 1, 1.0), (1, 1, 1.0)], n_old=5)
+    assert len(comps_merge) == 1
+    non_interned = int("300")
+    non_interned_2 = int("299") + 1
+    assert non_interned is not non_interned_2
+    comps_id = drift_mod._decompose_bipartite_components([(non_interned, 0, 1.0), (non_interned_2, 1, 1.0)], n_old=400)
+    assert len(comps_id) == 1
+    assert len(comps_id[0]) == 2
+
+    res_tie1: list[str | None] = [None, None]
+    drift_mod._greedy_match_component([(1, 0, 2.0), (0, 1, 2.0), (0, 0, 2.0)], ["old0", "old1"], res_tie1)
+    assert res_tie1 == ["old0", None]
+    res_tie2: list[str | None] = [None, None]
+    drift_mod._greedy_match_component([(0, 1, 2.0), (0, 0, 2.0)], ["old0", "old1"], res_tie2)
+    assert res_tie2 == ["old0", None]
+
+    res_empty: list[str | None] = [None]
+    drift_mod._solve_hungarian_component([], ["o0"], res_empty, max_component_size=10)
+    assert res_empty == [None]
+    res_two: list[str | None] = [None, None]
+    drift_mod._solve_hungarian_component([(0, 0, 1.0), (1, 1, 1.0)], ["o0", "o1"], res_two, max_component_size=10)
+    assert res_two == ["o0", "o1"]
+
+    edges_2x3 = [(0, 0, 6.0), (1, 0, 4.0), (0, 1, 4.0), (1, 2, 0.1)]
+    res_greedy_cap: list[str | None] = [None, None, None]
+    drift_mod._solve_hungarian_component(edges_2x3, ["c0", "c1"], res_greedy_cap, max_component_size=4)
+    assert res_greedy_cap == ["c0", None, "c1"]
+
+    edges_3x2 = [(0, 0, 6.0), (1, 0, 4.0), (0, 1, 4.0), (2, 1, 0.1)]
+    res_exact_cap: list[str | None] = [None, None]
+    drift_mod._solve_hungarian_component(edges_3x2, ["c0", "c1", "c2"], res_exact_cap, max_component_size=5)
+    assert res_exact_cap == ["c1", "c0"]
+
+    old_m = {"c0": {f"a{i}" for i in range(6)}, "c1": {f"b{i}" for i in range(4)}, "c2": {"z0"}}
+    new_m = [{f"a{i}" for i in range(4)} | {f"b{i}" for i in range(4)}, {f"a{i}" for i in range(4, 6)} | {"z0"}]
+    assert match_cluster_ids_hungarian(old_m, new_m, max_component_size=5) == ["c1", "c0"]
+
+
+def test_drift_ref_moments_standardize_and_logistic_l2() -> None:
+    """Kill mutants in _ref_moments, _standardize_component, and _fit_logistic_l2."""
+    from fused_engine.cluster import incremental_drift as drift_mod
+
+    means_half, scales_half = drift_mod._ref_moments([[0.0], [1.0]])
+    assert means_half == [pytest.approx(0.5)]
+    assert scales_half == [pytest.approx(0.5)]
+
+    _, scales_tiny = drift_mod._ref_moments([[0.0]] * 99 + [[5e-6]])
+    assert scales_tiny == [1.0]
+
+    _, scales_huge = drift_mod._ref_moments([[1e308, 1e200], [1e308 - 1e300, 1e200 - 1e192]])
+    assert all(math.isfinite(s) and s > 0.0 for s in scales_huge)
+
+    assert drift_mod._standardize_component(float("inf"), 0.0, 1.0) == 1e6
+    assert drift_mod._standardize_component(float("-inf"), 0.0, 1.0) == -1e6
+    assert drift_mod._standardize_component(1e7, 0.0, 1.0) == 1e6
+    assert drift_mod._standardize_component(-1e7, 0.0, 1.0) == -1e6
+
+    th1, b1 = drift_mod._fit_logistic_l2([[2.0], [3.0]], [[-1.0], [-2.0]], l2_reg=0.05)
+    assert th1[0] == pytest.approx(1.5713035715890264, abs=1e-12)
+    assert b1 == pytest.approx(-0.436130758667959, abs=1e-12)
+
+    th2, b2 = drift_mod._fit_logistic_l2([[0.5]], [[-0.5]], l2_reg=0.1, lr=5.0, epochs=1)
+    assert th2[0] == pytest.approx(0.6060606060606061, abs=1e-12)
+    assert b2 == pytest.approx(0.0, abs=1e-12)
+
+    th_inf, b_inf = drift_mod._fit_logistic_l2([[1e200]], [[-1e200]], l2_reg=0.0, lr=1.0, epochs=1)
+    assert th_inf == [0.0]
+    assert b_inf == 0.0
+
+    th_neg_lip, b_neg_lip = drift_mod._fit_logistic_l2([[0.5]], [[-0.5]], l2_reg=-1.0, lr=0.5, epochs=1)
+    assert th_neg_lip[0] == pytest.approx(0.125, abs=1e-12)
+    assert b_neg_lip == pytest.approx(0.0, abs=1e-12)
+
+
+def test_drift_ec2st_binomial_reservoir_and_monitor_edges() -> None:
+    """Kill mutants in binomial e-value, parameter validation, reservoir sampling, and SequentialEC2STMonitor."""
+    from fused_engine.cluster import incremental_drift as drift_mod
+
+    assert drift_mod._binomial_log_e_value(0, -1, (0.6,)) == 0.0
+    assert drift_mod._binomial_e_value(5000, 5000, (0.8,)) == pytest.approx(math.exp(700.0))
+
+    with pytest.raises(ValueError, match="alpha"):
+        SequentialEC2STMonitor([[0.0], [1.0]], alpha=1.5)
+    with pytest.raises(ValueError, match="alternatives"):
+        SequentialEC2STMonitor([[0.0], [1.0]], alternatives=(1.5,))
+
+    res, dim = drift_mod._reservoir_sample_reference([[1.0], [2.0], [3.0]], 2, random.Random(1))
+    assert (res, dim) == ([[3.0], [2.0]], 1)
+
+    pts = [[0.0, 0.1, 0.2], [1.0, 0.2, 0.3], [2.0, 0.3, 0.4], [3.0, 0.4, 0.5]]
+    mon_def = SequentialEC2STMonitor(pts)
+    mon_42 = SequentialEC2STMonitor(pts, seed=42)
+    assert (mon_def._l2_reg, mon_def.bias) == (0.1, 0.0)
+    assert mon_def._ref_train == mon_42._ref_train
+    assert len(mon_def.top_drift_features()) == 2
+
+    mon_cap = SequentialEC2STMonitor([[float(i)] for i in range(10_001)], split_reference=False, seed=42)
+    assert len(mon_cap._ref_train) == 10_000
+
+    sampled = mon_def._sample_ref_slice([[float(i), 0.0, 0.0] for i in range(5)], 3)
+    assert len({tuple(r) for r in sampled}) == 3
+
+    mon_slice = SequentialEC2STMonitor([[float(i), 0.0] for i in range(12)], seed=1)
+    assert mon_slice._consume_eval_slice(1) == mon_slice._ref_eval[0:1]
+    assert mon_slice._consume_eval_slice(6) == mon_slice._ref_eval[1:6]
+    assert mon_slice._eval_cursor == 6
+    mon_slice._eval_cursor = 5
+    assert mon_slice._consume_eval_slice(1) == [mon_slice._ref_eval[-1]]
+
+    assert len(mon_slice._resolve_eval_ref(1, [[0.0, 0.0], [1.0, 1.0]])) == 1
+    assert mon_slice._eval_pairwise([[0.0, 0.0]] * 11, [[0.0, 0.0]] * 11) == 5
+
+    with pytest.raises(ValueError, match="vector"):
+        mon_slice.update([], fresh_reference_vectors=[[float("nan"), 0.0]])
+    mon_unfit = SequentialEC2STMonitor([[0.0, 0.0], [1.0, 1.0]], split_reference=False, seed=1)
+    with pytest.raises(ValueError, match="fresh_reference_vectors"):
+        mon_unfit.update([[0.0, 0.0], [1.0, 1.0]], fresh_reference_vectors=[[0.0, 0.0]])
+
+
+def test_drift_online_em_gating_and_prior_shift_boundaries() -> None:
+    """Kill mutants in update_online_em_m_gated and compute_prior_shift_bits."""
+    assert update_online_em_m_gated(0.2, 0.9, 0, consecutive_shocks=1) == (0.2, False)
+    _, ok_p2 = update_online_em_m_gated(0.2, 0.9, 0, consecutive_shocks=0, shock_patience=2)
+    assert ok_p2 is False
+
+    bad_kwargs: tuple[dict[str, Any], ...] = (
+        {"eta_floor": -0.5},
+        {"alpha_decay": -0.5},
+        {"consecutive_shocks": -1},
+        {"shock_patience": 0},
+    )
+    for bad_kw in bad_kwargs:
+        with pytest.raises(ValueError, match="shock_threshold"):
+            update_online_em_m_gated(0.5, 0.5, 0, **bad_kw)
+
+    assert update_online_em_m_gated(0.2, 0.9, 0, consecutive_shocks=1, shock_patience=2)[1] is True
+    assert update_online_em_m_gated(0.2, 0.9, 0, consecutive_shocks=2, shock_patience=4) == (0.2, False)
+    assert update_online_em_m_gated(0.2, 0.9, 0, consecutive_shocks=3, shock_patience=3)[1] is True
+
+    assert compute_prior_shift_bits(10, 5, n_base_other=40, n_curr_other=5) == pytest.approx(1.0)
+    assert compute_prior_shift_bits(10, -2) == 0.0
+    assert compute_prior_shift_bits(10, 5, link_only=True, n_base_other=40, n_curr_other=None) == pytest.approx(1.0)
+    assert compute_prior_shift_bits(10, 5, link_only=True, n_base_other=0, n_curr_other=5) == 0.0
+    assert compute_prior_shift_bits(10, 5, link_only=True, n_base_other=10, n_curr_other=0) == 0.0
+    assert compute_prior_shift_bits(10, 5, link_only=True, n_base_other=1, n_curr_other=5) == pytest.approx(1.0)
+    assert compute_prior_shift_bits(10, 5, link_only=True, n_base_other=10, n_curr_other=1) == pytest.approx(1.0)
+    with pytest.raises(ValueError, match="prior_match_prob"):
+        compute_prior_shift_bits(10, 5, prior_match_prob=-0.5)
+
+
+def test_incremental_common_src_discovery_and_edge_cols() -> None:
+    """Kill remaining non-equivalent mutants in incremental_common discovery and 2-col edges."""
+    import duckdb
+
+    from fused_engine.cluster import incremental_common as ic_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE src_only (unique_id VARCHAR); CREATE TABLE norm_a (unique_id VARCHAR);")
+        tbls = ic_mod._discover_existing_entity_tables(con, None, {"sources": [{"name": "only"}]})
+        assert "src_only" in tbls
+        cmap = ic_mod._effective_source_canon_map(con, None, {"sources": [{"name": "SalesA", "table": "norm_a"}]})
+        assert cmap["a"] == "SalesA"
+
+        con.execute(
+            "CREATE TABLE e_two_cols (source_dataset_l VARCHAR, source_dataset_r VARCHAR); "
+            "INSERT INTO e_two_cols VALUES ('a', 'b');"
+        )
+        assert ic_mod._has_multisource_edges(con, None, {}, "e_two_cols", explicit_single_dedupe=False) is True
+    finally:
+        con.close()
