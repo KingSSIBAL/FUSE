@@ -1984,3 +1984,64 @@ def test_ensure_excel_extension_already_loaded_bool_strict_and_missing(
     with pytest.raises(FuseProblemError) as exc_info:
         ensure_excel_extension(con_false, "excel")
     assert exc_info.value.code == "DUCKDB_EXTENSION_CHECKSUM_MISMATCH"
+
+
+def test_f010_preserve_insertion_order_isolated_across_distinct_duckdb_instances(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify F-010: concurrent file_row_number ingests on distinct ProjectStore/DuckDB instances isolate preserve_insertion_order."""
+    import concurrent.futures
+    import threading
+
+    csv_a = tmp_path / "frn_a.csv"
+    csv_b = tmp_path / "frn_b.csv"
+    csv_a.write_text("file_row_number,name\n1,Ada\n2,Bob\n", encoding="utf-8")
+    csv_b.write_text("file_row_number,name\n10,Cara\n20,Dan\n", encoding="utf-8")
+
+    with (
+        ProjectStore.open_project(tmp_path / "proj_a") as store_a,
+        ProjectStore.open_project(tmp_path / "proj_b") as store_b,
+    ):
+        con_a = store_a.get_duckdb_connection()
+        con_b = store_b.get_duckdb_connection()
+        con_a.execute("SET preserve_insertion_order = false")
+        con_b.execute("SET preserve_insertion_order = false")
+
+        orig_exec_a = store_a.get_duckdb_cursor
+        orig_exec_b = store_b.get_duckdb_cursor
+        b_entered = threading.Event()
+        a_entered = threading.Event()
+        observed_b_setting: list[bool] = []
+
+        class _GateCursor:
+            def __init__(self, inner: Any, is_a: bool) -> None:
+                self._inner = inner
+                self._is_a = is_a
+
+            def execute(self, sql: str, *args: Any, **kwargs: Any) -> Any:
+                res = self._inner.execute(sql, *args, **kwargs)
+                if "SET preserve_insertion_order = true" in sql and self._is_a:
+                    a_entered.set()
+                    b_entered.wait(timeout=5.0)
+                elif "COPY (" in sql and not self._is_a:
+                    a_entered.wait(timeout=5.0)
+                    row = self._inner.execute("SELECT current_setting('preserve_insertion_order')").fetchone()
+                    observed_b_setting.append(bool(row[0]) if row else False)
+                    b_entered.set()
+                return res
+
+            def __getattr__(self, name: str) -> Any:
+                return getattr(self._inner, name)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(store_a, "get_duckdb_cursor", lambda: _GateCursor(orig_exec_a(), True))
+            mp.setattr(store_b, "get_duckdb_cursor", lambda: _GateCursor(orig_exec_b(), False))
+            with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+                fa = pool.submit(IngestPipeline(store_a).ingest_source, "sa", csv_a, "file_row_number")
+                fb = pool.submit(IngestPipeline(store_b).ingest_source, "sb", csv_b, "file_row_number")
+                fa.result(timeout=10.0)
+                fb.result(timeout=10.0)
+
+        assert observed_b_setting == [True]
+        assert con_a.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)
+        assert con_b.execute("SELECT current_setting('preserve_insertion_order')").fetchone() == (False,)

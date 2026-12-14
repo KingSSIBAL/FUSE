@@ -439,9 +439,26 @@ def _ws_joint_continuous(items: Sequence[tuple[float, int, float]], budget: floa
     return total
 
 
-def _ws_joint_integer_greedy(items: Sequence[tuple[int, int, int]], ds: list[int], budget: float) -> float:
-    used = sum(-_hypergeom_log_p0(n_i, d_i, nh_i) for (n_i, nh_i, _), d_i in zip(items, ds, strict=True))
-    while True:
+def _ds_at_ratio(items: Sequence[tuple[int, int, int]], p: int, q: int) -> list[int]:
+    if p <= 0:
+        return [0] * len(items)
+    out: list[int] = []
+    for n_i, nh_i, cap_i in items:
+        m = p * n_i - q * nh_i
+        out.append(0 if m <= 0 else min(cap_i, (m - 1) // p + 1))
+    return out
+
+
+def _ws_joint_cost(items: Sequence[tuple[int, int, int]], ds: Sequence[int]) -> float:
+    return sum(-_hypergeom_log_p0(n_i, d_i, nh_i) for (n_i, nh_i, _), d_i in zip(items, ds, strict=True))
+
+
+def _ws_joint_integer_greedy(
+    items: Sequence[tuple[int, int, int]], ds: list[int], budget: float, *, max_steps: int | None = None
+) -> float:
+    used = _ws_joint_cost(items, ds)
+    steps = 0
+    while max_steps is None or steps < max_steps:
         best_idx, best_cost = -1, math.inf
         for idx, ((n_i, nh_i, cap_i), d_i) in enumerate(zip(items, ds, strict=True)):
             if d_i >= cap_i or d_i + nh_i >= n_i:
@@ -453,6 +470,7 @@ def _ws_joint_integer_greedy(items: Sequence[tuple[int, int, int]], ds: list[int
             break
         ds[best_idx] += 1
         used += best_cost
+        steps += 1
     return float(sum(ds))
 
 
@@ -461,19 +479,27 @@ def _ws_joint_integer(items: Sequence[tuple[int, int, int]], alpha: float) -> fl
         n_i, nh_i, cap_i = items[0]
         return _ws_hypergeom_upper_95(n_i, nh_i, alpha=alpha, cap=cap_i)
     budget = -math.log(alpha)
-    lo_u, hi_u = 0.0, 1.0
-    for _ in range(60):
-        mid = 0.5 * (lo_u + hi_u)
-        cost = 0.0
-        for n_i, nh_i, cap_i in items:
-            d_i = max(0, min(cap_i, math.ceil(n_i - (nh_i / mid)))) if mid > 0.0 else 0
-            cost += -_hypergeom_log_p0(n_i, d_i, nh_i)
-        if cost <= budget:
-            lo_u = mid
+    budget_tol = budget + 1e-12
+    ds_hi = [cap_i for _, _, cap_i in items]
+    if _ws_joint_cost(items, ds_hi) <= budget_tol:
+        return float(sum(ds_hi))
+    lo_p, hi_p, q = 0, 1, 1
+    ds_lo = [0] * len(items)
+    max_iters = max(64, 2 * max(n_i.bit_length() for n_i, _, _ in items) + 8)
+    for _ in range(max_iters):
+        if sum(ds_hi) - sum(ds_lo) <= len(items):
+            break
+        lo_p *= 2
+        hi_p *= 2
+        q *= 2
+        mid_p = lo_p + 1
+        ds_mid = _ds_at_ratio(items, mid_p, q)
+        if _ws_joint_cost(items, ds_mid) <= budget_tol:
+            lo_p, ds_lo = mid_p, ds_mid
         else:
-            hi_u = mid
-    ds = [max(0, min(cap_i, math.ceil(n_i - (nh_i / lo_u)))) if lo_u > 0.0 else 0 for n_i, nh_i, cap_i in items]
-    return _ws_joint_integer_greedy(items, ds, budget)
+            hi_p, ds_hi = mid_p, ds_mid
+    gap = max(0, sum(ds_hi) - sum(ds_lo))
+    return _ws_joint_integer_greedy(items, ds_lo, budget, max_steps=gap)
 
 
 def wendell_schmee_joint_upper(

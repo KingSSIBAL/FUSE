@@ -1837,3 +1837,52 @@ async def test_score_pair_preview_scoring_calibration_sources_and_fallbacks(
             )
         assert mem_tdirs == [Path(tempfile.gettempdir())]
         assert (mem_res.match_weight, mem_res.match_probability) == (0.0, 0.5)
+
+
+@pytest.mark.asyncio
+async def test_f033_and_f034_predict_pairs_and_preflight_guard_nan_and_inf_weights(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify F-033 (GET /predict/pairs survives NaN/+Inf) and F-034 (POST /predict/preflight excludes NaN from >= threshold)."""
+    import math
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_n (unique_id INT, fn VARCHAR); "
+        "INSERT INTO src_n VALUES (1, 'A'), (2, 'A'), (3, 'B'), (4, 'C'), (5, 'D');"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l INT, unique_id_r INT, match_weight DOUBLE, match_probability DOUBLE, calibrated_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES "
+        "(1, 2, 5.0, 0.97, 0.95), "
+        "(2, 3, 'NaN'::DOUBLE, 'NaN'::DOUBLE, 'NaN'::DOUBLE), "
+        "(3, 4, 'Infinity'::DOUBLE, 'Infinity'::DOUBLE, 'Infinity'::DOUBLE), "
+        "(4, 5, '-Infinity'::DOUBLE, '-Infinity'::DOUBLE, '-Infinity'::DOUBLE);"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "n"}], "blocking": ["l.fn = r.fn"]}
+    )
+
+    # F-033: GET /predict/pairs must return 200 with finite weights/probabilities and finite top-ranked pair first
+    r_pairs = await client.get("/api/v1/predict/pairs")
+    assert r_pairs.status_code == 200
+    body = r_pairs.json()
+    assert body["total"] == 4
+    assert len(body["rows"]) == 4
+    assert body["rows"][0]["join_key_l"] == 1
+    assert body["rows"][0]["join_key_r"] == 2
+    assert body["rows"][0]["match_weight"] == pytest.approx(5.0)
+    for row in body["rows"]:
+        assert math.isfinite(row["match_weight"])
+        assert math.isfinite(row["match_probability"])
+        assert 0.0 <= row["match_probability"] <= 1.0
+        if row["calibrated_probability"] is not None:
+            assert math.isfinite(row["calibrated_probability"])
+
+    # F-034: POST /predict/preflight must NOT count NaN/+Inf as >= threshold or merge clusters
+    r_pf = await client.post("/api/v1/predict/preflight", json={"threshold_match_weight": 1.0})
+    assert r_pf.status_code == 200
+    pf = r_pf.json()
+    assert pf["estimated_pairs"] == 1
+    assert pf["estimated_clusters"] == 1
+    assert pf["estimated_singletons"] == 3

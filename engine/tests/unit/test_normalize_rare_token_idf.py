@@ -693,3 +693,52 @@ def test_pr43_60_rare_token_link_only_without_corpus_retains_singleton_cross_sou
         assert "quantum" in prev[1]
     finally:
         con.close()
+
+
+def test_f008_rare_token_idf_link_only_with_pyarrow_pre_step_retains_1to1_tokens(temp_project_store: Any) -> None:
+    """Verify F-008: rare_token_idf paired with a PyArrow pre-step retains 1:1 tokens in link_only projects."""
+    from fused_engine.normalize.runner import materialize_source_norm
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        """
+        CREATE TABLE "src_alpha" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_alpha" VALUES
+            ('a1', 'Quartz Holdings LLC'),
+            ('a2', 'Beryllium Holdings LLC'),
+            ('a3', 'Obsidian Holdings LLC');
+        CREATE TABLE "src_beta" (unique_id VARCHAR, company_name VARCHAR);
+        INSERT INTO "src_beta" VALUES
+            ('b1', 'Quartz Holdings Inc'),
+            ('b2', 'Beryllium Holdings Inc'),
+            ('b3', 'Obsidian Holdings Inc');
+        """
+    )
+    macro_pa = _rt_macro(
+        mid="m_f008_pa",
+        inp="company_name",
+        out="company_rt",
+        pre_steps=[MacroStep(type="nfkc"), MacroStep(type="lower")],
+        params={"min_df": 2, "max_df": 200, "top_k": 2},
+    )
+    cfg = temp_project_store.read_config()
+    cfg["link_mode"] = "link_only"
+    cfg["sources"] = [{"name": "alpha"}, {"name": "beta"}]
+    cfg["macros"] = [macro_pa.model_dump()]
+    temp_project_store.write_config(cfg)
+
+    materialize_source_norm(temp_project_store, con, "alpha", [macro_pa])
+    materialize_source_norm(temp_project_store, con, "beta", [macro_pa])
+    rows_a = dict(con.execute('SELECT unique_id, company_rt FROM "norm_alpha"').fetchall())
+    rows_b = dict(con.execute('SELECT unique_id, company_rt FROM "norm_beta"').fetchall())
+    assert rows_a["a1"][0] == rows_b["b1"][0] == "quartz"
+    assert rows_a["a2"][0] == rows_b["b2"][0] == "beryllium"
+    assert rows_a["a3"][0] == rows_b["b3"][0] == "obsidian"
+
+    # dedupe_only must still enforce min_df=2 (local df=1 dropped)
+    cfg["link_mode"] = "dedupe_only"
+    temp_project_store.write_config(cfg)
+    materialize_source_norm(temp_project_store, con, "alpha", [macro_pa])
+    rows_dedupe = dict(con.execute('SELECT unique_id, company_rt FROM "norm_alpha"').fetchall())
+    assert "quartz" not in rows_dedupe["a1"]
+    assert "holdings" in rows_dedupe["a1"]

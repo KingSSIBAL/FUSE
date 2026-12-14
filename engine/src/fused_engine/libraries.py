@@ -369,6 +369,15 @@ class SynonymStore:
                 s.execute(stmt)
             s.commit()
 
+    @staticmethod
+    def _resolve_csv_delimiter(f: Any, suffix: str) -> str:
+        if suffix.lower() not in {".tsv", ".tab"}:
+            return ","
+        pos = f.tell()
+        first_line = f.readline()
+        f.seek(pos)
+        return "\t" if ("\t" in first_line or "," not in first_line) else ","
+
     @retriable_uow()
     def import_csv(self, file_path: str | Path, category: str = "general") -> int:
         p, imported = _validate_csv_path(file_path), 0
@@ -379,7 +388,8 @@ class SynonymStore:
                 (s.category, _norm_term(s.term)): s
                 for s in session.execute(select(Synonym).where(Synonym.scope == "project")).scalars()
             }
-            for raw_row in csv.DictReader(f):
+            delim = self._resolve_csv_delimiter(f, p.suffix)
+            for raw_row in csv.DictReader(f, delimiter=delim):
                 row = {
                     k.lstrip("\ufeff").strip().lower(): (v or "").strip() for k, v in raw_row.items() if k is not None
                 }

@@ -12,7 +12,7 @@ from sqlglot import exp
 
 SAFE_IDENTIFIER_REGEX = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 TRUTH_COL_CANDIDATES: tuple[str, ...] = ("__fuse_truth_cluster", "cluster", "ground_truth", "rec_id", "__raw_rec_id")
-_SRC_PFX_RE = re.compile(r"^(?:norm_)?(?:src_)?", re.IGNORECASE)
+_SRC_PFX_RE = re.compile(r"^(?:norm_|src_|input_)+", re.IGNORECASE)
 _LINK_TYPE_MAP: dict[str, str] = {
     "dedupe": "dedupe_only",
     "dedupe_only": "dedupe_only",

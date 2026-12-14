@@ -27,19 +27,68 @@ _CONTEXT_VARS: contextvars.ContextVar[dict[str, Any] | None] = contextvars.Conte
     "_fused_log_context", default=None
 )
 _BEARER_RE = re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/=]+")
-_TOKEN_ASSIGN_RE = re.compile(r'(?i)\bFUSED_TOKEN\s*[:=]\s*(?:"[^"]*"|\'[^\']*\'|[^\s,;"\']+)')
+_TOKEN_ASSIGN_RE = re.compile(
+    r'(?i)(?:\\"|["\'])?\bFUSED_TOKEN(?:\\"|["\'])?\s*[:=]\s*'
+    r'(?:\\"(?:[^"\\\r\n]|\\\\\\\\|\\\\\\"|\\\\[^"\\\r\n]|\\[^"\\\r\n])*(?:\\")?'
+    r'|"(?:[^"\\\r\n]|\\[^\r\n])*"?'
+    r"|'(?:[^'\\\r\n]|\\[^\r\n])*'?"
+    r"|[^\s\"',;)\]}\\]*)"
+)
 _EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
 _SSN_RE = re.compile(r"\b(?:SSN[-_ ]?)?\d{3}-\d{2}-\d{4}\b", re.IGNORECASE)
-_SQL_TOK_RE = re.compile(
-    r'"(?:""|[^"])*"|(?i:\be\'(?:\\(?:[\s\S]|$)|\'\'|[^\'\\])*(?:\'|$)|(?:\b[nbx])?\'(?:\'\'|[^\'])*(?:\'|$))|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?(?:\$\1\$|$)|--[^\r\n]*|/\*[\s\S]*?(?:\*/|$)|\b\d+(?:\.\d+)?(?:[eE][+-]?\d+)?\b'
+_NUM_LIT_RE = re.compile(r"\d+(?:\.\d+)?(?:[eE][+-]?\d+)?")
+_SQL_ADJ_KEYWORDS = frozenset({"as", "from", "where", "and", "or", "union", "in", "is", "then", "else", "end"})
+_SQL_CLOSING_KEYWORDS = _SQL_ADJ_KEYWORDS | frozenset(
+    {
+        "on",
+        "by",
+        "order",
+        "group",
+        "having",
+        "limit",
+        "offset",
+        "returning",
+        "values",
+        "set",
+        "into",
+        "join",
+        "left",
+        "right",
+        "inner",
+        "outer",
+        "cross",
+        "full",
+        "when",
+        "like",
+        "ilike",
+        "not",
+        "between",
+        "escape",
+        "collate",
+        "using",
+        "with",
+        "select",
+        "except",
+        "intersect",
+        "over",
+        "partition",
+        "asc",
+        "desc",
+        "nulls",
+        "case",
+        "cast",
+        "filter",
+        "for",
+        "to",
+        "do",
+    }
 )
+_SQL_CLOSE_PUNCT = frozenset("\r\n,)]};+|:.=!<>-/*")
+_SQL_OPEN_PREV = frozenset(" \t\v\f=(,[:\r\n")
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _PATH_BOUND = r"""(?=[\\/"'\s,:;)\]}>]|$)"""
 _LOG_ALLOWLIST = ("timestamp", "level", "logger", "job_id", "request_id", "step", "message", "event", "exception")
 _WIN_USERS_RE = re.compile(r'(?i)[a-z]:(?:\\\\|[\\/])users(?:\\\\|[\\/])[^\\/"\'\t\r\n,;)\]}>: ]+')
-_SQL_LIT_RE = re.compile(
-    r"(?i)\be'(?:\\[\s\S]|''|[^'\\])*'\B|(?:\b[nbx]|\B)'(?:''|\\'(?!\B)|[^'])*'\B|\$([A-Za-z_][A-Za-z0-9_]*|)\$[\s\S]*?\$\1\$"
-)
 _DEFAULT_HOME = ""
 with suppress(Exception):
     _DEFAULT_HOME = str(Path.home())
@@ -98,7 +147,14 @@ def scrub_value(v: Any, str_fn: Callable[[str], str] | None = None) -> Any:
     if v is None or isinstance(v, (int, float, bool)):
         return v
     if isinstance(v, dict):
-        return {str(k): scrub_value(x, fn) for k, x in v.items()}
+        out: dict[str, Any] = {}
+        for k, x in v.items():
+            sk = str(k)
+            if sk.strip().lower() == "fused_token":
+                out[sk] = "[REDACTED_TOKEN]"
+            else:
+                out[fn(sk)] = scrub_value(x, fn)
+        return out
     if isinstance(v, (list, tuple)):
         items = [scrub_value(x, fn) for x in v]
         return tuple(items) if isinstance(v, tuple) else items
@@ -260,25 +316,284 @@ def scrub_pii_paths_and_tokens(text: str) -> str:
     return _SSN_RE.sub("[REDACTED_PII]", _EMAIL_RE.sub("[REDACTED_EMAIL]", out))
 
 
-def _mask_sql_tok(m: re.Match[str]) -> str:
-    t = m[0]
-    if t[0] == '"':
-        return t
-    if t[:2] in ("--", "/*"):
-        return " "
-    return "?" if t[0].isdigit() else "'?'"
+def _is_word_ch(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
+
+
+def _line_end_from(text: str, start: int) -> int:
+    nl = text.find("\n", start)
+    cr = text.find("\r", start, nl if nl != -1 else len(text))
+    if cr != -1:
+        return cr
+    return nl if nl != -1 else len(text)
+
+
+def _match_dollar_tag(text: str, start: int) -> int | None:
+    n = len(text)
+    if start >= n or text[start] != "$":
+        return None
+    i = start + 1
+    if i < n and text[i] == "$":
+        return i + 1
+    if i >= n or not (text[i].isascii() and (text[i].isalpha() or text[i] == "_")):
+        return None
+    i += 1
+    while i < n and _is_word_ch(text[i]):
+        i += 1
+    return i + 1 if i < n and text[i] == "$" else None
+
+
+def _read_word_lower(text: str, start: int) -> str:
+    end = start
+    n = len(text)
+    while end < n and _is_word_ch(text[end]):
+        end += 1
+    return text[start:end].lower()
+
+
+def _is_opening_pos_on_line(text: str, pos: int) -> bool:
+    if pos == 0:
+        return True
+    prev = text[pos - 1]
+    if prev in _SQL_OPEN_PREV:
+        return True
+    return prev in "eEnNbBxX" and (pos < 2 or not _is_word_ch(text[pos - 2]))
+
+
+def _is_valid_sql_closing_follower(text: str, after_pos: int) -> bool:
+    n = len(text)
+    if after_pos >= n or text[after_pos] in _SQL_CLOSE_PUNCT:
+        return True
+    if text[after_pos] not in " \t\v\f":
+        return False
+    j = after_pos + 1
+    while j < n and text[j] in " \t\v\f":
+        j += 1
+    if j >= n or text[j] in _SQL_CLOSE_PUNCT:
+        return True
+    return _is_word_ch(text[j]) and _read_word_lower(text, j) in _SQL_CLOSING_KEYWORDS
+
+
+def _should_reject_cross_line_close(text: str, close_pos: int, after_pos: int, rem_on_line: int) -> bool:
+    if rem_on_line % 2 == 1:
+        return True
+    if (
+        after_pos < len(text)
+        and _is_word_ch(text[after_pos])
+        and _read_word_lower(text, after_pos) not in _SQL_ADJ_KEYWORDS
+    ):
+        return True
+    return _is_opening_pos_on_line(text, close_pos) and not _is_valid_sql_closing_follower(text, after_pos)
+
+
+def _is_e_prefix_before(text: str, quote_pos: int) -> bool:
+    return quote_pos > 0 and text[quote_pos - 1] in "eE" and (quote_pos < 2 or not _is_word_ch(text[quote_pos - 2]))
+
+
+def _count_rem_single_quotes_on_line(text: str, close_pos: int) -> int:
+    end = _line_end_from(text, close_pos + 1)
+    allow_bs = _is_e_prefix_before(text, close_pos)
+    count, j = 0, close_pos + 1
+    while j < end:
+        ch = text[j]
+        if ch == "\\" and (allow_bs or (j + 2 < end and text[j + 1] == "'" and _is_word_ch(text[j + 2]))):
+            j = min(j + 2, end)
+            continue
+        if ch != "'":
+            j += 1
+            continue
+        if j + 1 < end and text[j + 1] == "'":
+            j += 2
+            continue
+        if (
+            j > 0
+            and _is_word_ch(text[j - 1])
+            and j + 1 < end
+            and _is_word_ch(text[j + 1])
+            and _read_word_lower(text, j + 1) not in _SQL_ADJ_KEYWORDS
+        ):
+            j += 1
+            continue
+        count += 1
+        allow_bs = (count % 2 == 0) and _is_e_prefix_before(text, j)
+        j += 1
+    return count
+
+
+class _SqlScanState:
+    __slots__ = ("dollar_cursors", "dollar_positions", "unclosed_sq_from")
+
+    def __init__(self) -> None:
+        self.unclosed_sq_from: int | None = None
+        self.dollar_positions: dict[str, list[int]] | None = None
+        self.dollar_cursors: dict[str, int] = {}
+
+    def ensure_dollar_index(self, text: str) -> dict[str, list[int]]:
+        if self.dollar_positions is not None:
+            return self.dollar_positions
+        pos: dict[str, list[int]] = {}
+        i = 0
+        n = len(text)
+        while i < n:
+            if text[i] == "$" and (end := _match_dollar_tag(text, i)) is not None:
+                pos.setdefault(text[i:end], []).append(i)
+                i = end - 1
+            else:
+                i += 1
+        self.dollar_positions = pos
+        return pos
+
+
+def _handle_sq_quote_hit(text: str, i: int, first_nl: int | None) -> int | None:
+    if i + 1 < len(text) and text[i + 1] == "'":
+        return None
+    if first_nl is not None:
+        rem = _count_rem_single_quotes_on_line(text, i)
+        if _should_reject_cross_line_close(text, i, i + 1, rem):
+            return first_nl
+    return i + 1
+
+
+def _scan_single_quote(text: str, quote_pos: int, *, allow_backslash: bool, state: _SqlScanState) -> int:
+    if state.unclosed_sq_from is not None and quote_pos >= state.unclosed_sq_from:
+        return _line_end_from(text, quote_pos + 1)
+    i, n = quote_pos + 1, len(text)
+    first_nl: int | None = None
+    while i < n:
+        ch = text[i]
+        if ch in "\r\n":
+            first_nl = i if first_nl is None else first_nl
+            i += 1
+        elif ch == "\\" and (allow_backslash or (i + 2 < n and text[i + 1] == "'" and _is_word_ch(text[i + 2]))):
+            i = min(i + 2, n)
+        elif ch == "'":
+            if (done := _handle_sq_quote_hit(text, i, first_nl)) is not None:
+                return done
+            i += 2
+        else:
+            i += 1
+    state.unclosed_sq_from = quote_pos
+    return first_nl if first_nl is not None else n
+
+
+def _scan_dollar_quote(text: str, idx: int, tag_end: int, state: _SqlScanState) -> int:
+    tag = text[idx:tag_end]
+    tag_len = tag_end - idx
+    pos_list = state.ensure_dollar_index(text).get(tag, ())
+    cur = state.dollar_cursors.get(tag, 0)
+    while cur < len(pos_list) and pos_list[cur] < tag_end:
+        cur += 1
+    state.dollar_cursors[tag] = cur
+    if cur >= len(pos_list):
+        return _line_end_from(text, tag_end)
+    close_pos = pos_list[cur]
+    nl = text.find("\n", tag_end, close_pos)
+    cr = text.find("\r", tag_end, nl if nl != -1 else close_pos)
+    first_nl = cr if cr != -1 else nl
+    if first_nl == -1:
+        state.dollar_cursors[tag] = cur + 1
+        return close_pos + tag_len
+    after_pos = close_pos + tag_len
+    line_end = _line_end_from(text, after_pos)
+    rem, min_next, k = 0, after_pos, cur + 1
+    while k < len(pos_list) and pos_list[k] < line_end:
+        if pos_list[k] >= min_next:
+            rem += 1
+            min_next = pos_list[k] + tag_len
+        k += 1
+    if _should_reject_cross_line_close(text, close_pos, after_pos, rem):
+        return first_nl
+    state.dollar_cursors[tag] = cur + 1
+    return after_pos
+
+
+def _try_consume_sql_literal(text: str, idx: int, state: _SqlScanState) -> int | None:
+    ch = text[idx]
+    prev_word = idx > 0 and _is_word_ch(text[idx - 1])
+    if ch == "'":
+        return None if prev_word else _scan_single_quote(text, idx, allow_backslash=False, state=state)
+    if ch in "eEnNbBxX" and not prev_word and idx + 1 < len(text) and text[idx + 1] == "'":
+        return _scan_single_quote(text, idx + 1, allow_backslash=ch in "eE", state=state)
+    if ch == "$" and (tag_end := _match_dollar_tag(text, idx)) is not None:
+        return _scan_dollar_quote(text, idx, tag_end, state)
+    return None
+
+
+def _scrub_sql_string_literals(text: str) -> str:
+    if not text:
+        return text
+    out: list[str] = []
+    last, idx, n = 0, 0, len(text)
+    state = _SqlScanState()
+    while idx < n:
+        if (end := _try_consume_sql_literal(text, idx, state)) is not None:
+            out.append(text[last:idx])
+            out.append("'?'")
+            idx = last = end
+        else:
+            idx += 1
+    out.append(text[last:])
+    return "".join(out)
+
+
+def _scan_quoted_ident(sql: str, idx: int) -> int:
+    i, n = idx + 1, len(sql)
+    while i < n:
+        if sql[i] == '"':
+            if i + 1 < n and sql[i + 1] == '"':
+                i += 2
+                continue
+            return i + 1
+        i += 1
+    return n
+
+
+def _try_consume_sql_other_token(sql: str, idx: int) -> tuple[int, str] | None:
+    ch = sql[idx]
+    if ch == '"':
+        end = _scan_quoted_ident(sql, idx)
+        return end, sql[idx:end]
+    if ch == "-" and idx + 1 < len(sql) and sql[idx + 1] == "-":
+        return _line_end_from(sql, idx + 2), " "
+    if ch == "/" and idx + 1 < len(sql) and sql[idx + 1] == "*":
+        close = sql.find("*/", idx + 2)
+        return (close + 2 if close != -1 else len(sql)), " "
+    if (
+        ch.isascii()
+        and ch.isdigit()
+        and (idx == 0 or not _is_word_ch(sql[idx - 1]))
+        and (m := _NUM_LIT_RE.match(sql, idx)) is not None
+        and (m.end() == len(sql) or not _is_word_ch(sql[m.end()]))
+    ):
+        return m.end(), "?"
+    return None
 
 
 def redact_sql_literals(sql: str) -> str:
     if not sql:
         return sql
-    return scrub_pii_paths_and_tokens(_SQL_TOK_RE.sub(_mask_sql_tok, sql).strip())
+    out: list[str] = []
+    last, idx, n = 0, 0, len(sql)
+    state = _SqlScanState()
+    while idx < n:
+        if (other := _try_consume_sql_other_token(sql, idx)) is not None:
+            out.append(sql[last:idx])
+            out.append(other[1])
+            idx = last = other[0]
+        elif (lit_end := _try_consume_sql_literal(sql, idx, state)) is not None:
+            out.append(sql[last:idx])
+            out.append("'?'")
+            idx = last = lit_end
+        else:
+            idx += 1
+    out.append(sql[last:])
+    return scrub_pii_paths_and_tokens("".join(out).strip())
 
 
 def _scrub_diag_str(text: str, tok: str | None) -> str:
     s = text.replace(tok, "[REDACTED_TOKEN]") if tok else text
     s = _WIN_USERS_RE.sub(lambda m: r"C:\\Users\\<REDACTED_USER>" if r"\\" in m[0] else r"C:\Users\<REDACTED_USER>", s)
-    return _SQL_LIT_RE.sub("'?'", scrub_pii_paths_and_tokens(s))
+    return _scrub_sql_string_literals(scrub_pii_paths_and_tokens(s))
 
 
 def _jl(ln: str, tok: str | None = None) -> str:

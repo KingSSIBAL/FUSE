@@ -8,6 +8,7 @@ import os
 import shutil
 import threading
 import time
+import weakref
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -57,7 +58,8 @@ logger = logging.getLogger(__name__)
 _LOCKS_GUARD = threading.Lock()
 _LOCKS: dict[str, threading.Lock] = {}
 _PRESERVE_ORDER_LOCK = threading.Lock()
-_PRESERVE_ORDER_REFS = [0]
+_PRESERVE_ORDER_WEAK_REFS: weakref.WeakKeyDictionary[Any, int] = weakref.WeakKeyDictionary()
+_PRESERVE_ORDER_ID_REFS: dict[int, int] = {}
 
 
 def _snapshot_existing_parquet(existing: Path, sources_dir: Path, source_name: str) -> Path:
@@ -147,20 +149,38 @@ def _copy_xlsx_to_parquet(
         su.drop_rel(con, stg)
 
 
+def _preserve_order_inc(target: Any, con: Any) -> tuple[bool, Any]:
+    try:
+        weakref.ref(target)
+        use_weak = True
+    except TypeError:
+        use_weak = False
+    key: Any = target if use_weak else id(target)
+    table: Any = _PRESERVE_ORDER_WEAK_REFS if use_weak else _PRESERVE_ORDER_ID_REFS
+    prev = table.get(key, 0)
+    if prev == 0:
+        con.execute("SET preserve_insertion_order = true")
+    table[key] = prev + 1
+    return use_weak, key
+
+
 @contextlib.contextmanager
-def _preserve_insertion_order(con: Any) -> Any:
+def _preserve_insertion_order(con: Any, *, scope_key: Any = None) -> Any:
+    target = scope_key if scope_key is not None else con
     with _PRESERVE_ORDER_LOCK:
-        if _PRESERVE_ORDER_REFS[0] == 0:
-            con.execute("SET preserve_insertion_order = true")
-        _PRESERVE_ORDER_REFS[0] += 1
+        use_weak, key = _preserve_order_inc(target, con)
     try:
         yield
     finally:
         with _PRESERVE_ORDER_LOCK:
-            _PRESERVE_ORDER_REFS[0] = max(0, _PRESERVE_ORDER_REFS[0] - 1)
-            if _PRESERVE_ORDER_REFS[0] == 0:
+            table: Any = _PRESERVE_ORDER_WEAK_REFS if use_weak else _PRESERVE_ORDER_ID_REFS
+            rem = table.get(key, 0) - 1
+            if rem <= 0:
+                table.pop(key, None)
                 with contextlib.suppress(Exception):
                     con.execute("SET preserve_insertion_order = false")
+            else:
+                table[key] = rem
 
 
 def _copy_tabular_to_parquet(
@@ -173,13 +193,15 @@ def _copy_tabular_to_parquet(
     clean_cols: list[str],
     output_parquet: Path,
     job_ctx: JobContext | None = None,
+    *,
+    scope_key: Any = None,
 ) -> None:
     if fmt == SourceFormat.XLSX:
         _copy_xlsx_to_parquet(con, eff, sel_sheet, clean_cols, output_parquet)
         return
     need_row = _needs_persisted_row_col(clean_cols)
     row_pfx = 'row_number() OVER () AS "__row", ' if need_row else ""
-    with _preserve_insertion_order(con) if need_row else contextlib.nullcontext():
+    with _preserve_insertion_order(con, scope_key=scope_key) if need_row else contextlib.nullcontext():
         for parallel in (False,) if need_row else (True, False):
             rsql = build_read_sql(eff, fmt, sel_sheet, delim, parallel=parallel, encoding=enc)
             try:
@@ -328,7 +350,9 @@ class IngestPipeline:
         if not clean_cols:
             raise CorruptedFileError("Source contains no columns.")
         try:
-            _copy_tabular_to_parquet(con, eff, fmt, sel_sheet, delim, enc, clean_cols, output_parquet, job_ctx=job_ctx)
+            _copy_tabular_to_parquet(
+                con, eff, fmt, sel_sheet, delim, enc, clean_cols, output_parquet, job_ctx=job_ctx, scope_key=self.store
+            )
         except duckdb.InterruptException:
             raise
         except duckdb.Error as exc:

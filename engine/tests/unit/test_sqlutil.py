@@ -44,9 +44,11 @@ def test_identifier_escaping_unquoting_and_sql_literals() -> None:
     assert su.canonical_source_name('"norm_src_people"') == "people"
     assert su.canonical_source_name("src_orders") == "orders"
     assert su.canonical_source_name("norm_orders") == "orders"
-    assert su.canonical_source_name("src_src_people") == "src_people"
-    assert su.canonical_source_name("src_norm_orders") == "norm_orders"
-    assert su.canonical_source_name("norm_norm_orders") == "norm_orders"
+    assert su.canonical_source_name("src_src_people") == "people"
+    assert su.canonical_source_name("src_norm_orders") == "orders"
+    assert su.canonical_source_name("norm_norm_orders") == "orders"
+    assert su.canonical_source_name("input_orders") == "orders"
+    assert su.canonical_source_name("NORM_SRC_input_People") == "People"
     assert su.canonical_source_name("NORM_SRC_People") == "People"
     assert su.canonical_source_name("NORM_SRC_People", lower=True) == "people"
     with duckdb.connect(":memory:") as con:
@@ -67,6 +69,7 @@ def test_identifier_escaping_unquoting_and_sql_literals() -> None:
         ):
             sql_res = con.execute(f"SELECT {su.canon_src_sql(su.sql_str(sample))}").fetchone()
             assert sql_res == (expected,)
+            assert (su.canonical_source_name(sample, lower=True) or "default") == expected
         assert con.execute(f"SELECT {su.canon_src_sql('NULL')}").fetchone() == ("default",)
         assert con.execute(f"SELECT {su.canon_src_sql(su.sql_str('default'))}").fetchone() == ("default",)
         assert con.execute(f"SELECT {su.canon_src_sql(su.sql_str('SRC_sa'), {'sa': 'Sales_A'})}").fetchone() == (
@@ -1487,3 +1490,74 @@ def test_identifiers_mutation_edge_cases() -> None:
     assert format_join_key_expr("uid", None, "jk", "l", multi_source=False) == '"uid" AS "join_key_l"'
     assert format_join_key_expr("join_key_l", None, "jk", "l", multi_source=False) == '"jk"'
     assert format_join_key_expr(None, None, None, "l", multi_source=False) is None
+
+
+def test_f026_source_canonicalization_parity_across_python_duckdb_and_sqlite(tmp_path: Path) -> None:
+    """Verify F-026: canonical_source_name, canon_src_sql, and SQLite labels_current view agree on all prefix chains."""
+    from sqlalchemy import text
+
+    from fused_engine.storage.database import create_sqlite_engine, run_migrations
+    from fused_engine.storage.models import Label, LabelSet
+    from fused_engine.storage.store import ProjectStore
+
+    samples = [
+        ("people", "people"),
+        ("src_people", "people"),
+        ("norm_people", "people"),
+        ("input_people", "people"),
+        ("src_src_people", "people"),
+        ("src_norm_orders", "orders"),
+        ("norm_norm_orders", "orders"),
+        ("input_src_norm_Orders", "orders"),
+        ("NORM_SRC_input_People", "people"),
+        ("src_", "default"),
+        ("   ", "default"),
+    ]
+    with duckdb.connect(":memory:") as dcon, ProjectStore.open_project(tmp_path / "f026_parity") as store:
+        with store.get_sqlite_session() as sess:
+            sess.add(LabelSet(id="ls_f026", name="F026", kind="human"))
+            sess.flush()
+            for idx, (raw, _) in enumerate(samples):
+                sess.add(
+                    Label(
+                        id=f"lbl_f026_{idx:02d}",
+                        label_set_id="ls_f026",
+                        uid_l=f"u{idx}",
+                        src_l=raw,
+                        uid_r=f"v{idx}",
+                        src_r="zzz_peer",
+                        clerical_match_score=1.0,
+                        reviewer="u",
+                        queue_source="manual",
+                    )
+                )
+            sess.commit()
+            lc_map: dict[str, str] = {
+                str(u): str(s)
+                for u, s in sess.execute(
+                    text("SELECT uid_l, src_l FROM labels_current WHERE label_set_id = 'ls_f026'")
+                ).fetchall()
+            }
+        for idx, (raw, expected) in enumerate(samples):
+            py_val = su.canonical_source_name(raw, lower=True) or "default"
+            duck_row = dcon.execute(f"SELECT {su.canon_src_sql(su.sql_str(raw))}").fetchone()
+            assert py_val == expected
+            assert duck_row == (expected,)
+            assert lc_map[f"u{idx}"] == expected
+
+        # Verify run_migrations refreshes a stale 1.3.0 labels_current view automatically
+        db_path = store.sqlite_path
+        with store.get_sqlite_session() as sess:
+            sess.execute(text("DROP VIEW IF EXISTS labels_current"))
+            sess.execute(text("CREATE VIEW labels_current AS SELECT * FROM labels"))
+            sess.commit()
+    eng = create_sqlite_engine(db_path)
+    try:
+        run_migrations(eng, db_path)
+        with eng.connect() as conn:
+            refreshed = conn.execute(
+                text("SELECT src_l FROM labels_current WHERE label_set_id = 'ls_f026' AND uid_l = 'u7'")
+            ).scalar()
+        assert refreshed == "orders"
+    finally:
+        eng.dispose()

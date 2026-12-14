@@ -3981,3 +3981,36 @@ def test_f083_dashboard_holdout_eval_ignores_stale_blocking_hash_pool(tmp_path: 
             con, st, mv, st.read_config(), ctx_ho, threshold_w=0.0
         )
         assert recs_new == []
+
+
+@pytest.mark.asyncio
+async def test_f035_dashboard_errors_preserves_benchmark_errors_when_nan_weight_exists(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify F-035: GET /api/v1/dashboard/errors returns all legitimate benchmark errors even when NaN/+Inf match_weight rows exist."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_err (unique_id VARCHAR, gt VARCHAR); "
+        "INSERT INTO src_err VALUES ('1', 'c1'), ('2', 'c1'), ('3', 'c2'), ('4', 'c3'), ('5', 'c4');"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES "
+        "('1', '2', -2.5), "
+        "('2', '3', 3.5), "
+        "('3', '4', 'NaN'::DOUBLE), "
+        "('4', '5', 'Infinity'::DOUBLE);"
+    )
+    temp_project_store.update_config(
+        lambda c: c.update({"sources": [{"name": "err", "unique_id_col": "unique_id", "truth_col": "gt"}]})
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v_f035", kind="em", threshold_weight=0.0, applied=True))
+        s.commit()
+
+    resp = await client.get("/api/v1/dashboard/errors", params={"evaluation_mode": "auto"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["total_errors"] == 2
+    got = {(e["left_id"], e["right_id"], e["error_type"]) for e in body["errors"]}
+    assert got == {("1", "2", "false_negative"), ("2", "3", "false_positive")}
