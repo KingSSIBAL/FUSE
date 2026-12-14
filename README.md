@@ -58,7 +58,7 @@ Free code signing provided by SignPath.io, certificate by SignPath Foundation.
 - **Team Roles & MFA:** Committer, Reviewer, and Approver roles are enforced with multi-factor authentication (MFA) for maintainer Reijel C. Agub (`@KingSSIBAL`).
 - **Privacy & Zero Telemetry:** FUSE is strictly offline-first with zero telemetry, zero analytics, zero auto-updaters, and zero non-loopback network egress (`NFR-S1`); binaries do not transfer personal data to external servers.
 
-See [`SECURITY.md`](SECURITY.md#code-signing-policy) for checksum, Authenticode, and attestation verification commands.
+See [`SECURITY.md`](SECURITY.md#verifying-releases) for checksum, Authenticode, and attestation verification commands.
 
 ## Methodological Attribution
 
