@@ -117,6 +117,7 @@ class ForkWorkItem:
     job_id: str
     mutations: tuple[ForkMutationSpec, ...]
     targets: tuple[str, ...]
+    timeout: float | None = None
 
 
 @dataclass
@@ -131,6 +132,17 @@ class _ActiveChild:
 
 
 @dataclass
+class _ModuleGroupState:
+    """Per-module schemata queue and overlay state inside a multi-module warm worker pool."""
+
+    compiled: Any
+    collect_targets: list[str]
+    overlay_dir: Path
+    queue: deque[ForkWorkItem]
+    aborted: bool = False
+
+
+@dataclass
 class _ActiveSchemataWorker:
     """Persistent warm forked child executing multiple schemata mutants over NDJSON pipes."""
 
@@ -142,6 +154,7 @@ class _ActiveSchemataWorker:
     ready: bool = False
     in_flight: ForkWorkItem | None = None
     shutdown_requested: bool = False
+    group: _ModuleGroupState | None = None
 
 
 class _KillTrackerPlugin:
@@ -244,6 +257,16 @@ def preimport_fork_safe_modules() -> None:
 def compute_alarm_seconds(timeout: float) -> int:
     """Compute integer SIGALRM timeout with a 15-second floor."""
     return max(_MIN_ALARM_SECONDS, math.ceil(timeout))
+
+
+def _effective_item_timeout(item: ForkWorkItem, default_timeout: float) -> float:
+    return item.timeout if item.timeout is not None else default_timeout
+
+
+def _effective_hard_timeout(item_timeout: float, hard_timeout: float | None) -> float:
+    if hard_timeout is not None:
+        return hard_timeout
+    return float(compute_alarm_seconds(item_timeout)) + _PARENT_TIMEOUT_GRACE_SECONDS
 
 
 def _resolve_abs_module_path(module_path: Path, engine_root: Path) -> Path:
@@ -442,6 +465,9 @@ def _configure_child_env(engine_root: Path) -> None:
         if path_str not in sys.path:
             sys.path.insert(0, path_str)
     os.environ.setdefault("HYPOTHESIS_PROFILE", "mutate")
+    os.environ.setdefault("FUSE_MUTATION_DUCKDB_THREADS", "1")
+    os.environ.setdefault("OMP_NUM_THREADS", "1")
+    os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
     resources_dir = engine_root.parent / "resources"
     if resources_dir.is_dir():
         os.environ.setdefault("FUSE_RESOURCES_DIR", str(resources_dir.resolve()))
@@ -557,7 +583,9 @@ def run_mutant_in_process(
                 "--tb=no",
                 *item.targets,
             ]
-            rc, output = _run_pytest_with_alarm(argv, compute_alarm_seconds(timeout), runner)
+            rc, output = _run_pytest_with_alarm(
+                argv, compute_alarm_seconds(_effective_item_timeout(item, timeout)), runner
+            )
         return _verdict_for_pytest_rc(rc, tracker, output, diff)
     except _MutantTimeoutError:
         return {
@@ -872,8 +900,9 @@ class _SchemataPytestPlugin:
                 self._emit_verdict_fn({"job_id": item.job_id, "needs_fallback": True})
                 continue
             diff = self._compiled.diffs_by_job.get(item.job_id, "")
+            item_alarm_sec = compute_alarm_seconds(item.timeout) if item.timeout is not None else self._alarm_sec
             verdict, should_recycle = _execute_schemata_mutant(
-                session, self._compiled.module_name, int(mid), diff, item.job_id, target_items, self._alarm_sec
+                session, self._compiled.module_name, int(mid), diff, item.job_id, target_items, item_alarm_sec
             )
             self._emit_verdict_fn(verdict)
             if should_recycle:
@@ -1176,21 +1205,24 @@ def _run_single_mutant_fork_pool(
     engine_root: Path,
     timeout: float,
     workers: int,
-    hard_timeout: float,
+    hard_timeout: float | None,
     results: dict[str, WorkResult],
     killing_tests_out: dict[str, str] | None,
     pool_overlay_root: Path,
 ) -> None:
-    queue: deque[ForkWorkItem] = deque(items)
+    ordered = sorted(items, key=lambda it: -_effective_item_timeout(it, timeout))
+    queue: deque[ForkWorkItem] = deque(ordered)
     active: dict[int, _ActiveChild] = {}
     try:
         while queue or active:
             while queue and len(active) < workers:
+                item = queue.popleft()
+                item_timeout = _effective_item_timeout(item, timeout)
                 child = _spawn_child(
-                    queue.popleft(),
+                    item,
                     engine_root=engine_root,
-                    timeout=timeout,
-                    hard_timeout=hard_timeout,
+                    timeout=item_timeout,
+                    hard_timeout=_effective_hard_timeout(item_timeout, hard_timeout),
                     other_read_fds=tuple(active.keys()),
                     overlay_base_dir=pool_overlay_root,
                 )
@@ -1242,7 +1274,13 @@ def _schemata_child_entry(
             if not line:
                 return None
             raw = json.loads(line)
-            return ForkWorkItem(job_id=str(raw["job_id"]), mutations=(), targets=tuple(raw["targets"]))
+            raw_timeout = raw.get("timeout")
+            return ForkWorkItem(
+                job_id=str(raw["job_id"]),
+                mutations=(),
+                targets=tuple(raw["targets"]),
+                timeout=float(raw_timeout) if raw_timeout is not None else None,
+            )
 
         run_schemata_worker_loop(
             compiled,
@@ -1344,26 +1382,30 @@ def _pop_complete_lines(buf: bytearray) -> list[bytes]:
 
 
 def _dispatch_to_idle_workers(
-    active: Mapping[int, _ActiveSchemataWorker], queue: deque[ForkWorkItem], hard_timeout: float
+    active: Mapping[int, _ActiveSchemataWorker], default_timeout: float, hard_timeout: float | None
 ) -> None:
     now = time.monotonic()
     for worker in active.values():
         if not worker.ready or worker.in_flight is not None or worker.cmd_fd < 0:
             continue
-        if not queue:
+        grp = worker.group
+        if grp is None or grp.aborted or not grp.queue:
             worker.shutdown_requested = True
             _close_worker_cmd(worker)
             continue
-        item = queue.popleft()
-        payload = (json.dumps({"job_id": item.job_id, "targets": list(item.targets)}) + "\n").encode("utf-8")
+        item = grp.queue.popleft()
+        item_timeout = _effective_item_timeout(item, default_timeout)
+        payload = (
+            json.dumps({"job_id": item.job_id, "targets": list(item.targets), "timeout": item_timeout}) + "\n"
+        ).encode("utf-8")
         try:
             _write_all(worker.cmd_fd, payload)
         except OSError:
-            queue.appendleft(item)
+            grp.queue.appendleft(item)
             _close_worker_cmd(worker)
             continue
         worker.in_flight = item
-        worker.deadline = now + hard_timeout
+        worker.deadline = now + _effective_hard_timeout(item_timeout, hard_timeout)
 
 
 def _parse_json_dict(line: bytes) -> dict[str, Any] | None:
@@ -1453,33 +1495,47 @@ def _has_active_deadline(worker: _ActiveSchemataWorker) -> bool:
 
 
 def _reap_expired_schemata_workers(
-    active: dict[int, _ActiveSchemataWorker], results: dict[str, WorkResult], diffs_by_job: Mapping[str, str]
+    active: dict[int, _ActiveSchemataWorker],
+    results: dict[str, WorkResult],
+    diffs_by_job: Mapping[str, str],
+    *,
+    aborted_groups_out: list[_ModuleGroupState] | None = None,
 ) -> bool:
     now = time.monotonic()
     expired = [w for w in active.values() if _has_active_deadline(w) and now >= w.deadline]
+    aborted = False
     for worker in expired:
         active.pop(worker.res_fd, None)
         status = _close_and_reap_worker(worker, force_kill=True)
         if not worker.ready or (worker.in_flight is None and not worker.shutdown_requested):
-            return True
+            aborted = True
+            if aborted_groups_out is not None and worker.group is not None:
+                aborted_groups_out.append(worker.group)
+            else:
+                return True
+            continue
         if worker.in_flight is not None:
             jid = worker.in_flight.job_id
-            results[jid] = parse_child_verdict(b"", wait_status=status, timed_out=True, diff=diffs_by_job.get(jid, ""))
+            diffs = worker.group.compiled.diffs_by_job if worker.group is not None else diffs_by_job
+            results[jid] = parse_child_verdict(b"", wait_status=status, timed_out=True, diff=diffs.get(jid, ""))
             worker.in_flight = None
-    return False
+    return aborted
 
 
-def _abort_schemata_pool(
-    active: dict[int, _ActiveSchemataWorker], queue: deque[ForkWorkItem], needs_fallback: list[ForkWorkItem]
+def _abort_schemata_group(
+    group: _ModuleGroupState | None, active: dict[int, _ActiveSchemataWorker], needs_fallback: list[ForkWorkItem]
 ) -> None:
-    for worker in list(active.values()):
+    if group is None or group.aborted:
+        return
+    group.aborted = True
+    for worker in [w for w in active.values() if w.group is group]:
         active.pop(worker.res_fd, None)
         if worker.in_flight is not None:
             needs_fallback.append(worker.in_flight)
             worker.in_flight = None
         _close_and_reap_worker(worker, force_kill=True)
-    needs_fallback.extend(queue)
-    queue.clear()
+    needs_fallback.extend(group.queue)
+    group.queue.clear()
 
 
 def _schemata_wait_timeout(active: Mapping[int, _ActiveSchemataWorker]) -> float:
@@ -1489,30 +1545,154 @@ def _schemata_wait_timeout(active: Mapping[int, _ActiveSchemataWorker]) -> float
     return min(0.25, max(0.0, min(deadlines) - time.monotonic()))
 
 
+def _pick_next_group_to_spawn(
+    groups: Sequence[_ModuleGroupState], active: Mapping[int, _ActiveSchemataWorker]
+) -> _ModuleGroupState | None:
+    for grp in groups:
+        if grp.aborted or not grp.queue:
+            continue
+        starting_or_idle = sum(1 for w in active.values() if w.group is grp and w.cmd_fd >= 0 and w.in_flight is None)
+        if starting_or_idle < len(grp.queue):
+            return grp
+    return None
+
+
 def _fill_schemata_workers(
     active: dict[int, _ActiveSchemataWorker],
-    queue: deque[ForkWorkItem],
+    groups: Sequence[_ModuleGroupState],
     *,
     max_workers: int,
-    compiled: Any,
-    collect_targets: Sequence[str],
     engine_root: Path,
     timeout: float,
     startup_timeout: float,
-    overlay_dir: Path,
 ) -> None:
-    while queue and len(active) < max_workers:
+    while len(active) < max_workers and (grp := _pick_next_group_to_spawn(groups, active)) is not None:
         other_fds = [fd for w in active.values() for fd in (w.cmd_fd, w.res_fd) if fd >= 0]
         worker = _spawn_schemata_worker(
-            compiled,
-            collect_targets=collect_targets,
+            grp.compiled,
+            collect_targets=grp.collect_targets,
             engine_root=engine_root,
             timeout=timeout,
             startup_timeout=startup_timeout,
-            overlay_dir=overlay_dir,
+            overlay_dir=grp.overlay_dir,
             other_fds=other_fds,
         )
+        worker.group = grp
         active[worker.res_fd] = worker
+
+
+def sort_compiled_groups(
+    compiled_groups: Sequence[tuple[Any, list[ForkWorkItem]]], default_timeout: float
+) -> list[tuple[Any, list[ForkWorkItem]]]:
+    """Order schemata file groups largest-first and items within each group longest-timeout-first."""
+    ordered: list[tuple[Any, list[ForkWorkItem]]] = [
+        (compiled, sorted(mod_items, key=lambda it: -_effective_item_timeout(it, default_timeout)))
+        for compiled, mod_items in compiled_groups
+    ]
+    ordered.sort(
+        key=lambda pair: (
+            -len(pair[1]),
+            -sum(_effective_item_timeout(it, default_timeout) for it in pair[1]),
+            str(pair[0].module_name),
+        )
+    )
+    return ordered
+
+
+def _init_module_group_states(
+    compiled_groups: Sequence[tuple[Any, list[ForkWorkItem]]],
+    *,
+    default_timeout: float,
+    pool_overlay_root: Path,
+    needs_fallback: list[ForkWorkItem],
+) -> list[_ModuleGroupState]:
+    states: list[_ModuleGroupState] = []
+    for compiled, mod_items in sort_compiled_groups(compiled_groups, default_timeout):
+        collect_targets = list(dict.fromkeys(t.partition("::")[0] for item in mod_items for t in item.targets))
+        if not collect_targets:
+            needs_fallback.extend(mod_items)
+            continue
+        overrides = {
+            compiled.module_name: (compiled.abs_path, compiled.schemata_source.encode("utf-8"), bool(compiled.is_pkg))
+        }
+        overlay_dir = _write_subprocess_overlay_dir(overrides, base_dir=pool_overlay_root)
+        states.append(
+            _ModuleGroupState(
+                compiled=compiled, collect_targets=collect_targets, overlay_dir=overlay_dir, queue=deque(mod_items)
+            )
+        )
+    return states
+
+
+def _drain_ready_schemata_workers(
+    active: dict[int, _ActiveSchemataWorker],
+    *,
+    results: dict[str, WorkResult],
+    killing_tests_out: dict[str, str] | None,
+    needs_fallback: list[ForkWorkItem],
+) -> None:
+    for fd in _wait_readable(tuple(active.keys()), _schemata_wait_timeout(active)):
+        ready_w = active.get(fd)
+        if ready_w is None:
+            continue
+        diffs = ready_w.group.compiled.diffs_by_job if ready_w.group is not None else {}
+        if _drain_schemata_worker(
+            ready_w,
+            active,
+            results=results,
+            killing_tests_out=killing_tests_out,
+            needs_fallback=needs_fallback,
+            diffs_by_job=diffs,
+        ):
+            _abort_schemata_group(ready_w.group, active, needs_fallback)
+
+
+def _run_schemata_groups_pool(
+    compiled_groups: Sequence[tuple[Any, list[ForkWorkItem]]],
+    *,
+    engine_root: Path,
+    timeout: float,
+    workers: int,
+    hard_timeout: float | None,
+    results: dict[str, WorkResult],
+    killing_tests_out: dict[str, str] | None,
+    pool_overlay_root: Path,
+) -> list[ForkWorkItem]:
+    needs_fallback: list[ForkWorkItem] = []
+    groups = _init_module_group_states(
+        compiled_groups, default_timeout=timeout, pool_overlay_root=pool_overlay_root, needs_fallback=needs_fallback
+    )
+    if not groups:
+        return needs_fallback
+    startup_timeout = max(_effective_hard_timeout(timeout, hard_timeout), _STARTUP_TIMEOUT_FLOOR_SECONDS)
+    active: dict[int, _ActiveSchemataWorker] = {}
+    try:
+        while active or any(not g.aborted and g.queue for g in groups):
+            _fill_schemata_workers(
+                active,
+                groups,
+                max_workers=workers,
+                engine_root=engine_root,
+                timeout=timeout,
+                startup_timeout=startup_timeout,
+            )
+            _dispatch_to_idle_workers(active, timeout, hard_timeout)
+            if not active:
+                break
+            _drain_ready_schemata_workers(
+                active, results=results, killing_tests_out=killing_tests_out, needs_fallback=needs_fallback
+            )
+            aborted_groups: list[_ModuleGroupState] = []
+            if active:
+                _reap_expired_schemata_workers(active, results, {}, aborted_groups_out=aborted_groups)
+            for grp in aborted_groups:
+                _abort_schemata_group(grp, active, needs_fallback)
+    finally:
+        for worker in list(active.values()):
+            _close_and_reap_worker(worker, force_kill=True)
+        for grp in groups:
+            shutil.rmtree(grp.overlay_dir, ignore_errors=True)
+    return needs_fallback
 
 
 def _run_schemata_module_pool(
@@ -1522,58 +1702,21 @@ def _run_schemata_module_pool(
     engine_root: Path,
     timeout: float,
     workers: int,
-    hard_timeout: float,
+    hard_timeout: float | None,
     results: dict[str, WorkResult],
     killing_tests_out: dict[str, str] | None,
     pool_overlay_root: Path,
 ) -> list[ForkWorkItem]:
-    collect_targets = list(dict.fromkeys(t.partition("::")[0] for item in items for t in item.targets))
-    if not collect_targets:
-        return list(items)
-    overrides = {
-        compiled.module_name: (compiled.abs_path, compiled.schemata_source.encode("utf-8"), bool(compiled.is_pkg))
-    }
-    overlay_dir = _write_subprocess_overlay_dir(overrides, base_dir=pool_overlay_root)
-    startup_timeout = max(hard_timeout, _STARTUP_TIMEOUT_FLOOR_SECONDS)
-    max_workers = min(workers, len(items))
-    queue: deque[ForkWorkItem] = deque(items)
-    active: dict[int, _ActiveSchemataWorker] = {}
-    needs_fallback: list[ForkWorkItem] = []
-    try:
-        while queue or active:
-            _fill_schemata_workers(
-                active,
-                queue,
-                max_workers=max_workers,
-                compiled=compiled,
-                collect_targets=collect_targets,
-                engine_root=engine_root,
-                timeout=timeout,
-                startup_timeout=startup_timeout,
-                overlay_dir=overlay_dir,
-            )
-            _dispatch_to_idle_workers(active, queue, hard_timeout)
-            if not active:
-                break
-            for fd in _wait_readable(tuple(active.keys()), _schemata_wait_timeout(active)):
-                ready_w = active.get(fd)
-                if ready_w is not None and _drain_schemata_worker(
-                    ready_w,
-                    active,
-                    results=results,
-                    killing_tests_out=killing_tests_out,
-                    needs_fallback=needs_fallback,
-                    diffs_by_job=compiled.diffs_by_job,
-                ):
-                    _abort_schemata_pool(active, queue, needs_fallback)
-                    break
-            if active and _reap_expired_schemata_workers(active, results, compiled.diffs_by_job):
-                _abort_schemata_pool(active, queue, needs_fallback)
-    finally:
-        for worker in list(active.values()):
-            _close_and_reap_worker(worker, force_kill=True)
-        shutil.rmtree(overlay_dir, ignore_errors=True)
-    return needs_fallback
+    return _run_schemata_groups_pool(
+        [(compiled, list(items))],
+        engine_root=engine_root,
+        timeout=timeout,
+        workers=workers,
+        hard_timeout=hard_timeout,
+        results=results,
+        killing_tests_out=killing_tests_out,
+        pool_overlay_root=pool_overlay_root,
+    )
 
 
 def _group_single_module_items(
@@ -1631,24 +1774,18 @@ def run_fork_pool(
         raise RuntimeError("Fork executor requires POSIX os.fork()")
     if workers < 1:
         raise ValueError(f"workers must be >= 1, got {workers}")
-    effective_hard_timeout = (
-        hard_timeout
-        if hard_timeout is not None
-        else float(compute_alarm_seconds(timeout)) + _PARENT_TIMEOUT_GRACE_SECONDS
-    )
     results: dict[str, WorkResult] = {}
     pool_overlay_root = Path(tempfile.mkdtemp(prefix="fuse-fork-pool-"))
     try:
         if use_schemata:
             compiled_groups, fallback_items = _partition_schemata_items(items, engine_root)
-            for compiled, mod_items in compiled_groups:
-                runtime_fb = _run_schemata_module_pool(
-                    compiled,
-                    mod_items,
+            if compiled_groups:
+                runtime_fb = _run_schemata_groups_pool(
+                    compiled_groups,
                     engine_root=engine_root,
                     timeout=timeout,
                     workers=workers,
-                    hard_timeout=effective_hard_timeout,
+                    hard_timeout=hard_timeout,
                     results=results,
                     killing_tests_out=killing_tests_out,
                     pool_overlay_root=pool_overlay_root,
@@ -1662,7 +1799,7 @@ def run_fork_pool(
                 engine_root=engine_root,
                 timeout=timeout,
                 workers=workers,
-                hard_timeout=effective_hard_timeout,
+                hard_timeout=hard_timeout,
                 results=results,
                 killing_tests_out=killing_tests_out,
                 pool_overlay_root=pool_overlay_root,
@@ -1680,6 +1817,7 @@ def load_pending_fork_items(
     engine_root: Path,
     resolve_targets_fn: Callable[[list[str] | None, Sequence[str], Path], tuple[list[str], bool]],
     fallback_killers: Mapping[str, str] | None = None,
+    item_timeouts: Mapping[str, float] | None = None,
 ) -> tuple[list[ForkWorkItem], int, int]:
     """Read pending Cosmic Ray work items into plain structs and close WorkDB before forking."""
     from cosmic_ray.work_db import WorkDB, use_db
@@ -1705,7 +1843,9 @@ def load_pending_fork_items(
                 )
                 for spec in item.mutations
             )
-            fork_items.append(ForkWorkItem(job_id=str(item.job_id), mutations=specs, targets=tuple(targets)))
+            jid = str(item.job_id)
+            item_to = item_timeouts.get(jid) if item_timeouts else None
+            fork_items.append(ForkWorkItem(job_id=jid, mutations=specs, targets=tuple(targets), timeout=item_to))
     return (fork_items, targeted_cnt, fallback_cnt)
 
 
@@ -1720,6 +1860,7 @@ def execute_fork_plan(
     resolve_targets_fn: Callable[[list[str] | None, Sequence[str], Path], tuple[list[str], bool]],
     killing_tests_out: dict[str, str] | None = None,
     fallback_killers: Mapping[str, str] | None = None,
+    item_timeouts: Mapping[str, float] | None = None,
 ) -> tuple[int, int]:
     """Snapshot pending items, close SQLite, pre-import, run fork pool, and persist WorkResults."""
     from cosmic_ray.work_db import WorkDB, use_db
@@ -1731,6 +1872,7 @@ def execute_fork_plan(
         engine_root=engine_root,
         resolve_targets_fn=resolve_targets_fn,
         fallback_killers=fallback_killers,
+        item_timeouts=item_timeouts,
     )
     if not items:
         return (0, 0)

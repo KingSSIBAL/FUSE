@@ -47,6 +47,9 @@ if TYPE_CHECKING:
     from fused_engine.schemas.common import JobContext
 
 
+INCREMENTAL_BATCH_SIZE = 10_000
+
+
 def _pkg_attr(name: str, default: Any) -> Any:
     pkg = sys.modules.get("fused_engine.api.routers.outputs_export")
     return getattr(pkg, name, default) if pkg is not None else default
@@ -291,7 +294,7 @@ def _run_incremental_batches(
     has_records = False
     base_offset = _existing_stage_row_offset(con, stage)
     edges_tbl = _resolve_incremental_edges_table(con, store, clusters_tbl, model_ver)
-    while rel is not None and (chunk := rel.fetchmany(10_000)):
+    while rel is not None and (chunk := rel.fetchmany(INCREMENTAL_BATCH_SIZE)):
         ctx.check_cancelled()
         has_records = True
         chunk_records = _normalize_chunk_records(chunk, cols, uid_col, req.source_name, base_offset + total_ingested)

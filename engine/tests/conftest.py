@@ -7,7 +7,7 @@ import os
 import shutil
 import socket
 import types
-from contextlib import suppress
+from contextlib import closing, suppress
 from datetime import UTC, datetime
 from enum import Enum
 from pathlib import Path
@@ -41,6 +41,55 @@ if TYPE_CHECKING:
     from sqlalchemy import Engine
 
 _DEFAULT_TEST_TOKEN = "pytest-default-fused-token"
+_ORIG_DUCKDB_CONNECT = duckdb.connect
+_ORIG_APPLY_GOVERNOR_LIMITS = ProjectStore.apply_governor_limits
+
+
+def _mutation_duckdb_thread_cap() -> int | None:
+    raw = (os.environ.get("FUSE_MUTATION_DUCKDB_THREADS") or "").strip()
+    if raw.isdigit() and (val := int(raw)) >= 1:
+        return val
+    return None
+
+
+def _apply_thread_cap_to_config(cfg: dict[str, Any], cap: int) -> dict[str, Any]:
+    existing = cfg.get("threads")
+    if isinstance(existing, int) and not isinstance(existing, bool) and existing >= 1:
+        cfg["threads"] = min(existing, cap)
+    else:
+        cfg["threads"] = cap
+    return cfg
+
+
+def _capped_duckdb_connect(*args: Any, **kwargs: Any) -> duckdb.DuckDBPyConnection:
+    cap = _mutation_duckdb_thread_cap()
+    if cap is None:
+        return _ORIG_DUCKDB_CONNECT(*args, **kwargs)
+    call_args = list(args)
+    if len(call_args) >= 3:
+        call_args[2] = _apply_thread_cap_to_config(dict(call_args[2] or {}), cap)
+        return _ORIG_DUCKDB_CONNECT(*call_args, **kwargs)
+    merged_kw = {**kwargs, "config": _apply_thread_cap_to_config(dict(kwargs.get("config") or {}), cap)}
+    return _ORIG_DUCKDB_CONNECT(*call_args, **merged_kw)
+
+
+def _capped_apply_governor_limits(
+    store: ProjectStore, con: duckdb.DuckDBPyConnection | None = None, estimated_spill_bytes: int = 0
+) -> None:
+    _ORIG_APPLY_GOVERNOR_LIMITS(store, con=con, estimated_spill_bytes=estimated_spill_bytes)
+    cap = _mutation_duckdb_thread_cap()
+    if cap is None or (con is None and store._duckdb_con is None):
+        return
+    eff_threads = max(1, min(int(store.governor.calculate_threads()), cap))
+    if con is not None:
+        con.execute(f"SET threads = {eff_threads};")
+        return
+    with closing(store.get_duckdb_cursor()) as tc:
+        tc.execute(f"SET threads = {eff_threads};")
+
+
+duckdb.connect = _capped_duckdb_connect
+ProjectStore.apply_governor_limits = _capped_apply_governor_limits  # type: ignore[assignment,method-assign]
 
 
 def _register_hypothesis_profiles() -> None:

@@ -8,6 +8,7 @@ import asyncio
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import shlex
@@ -27,6 +28,8 @@ if TYPE_CHECKING:
     from cosmic_ray.work_item import WorkItem
 
 _MAX_NODE_CMD_CHARS = 4000
+_MIN_TIMEOUT_SECONDS = 15.0
+_GLOBAL_TIMEOUT_CAP_SECONDS = 300.0
 _PHASE_SUFFIXES = frozenset({"setup", "run", "teardown"})
 _SIMPLE_MULTILINE_NODES = (
     ast.Assign,
@@ -188,17 +191,72 @@ def load_junit_durations(junit_path: Path | None) -> dict[str, float]:
     return durations
 
 
-def _duration_for_node(node_id: str, durations: Mapping[str, float]) -> float:
+def load_junit_testcase_times(junit_path: Path | None) -> list[float]:
+    """Parse exact per-testcase serial durations (seconds) from a pytest JUnit XML report."""
+    if junit_path is None or not junit_path.is_file():
+        return []
+    tree = ET.parse(junit_path)  # noqa: S314
+    times: list[float] = []
+    for tc in tree.iter("testcase"):
+        if not tc.attrib.get("name", ""):
+            continue
+        try:
+            elapsed = float(tc.attrib.get("time", "0.0"))
+        except ValueError:
+            continue
+        if math.isfinite(elapsed) and elapsed >= 0.0:
+            times.append(elapsed)
+    return times
+
+
+def compute_global_timeout(testcase_times: Sequence[float], *, fallback_timeout: float) -> float:
+    """Compute JUnit-derived full-suite timeout capped at 300s unless a single test needs more."""
+    valid = [float(t) for t in testcase_times if math.isfinite(t) and t >= 0.0]
+    if not valid:
+        return round(max(_MIN_TIMEOUT_SECONDS, float(fallback_timeout)), 1)
+    serial_sum = sum(valid)
+    max_single = max(valid)
+    cap = max(_GLOBAL_TIMEOUT_CAP_SECONDS, 5.0 * max_single + 15.0)
+    return round(max(_MIN_TIMEOUT_SECONDS, min(cap, 5.0 * serial_sum + 15.0)), 1)
+
+
+def _lookup_node_duration(node_id: str, durations: Mapping[str, float]) -> float | None:
     file_part, sep, rest = node_id.partition("::")
     if not sep:
-        return 0.0
+        return None
     mod_cls = file_part.removesuffix(".py").replace("/", ".")
-    parts = rest.split("::")
-    test_name = parts[-1]
+    prefix, bracket, param = rest.partition("[")
+    parts = prefix.split("::")
+    test_name = f"{parts[-1]}{bracket}{param}"
     full_cls = f"{mod_cls}.{'.'.join(parts[:-1])}" if len(parts) > 1 else mod_cls
     if (d := durations.get(f"{full_cls}::{test_name}")) is not None:
         return d
-    return durations.get(test_name, 0.0)
+    return durations.get(test_name)
+
+
+def _duration_for_node(node_id: str, durations: Mapping[str, float]) -> float:
+    dur = _lookup_node_duration(node_id, durations)
+    return dur if dur is not None else 0.0
+
+
+def compute_item_timeout(
+    selected: Sequence[str] | None,
+    durations: Mapping[str, float],
+    *,
+    global_timeout: float,
+    resolved_targets: Sequence[str] | None = None,
+) -> float:
+    """Compute per-mutant timeout: targeted JUnit sum with 5x+15s headroom, or global_timeout on fallback."""
+    g_to = max(_MIN_TIMEOUT_SECONDS, float(global_timeout))
+    if not selected or not durations:
+        return round(g_to, 1)
+    if resolved_targets is not None and any("::" not in t for t in resolved_targets):
+        return round(g_to, 1)
+    matched = [_lookup_node_duration(nid, durations) for nid in selected]
+    if any(d is None or not math.isfinite(d) or d < 0.0 for d in matched):
+        return round(g_to, 1)
+    total_dur = sum(d for d in matched if d is not None)
+    return round(max(_MIN_TIMEOUT_SECONDS, min(g_to, 5.0 * total_dur + 15.0)), 1)
 
 
 def _record_span(spans: dict[int, tuple[int, int]], start: int, end: int) -> None:
@@ -588,6 +646,8 @@ async def _dispatch_http(
     worker_urls: Sequence[str],
     timeout: float,
     on_complete: Any,
+    *,
+    item_timeouts: Mapping[str, float] | None = None,
 ) -> None:
     from cosmic_ray.distribution.http import send_request
     from cosmic_ray.work_item import WorkerOutcome, WorkResult
@@ -611,7 +671,8 @@ async def _dispatch_http(
             for t in done:
                 await _finish(t)
         url = urls.pop()
-        task = asyncio.create_task(send_request(url, item, commands[item.job_id], timeout))
+        item_to = item_timeouts.get(item.job_id, timeout) if item_timeouts else timeout
+        task = asyncio.create_task(send_request(url, item, commands[item.job_id], item_to))
         fetchers[task] = (url, item.job_id)
 
     if fetchers:
@@ -659,6 +720,29 @@ def _resolve_fork_targets(
     return _resolve_targets(selected, fallback_tests, engine_root, use_abs=False)
 
 
+def _build_plan_item_timeouts(
+    plan: Mapping[str, list[str] | None],
+    durations: Mapping[str, float] | None,
+    *,
+    fallback_tests: Sequence[str],
+    engine_root: Path,
+    global_timeout: float,
+    use_abs: bool,
+) -> dict[str, float]:
+    if not durations:
+        return {}
+    out: dict[str, float] = {}
+    for jid, selected in plan.items():
+        if not selected:
+            continue
+        resolved, is_targeted = _resolve_targets(selected, fallback_tests, engine_root, use_abs=use_abs)
+        if is_targeted:
+            out[jid] = compute_item_timeout(
+                selected, durations, global_timeout=global_timeout, resolved_targets=resolved
+            )
+    return out
+
+
 def _execute_fork_mode(
     db_path: Path,
     plan: Mapping[str, list[str] | None],
@@ -670,6 +754,7 @@ def _execute_fork_mode(
     job_keys: Mapping[str, str],
     fallback_killers: Mapping[str, str],
     kill_history_path: Path | None,
+    item_timeouts: Mapping[str, float] | None = None,
 ) -> tuple[int, int]:
     fork_mod = _load_fork_executor()
     job_kills: dict[str, str] = {}
@@ -684,6 +769,8 @@ def _execute_fork_mode(
         kwargs["killing_tests_out"] = job_kills
     if fallback_killers:
         kwargs["fallback_killers"] = fallback_killers
+    if item_timeouts:
+        kwargs["item_timeouts"] = item_timeouts
     counts = tuple(fork_mod.execute_fork_plan(db_path, plan, **kwargs))
     _persist_job_kills(kill_history_path, job_keys, job_kills)
     return (int(counts[0]), int(counts[1]))
@@ -702,6 +789,7 @@ def _execute_local_or_http_mode(
     fallback_killers: Mapping[str, str],
     known_tests: AbstractSet[str] | None,
     job_kills: dict[str, str],
+    item_timeouts: Mapping[str, float] | None = None,
 ) -> tuple[int, int]:
     from cosmic_ray.mutating import mutate_and_test
     from cosmic_ray.work_db import WorkDB, use_db
@@ -738,12 +826,18 @@ def _execute_local_or_http_mode(
         if http_mode:
             asyncio.run(
                 _dispatch_http(
-                    pending, commands, worker_urls, timeout, lambda jid, res: _record_result(work_db, jid, res)
+                    pending,
+                    commands,
+                    worker_urls,
+                    timeout,
+                    lambda jid, res: _record_result(work_db, jid, res),
+                    item_timeouts=item_timeouts,
                 )
             )
         else:
             for item in pending:
-                res = mutate_and_test(item.mutations, commands[item.job_id], timeout)
+                item_to = item_timeouts.get(item.job_id, timeout) if item_timeouts else timeout
+                res = mutate_and_test(item.mutations, commands[item.job_id], item_to)
                 _record_result(work_db, item.job_id, res)
     return (targeted_cnt, fallback_cnt)
 
@@ -762,6 +856,7 @@ def execute_plan(
     kill_history: Mapping[str, str] | None = None,
     kill_history_path: Path | None = None,
     known_tests: AbstractSet[str] | None = None,
+    durations: Mapping[str, float] | None = None,
 ) -> tuple[int, int]:
     """Execute covered pending Cosmic Ray work items with per-mutant targeted test commands."""
     if workers < 1:
@@ -769,6 +864,14 @@ def execute_plan(
     mode = resolve_executor(executor, worker_urls)
     job_keys = _load_pending_history_keys(db_path, engine_root) if (kill_history or kill_history_path) else {}
     fallback_killers = _build_fallback_killers(plan, job_keys, kill_history, fallback_tests, known_tests, engine_root)
+    item_timeouts = _build_plan_item_timeouts(
+        plan,
+        durations,
+        fallback_tests=fallback_tests,
+        engine_root=engine_root,
+        global_timeout=timeout,
+        use_abs=mode == "http",
+    )
     if mode == "fork":
         return _execute_fork_mode(
             db_path,
@@ -780,6 +883,7 @@ def execute_plan(
             job_keys=job_keys,
             fallback_killers=fallback_killers,
             kill_history_path=kill_history_path,
+            item_timeouts=item_timeouts,
         )
     job_kills: dict[str, str] = {}
     counts = _execute_local_or_http_mode(
@@ -794,6 +898,7 @@ def execute_plan(
         fallback_killers=fallback_killers,
         known_tests=known_tests,
         job_kills=job_kills,
+        item_timeouts=item_timeouts,
     )
     _persist_job_kills(kill_history_path, job_keys, job_kills)
     return counts
@@ -834,6 +939,7 @@ def main(argv: list[str] | None = None) -> int:
     engine_root = repo_root / "engine"
     cov_map = load_coverage_contexts(args.coverage, engine_root)
     durations = load_junit_durations(args.junit)
+    effective_timeout = compute_global_timeout(load_junit_testcase_times(args.junit), fallback_timeout=args.timeout)
     kill_history = load_kill_history(args.kill_history)
     known_tests = _collect_known_tests(cov_map, durations, engine_root)
     uncovered, plan = mark_uncovered_survived(
@@ -846,16 +952,18 @@ def main(argv: list[str] | None = None) -> int:
         python_exe=args.python_exe,
         fallback_tests=args.fallback_tests,
         engine_root=engine_root,
-        timeout=args.timeout,
+        timeout=effective_timeout,
         worker_urls=args.worker_url,
         executor=mode,
         workers=args.workers,
         kill_history=kill_history,
         kill_history_path=args.kill_history,
         known_tests=known_tests,
+        durations=durations,
     )
     print(
-        f"Coverage-guided mutation ({mode}): {uncovered} uncovered->SURVIVED, {targeted} targeted, {fallback} full-fallback"
+        f"Coverage-guided mutation ({mode}, global_timeout={effective_timeout:.1f}s): "
+        f"{uncovered} uncovered->SURVIVED, {targeted} targeted, {fallback} full-fallback"
     )
     return 0
 

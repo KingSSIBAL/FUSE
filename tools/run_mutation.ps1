@@ -19,6 +19,30 @@ function Invoke-NativeAllowStderr([scriptblock]$Command) {
     try { & $Command } finally { $ErrorActionPreference = $prev }
 }
 
+function Get-JunitGlobalTimeout([string]$JunitPath, [double]$WallFallbackSec) {
+    $serialSum = 0.0
+    $maxSingle = 0.0
+    $tcCount = 0
+    if (-not [string]::IsNullOrWhiteSpace($JunitPath) -and (Test-Path -LiteralPath $JunitPath -PathType Leaf)) {
+        try {
+            [xml]$doc = Get-Content -LiteralPath $JunitPath -Raw
+            foreach ($tc in $doc.SelectNodes("//testcase")) {
+                $val = 0.0
+                if ([double]::TryParse($tc.GetAttribute("time"), [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$val) -and -not [double]::IsNaN($val) -and -not [double]::IsInfinity($val) -and $val -ge 0.0) {
+                    $serialSum += $val
+                    if ($val -gt $maxSingle) { $maxSingle = $val }
+                    $tcCount++
+                }
+            }
+        } catch {}
+    }
+    if ($tcCount -eq 0) {
+        return [Math]::Max(15.0, [Math]::Round(5.0 * $WallFallbackSec + 15.0, 1))
+    }
+    $cap = [Math]::Max(300.0, 5.0 * $maxSingle + 15.0)
+    return [Math]::Max(15.0, [Math]::Round([Math]::Min($cap, 5.0 * $serialSum + 15.0), 1))
+}
+
 function Stop-ProcessTree([System.Diagnostics.Process]$Proc) {
     try {
         if (-not $Proc.HasExited) {
@@ -190,6 +214,9 @@ function Start-HttpWorkerWithRetry(
         $psi.Environment["PYTHONPATH"] = ((Join-Path $WorkDir "src") + $pathSep + $EngineDir)
         $psi.Environment["PYTHONUTF8"] = "1"
         $psi.Environment["HYPOTHESIS_PROFILE"] = "mutate"
+        $psi.Environment["FUSE_MUTATION_DUCKDB_THREADS"] = "1"
+        $psi.Environment["OMP_NUM_THREADS"] = "1"
+        $psi.Environment["OPENBLAS_NUM_THREADS"] = "1"
         $psi.Environment["FUSE_RESOURCES_DIR"] = $ResourcesDir
         $proc = [System.Diagnostics.Process]::Start($psi)
 
@@ -395,13 +422,32 @@ try {
                     $covFile = Join-Path $covDir ".coverage"
                     $junitXml = Join-Path $covDir "junit.xml"
                     $env:COVERAGE_FILE = $covFile
+                    $prepassArgs = @("-m", "pytest", "-o", "addopts=", "--import-mode=importlib", "-p", "no:cacheprovider")
+                    $savedThreadEnv = @{}
+                    if ($wCount -gt 1) {
+                        $prepassArgs += @("-n", "auto", "--maxprocesses=$wCount", "--dist=worksteal")
+                        foreach ($k in @("FUSE_MUTATION_DUCKDB_THREADS", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS")) {
+                            $savedThreadEnv[$k] = [System.Environment]::GetEnvironmentVariable($k, "Process")
+                            if ([string]::IsNullOrWhiteSpace($savedThreadEnv[$k])) {
+                                [System.Environment]::SetEnvironmentVariable($k, "1", "Process")
+                            }
+                        }
+                    }
+                    $prepassArgs += $uniqueTestTokens
+                    $prepassArgs += @("--cov=fused_engine", "--cov-context=test", "--cov-fail-under=0", "--cov-report=", "--junitxml=$junitXml", "-q", "--tb=short")
                     $sw = [System.Diagnostics.Stopwatch]::StartNew()
-                    Invoke-NativeAllowStderr {
-                        & uv run --frozen --directory engine python -m pytest -o addopts= --import-mode=importlib -p no:cacheprovider @uniqueTestTokens --cov=fused_engine --cov-context=test --cov-fail-under=0 --cov-report= --junitxml=$junitXml -q --tb=short
+                    try {
+                        Invoke-NativeAllowStderr {
+                            & uv run --frozen --directory engine python @prepassArgs
+                        }
+                    } finally {
+                        foreach ($kv in $savedThreadEnv.GetEnumerator()) {
+                            [System.Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, "Process")
+                        }
                     }
                     $sw.Stop()
                     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-                    $timeoutSec = [Math]::Max(15.0, [Math]::Round(5.0 * $sw.Elapsed.TotalSeconds, 1))
+                    $timeoutSec = Get-JunitGlobalTimeout -JunitPath $junitXml -WallFallbackSec $sw.Elapsed.TotalSeconds
                     $covPrepassCache[$prepassKey] = @{
                         CovFile    = $covFile
                         JunitXml   = $junitXml
