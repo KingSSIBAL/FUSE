@@ -219,19 +219,22 @@ pub fn resolve_confined_diagnostics_output_path(
     }
 
     let canon_ancestor = fs::canonicalize(existing)?;
-    if !canon_ancestor.starts_with(&canon_root) {
-        return Err(SupervisorError::DiagnosticsSubprocess(
+    let rel_existing = canon_ancestor.strip_prefix(&canon_root).map_err(|_| {
+        SupervisorError::DiagnosticsSubprocess(
             "Output path must reside inside the approved diagnostics export directory".to_string(),
-        ));
-    }
+        )
+    })?;
 
     let mut walk = existing;
-    while fs::canonicalize(walk).ok().as_deref() != Some(canon_root.as_path()) {
+    loop {
         let meta = fs::symlink_metadata(walk)?;
         if is_symlink_or_reparse_metadata(&meta) {
             return Err(SupervisorError::DiagnosticsSubprocess(
                 "Output path traverses a symlink or reparse directory".to_string(),
             ));
+        }
+        if fs::canonicalize(walk).ok().as_deref() == Some(canon_root.as_path()) {
+            break;
         }
         let Some(next) = walk.parent() else {
             return Err(SupervisorError::DiagnosticsSubprocess(
@@ -241,7 +244,12 @@ pub fn resolve_confined_diagnostics_output_path(
         walk = next;
     }
 
-    Ok(output_path.to_path_buf())
+    let rel_tail = output_path.strip_prefix(existing).map_err(|_| {
+        SupervisorError::DiagnosticsSubprocess(
+            "Output path escapes approved diagnostics export directory".to_string(),
+        )
+    })?;
+    Ok(allowed_root.join(rel_existing).join(rel_tail))
 }
 
 fn is_timeout_error(err: &ureq::Error) -> bool {
@@ -681,13 +689,33 @@ mod tests {
             fs::create_dir_all(&nested_real)?;
             fs::create_dir_all(&outside)?;
 
-            // Symlink/junction approved_root, junction parent, intra-root junction ancestor, and dangling reparse target rejected.
+            // Symlink/junction approved_root, junction targeting approved_root, junction parent,
+            // intra-root junction ancestor, and dangling reparse target rejected.
             let root_link = root_parent.join("root_link");
             create_test_junction(&root_link, &approved)?;
             let link_root_err =
                 resolve_confined_diagnostics_output_path(&root_link.join("ok.zip"), &root_link)
                     .expect_err("junction approved_root must fail");
             assert!(link_root_err.to_string().contains("non-symlink directory"));
+
+            // Junction pointing to approved_root with existing subdir must be rejected, not skipped on loop exit.
+            let root_alias_err = resolve_confined_diagnostics_output_path(
+                &root_link.join("real").join("bundle.zip"),
+                &approved,
+            )
+            .expect_err("junction aliasing approved_root must be rejected");
+            assert!(root_alias_err.to_string().contains("symlink or reparse"));
+
+            // Ancestor junction above approved_root must return a path strictly anchored to approved_root.
+            let parent_link = root_parent.join("parent_link");
+            create_test_junction(&parent_link, &root_parent)?;
+            let anchored = resolve_confined_diagnostics_output_path(
+                &parent_link.join("approved").join("real").join("bundle.zip"),
+                &approved,
+            )
+            .expect("path anchored inside approved should resolve to approved_root");
+            assert_eq!(anchored, approved.join("real").join("bundle.zip"));
+            let _ = fs::remove_dir(&parent_link);
 
             let out_link = approved.join("escape_link");
             create_test_junction(&out_link, &outside)?;
