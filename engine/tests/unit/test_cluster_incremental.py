@@ -5285,3 +5285,1311 @@ def test_f030_incremental_three_source_sbl_enforces_cannot_link(tmp_path: Path) 
             assert m["a:1"] == m["b:1"]
         finally:
             con.close()
+
+
+def test_inc_scoring_edge_index_bucket_and_upsert() -> None:
+    """Cover _owner_edge_index cache hit/rebuild/use_cmp and _upsert_edge_link keep_max/canon variants."""
+    from fused_engine.cluster.incremental_scoring import edge_index as ei_mod
+
+    # 260 (>256 small-int cache) items verifies exact == vs `is` and stale cache rebuilds (<, >)
+    bucket_260: list[dict[str, Any]] = [{"target_uid": f"t_{i}", "match_weight": 1.0} for i in range(260)]
+    cached_260: dict[str, dict[str, Any]] = {str(item["target_uid"]): item for item in bucket_260}
+    edges_by_uid: dict[str, list[dict[str, Any]]] = {"u1": bucket_260}
+    edge_idx: dict[str, dict[str, dict[str, Any]]] = {"u1": cached_260}
+    _, omap_hit = ei_mod._owner_edge_index(edges_by_uid, "u1", {}, use_cmp=False, is_ms=False, edge_idx=edge_idx)
+    assert omap_hit is cached_260
+
+    bucket_260.append({"target_uid": "t_extra", "match_weight": 2.0})
+    _, omap_grow = ei_mod._owner_edge_index(edges_by_uid, "u1", {}, use_cmp=False, is_ms=False, edge_idx=edge_idx)
+    assert "t_extra" in omap_grow
+
+    edges_by_uid["u_shrink"] = [{"target_uid": "only_one", "match_weight": 1.0}]
+    edge_idx["u_shrink"] = {"a": {"target_uid": "a"}, "b": {"target_uid": "b"}}
+    _, omap_shrink = ei_mod._owner_edge_index(
+        edges_by_uid, "u_shrink", {}, use_cmp=False, is_ms=False, edge_idx=edge_idx
+    )
+    assert list(omap_shrink) == ["only_one"]
+
+    edges_by_uid["u_pfx"] = [{"target_uid": "src_a:u2", "match_weight": 1.0}, {"target_uid": None, "match_weight": 1.0}]
+    _, omap_raw = ei_mod._owner_edge_index(edges_by_uid, "u_pfx", {}, use_cmp=False, is_ms=False, edge_idx=None)
+    assert set(omap_raw) == {"src_a:u2", ""}
+
+    # _upsert_edge_link: default keep_max=False overwrites; keep_max=True handles prev=None; use_cmp=is_ms|canon
+    eb: dict[str, list[dict[str, Any]]] = {"o_none": [{"target_uid": "x", "match_weight": None}]}
+    idx: dict[str, dict[str, dict[str, Any]]] = {}
+    ei_mod._upsert_edge_link(eb, "o1", "u2", float("nan"), {}, is_ms=False, edge_idx=idx)
+    assert "o1" not in eb
+    ei_mod._upsert_edge_link(eb, "o1", "u2", 5.0, {}, is_ms=False, edge_idx=idx)
+    ei_mod._upsert_edge_link(eb, "o1", "u2", 2.0, {}, is_ms=False, edge_idx=idx)
+    assert eb["o1"][0]["match_weight"] == 2.0
+
+    ei_mod._upsert_edge_link(eb, "o_none", "x", 2.5, {}, is_ms=False, keep_max=True, edge_idx=idx)
+    assert eb["o_none"][0]["match_weight"] == 2.5
+
+    ei_mod._upsert_edge_link(eb, "ms", "SrcA:1", 4.0, {}, is_ms=True, edge_idx=idx)
+    ei_mod._upsert_edge_link(eb, "ms", "srca:1", 1.0, {}, is_ms=True, keep_max=True, edge_idx=idx)
+    assert len(eb["ms"]) == 1
+    assert eb["ms"][0]["match_weight"] == 4.0
+
+    ei_mod._upsert_edge_link(eb, "cm", "SrcA:1", 3.0, {"srca": "SalesA"}, is_ms=False, edge_idx=idx)
+    ei_mod._upsert_edge_link(eb, "cm", "salesa:1", 1.0, {"srca": "SalesA"}, is_ms=False, keep_max=True, edge_idx=idx)
+    assert len(eb["cm"]) == 1
+
+    ei_mod._upsert_edge_link(eb, "raw", "src_a:1", 3.0, {}, is_ms=False, edge_idx=idx)
+    ei_mod._upsert_edge_link(eb, "raw", "a:1", 3.0, {}, is_ms=False, edge_idx=idx)
+    assert len(eb["raw"]) == 2
+
+
+def test_inc_scoring_record_pair_and_stale_cross() -> None:
+    """Cover _record_pair_in_edges_by_uid (within/between/keep_max) and _is_stale_batch_self_cross_pair."""
+    from fused_engine.cluster.incremental_scoring import edge_index as ei_mod
+
+    eb: dict[str, list[dict[str, Any]]] = {}
+    idx: dict[str, dict[str, dict[str, Any]]] = {}
+    # within=True writes both owners and keeps max weight on repeat
+    ei_mod._record_pair_in_edges_by_uid(
+        eb,
+        {"srca:1": "1", "srcb:2": "2"},
+        "SrcA:1",
+        "srca:1",
+        "SrcB:2",
+        "srcb:2",
+        5.0,
+        {},
+        is_ms=True,
+        within=True,
+        edge_idx=idx,
+    )
+    ei_mod._record_pair_in_edges_by_uid(
+        eb,
+        {"srca:1": "1", "srcb:2": "2"},
+        "SrcA:1",
+        "srca:1",
+        "SrcB:2",
+        "srcb:2",
+        2.0,
+        {},
+        is_ms=True,
+        within=True,
+        edge_idx=idx,
+    )
+    assert eb["1"] == [{"target_uid": "SrcB:2", "match_weight": 5.0}]
+    assert eb["2"] == [{"target_uid": "SrcA:1", "match_weight": 5.0}]
+
+    # within=False: r_new via cmp-only, both r_new & l_new, l_new-only via cmp-only, and neither
+    eb2: dict[str, list[dict[str, Any]]] = {}
+    ei_mod._record_pair_in_edges_by_uid(
+        eb2, {"srca:1": "1", "srcb:2": "2"}, "SrcA:1", "srca:1", "SrcB:2", "srcb:2", 5.0, {}, is_ms=True, within=False
+    )
+    ei_mod._record_pair_in_edges_by_uid(
+        eb2, {"srca:1": "1", "srcb:2": "2"}, "SrcA:1", "srca:1", "SrcB:2", "srcb:2", 2.0, {}, is_ms=True, within=False
+    )
+    assert list(eb2) == ["2"]
+    assert eb2["2"][0]["match_weight"] == 5.0
+
+    ei_mod._record_pair_in_edges_by_uid(
+        eb2, {"srca:1": "1"}, "SrcA:1", "srca:1", "SrcC:3", "srcc:3", 6.0, {}, is_ms=True, within=False
+    )
+    ei_mod._record_pair_in_edges_by_uid(
+        eb2, {"srca:1": "1"}, "SrcA:1", "srca:1", "SrcC:3", "srcc:3", 1.0, {}, is_ms=True, within=False
+    )
+    assert eb2["1"] == [{"target_uid": "SrcC:3", "match_weight": 6.0}]
+
+    ei_mod._record_pair_in_edges_by_uid(
+        eb2, {}, "SrcX:9", "srcx:9", "SrcY:8", "srcy:8", 4.0, {}, is_ms=True, within=False
+    )
+    assert "SrcY:8" in eb2
+
+    assert (
+        ei_mod._is_stale_batch_self_cross_pair(
+            True, "SrcA:1", "srca:1", "SrcB:2", "srcb:2", {"srca:1": "1", "srcb:2": "2"}
+        )
+        is False
+    )
+    assert (
+        ei_mod._is_stale_batch_self_cross_pair(
+            False, "SrcA:1", "srca:1", "SrcB:2", "srcb:2", {"srca:1": "1", "srcb:2": "2"}
+        )
+        is True
+    )
+    assert (
+        ei_mod._is_stale_batch_self_cross_pair(
+            False, "SrcA:1", "srca:1", "SrcB:2", "srcb:2", {"SrcA:1": "1", "SrcB:2": "2"}
+        )
+        is True
+    )
+    assert (
+        ei_mod._is_stale_batch_self_cross_pair(False, "SrcA:1", "srca:1", "SrcB:2", "srcb:2", {"srca:1": "1"}) is False
+    )
+
+
+def test_inc_scoring_fetch_and_record_scored_sdf_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _fetch_sdf_edge_rows column guards and _record_scored_sdf_edges filtering/clamping."""
+    from fused_engine.cluster.incremental_scoring import edge_index as ei_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert ei_mod._fetch_sdf_edge_rows(con, None, "unique_id") == []
+        con.execute("CREATE TEMP TABLE _only_l (unique_id_l VARCHAR, match_weight DOUBLE)")
+        con.execute("CREATE TEMP TABLE _only_r (unique_id_r VARCHAR, match_weight DOUBLE)")
+        con.execute("CREATE TEMP TABLE _rec_cols (rec_id_l VARCHAR, rec_id_r VARCHAR, match_weight DOUBLE)")
+        con.execute("INSERT INTO _rec_cols VALUES ('r1', 'r2', 3.0)")
+        con.execute("CREATE TEMP TABLE _uid_fb (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+        con.execute("INSERT INTO _uid_fb VALUES ('u1', 'u2', 4.0)")
+
+        assert ei_mod._fetch_sdf_edge_rows(con, type("_S", (), {"physical_name": "_only_l"})(), "unique_id") == []
+        assert ei_mod._fetch_sdf_edge_rows(con, type("_S", (), {"physical_name": "_only_r"})(), "unique_id") == []
+        assert len(ei_mod._fetch_sdf_edge_rows(con, type("_S", (), {"physical_name": "_rec_cols"})(), "rec_id")) == 1
+        assert len(ei_mod._fetch_sdf_edge_rows(con, type("_S", (), {"physical_name": "_uid_fb"})(), "rec_id")) == 1
+
+        con.execute(
+            "CREATE TEMP TABLE _ms_edges (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO _ms_edges VALUES "
+            "('SrcA', 'u' || '1', 'SrcA', 'u' || '1', 5.0, 0.99), "
+            "('SrcA', '1', 'srca', '2', 5.0, 0.99), "
+            "('SrcA', '1', 'SrcB', '2', 3.0, 1.5), "
+            "('SrcB', '5', 'SrcA', '6', 3.0, 0.5), "
+            "('SrcA', '3', 'SrcB', '4', 3.0, -0.5);"
+        )
+        ms_sdf = type("_S", (), {"physical_name": "_ms_edges"})()
+        persisted_lo: list[tuple[str, str, str, str, str, str, float, float]] = []
+        eb_lo: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._record_scored_sdf_edges(
+            con,
+            ms_sdf,
+            uid_col="unique_id",
+            is_ms=True,
+            is_link_only=True,
+            src_canon_map={"srca": "SalesA", "srcb": "SalesB"},
+            q_to_raw={"salesa:1": "1", "salesa:3": "3", "salesb:5": "5"},
+            edges_by_uid=eb_lo,
+            within=False,
+            persisted_rows=persisted_lo,
+        )
+        assert [(r[2], r[5], r[7]) for r in persisted_lo] == [
+            ("SalesA:1", "SalesB:2", 1.0),
+            ("SalesB:5", "SalesA:6", 0.5),
+            ("SalesA:3", "SalesB:4", 0.0),
+        ]
+
+        # is_ms=False keeps bare UIDs and retains same-source pairs when is_link_only=False
+        persisted_ss: list[tuple[str, str, str, str, str, str, float, float]] = []
+        eb_ss: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._record_scored_sdf_edges(
+            con,
+            ms_sdf,
+            uid_col="unique_id",
+            is_ms=False,
+            is_link_only=False,
+            src_canon_map={"srca": "SalesA", "srcb": "SalesB"},
+            q_to_raw={"1": "1", "3": "3"},
+            edges_by_uid=eb_ss,
+            within=False,
+            persisted_rows=persisted_ss,
+        )
+        assert len(persisted_ss) == 4
+        assert persisted_ss[0][2] == "1"
+
+        # Non-finite weight row before valid row exercises `continue` (not `break`)
+        monkeypatch.setattr(
+            ei_mod,
+            "_fetch_sdf_edge_rows",
+            lambda *_a, **_kw: [("x1", "x2", None, None, float("nan"), 0.5), ("x3", "x4", None, None, 2.0, 0.8)],
+        )
+        persisted_nan: list[tuple[str, str, str, str, str, str, float, float]] = []
+        ei_mod._record_scored_sdf_edges(
+            con,
+            ms_sdf,
+            uid_col="unique_id",
+            is_ms=False,
+            src_canon_map={},
+            q_to_raw={"x3": "x3"},
+            edges_by_uid={},
+            within=False,
+            persisted_rows=persisted_nan,
+        )
+        assert [(r[1], r[4]) for r in persisted_nan] == [("x3", "x4")]
+    finally:
+        con.close()
+
+
+def test_inc_scoring_overlay_and_rescored_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _scored_edge_uid_exprs, _load_staged_rescored_cmp, and _lookup_staged_overlay_edges."""
+    from fused_engine.cluster.incremental_scoring import edge_index as ei_mod
+
+    cmap = {"srca": "SalesA", "srcb": "SalesB"}
+    e_ms2 = ei_mod._scored_edge_uid_exprs({"source_dataset_l", "source_dataset_r"}, '"ul"', '"ur"', cmap, is_ms=True)
+    assert "LOWER(" in e_ms2[2]
+    assert "LOWER(" in e_ms2[3]
+    e_ss_sup = ei_mod._scored_edge_uid_exprs(
+        {"source_dataset_l", "source_dataset_r", "unique_id_l"}, '"ul"', '"ur"', {}, is_ms=False
+    )
+    assert e_ss_sup == (
+        'CAST("ul" AS VARCHAR)',
+        'CAST("ur" AS VARCHAR)',
+        'CAST("ul" AS VARCHAR)',
+        'CAST("ur" AS VARCHAR)',
+    )
+    e_cm = ei_mod._scored_edge_uid_exprs({"unique_id_l", "unique_id_r"}, '"ul"', '"ur"', cmap, is_ms=False)
+    assert "LOWER(" in e_cm[2]
+    assert "LOWER(" in e_cm[3]
+
+    con = duckdb.connect(":memory:")
+    try:
+        assert ei_mod._load_staged_rescored_cmp(con, cmap, is_ms=True) == set()
+        con.execute("CREATE TEMP TABLE _fused_inc_rescored_uids (qual_uid VARCHAR, bare_uid VARCHAR)")
+        con.execute("INSERT INTO _fused_inc_rescored_uids VALUES (NULL, 'b_null'), ('SrcA:1', 'b1')")
+        assert ei_mod._load_staged_rescored_cmp(con, cmap, is_ms=True) == {"salesa:1"}
+        assert ei_mod._load_staged_rescored_cmp(con, cmap, is_ms=False) == {"salesa:1"}
+        assert ei_mod._load_staged_rescored_cmp(con, {}, is_ms=False) == {"b_null", "b1"}
+
+        eb_ov: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_staged_overlay_edges(con, ["salesa:1"], {}, cmap, is_ms=True, edges_by_uid=eb_ov)
+        assert eb_ov == {}
+        con.execute(
+            "CREATE TEMP TABLE _fused_inc_edges_overlay ("
+            "qual_uid_l VARCHAR, unique_id_l VARCHAR, qual_uid_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)"
+        )
+        con.execute(
+            "INSERT INTO _fused_inc_edges_overlay VALUES "
+            "('SrcA:1', 'SrcA:1', 'SrcB:2', '2', 4.0), ('src_a:1', 'src_a:1', 'u3', 'u3', 3.5)"
+        )
+        ei_mod._lookup_staged_overlay_edges(con, [], {}, cmap, is_ms=True, edges_by_uid=eb_ov)
+        assert eb_ov == {}
+
+        ei_mod._lookup_staged_overlay_edges(
+            con, ["salesa:1", "salesb:2"], {"salesa:1": "raw_1"}, cmap, is_ms=True, edges_by_uid=eb_ov, edge_idx=None
+        )
+        assert eb_ov["raw_1"] == [{"target_uid": "SrcB:2", "match_weight": 4.0}]
+        assert eb_ov["SrcB:2"] == [{"target_uid": "SrcA:1", "match_weight": 4.0}]
+
+        eb_cm: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_staged_overlay_edges(
+            con, ["salesa:1"], {"salesa:1": "raw_cm"}, cmap, is_ms=False, edges_by_uid=eb_cm
+        )
+        assert eb_cm["raw_cm"] == [{"target_uid": "2", "match_weight": 4.0}]
+
+        eb_raw: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_staged_overlay_edges(con, ["src_a:1"], {}, {}, is_ms=False, edges_by_uid=eb_raw)
+        assert eb_raw["src_a:1"] == [{"target_uid": "u3", "match_weight": 3.5}]
+
+        eb_right: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_staged_overlay_edges(
+            con, ["salesb:2"], {"salesb:2": "raw_r"}, cmap, is_ms=True, edges_by_uid=eb_right
+        )
+        assert eb_right == {"raw_r": [{"target_uid": "SrcA:1", "match_weight": 4.0}]}
+
+        monkeypatch.setattr(ei_mod, "_finite_match_weight", lambda v: None if v == 4.0 else float(v))
+        eb_nf: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_staged_overlay_edges(con, ["salesa:1", "a:1"], {}, cmap, is_ms=True, edges_by_uid=eb_nf)
+        assert "SrcA:1" not in eb_nf
+        assert "src_a:1" in eb_nf
+    finally:
+        con.close()
+
+
+def test_inc_scoring_existing_scored_edges_lookup(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _lookup_existing_scored_edges column guards, no-mw tables, rescored exclusion, and keep_max."""
+    from fused_engine.cluster.incremental_scoring import edge_index as ei_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TEMP TABLE _fused_inc_rescored_uids (qual_uid VARCHAR, bare_uid VARCHAR)")
+        con.execute("INSERT INTO _fused_inc_rescored_uids VALUES ('SrcA:1', 'b1')")
+        con.execute("CREATE TEMP TABLE _ex_only_l (unique_id_l VARCHAR)")
+        ei_mod._lookup_existing_scored_edges(con, "_ex_only_l", ["u1"], {}, (), {}, is_ms=False, edges_by_uid={})
+
+        con.execute("CREATE TEMP TABLE _ex_no_mw (custom_id_l VARCHAR, unique_id_l VARCHAR, unique_id_r VARCHAR)")
+        con.execute("INSERT INTO _ex_no_mw VALUES ('c1', 'u1', 'u2')")
+        eb_nomw: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_existing_scored_edges(
+            con, "_ex_no_mw", ["u1"], {}, ("custom_id",), {}, is_ms=False, edges_by_uid=eb_nomw
+        )
+        assert eb_nomw["u1"] == [{"target_uid": "u2", "match_weight": 0.0}]
+
+        con.execute(
+            "CREATE TEMP TABLE _ex_full (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO _ex_full VALUES ('b1', 'other', 9.0), ('other2', 'b1', 9.0), "
+            "('u10', 'u20', 5.0), ('u10', 'u20', 2.0), ('u30', 'u10', 6.0), ('u30', 'u10', 1.0);"
+        )
+        eb_ex: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_existing_scored_edges(
+            con, "_ex_full", ["b1", "u10"], {}, (), {}, is_ms=False, edges_by_uid=eb_ex
+        )
+        assert "b1" not in eb_ex
+        assert {it["target_uid"]: it["match_weight"] for it in eb_ex["u10"]} == {"u20": 5.0, "u30": 6.0}
+
+        # Non-finite weight in existing_edges_table exercises `continue` (line 349)
+        monkeypatch.setattr(ei_mod, "_finite_match_weight", lambda v: None if v == 5.0 else float(v))
+        eb_ex_nf: dict[str, list[dict[str, Any]]] = {}
+        ei_mod._lookup_existing_scored_edges(con, "_ex_full", ["u10"], {}, (), {}, is_ms=False, edges_by_uid=eb_ex_nf)
+        assert {it["target_uid"]: it["match_weight"] for it in eb_ex_nf["u10"]} == {"u20": 2.0, "u30": 6.0}
+    finally:
+        con.close()
+
+
+def test_inc_scoring_splink_score_edge_paths(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover _ensure_incremental_tf_lookups unsafe/empty, _run_splink_predict_calls empty ex/comparisons, and _find_missing_link_edges empty keys."""
+    from fused_engine.cluster.incremental_scoring import splink_score as ss_mod
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP TABLE nv_s (unique_id VARCHAR, name VARCHAR); INSERT INTO nv_s VALUES ('1', 'Al'), ('2', 'Al')"
+        )
+        lnk_empty = create_splink_linker(
+            con,
+            {"nv_s": "nv_s"},
+            {
+                "link_type": "dedupe_only",
+                "unique_id_column_name": "unique_id",
+                "comparisons": [],
+                "blocking_rules_to_generate_predictions": [{"blocking_rule": 'l."name" = r."name"'}],
+            },
+            validate_settings=False,
+        )
+        n_sdf = lnk_empty._db_api.register(con.table("nv_s"), table_name="__splink__nvs")
+        w_e, b_e = ss_mod._run_splink_predict_calls(lnk_empty, {}, n_sdf, 3, None)
+        assert w_e is not None
+        assert b_e is None
+
+        lnk_cmp = create_splink_linker(
+            con,
+            {"nv_s": "nv_s"},
+            {
+                "link_type": "dedupe_only",
+                "unique_id_column_name": "unique_id",
+                "comparisons": [
+                    {
+                        "output_column_name": "name",
+                        "comparison_levels": [
+                            {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+                            {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.9, "u_probability": 0.1},
+                            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                        ],
+                    }
+                ],
+                "blocking_rules_to_generate_predictions": [{"blocking_rule": 'l."name" = r."name"'}],
+            },
+            validate_settings=False,
+        )
+        w_c, b_c = ss_mod._run_splink_predict_calls(lnk_cmp, {}, n_sdf, 3, -8.0)
+        assert w_c is not None
+        assert b_c is None
+
+        monkeypatch.setattr(
+            "fused_engine.splink_layer._compat.linker_tf_column_names", lambda _lnk: ["bad col;--", "missing_col"]
+        )
+        tf_sdfs: list[Any] = []
+        tmp_tbls: list[str] = []
+        ss_mod._ensure_incremental_tf_lookups(con, lnk_cmp, {}, tf_sdfs, tmp_tbls, new_view=None)
+        assert tf_sdfs == []
+        assert tmp_tbls == []
+
+        assert (
+            ss_mod._score_unscored_with_splink(
+                con,
+                [{"unique_id": "1", "name": "  "}, {"unique_id": "2", "name": None}],
+                ["nv_s"],
+                {},
+                store=None,
+                cfg=None,
+                threshold_weight=0.0,
+                model_version="",
+                is_ms=False,
+                uid_cols=(),
+                src_uid_map={},
+                src_canon_map={},
+            )
+            == []
+        )
+        assert ss_mod._find_missing_link_edges(con, "missing_sp", [{"name": "no_uid"}]) == {}
+    finally:
+        con.close()
+
+
+def test_inc_scoring_collect_explicit_and_needs_splink() -> None:
+    """Cover _collect_explicit_rescored_links and _record_needs_splink_scoring branches."""
+    from fused_engine.cluster.incremental_scoring import edge_index as ei_mod
+
+    uids_only: list[tuple[str, str]] = []
+    ei_mod._collect_explicit_rescored_links(
+        [
+            {"unique_id": "u1", "candidate_links": [{"target_uid": "u2", "match_weight": 1.0}]},
+            {"unique_id": "u3", "candidate_links": [{"target_uid": "u4", "match_weight": 1.0}]},
+        ],
+        (),
+        {},
+        {},
+        is_ms=False,
+        scored_rows_out=None,
+        rescored_uids_out=uids_only,
+    )
+    assert uids_only == [("u1", "u1"), ("u3", "u3")]
+
+    rows_ms: list[tuple[str, str, str, str, str, str, float, float]] = []
+    ei_mod._collect_explicit_rescored_links(
+        [
+            {"unique_id": "skip_no_links"},
+            {"candidate_links": [{"target_uid": "SrcB:2", "match_weight": 2.0}]},
+            {
+                "unique_id": "1",
+                "source_dataset": "SrcA",
+                "candidate_links": [
+                    {"target_uid": None, "match_weight": 2.0},
+                    {"target_uid": "SrcA:1", "match_weight": 2.0},
+                    {"target_uid": "SrcB:2", "match_weight": float("nan")},
+                    {"target_uid": "SrcB:3", "match_weight": 4.0},
+                ],
+            },
+        ],
+        (),
+        {},
+        {"srca": "SalesA", "srcb": "SalesB"},
+        is_ms=True,
+        scored_rows_out=rows_ms,
+        rescored_uids_out=None,
+    )
+    assert len(rows_ms) == 1
+    assert rows_ms[0][:6] == ("SalesA", "1", "SalesA:1", "SalesB", "3", "SalesB:3")
+
+    rows_ss: list[tuple[str, str, str, str, str, str, float, float]] = []
+    ei_mod._collect_explicit_rescored_links(
+        [{"unique_id": "1", "candidate_links": [{"target_uid": "other:2", "match_weight": 1.0}]}],
+        (),
+        {},
+        {},
+        is_ms=False,
+        scored_rows_out=rows_ss,
+        rescored_uids_out=None,
+    )
+    assert rows_ss[0][:6] == ("delta", "1", "1", "delta", "other:2", "other:2")
+
+
+@pytest.mark.parametrize(
+    ("rec", "edges_by_uid", "force_rescore", "expected"),
+    [
+        ({"unique_id": "u1", "name": "Al", "candidate_links": []}, {}, False, False),
+        ({"name": "Al"}, {}, False, False),
+        ({"unique_id": "u1", "name": "Al"}, {"u1": []}, False, False),
+        ({"unique_id": "u1", "name": "Al"}, {"u1": []}, True, True),
+        ({"unique_id": "u1", "source_dataset": "s1"}, {}, False, False),
+        ({"unique_id": "u1", "name": None, "city": "   "}, {}, False, False),
+        ({"unique_id": "u1", "age": 0}, {}, False, True),
+    ],
+)
+def test_inc_scoring_record_needs_splink_scoring(
+    rec: dict[str, Any], edges_by_uid: dict[str, Any], force_rescore: bool, expected: bool
+) -> None:
+    """Parametrized branch coverage for _record_needs_splink_scoring."""
+    from fused_engine.cluster.incremental_scoring import edge_index as ei_mod
+
+    assert (
+        ei_mod._record_needs_splink_scoring(
+            rec, ("unique_id",), {}, {}, edges_by_uid, {"unique_id", "source_dataset"}, force_rescore=force_rescore
+        )
+        is expected
+    )
+
+
+def test_inc_scoring_fallback_and_prepare_linker_settings() -> None:
+    """Cover _build_fallback_splink_settings and _prepare_linker_settings blocking/cap/retain flags."""
+    from fused_engine.cluster.incremental_scoring import prior_and_settings as ps_mod
+
+    ucols = {
+        "name": ("name", "VARCHAR"),
+        "name__clean": ("name__clean", "VARCHAR"),
+        "only__clean": ("only__clean", "VARCHAR"),
+        "empty_c": ("empty_c", "VARCHAR"),
+        "blank_c": ("blank_c", "VARCHAR"),
+        "age": ("age", "BIGINT"),
+        "c3": ("c3", "VARCHAR"),
+        "c4": ("c4", "VARCHAR"),
+    }
+    unscored = [
+        {
+            "unique_id": "1",
+            "name": "Alice",
+            "only__clean": "a",
+            "empty_c": None,
+            "blank_c": "  ",
+            "age": 30,
+            "c3": "x",
+            "c4": "y",
+        }
+    ]
+    fb = ps_mod._build_fallback_splink_settings(ucols, unscored, link_type="dedupe_only", uid_col="unique_id")
+    assert [c["output_column_name"] for c in fb["comparisons"]] == ["name", "only__clean", "age", "c3", "c4"]
+    assert fb["retain_matching_columns"] is False
+    assert fb["retain_intermediate_calculation_columns"] is False
+
+    assert (
+        ps_mod._prepare_linker_settings(
+            None,
+            {"empty_c": ("empty_c", "VARCHAR")},
+            [{"unique_id": "1", "empty_c": "  "}],
+            None,
+            is_ms=False,
+            n_ex=0,
+            uid_col="unique_id",
+        )
+        is None
+    )
+
+    loaded_with_br = {
+        "comparisons": [{"output_column_name": "name"}],
+        "blocking_rules_to_generate_predictions": ["l.name = r.name"],
+    }
+    prep_loaded = ps_mod._prepare_linker_settings(
+        loaded_with_br, ucols, unscored, {"blocking": ["l.age = r.age"]}, is_ms=False, n_ex=1, uid_col="uid"
+    )
+    assert prep_loaded is not None
+    assert prep_loaded["blocking_rules_to_generate_predictions"] == ["l.name = r.name"]
+    assert prep_loaded["retain_matching_columns"] is False
+    assert prep_loaded["retain_intermediate_calculation_columns"] is False
+
+    prep_cfg = ps_mod._prepare_linker_settings(
+        {"comparisons": [{"output_column_name": "name"}]},
+        ucols,
+        unscored,
+        {"blocking": ["l.age = r.age"]},
+        is_ms=False,
+        n_ex=1,
+        uid_col="uid",
+    )
+    assert prep_cfg is not None
+    assert prep_cfg["blocking_rules_to_generate_predictions"] == ["l.age = r.age"]
+
+    prep_fb = ps_mod._prepare_linker_settings(
+        {"comparisons": [{"output_column_name": "name"}]}, ucols, unscored, None, is_ms=False, n_ex=1, uid_col="uid"
+    )
+    assert prep_fb is not None
+    assert len(prep_fb["blocking_rules_to_generate_predictions"]) == 5
+
+
+def test_inc_scoring_prior_only_within_between_and_thresholds() -> None:
+    """Cover _run_prior_only_incremental_predict and _block_and_score_prior_inc across thresholds, within/between, link_only, and cleanup."""
+    from fused_engine.cluster.incremental_scoring import prior_and_settings as ps_mod
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP TABLE ex_tbl AS "
+            "SELECT '1' AS rec_id, 'src_a' AS source_dataset, 'Alice' AS name UNION ALL "
+            "SELECT '2' AS rec_id, 'src_b' AS source_dataset, 'Alice' AS name"
+        )
+        con.execute(
+            "CREATE TEMP TABLE new_tbl AS "
+            "SELECT '10' AS rec_id, 'src_a' AS source_dataset, 'Alice' AS name, 99 AS __fuse_prior_uid UNION ALL "
+            "SELECT '11' AS rec_id, 'src_b' AS source_dataset, 'Alice' AS name, 100 AS __fuse_prior_uid"
+        )
+        con.execute("CREATE TEMP TABLE new_one AS SELECT '10' AS rec_id, 'src_a' AS source_dataset, 'Alice' AS name")
+        base_settings = {
+            "link_type": "link_only",
+            "unique_id_column_name": "rec_id",
+            "probability_two_random_records_match": 0.5,
+            "comparisons": [],
+            "blocking_rules_to_generate_predictions": [{"blocking_rule": 'l."name" = r."name"'}],
+        }
+        lnk = create_splink_linker(con, {"ex_tbl": "ex_tbl"}, base_settings, validate_settings=False)
+        ex_sdfs = list(lnk._input_tables_dict.values())
+        new_sdf = lnk._db_api.register(con.table("new_tbl"), table_name="__splink__new_pr_2")
+        one_sdf = lnk._db_api.register(con.table("new_one"), table_name="__splink__new_pr_1")
+
+        # mw == 0.0: threshold_weight=0.1 skips (<), threshold_weight=0.0 runs (not <)
+        assert ps_mod._run_prior_only_incremental_predict(lnk, ex_sdfs, new_sdf, 2, 0.1) == (None, None)
+        w0, b0 = ps_mod._run_prior_only_incremental_predict(lnk, ex_sdfs, new_sdf, 2, 0.0)
+        assert w0 is not None
+        assert b0 is not None
+        assert w0.physical_name in lnk._db_api._created_tables
+        assert b0.physical_name in lnk._db_api._created_tables
+
+        # link_only filters same-source ('src_a' vs 'src_a') in both within & between
+        w_rows = con.execute(
+            f'SELECT rec_id_l, source_dataset_l, rec_id_r, source_dataset_r FROM "{w0.physical_name}"'
+        ).fetchall()
+        b_rows = con.execute(
+            f'SELECT rec_id_l, source_dataset_l, rec_id_r, source_dataset_r FROM "{b0.physical_name}"'
+        ).fetchall()
+        assert w_rows == [("10", "src_a", "11", "src_b")]
+        assert sorted(b_rows) == [("1", "src_a", "11", "src_b"), ("2", "src_b", "10", "src_a")]
+
+        # n_unscored == 1 with no ex_sdfs -> (None, None)
+        assert ps_mod._run_prior_only_incremental_predict(lnk, [], one_sdf, 1, None) == (None, None)
+
+        # Missing unique_id_column_name defaults to "unique_id" and dedupe_only keeps same-source within
+        con.execute(
+            "CREATE TEMP TABLE new_def AS SELECT 'd1' AS unique_id, 'Alice' AS name UNION ALL SELECT 'd2', 'Alice'"
+        )
+        def_lnk = create_splink_linker(
+            con,
+            {"new_def": "new_def"},
+            {
+                "link_type": "dedupe_only",
+                "probability_two_random_records_match": 0.5,
+                "comparisons": [],
+                "blocking_rules_to_generate_predictions": [{"blocking_rule": 'l."name" = r."name"'}],
+            },
+            validate_settings=False,
+        )
+        def_sdf = def_lnk._db_api.register(con.table("new_def"), table_name="__splink__new_def")
+        w_def, b_def = ps_mod._run_prior_only_incremental_predict(def_lnk, [], def_sdf, 2, None)
+        assert w_def is not None
+        assert b_def is None
+        assert con.execute(
+            f'SELECT unique_id_l, unique_id_r, source_dataset_l FROM "{w_def.physical_name}"'
+        ).fetchall() == [("d1", "d2", None)]
+
+        # Temp tables/views cleaned up
+        leftover = [
+            r[0]
+            for r in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '_fused_inc_pk_%' OR table_name LIKE '_fused_inc_expr_%'"
+            ).fetchall()
+        ]
+        assert leftover == []
+    finally:
+        con.close()
+
+
+def test_inc_scoring_tf_helpers_and_lookups() -> None:
+    """Cover _create_inc_tf_temp_table, _view_has_novel_tf_values, and _ensure_incremental_tf_lookups."""
+    from fused_engine.cluster.incremental_scoring import splink_score as ss_mod
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TEMP TABLE ex_v (unique_id VARCHAR, city VARCHAR); INSERT INTO ex_v VALUES ('1', 'NYC')")
+        con.execute(
+            "CREATE TEMP TABLE new_v (unique_id VARCHAR, first_name VARCHAR); "
+            "INSERT INTO new_v VALUES ('2', 'Alice'), ('3', NULL)"
+        )
+        assert ss_mod._create_inc_tf_temp_table(con, {"e": "ex_v"}, "first_name", "tf_first_name", "tmp_tf") is False
+        assert (
+            ss_mod._create_inc_tf_temp_table(
+                con, {}, "first_name", "tf_first_name", "tmp_tf_nv", extra_views=("new_v",)
+            )
+            is True
+        )
+        assert con.execute("SELECT first_name, tf_first_name FROM tmp_tf_nv").fetchall() == [("Alice", 1.0)]
+
+        assert ss_mod._view_has_novel_tf_values(con, None, "tmp_tf_nv", "first_name") is False
+        assert ss_mod._view_has_novel_tf_values(con, "missing_v", "tmp_tf_nv", "first_name") is False
+        assert ss_mod._view_has_novel_tf_values(con, "new_v", "missing_tf", "first_name") is False
+        assert ss_mod._view_has_novel_tf_values(con, "ex_v", "tmp_tf_nv", "first_name") is False
+        assert ss_mod._view_has_novel_tf_values(con, "new_v", "tmp_tf_nv", "first_name") is False
+        con.execute("INSERT INTO new_v VALUES ('4', 'Bob')")
+        assert ss_mod._view_has_novel_tf_values(con, "new_v", "tmp_tf_nv", "first_name") is True
+
+        # _ensure_incremental_tf_lookups: unsafe col skipped, existing tf_ reused, stale tf_ bypassed, existing tmp reused, extra-only
+        con.execute("CREATE TEMP TABLE tf_city (city VARCHAR, tf_city DOUBLE); INSERT INTO tf_city VALUES ('NYC', 1.0)")
+        con.execute(
+            "CREATE TEMP TABLE _fused_inc_tf_city (city VARCHAR, tf_city DOUBLE); INSERT INTO _fused_inc_tf_city VALUES ('NYC', 1.0)"
+        )
+        con.execute(
+            "CREATE TEMP TABLE tf_first_name (first_name VARCHAR, tf_first_name DOUBLE); INSERT INTO tf_first_name VALUES ('Alice', 1.0)"
+        )
+        lnk = create_splink_linker(
+            con,
+            {"ex_v": "ex_v"},
+            {
+                "link_type": "dedupe_only",
+                "unique_id_column_name": "unique_id",
+                "comparisons": [
+                    {
+                        "output_column_name": "city",
+                        "comparison_levels": [
+                            {"sql_condition": '"city_l" IS NULL OR "city_r" IS NULL', "is_null_level": True},
+                            {
+                                "sql_condition": '"city_l" = "city_r"',
+                                "tf_adjustment_column": "city",
+                                "tf_adjustment_weight": 1.0,
+                                "m_probability": 0.9,
+                                "u_probability": 0.1,
+                            },
+                            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                        ],
+                    },
+                    {
+                        "output_column_name": "first_name",
+                        "comparison_levels": [
+                            {
+                                "sql_condition": '"first_name_l" IS NULL OR "first_name_r" IS NULL',
+                                "is_null_level": True,
+                            },
+                            {
+                                "sql_condition": '"first_name_l" = "first_name_r"',
+                                "tf_adjustment_column": "first_name",
+                                "tf_adjustment_weight": 1.0,
+                                "m_probability": 0.9,
+                                "u_probability": 0.1,
+                            },
+                            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                        ],
+                    },
+                ],
+                "blocking_rules_to_generate_predictions": [{"blocking_rule": 'l."city" = r."city"'}],
+            },
+            validate_settings=False,
+        )
+        tf_sdfs: list[Any] = []
+        tmp_tbls: list[str] = []
+        # Patch linker_tf_column_names? No, test unsafe col directly via _fused_inc_tf_city reuse + novel tf_first_name rebuild
+        ss_mod._ensure_incremental_tf_lookups(con, lnk, {"e": "ex_v"}, tf_sdfs, tmp_tbls, new_view="new_v")
+        assert "_fused_inc_tf_first_name" in tmp_tbls
+        assert "_fused_inc_tf_city" not in tmp_tbls
+        assert len(tf_sdfs) == 2
+
+        # Reuse pre-existing _fused_inc_tf_first_name without appending to tmp_tbls_2
+        tf_sdfs_2: list[Any] = []
+        tmp_tbls_2: list[str] = []
+        con.execute("DROP TABLE tf_first_name")
+        ss_mod._ensure_incremental_tf_lookups(con, lnk, {}, tf_sdfs_2, tmp_tbls_2, new_view="new_v")
+        assert tmp_tbls_2 == []
+        assert len(tf_sdfs_2) == 2
+    finally:
+        con.close()
+
+
+def test_inc_scoring_predict_calls_and_score_unscored(tmp_path: Path) -> None:
+    """Cover _run_splink_predict_calls (1/2 ex_sdfs, n_unscored=1/2) and _score_unscored_with_splink flags/cleanup."""
+    from fused_engine.cluster.incremental_scoring import splink_score as ss_mod
+    from fused_engine.splink_layer.predict import create_splink_linker
+    from fused_engine.storage.models import ModelVersion
+
+    comp_cfg = [
+        {
+            "output_column_name": "name",
+            "comparison_levels": [
+                {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+                {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.95, "u_probability": 0.01},
+                {"sql_condition": "ELSE", "m_probability": 0.05, "u_probability": 0.99},
+            ],
+        }
+    ]
+    br_cfg = [{"blocking_rule": 'l."name" = r."name"'}]
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TEMP TABLE ex_a (unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR); INSERT INTO ex_a VALUES ('1', 'ex_a', 'Alice')"
+        )
+        con.execute(
+            "CREATE TEMP TABLE ex_b (unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR); INSERT INTO ex_b VALUES ('2', 'ex_b', 'Alice')"
+        )
+        con.execute(
+            "CREATE TEMP TABLE nv (unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR); INSERT INTO nv VALUES ('9', 'delta', 'Alice'), ('10', 'delta', 'Alice')"
+        )
+
+        s_ms = {
+            "link_type": "link_and_dedupe",
+            "unique_id_column_name": "unique_id",
+            "comparisons": comp_cfg,
+            "blocking_rules_to_generate_predictions": br_cfg,
+        }
+        lnk1 = create_splink_linker(con, {"ex_a": "ex_a"}, s_ms, validate_settings=False)
+        n_sdf1 = lnk1._db_api.register(con.table("nv"), table_name="__splink__nv1")
+        w1, b1 = ss_mod._run_splink_predict_calls(lnk1, {"ex_a": "ex_a"}, n_sdf1, 1, -8.0)
+        assert w1 is None
+        assert b1 is not None
+        assert "name_l" not in {c.lower() for c in sqlutil.describe_cols(con, b1.physical_name)}
+
+        lnk2 = create_splink_linker(con, {"ex_a": "ex_a", "ex_b": "ex_b"}, s_ms, validate_settings=False)
+        n_sdf2 = lnk2._db_api.register(con.table("nv"), table_name="__splink__nv2")
+        w2, b2 = ss_mod._run_splink_predict_calls(lnk2, {"ex_a": "ex_a", "ex_b": "ex_b"}, n_sdf2, 2, -8.0)
+        assert w2 is not None
+        assert b2 is not None
+
+        # _score_unscored_with_splink early returns
+        assert (
+            ss_mod._score_unscored_with_splink(
+                con,
+                [],
+                ["ex_a"],
+                {},
+                store=None,
+                cfg=None,
+                threshold_weight=0.0,
+                model_version="",
+                is_ms=False,
+                uid_cols=(),
+                src_uid_map={},
+                src_canon_map={},
+            )
+            == []
+        )
+        assert (
+            ss_mod._score_unscored_with_splink(
+                con,
+                [{"unique_id": "9", "name": "Alice"}],
+                [],
+                {},
+                store=None,
+                cfg=None,
+                threshold_weight=0.0,
+                model_version="",
+                is_ms=False,
+                uid_cols=(),
+                src_uid_map={},
+                src_canon_map={},
+            )
+            == []
+        )
+    finally:
+        con.close()
+
+    with ProjectStore(tmp_path / "ss_disk") as st:
+        st.initialize_layout("SsDisk")
+        with st.uow() as sess:
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={
+                        "link_type": "link_only",
+                        "unique_id_column_name": "rec_id",
+                        "probability_two_random_records_match": 0.0001,
+                        "comparisons": [
+                            {
+                                "output_column_name": "name",
+                                "comparison_levels": [
+                                    {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+                                    {
+                                        "sql_condition": '"name_l" = "name_r"',
+                                        "m_probability": 0.999,
+                                        "u_probability": 0.001,
+                                        "tf_adjustment_column": "name",
+                                        "tf_adjustment_weight": 1.0,
+                                    },
+                                    {"sql_condition": "ELSE", "m_probability": 0.001, "u_probability": 0.999},
+                                ],
+                            }
+                        ],
+                        "blocking_rules_to_generate_predictions": [{"blocking_rule": 'l."city" = r."city"'}],
+                    },
+                )
+            )
+        con_d = st.get_duckdb_cursor()
+        try:
+            con_d.execute(
+                "CREATE TABLE src_a (rec_id VARCHAR, name VARCHAR, city VARCHAR); INSERT INTO src_a VALUES ('1', 'Zed', 'NYC')"
+            )
+            # keep_subthreshold=True preserves negative match_weight < -8.0, keep_tf_tables=True preserves _fused_inc_tf_name
+            eb_sub: dict[str, list[dict[str, Any]]] = {}
+            rows_sub = ss_mod._score_unscored_with_splink(
+                con_d,
+                [
+                    {"rec_id": "2", "source_dataset": "src_b", "name": "Bob", "city": "NYC"},
+                    {"rec_id": "3", "source_dataset": "src_b", "name": "Bob", "city": "NYC"},
+                ],
+                ["src_a"],
+                eb_sub,
+                store=st,
+                cfg=None,
+                threshold_weight=0.0,
+                model_version="v0001",
+                is_ms=True,
+                uid_cols=("rec_id",),
+                src_uid_map={},
+                src_canon_map={"src_a": "a", "src_b": "b"},
+                keep_tf_tables=True,
+                keep_subthreshold=True,
+            )
+            assert any(r[6] < -8.0 for r in rows_sub)
+            assert sqlutil.table_exists(con_d, "_fused_inc_tf_name")
+            # link_only skipped same-source pair ('2','3') both in 'b'; between only keyed new records ('2','3'), not '1'
+            assert "1" not in eb_sub
+            assert "a:1" not in eb_sub
+
+            # keep_tf_tables=False drops freshly created _fused_inc_tf_name and keep_subthreshold=False truncates < -8.0
+            rows_trunc = ss_mod._score_unscored_with_splink(
+                con_d,
+                [{"rec_id": "4", "source_dataset": "src_b", "name": "Charlie", "city": "NYC"}],
+                ["src_a"],
+                {},
+                store=st,
+                cfg=None,
+                threshold_weight=0.0,
+                model_version="v0001",
+                is_ms=True,
+                uid_cols=("rec_id",),
+                src_uid_map={},
+                src_canon_map={"src_a": "a", "src_b": "b"},
+                keep_tf_tables=False,
+                keep_subthreshold=False,
+            )
+            assert rows_trunc == []
+            assert not sqlutil.table_exists(con_d, "_fused_inc_tf_name")
+        finally:
+            con_d.close()
+
+
+def test_inc_scoring_find_missing_link_edges_seams(tmp_path: Path) -> None:
+    """Cover _find_missing_link_edges cfg/uid_cols resolution, skip_cols, force_rescore rescored_uids_out, and missing_cmp fallback."""
+    from fused_engine.cluster.incremental_scoring import splink_score as ss_mod
+    from fused_engine.storage.models import ModelVersion
+
+    with ProjectStore(tmp_path / "fml_seams") as st:
+        st.initialize_layout("FmlSeams")
+        st.write_config(
+            {
+                **st.read_config(),
+                "unique_id_column_name": "cust_pk",
+                "sources": [{"name": "SalesA", "alias": "srca", "unique_id_col": "cust_pk"}],
+                "comparisons": [
+                    {
+                        "output_column_name": "name",
+                        "comparison_levels": [
+                            {"sql_condition": '"name_l" IS NULL OR "name_r" IS NULL', "is_null_level": True},
+                            {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.95, "u_probability": 0.01},
+                            {"sql_condition": "ELSE", "m_probability": 0.05, "u_probability": 0.99},
+                        ],
+                    }
+                ],
+                "blocking": [{"blocking_rule": 'l."name" = r."name"'}],
+            }
+        )
+        with st.uow() as sess:
+            sess.add(ModelVersion(version="v0001", kind="em", applied=True, threshold_weight=0.0, settings_json={}))
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_SalesA (cust_pk VARCHAR, name VARCHAR); INSERT INTO src_SalesA VALUES ('1', 'Alice')"
+            )
+            con.execute(
+                "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('2', '9', 4.5)"
+            )
+
+            # Single-source force_rescore=True: '10' has name -> evaluated; '2' has only cust_pk -> missing_cmp fallback finds ('2', '9')
+            rescored_ss: list[tuple[str, str]] = []
+            scored_ss: list[tuple[str, str, str, str, str, str, float, float]] = []
+            eb_ss = ss_mod._find_missing_link_edges(
+                con,
+                "scored_pairs",
+                [{"cust_pk": "10", "name": "Alice"}, {"cust_pk": "2"}],
+                store=st,
+                is_ms=False,
+                force_rescore=True,
+                scored_rows_out=scored_ss,
+                rescored_uids_out=rescored_ss,
+            )
+            assert rescored_ss == [("10", "10")]
+            assert eb_ss["2"] == [{"target_uid": "9", "match_weight": 4.5}]
+            assert any(r[4] == "10" for r in scored_ss)
+
+            # Multi-source force_rescore=True emits qualified + bare in rescored_uids_out
+            rescored_ms: list[tuple[str, str]] = []
+            ss_mod._find_missing_link_edges(
+                con,
+                "scored_pairs",
+                [{"cust_pk": "11", "source_dataset": "srca", "name": "Alice"}],
+                store=st,
+                is_ms=True,
+                force_rescore=True,
+                rescored_uids_out=rescored_ms,
+            )
+            assert rescored_ms == [("SalesA:11", "11")]
+
+            # force_rescore=False with is_ms=False and canon map normalizes cmp_to_raw
+            con.execute("INSERT INTO scored_pairs VALUES ('SalesA:7', '8', 3.5)")
+            eb_cm = ss_mod._find_missing_link_edges(
+                con, "scored_pairs", [{"cust_pk": "srca:7"}], store=st, is_ms=False, force_rescore=False
+            )
+            assert eb_cm["srca:7"] == [{"target_uid": "8", "match_weight": 3.5}]
+        finally:
+            con.close()
+
+
+def test_inc_scoring_views_ci_coerce_and_sql_fallback() -> None:
+    """Cover _ci_record_val, _coerce_pyarrow_col, _src_col_fallback_expr, and _raw_unscored_attr_names."""
+    from fused_engine.cluster.incremental_scoring import views as vw_mod
+
+    row = {"First_Name": "Al", "city__clean": "nyc", "city": "NYC"}
+    assert vw_mod._ci_record_val(row, "First_Name") == "Al"
+    assert vw_mod._ci_record_val(row, "first_name") == "Al"
+    assert vw_mod._ci_record_val(row, "first_name__clean") == "Al"
+    assert vw_mod._ci_record_val(row, "city__clean") == "nyc"
+    assert vw_mod._ci_record_val(row, "missing") is None
+
+    assert vw_mod._coerce_pyarrow_col([1, None, 2], "VARCHAR") == ["1", None, "2"]
+    assert vw_mod._coerce_pyarrow_col([1, 2.5, None], "") == [1, 2.5, None]
+    assert vw_mod._coerce_pyarrow_col([1, 2, None], "") == [1, 2, None]
+    assert vw_mod._coerce_pyarrow_col([1, "two", None], "") == ["1", "two", None]
+
+    s_lmap = {"name": ("Name", "VARCHAR"), "age": ("age", "BIGINT")}
+    assert vw_mod._src_col_fallback_expr("name", "VARCHAR", s_lmap, "n") == 'n."Name" AS "name"'
+    assert vw_mod._src_col_fallback_expr("age", "VARCHAR", s_lmap, "n") == 'TRY_CAST(n."age" AS VARCHAR) AS "age"'
+    assert vw_mod._src_col_fallback_expr("name__clean", "VARCHAR", s_lmap, "n") == 'n."Name" AS "name__clean"'
+    assert vw_mod._src_col_fallback_expr("zip", "VARCHAR", s_lmap, "n") == 'NULL::VARCHAR AS "zip"'
+
+    assert vw_mod._raw_unscored_attr_names(
+        [{"unique_id": "1", "source_dataset": "a", "Name": "Al"}, {"name": "Bob", "Age": 30}], "unique_id"
+    ) == ["Name", "Age"]
+
+
+@pytest.mark.parametrize(
+    ("settings", "cfg", "is_ms", "n_tables", "expected"),
+    [
+        ({"link_type": "link_only"}, None, False, 1, "dedupe_only"),
+        ({"link_type": "link"}, None, False, 2, "link_only"),
+        ({"link_type": "dedupe_only"}, None, False, 2, "dedupe_only"),
+        ({"link_type": "dedupe"}, None, True, 1, "link_and_dedupe"),
+        ({"link_type": "link"}, None, True, 2, "link_only"),
+        ({"link_type": "link_only"}, None, True, 2, "link_only"),
+        ({"link_type": "link_and_dedupe"}, None, True, 2, "link_and_dedupe"),
+        (None, {"link_mode": "link_only"}, True, 1, "link_only"),
+        ({"link_type": 123}, {"link_mode": "link"}, True, 1, "link_only"),
+        ({"link_type": 123}, {"link_mode": "link"}, False, 2, "dedupe_only"),
+    ],
+)
+def test_inc_scoring_views_resolve_link_type(
+    settings: dict[str, Any] | None, cfg: dict[str, Any] | None, is_ms: bool, n_tables: int, expected: str
+) -> None:
+    """Parametrized coverage for all _resolve_incremental_link_type branches."""
+    from fused_engine.cluster.incremental_scoring import views as vw_mod
+
+    assert vw_mod._resolve_incremental_link_type(settings, cfg, is_ms=is_ms, n_tables=n_tables) == expected
+
+
+def test_inc_scoring_views_load_model_settings(tmp_path: Path) -> None:
+    """Cover _load_incremental_model_settings SQLite hit/miss, __fuse_ stripping, and cfg fallback."""
+    from fused_engine.cluster.incremental_scoring import views as vw_mod
+    from fused_engine.storage.models import ModelVersion
+
+    cfg_fb = {"comparisons": [{"output_column_name": "name"}], "blocking": ["l.name = r.name"]}
+    assert vw_mod._load_incremental_model_settings(None, {"comparisons": [{"output_column_name": "name"}]}, "") == {
+        "comparisons": [{"output_column_name": "name"}],
+        "blocking_rules_to_generate_predictions": [],
+    }
+    assert vw_mod._load_incremental_model_settings(None, None, "") is None
+
+    with ProjectStore(tmp_path / "vw_load") as st:
+        st.initialize_layout("VwLoad")
+        # Empty ModelVersion table falls back to cfg
+        res_empty_db = vw_mod._load_incremental_model_settings(st, cfg_fb, "v0099")
+        assert res_empty_db is not None
+        assert res_empty_db["blocking_rules_to_generate_predictions"] == ["l.name = r.name"]
+
+        with st.uow() as sess:
+            sess.add(
+                ModelVersion(
+                    version="v0001",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={"__fuse_x": 1, "comparisons": [{"output_column_name": "c"}]},
+                )
+            )
+            sess.add(
+                ModelVersion(
+                    version="v0002", kind="em", applied=False, threshold_weight=0.0, settings_json={"comparisons": []}
+                )
+            )
+
+        res_act = vw_mod._load_incremental_model_settings(st, cfg_fb, "")
+        assert res_act == {"comparisons": [{"output_column_name": "c"}]}
+        assert vw_mod._load_incremental_model_settings(st, cfg_fb, "v9999") is None
+        res_v2 = vw_mod._load_incremental_model_settings(st, cfg_fb, "v0002")
+        assert res_v2 is not None
+        assert res_v2["comparisons"] == [{"output_column_name": "name"}]
+
+
+def test_inc_scoring_views_macros_and_existing_views(tmp_path: Path) -> None:
+    """Cover _select_applicable_macros, _maybe_normalize_existing_src_tbl, _unshadowed_src_select_sql, and _build_existing_splink_views."""
+    from fused_engine.cluster.incremental_scoring import views as vw_mod
+
+    m_out = {
+        "id": "m1",
+        "name": "m1",
+        "input_column": "name",
+        "output_column": "name__clean",
+        "steps": [{"type": "lower"}],
+    }
+    m_chain = {
+        "id": "m2",
+        "name": "m2",
+        "input_column": "name__clean",
+        "output_column": "name__up",
+        "steps": [{"type": "upper"}],
+    }
+    m_inplace = {
+        "id": "m3",
+        "name": "m3",
+        "input_column": "city",
+        "output_column": "city",
+        "steps": [{"type": "lower"}],
+    }
+
+    assert vw_mod._select_applicable_macros(None, ["name"], []) == []
+    assert vw_mod._select_applicable_macros({"macros": [m_out]}, ["other"], [{"name__clean": "al"}]) == []
+    assert [
+        m.id
+        for m in vw_mod._select_applicable_macros(
+            {"macros": [m_out, m_chain, m_inplace]}, ["name", "city"], [{"city": "NYC"}]
+        )
+    ] == ["m1", "m3", "m2"]
+
+    with ProjectStore(tmp_path / "vw_ex") as st:
+        st.initialize_layout("VwEx")
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR, __row BIGINT, name VARCHAR); "
+                "INSERT INTO src_a VALUES ('1', 0, 'Alice'), ('2', 1, 'Bob'); "
+                "CREATE TABLE norm_a (unique_id VARCHAR, name VARCHAR, name__clean VARCHAR); "
+                "INSERT INTO norm_a VALUES ('1', 'Alice', 'alice'); "
+                "CREATE TABLE src_b (unique_id VARCHAR, source_dataset VARCHAR, name VARCHAR); "
+                "INSERT INTO src_b VALUES ('3', 'src_b', 'Carol');"
+            )
+            cfg_m = {"macros": [m_out], "sources": [{"name": "a", "table": "src_a"}, {"name": "b", "table": "src_b"}]}
+            created_tmp: list[str] = []
+            assert vw_mod._maybe_normalize_existing_src_tbl(con, st, cfg_m, "norm_a", 0, "t1", created_tmp) == "norm_a"
+            assert vw_mod._maybe_normalize_existing_src_tbl(con, st, None, "src_a", 0, "t1", created_tmp) == "src_a"
+            norm_src_a = vw_mod._maybe_normalize_existing_src_tbl(con, st, cfg_m, "src_a", 1, "t1", created_tmp)
+            assert norm_src_a == "_fused_inc_exn_1_t1"
+            assert con.execute(f'SELECT name__clean FROM "{norm_src_a}" ORDER BY unique_id').fetchall() == [
+                ("alice",),
+                ("bob",),
+            ]
+
+            # Empty/missing tables return empty
+            assert vw_mod._build_existing_splink_views(
+                con, st, ["no_such"], cfg_m, {}, is_ms=False, uid_col="unique_id", tok="t0"
+            ) == ({}, {}, [], [])
+
+            # Single-source with 2 tables merges into {"existing": "_fused_inc_ex_all_*"} and includes unshadowed row ('2')
+            views_ss, ucols_ss, cr_v_ss, cr_t_ss = vw_mod._build_existing_splink_views(
+                con, st, ["norm_a", "src_b"], cfg_m, {"a": "a", "b": "b"}, is_ms=False, uid_col="unique_id", tok="tss"
+            )
+            assert list(views_ss) == ["existing"]
+            rows_ss = sorted(con.execute(f'SELECT unique_id, name__clean FROM "{views_ss["existing"]}"').fetchall())
+            assert rows_ss == [("1", "alice"), ("2", "bob"), ("3", "carol")]
+            for t in cr_t_ss:
+                sqlutil.drop_rel(con, t)
+            for v in cr_v_ss:
+                con.execute(f'DROP VIEW IF EXISTS "{v}"')
+
+            # Single table (len==1) keeps source key instead of "existing"; duplicate source names get _{idx}
+            views_1, _, cr_v_1, cr_t_1 = vw_mod._build_existing_splink_views(
+                con, st, ["src_b"], None, {}, is_ms=False, uid_col="unique_id", tok="t1s"
+            )
+            assert list(views_1) == ["b"]
+            views_ms, _, cr_v_ms, cr_t_ms = vw_mod._build_existing_splink_views(
+                con, st, ["norm_a", "norm_a"], cfg_m, {"a": "SalesA"}, is_ms=True, uid_col="unique_id", tok="tms"
+            )
+            assert set(views_ms) == {"SalesA", "SalesA_1"}
+            rows_ms = con.execute(
+                f'SELECT unique_id, source_dataset FROM "{views_ms["SalesA"]}" ORDER BY unique_id'
+            ).fetchall()
+            assert rows_ms == [("SalesA:1", "SalesA"), ("SalesA:2", "SalesA")]
+            assert (
+                vw_mod._unshadowed_src_select_sql(
+                    con,
+                    st,
+                    "src_b",
+                    "unique_id",
+                    "b",
+                    ucols_ss,
+                    cfg_m,
+                    {},
+                    is_ms=False,
+                    uid_col="unique_id",
+                    tok="tu",
+                    idx=0,
+                    created_tbls=[],
+                )
+                is None
+            )
+            con.execute("CREATE TABLE norm_b AS SELECT unique_id, name FROM src_b")
+            assert (
+                vw_mod._unshadowed_src_select_sql(
+                    con,
+                    st,
+                    "norm_b",
+                    "unique_id",
+                    "b",
+                    ucols_ss,
+                    cfg_m,
+                    {},
+                    is_ms=False,
+                    uid_col="unique_id",
+                    tok="tu2",
+                    idx=0,
+                    created_tbls=[],
+                )
+                is None
+            )
+            unsh_no_macro = vw_mod._unshadowed_src_select_sql(
+                con,
+                st,
+                "norm_a",
+                "unique_id",
+                "a",
+                ucols_ss,
+                None,
+                {},
+                is_ms=False,
+                uid_col="unique_id",
+                tok="tu3",
+                idx=0,
+                created_tbls=cr_t_ms,
+            )
+            assert unsh_no_macro is not None
+            assert con.execute(unsh_no_macro).fetchall()[0][0] == "2"
+            for t in [*cr_t_1, *cr_t_ms]:
+                sqlutil.drop_rel(con, t)
+            for v in [*cr_v_1, *cr_v_ms]:
+                con.execute(f'DROP VIEW IF EXISTS "{v}"')
+        finally:
+            con.close()
+
+
+def test_inc_scoring_views_build_new_splink_view() -> None:
+    """Cover _build_new_splink_view (SQLNULL->VARCHAR, eff_uid_cols skip, missing uid, macro materialization)."""
+    from fused_engine.cluster.incremental_scoring import views as vw_mod
+
+    con = duckdb.connect(":memory:")
+    try:
+        unscored = [
+            {"cust_id": "1", "source_dataset": "src_a", "name": "Alice", "only_null": None},
+            {"cust_id": None, "source_dataset": None, "name": "NoUid", "only_null": None},
+        ]
+        cfg_m = {
+            "macros": [
+                {
+                    "id": "m1",
+                    "name": "m1",
+                    "input_column": "name",
+                    "output_column": "name__clean",
+                    "steps": [{"type": "lower"}],
+                }
+            ]
+        }
+        vname, raw_name, q_to_raw, eff_union, cr_tbls = vw_mod._build_new_splink_view(
+            con,
+            unscored,
+            {},
+            cfg=cfg_m,
+            uid_col="unique_id",
+            eff_uid_cols=("cust_id",),
+            src_uid_map={},
+            src_canon_map={"a": "SalesA"},
+            is_ms=True,
+            tok="bn1",
+        )
+        assert "cust_id" not in eff_union
+        assert eff_union["only_null"][1] == "INTEGER"
+        assert q_to_raw == {"SalesA:1": "1", "salesa:1": "1"}
+        assert any(t.startswith("norm_") for t in cr_tbls)
+        rows = sorted(con.execute(f'SELECT unique_id, source_dataset, name__clean FROM "{vname}"').fetchall())
+        assert rows == [("", "delta", "nouid"), ("SalesA:1", "SalesA", "alice")]
+        con.execute(f'DROP VIEW IF EXISTS "{vname}"')
+        con.unregister(raw_name)
+        for t in cr_tbls:
+            sqlutil.drop_rel(con, t)
+    finally:
+        con.close()
