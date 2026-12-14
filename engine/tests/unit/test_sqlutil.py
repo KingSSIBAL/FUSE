@@ -1561,3 +1561,158 @@ def test_f026_source_canonicalization_parity_across_python_duckdb_and_sqlite(tmp
         assert refreshed == "orders"
     finally:
         eng.dispose()
+
+
+def test_expressions_explain_comments_and_quotes_mutant_kills() -> None:
+    """Kill surviving mutants in explain_prefix, is_explain_analyze, comment scanners, and quote masking."""
+    assert su.explain_prefix("EXPLAIN (FORMAT JSON) SELECT 1") == 22
+    assert su.explain_prefix("EXPLAIN (FORMAT 'JSON', ANALYZE FALSE) SELECT 1") == 39
+    assert su.explain_prefix("EXPLAIN (ANALYZE /* ) */) SELECT 1") == 26
+    assert su.explain_prefix("EXPLAIN ('(ANALYZE)') SELECT 1") == 22
+    assert su.explain_prefix("EXPLAIN(ANALYZE) SELECT 1") == 17
+    assert su.explain_prefix("EXPLAIN (ANALYZE)") is None
+    assert su.explain_prefix("EXPLAIN (ANALYZE") is None
+    assert su.explain_prefix("EXPLAIN ANALYZE(SELECT 1)") is None
+    assert su.explain_prefix("EXPLAIN /* c */ SELECT 1") == 16
+
+    assert su.is_explain_analyze("EXPLAIN (ANALYZE) SELECT 1") is True
+    assert su.is_explain_analyze("EXPLAIN (ANALYZE TRUE) SELECT 1") is True
+    assert su.is_explain_analyze("EXPLAIN (ANALYZE FALSE) SELECT 1") is False
+    assert su.is_explain_analyze("EXPLAIN (ANALYZE 0) SELECT 1") is False
+    assert su.is_explain_analyze("EXPLAIN (FORMAT JSON) SELECT 1") is False
+    assert su.is_explain_analyze("EXPLAIN (FORMAT 'ANALYZE') SELECT 1") is False
+
+    assert su.validate_read_only_sql("SELECT 1 --") is not None
+    assert su.validate_read_only_sql("SELECT 1 --\nFROM t") is not None
+    assert su.validate_read_only_sql("SELECT date'2024-01-01' FROM t") is not None
+    assert su.validate_read_only_sql("SELECT time'12:00:00' FROM t") is not None
+    assert su.validate_read_only_sql("SELECT e FROM t") is not None
+    assert su.validate_read_only_sql("SELECT 'a''' FROM t") is not None
+    assert su.validate_read_only_sql('SELECT "a""" FROM t') is not None
+
+    for bad_sql in (
+        "SELECT 1 --\n; DROP TABLE t",
+        "SELECT /*/",
+        "SELECT /*/**/ 1",
+        "SELECT 1 /* a /* b */",
+        "EXPLAIN (ANALYZE",
+        "EXPLAIN (ANALYZE)",
+        r"SELECT E'\\' ; DROP TABLE t",
+        "SELECT $tag$unclosed",
+    ):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_read_only_sql(bad_sql)
+
+    for bad_wc in ("1=1 GROUP BY a", "1=1 HAVING 1=1", "1=1 UNION SELECT 1"):
+        with pytest.raises(su.ReadOnlySQLViolationError):
+            su.validate_where_clause(bad_wc)
+
+
+def test_expressions_ast_lr_prob_and_view_select_mutant_kills(tmp_path: Path) -> None:
+    """Kill surviving mutants in split_top_level_or_rules, explode, normalize_lr_suffix_ast, match_weight_to_probability, and build_source_view_select_sql."""
+    import sqlglot
+
+    assert su.split_top_level_or_rules("-- only comment") == ["-- only comment"]
+    assert su.split_top_level_or_rules("l.a = r.a") == ["l.a = r.a"]
+
+    assert su.validate_arrays_to_explode(['"', '"x"', '"a(b)"']) == ['""""', "x", '"a(b)"']
+    with pytest.raises(ValueError, match="arrays_to_explode"):
+        su.validate_arrays_to_explode(["x'y"])
+
+    ast_pref = su.normalize_lr_suffix_ast("l.first_name_l = r.first_name_r AND first_name_l = first_name_r")
+    assert ast_pref is not None
+    assert ast_pref.sql(dialect="duckdb") == "l.first_name_l = r.first_name_r AND l.first_name = r.first_name"
+    ast_expr = sqlglot.parse_one("email_l = email_r", read="duckdb")
+    ast_obj = su.normalize_lr_suffix_ast(ast_expr)
+    assert ast_obj is not None
+    assert ast_obj.sql(dialect="duckdb") == "l.email = r.email"
+    assert su.normalize_lr_suffix_ast("SELECT (((") is None
+
+    assert su.match_weight_to_probability(-1000.0) == pytest.approx(2.0 ** (-500.0))
+    assert su.match_weight_to_probability(100.0, clamp=10.0) == pytest.approx(1.0 / (1.0 + 2.0 ** (-10.0)))
+    assert su.match_weight_to_probability(-100.0, clamp=10.0) == pytest.approx(1.0 / (1.0 + 2.0**10.0))
+    assert su.match_weight_to_probability(float("inf")) == 0.0
+    assert su.match_weight_to_probability(float("-inf")) == 0.0
+
+    pq_path = tmp_path / "view_src.parquet"
+    sql_row = su.build_source_view_select_sql(pq_path, ["__row", "AAA", "zzz"])
+    assert sql_row.startswith('SELECT "__row", "AAA", "zzz" FROM read_parquet(')
+    sql_frn = su.build_source_view_select_sql(pq_path, ["a_col", "id"])
+    assert "file_row_number + 1 AS __row" in sql_frn
+    assert "ORDER BY" not in sql_frn
+
+
+def test_paths_unc_confinement_and_local_abs_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in sqlutil.paths UNC/device, drive, within_dir, confine, and resolve_local_abs_path."""
+    assert su.is_unc_or_device_path("\\") is False
+    assert su.is_unc_or_device_path("//") is True
+    assert su.is_unc_or_device_path("/a") is False
+    assert su.is_unc_or_device_path(r"\??") is False
+    assert su.is_unc_or_device_path("\\??\\") is True
+    assert su.is_unc_or_device_path(r"\??a") is False
+
+    assert su.has_relative_drive("C:\\abs\\file.parquet") is False
+    assert su.has_relative_drive("C:rel.parquet") is True
+    assert su.has_relative_drive("C:") is True
+
+    root = tmp_path / "root"
+    root.mkdir()
+    assert su.is_within_dir(root, root) is True
+    assert su.is_within_dir(root.parent, root) is False
+    assert su.is_within_dir(root / "sub", root, strict_inside=True) is True
+    assert su.confine_path_to_root(root / "sub", root, strict_inside=False) == (root / "sub").resolve()
+    with pytest.raises(ValueError, match="allowed directory"):
+        su.confine_path_to_root(root, root)
+
+    tilde_res = su.resolve_local_abs_path("~/rel.csv", expand_user=False)
+    assert tilde_res == (Path.cwd() / "~" / "rel.csv").resolve()
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "posix")
+        mp.setattr(os, "sep", "/")
+        mp.setattr(os.path, "realpath", lambda p: str(p))
+        mp.setattr(os.path, "normpath", lambda p: str(p))
+        assert su.resolve_local_abs_path("/posix/path") == Path("/posix/path")
+        with pytest.raises(ValueError, match="local filesystem root"):
+            su.resolve_local_abs_path("relative/path")
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "name", "nt")
+        mp.setattr(os.path, "realpath", lambda _p: "bad_no_drive")
+        mp.setattr(os.path, "normpath", lambda p: str(p))
+        with pytest.raises(ValueError, match="local drive root"):
+            su.resolve_local_abs_path("local.csv")
+
+
+def test_paths_resources_atomic_and_rel_posix_mutant_kills(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in sqlutil.paths resource discovery, retry, atomic Parquet I/O, and rel_posix."""
+    shallow_pkg = tmp_path / "pkg_root" / "sqlutil.py"
+    shallow_pkg.parent.mkdir(parents=True)
+    monkeypatch.setattr(su, "__file__", str(shallow_pkg))
+    monkeypatch.setattr(sys, "executable", "")
+    assert su.resolve_resources_dir().name == "resources"
+
+    retry_cfg: Any = su.replace_atomic.retry
+    assert retry_cfg.stop.max_attempt_number == 5
+    assert retry_cfg.reraise is True
+    assert retry_cfg.wait.multiplier == pytest.approx(0.05)
+    assert retry_cfg.wait.min == pytest.approx(0.05)
+    assert retry_cfg.wait.max == pytest.approx(0.5)
+    monkeypatch.setattr(su.replace_atomic.retry, "wait", tenacity.wait_none())
+    monkeypatch.setattr(Path, "replace", lambda *_a: (_ for _ in ()).throw(PermissionError("always_locked")))
+    p_src = tmp_path / "perm_src.txt"
+    p_src.write_text("x", encoding="utf-8")
+    with pytest.raises(PermissionError, match="always_locked"):
+        su.replace_atomic(p_src, tmp_path / "perm_dst.txt")
+
+    monkeypatch.undo()
+    with duckdb.connect(":memory:") as con:
+        empty_pq = tmp_path / "empty_rows.parquet"
+        assert su.copy_parquet_atomic(con, "SELECT 1 AS id WHERE 1 = 0", empty_pq) == 0
+        monkeypatch.setattr(pq, "read_metadata", lambda _p: (_ for _ in ()).throw(RuntimeError("no_meta")))
+        assert su.copy_parquet_atomic(con, "SELECT 1 AS id WHERE 1 = 0", empty_pq) == 0
+
+    proj = tmp_path / "proj_rel"
+    custom_pq = proj / "custom_dir" / "data.parquet"
+    custom_pq.parent.mkdir(parents=True)
+    custom_pq.write_bytes(b"PAR1")
+    assert su.normalize_project_rel_posix(str(custom_pq), proj) == "custom_dir/data.parquet"
+    assert su.normalize_project_rel_posix("sub/noext", proj) == "sub/noext"

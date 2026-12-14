@@ -3533,3 +3533,307 @@ def test_pr43_68_69_88_100_em_retry_tf_default_single_col_coverage_and_param_dif
     assert math.isfinite(lvs[1]["weight_left"])
     assert math.isfinite(lvs[1]["weight_right"])
     assert math.isfinite(lvs[1]["weight_delta"])
+
+
+def test_training_runner_quarantine_prior_and_uid_mutants(
+    t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill surviving mutants in training_runner.py (quarantine, prior kind, uid fallback, applied default)."""
+    from fused_engine.errors import FuseProblemError
+    from fused_engine.storage.models import ReviewRound
+
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [ModelVersion(version="v0", kind="em", settings_json={}), LabelSet(id="ls_q", name="Q", kind="human")]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ho4b",
+                    label_set_id="ls_q",
+                    model_in_version="v0",
+                    status="completed",
+                    metrics_delta_json={"kind": "holdout_4band"},
+                ),
+                ReviewRound(
+                    id="rr_zzz",
+                    label_set_id="ls_q",
+                    model_in_version="v0",
+                    status="completed",
+                    metrics_delta_json={"kind": "zzz"},
+                ),
+            ]
+        )
+        s.commit()
+
+    with pytest.raises(FuseProblemError):
+        tr_mod.validate_training_params({"round_id": "rr_ho4b"}, t_store)
+    tr_mod.validate_training_params({"round_id": "rr_zzz"}, t_store)
+
+    assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 0.1}) == pytest.approx(0.1)
+    assert tr_mod._resolve_em_proportion(100, {"record_sample_proportion": 0.095}) == pytest.approx(0.1)
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_trm (unique_id INT, custom_id INT, fn VARCHAR, sn VARCHAR); "
+        "INSERT INTO src_trm VALUES (1,10,'Ada','Lee'),(2,20,'Ada','Lee'),(3,30,'Bob','Kim');"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "trm"}],
+            "unique_id_column_name": "custom_id",
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
+
+    probe_calls: list[float] = []
+
+    def _spy_probe(_l: Any, _r: Any, p: float) -> float:
+        probe_calls.append(p)
+        return 100.0
+
+    monkeypatch.setattr(splink_training, "probe_em_rule_pair_count", _spy_probe)
+    monkeypatch.setattr(splink_training, "estimate_probability_two_random_records_match", lambda **_kw: 0.04)
+    monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", _raiser(AssertionError("u must not run for prior")))
+    _run_job(t_store, "j_prior_nonint", "train_prior", {"kind": "".join(["pri", "or"])})
+    assert probe_calls == []
+    with t_store.get_sqlite_session() as s:
+        mv_p = s.get(ModelVersion, "v1")
+        assert mv_p is not None
+        assert mv_p.settings_json["unique_id_column_name"] == "custom_id"
+        assert mv_p.settings_json["probability_two_random_records_match"] == pytest.approx(0.04)
+
+
+def test_training_runner_em_widen_and_ckpt_mutants(t_store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in training_runner.py (applied default, 1-tuple EM return, widen > uid, non-dict ckpt)."""
+    from fused_engine.training import training_runner as tr_runner
+
+    con = t_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_trm2 (unique_id INT, fn VARCHAR, sn VARCHAR); "
+        "INSERT INTO src_trm2 VALUES (1,'Ada','Lee'),(2,'Ada','Lee'),(3,'Bob','Kim');"
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "trm2"}],
+            "link_mode": "dedupe_only",
+            "blocking": ["l.sn = r.sn"],
+            "comparisons": [_exact("sn"), _exact("fn")],
+        }
+    )
+
+    stage_calls: list[bool] = []
+    orig_mark = t_store.mark_stage_done
+
+    def _spy_mark(st: Any, *, invalidate_downstream: bool = True) -> None:
+        stage_calls.append(invalidate_downstream)
+        orig_mark(st, invalidate_downstream=invalidate_downstream)
+
+    monkeypatch.setattr(t_store, "mark_stage_done", _spy_mark)
+    monkeypatch.setattr(tr_mod, "estimate_u_using_random_sampling", lambda _l, **_k: None)
+    monkeypatch.setattr(splink_training, "clamp_linker_probabilities", lambda _l: None)
+    monkeypatch.setattr(tr_mod, "_run_em_sessions", lambda *_a, **_k: ({"sessions": []},))
+    _run_job(t_store, "j_em_def_applied", "train_em", {"kind": "em", "record_sample_proportion": 1.0})
+    assert stage_calls[-1] is True
+
+    widened: list[str] = []
+
+    def _spy_widen(_c: Any, tbls: dict[str, str], _tv: list[str], **kw: Any) -> dict[str, str]:
+        widened.append(str(kw.get("uid_col")))
+        return tbls
+
+    monkeypatch.setattr(tr_mod, "prepare_widened_multisource_views", _spy_widen)
+    tr_runner._prepare_training_linker_inputs(
+        con,
+        {"comparisons": [_exact("sn")], "blocking": ["l.sn = r.sn"]},
+        {"trm2": "src_trm2"},
+        {"trm2": "src_trm2"},
+        [],
+        {},
+        "em",
+        "dedupe_only",
+        "a_uid",
+        None,
+        {"settings_dict": {"unique_id_column_name": "z_uid", "comparisons": [_exact("sn")]}},
+    )
+    assert widened == ["z_uid"]
+
+    ckpt = t_store.cache_dir / "checkpoints" / "train_ckpt_j_bad_ckpt.json"
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    ckpt.write_text("[1, 2, 3]", encoding="utf-8")
+    with t_store.get_sqlite_session() as s:
+        s.add(Job(id="j_bad_ckpt", kind="train_prior", status="running", params_json={"kind": "prior"}))
+        s.commit()
+    ctx_b = JobContext("j_bad_ckpt", "train_prior", {"kind": "prior"}, t_store, threading.Event())
+    con_b, *_rest, saved_b = tr_mod._init_env(ctx_b, {"kind": "prior"}, "train_ckpt", "training")
+    try:
+        assert saved_b == {}
+        assert not ckpt.exists()
+    finally:
+        con_b.close()
+
+
+def test_model_registry_mutant_kills(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in model_registry.py (write_json_atomic, Meta bootstrap, rollback, _sync_activated_store, _resolve_ckpt_dir)."""
+    from types import SimpleNamespace
+
+    from fused_engine.storage.models import Meta
+    from fused_engine.training import model_registry as mr_mod
+
+    with pytest.raises(TypeError):
+        tr_mod.write_json_atomic(tmp_path / "unserializable.json", {"bad": object()})
+
+    # Remove Meta(id=1) so _stage_active_model_config creates Meta(id=1) cleanly; first model with empty meta defaults applied=True
+    with t_store.get_sqlite_session() as s:
+        s.query(Meta).delete()
+        s.commit()
+    mv1 = tr_mod.save_model_version(None, t_store, {"comparisons": []})
+    assert mv1.version == "v1"
+    assert mv1.applied is True
+    assert t_store.read_config()["active_model_version"] == "v1"
+
+    # Non-interned target_version in rollback_model_version + missing applied model guard
+    mv2 = tr_mod.save_model_version(None, t_store, {"comparisons": []}, {"applied": True, "parent_version": "v1"})
+    assert mv2.applied is True
+    with t_store.get_sqlite_session() as s:
+        v1_nonint = "".join(["v", "1"])
+        rolled = tr_mod.rollback_model_version(s, t_store, target_version=v1_nonint)
+        assert rolled.version == "v1"
+        for mv in s.scalars(select(ModelVersion)):
+            mv.applied = False
+        s.commit()
+        with pytest.raises(tr_mod.ModelVersionRollbackError, match="no parent"):
+            tr_mod.rollback_model_version(s, t_store)
+
+    # _commit_model_version_tx rolls back and re-raises on session.commit failure
+    with t_store.get_sqlite_session() as s:
+        monkeypatch.setattr(s, "commit", _raiser(OSError("commit_boom")))
+        with pytest.raises(OSError, match="commit_boom"):
+            tr_mod.save_model_version(s, t_store, {"comparisons": []})
+        monkeypatch.undo()
+
+    # Fake store with read_config only (no write_config) and missing in_memory attr
+    ro_store = SimpleNamespace(read_config=dict)
+    assert mr_mod._update_store_active_model(cast("Any", ro_store), "v1", "bh", has_target_pdir=False) == {}
+    assert mr_mod._target_blocking_dir_info(cast("Any", SimpleNamespace()), mv1)[2] is False
+
+    # _sync_activated_store resolves scored parquets via cfg active_blocking_hash AND via wildcard when both hashes empty
+    pq_dir = t_store.pairs_dir / "bh_cfg" / "scored" / "v1"
+    pq_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": [1, 2], "unique_id_r": [3, 4]}), pq_dir / "part_0.parquet")
+    t_store.write_config({**t_store.read_config(), "active_blocking_hash": "bh_cfg"})
+    tr_mod._sync_activated_store(t_store, ModelVersion(version="v1", blocking_hash="initial", settings_json={}))
+    assert t_store.get_table_count("scored_pairs") == 2
+
+    t_store.write_config({"sources": []})
+    pq_wild = t_store.pairs_dir / "bh_wild" / "scored" / "v9"
+    pq_wild.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": [1, 2, 3], "unique_id_r": [4, 5, 6]}), pq_wild / "part_0.parquet")
+    tr_mod._sync_activated_store(t_store, ModelVersion(version="v9", blocking_hash="", settings_json={}))
+    assert t_store.get_table_count("scored_pairs") == 3
+
+    # _resolve_ckpt_dir when in_memory=False and cache_dir=None falls back to project_dir / "cache" / "checkpoints"
+    stub_store = SimpleNamespace(in_memory=False, cache_dir=None, project_dir=tmp_path / "proj_ck")
+    assert mr_mod._resolve_ckpt_dir(stub_store) == tmp_path / "proj_ck" / "cache" / "checkpoints"
+
+
+def test_holdout_benchmark_mutant_kills(t_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill surviving mutants in holdout_benchmark.py (settings blocking fallback, cutpoint[0], blocked_pairs, on-disk candidates, auto labelset)."""
+    from fused_engine.storage.models import ReviewRound
+
+    con = t_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_hbm (unique_id INT, fn VARCHAR); INSERT INTO src_hbm VALUES (1,'Ada'),(2,'Ada');")
+    mv = ModelVersion(
+        version="v1",
+        kind="em",
+        blocking_hash="initial",
+        applied=True,
+        settings_json={"blocking_rules_to_generate_predictions": ["l.fn = r.fn"], "comparisons": [_exact("fn")]},
+    )
+    t_store.write_config(
+        {
+            **t_store.read_config(),
+            "sources": [{"name": "hbm"}, {"name": "extra_src", "table": "t_extra"}],
+            "link_mode": "dedupe_only",
+            "comparisons": [_exact("fn")],
+        }
+    )
+    t_store.update_table_count("t_extra", 55)
+    bhash, _, _ = tr_mod.discover_holdout_pair_files(con, t_store, mv, {})
+    assert bhash not in ("", "initial")
+
+    with t_store.get_sqlite_session() as s:
+        s.add_all(
+            [mv, LabelSet(id="ls_ho_mk", name="HO", kind="holdout"), LabelSet(id="ls_au_mk", name="AU", kind="auto")]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(id="rr_au_keep", label_set_id="ls_au_mk", model_in_version="v1", status="in_progress"),
+                Job(
+                    id="j_hbm_mk", kind="holdout_benchmark", status="running", params_json={"label_set_id": "ls_ho_mk"}
+                ),
+            ]
+        )
+        s.commit()
+
+    # On-disk persist_holdout_sample_round writes round_<id>_candidates.parquet, keeps auto round active, and fills fallback source count
+    monkeypatch.setattr(
+        tr_mod,
+        "sample_holdout_bands",
+        lambda *_a, **_kw: {
+            "record_ids": ["hbm:::1:::hbm:::2"],
+            "pairs": [{"uid_l": "1", "uid_r": "2", "canon_src_l": "hbm", "canon_src_r": "hbm", "match_weight": 1.0}],
+            "cutpoints": [-4.0, 0.0, 4.0],
+            "N_h": {"band_0": 1},
+            "n_sampled": {"band_0": 1},
+            "pair_band": {"hbm:::1:::hbm:::2": "band_0"},
+        },
+    )
+    rr_disk, _ = tr_mod.persist_holdout_sample_round(
+        con, t_store, label_set_id="ls_ho_mk", model_version="v1", blocked_src="b", scored_src="s"
+    )
+    assert (t_store.project_dir / "review" / f"round_{rr_disk.id}_candidates.parquet").is_file()
+    assert (rr_disk.metrics_delta_json or {})["source_row_counts"]["extra_src"] == 55
+    with t_store.get_sqlite_session() as s:
+        au_rr = s.get(ReviewRound, "rr_au_keep")
+        assert au_rr is not None
+        assert au_rr.status == "in_progress"
+
+    # run_holdout_benchmark_job: sfiles with .score_floor=-1.0 covers cuts[1]=0.0 but NOT cuts[0]=-4.0 -> triggers predict
+    sc_dir = tmp_path / "sc_partial"
+    sc_dir.mkdir(parents=True, exist_ok=True)
+    (sc_dir / ".score_floor").write_text("-1.0", encoding="utf-8")
+    sc_pq = sc_dir / "scored_partial.parquet"
+    pq.write_table(pa.table({"match_weight": [0.0, 2.0]}), sc_pq)
+    pred_calls: list[dict[str, Any]] = []
+    seen_blocked_srcs: list[Any] = []
+    monkeypatch.setattr(tr_mod, "discover_holdout_pair_files", lambda *_a: ("bh_x", [tmp_path / "b.parquet"], [sc_pq]))
+    monkeypatch.setattr(tr_mod, "run_predict_job", lambda c: pred_calls.append(dict(c.params)))
+    monkeypatch.setattr(
+        tr_mod, "persist_holdout_sample_round", lambda _c, _s, **kw: seen_blocked_srcs.append(kw["blocked_src"])
+    )
+    tr_mod.run_holdout_benchmark_job(
+        JobContext("j_hbm_mk", "holdout_benchmark", {"label_set_id": "ls_ho_mk"}, t_store, threading.Event())
+    )
+    assert len(pred_calls) == 1
+    assert pred_calls[0]["score_floor"] == pytest.approx(-4.0)
+
+    # Empty bfiles with vs without blocked_pairs table
+    sc_full = tmp_path / "scored_full.parquet"
+    pq.write_table(pa.table({"match_weight": [-4.0, 2.0]}), sc_full)
+    monkeypatch.setattr(tr_mod, "discover_holdout_pair_files", lambda *_a: ("bh_x", [], [sc_full]))
+    tr_mod.run_holdout_benchmark_job(
+        JobContext("j_hbm_mk", "holdout_benchmark", {"label_set_id": "ls_ho_mk"}, t_store, threading.Event())
+    )
+    assert seen_blocked_srcs[-1] is None
+    con.execute("CREATE TABLE blocked_pairs (unique_id_l INT, unique_id_r INT)")
+    tr_mod.run_holdout_benchmark_job(
+        JobContext("j_hbm_mk", "holdout_benchmark", {"label_set_id": "ls_ho_mk"}, t_store, threading.Event())
+    )
+    assert seen_blocked_srcs[-1] == "blocked_pairs"
