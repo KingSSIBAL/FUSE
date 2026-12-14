@@ -742,3 +742,53 @@ def test_f008_rare_token_idf_link_only_with_pyarrow_pre_step_retains_1to1_tokens
     rows_dedupe = dict(con.execute('SELECT unique_id, company_rt FROM "norm_alpha"').fetchall())
     assert "quartz" not in rows_dedupe["a1"]
     assert "holdings" in rows_dedupe["a1"]
+
+
+def test_rare_token_corpus_single_source_and_sql_only_pyarrow_prestep() -> None:
+    """Verify corpus_sources < 2 or < 2 valid branches skips shared DF, SQL-only PyArrow prestep compiles, and non-interned link_type matches."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            'CREATE TABLE "src_a" ("__row" BIGINT, "org" VARCHAR); '
+            "INSERT INTO \"src_a\" VALUES (1, 'Quartz Alpha'), (2, 'Beryl Beta'); "
+            'CREATE TABLE "src_no_col" ("__row" BIGINT, "other" VARCHAR); '
+            "INSERT INTO \"src_no_col\" VALUES (1, 'Quartz Alpha');"
+        )
+        m_plain = _rt_macro(inp="org", out="org_rt", params={"min_df": 2, "max_df": 200, "top_k": 2})
+        materialize_table_macros(con, "a", [m_plain], ["__row", "org"], corpus_sources=["a"])
+        assert dict(con.execute('SELECT "__row", org_rt FROM "norm_a"').fetchall()) == {1: [], 2: []}
+
+        materialize_table_macros(con, "a", [m_plain], ["__row", "org"], corpus_sources=["a", "src_no_col"])
+        assert dict(con.execute('SELECT "__row", org_rt FROM "norm_a"').fetchall()) == {1: [], 2: []}
+
+        m_pa_pre = _rt_macro(
+            mid="m_pa_sql",
+            inp="org",
+            out="org_rt_pa",
+            pre_steps=[MacroStep(type="nfkc"), MacroStep(type="lower")],
+            params={"min_df": 1, "max_df": 200, "top_k": 2},
+        )
+        sql_only = MacroCompiler.compile_table_materialization_sql("a", [m_pa_pre], ["__row", "org"])
+        assert "norm_a" in sql_only
+        con.execute(sql_only)
+        assert con.execute('SELECT COUNT(*) FROM "norm_a"').fetchone() == (2,)
+
+        ddl_non_interned, _, _, _ = plan_rare_token_idf_sql(
+            "__rt_ni",
+            '"src_a" AS "src"',
+            '"src"."__row"',
+            '"src"."org"',
+            {"min_df": 2, "max_df": 200, "top_k": 2},
+            link_type="".join(["link", "_only"]),
+        )
+        ddl_dedupe, _, _, _ = plan_rare_token_idf_sql(
+            "__rt_dd",
+            '"src_a" AS "src"',
+            '"src"."__row"',
+            '"src"."org"',
+            {"min_df": 2, "max_df": 200, "top_k": 2},
+            link_type="dedupe_only",
+        )
+        assert ddl_non_interned.replace("__rt_ni", "__rt_x") != ddl_dedupe.replace("__rt_dd", "__rt_x")
+    finally:
+        con.close()

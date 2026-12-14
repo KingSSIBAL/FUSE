@@ -24,6 +24,7 @@ from fused_engine.normalize.org_signature import (
     branch_number_extract_sql,
     build_org_simhash_branch_comparison,
     compile_org_simhash_sql,
+    extract_org_feature_weights,
     extract_org_features,
     is_org_simhash_macro,
     plan_org_simhash_sql,
@@ -801,3 +802,19 @@ def test_pr43_97_extreme_weight_scale_invariance_and_raw_col_lo_no_alias_collisi
     assert py_sig is not None
     assert rows["ACME CORP"] == {"lo": py_sig[0], "hi": py_sig[1]}
     assert rows[None] is None
+
+
+def test_org_simhash_golden_vectors_and_generic_token_weights() -> None:
+    """Verify exact generic-token weight calibration (0.25) and pinned 128-bit golden signatures."""
+    assert extract_org_feature_weights("inc") == {"w:inc": 0.25, "g:inc": 0.25}
+    assert extract_org_feature_weights("co") == {"w:co": 0.125}
+    assert extract_org_feature_weights("in") == {"w:in": 0.5}
+    assert simhash_128_from_text("AYALA LAND COMMERCIAL HOLDINGS", seed=42) == (
+        10000759477126442885,
+        10647176661307046325,
+    )
+    assert simhash_128_from_features(["w:acme", "w:corp"], seed=42) == (8119630470955268164, 14708730776525379924)
+    assert simhash_128_from_features({"w:acme": 1.0, "w:corp": 1.0}, seed=42) == (
+        8119630470955268164,
+        14708730776525379924,
+    )

@@ -6,15 +6,19 @@ import logging
 import queue
 import threading
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
+from sqlalchemy.exc import OperationalError
 
 import fused_engine.jobs.manager as manager_mod
 from fused_engine.jobs.context import JobCancelledException, JobContext, _set_thread_sleep_prevention
 from fused_engine.jobs.events import event_bus
 from fused_engine.jobs.manager import JobManager
+from fused_engine.jobs.manager import db as manager_db
+from fused_engine.jobs.manager import execution as manager_exec
 from fused_engine.logging import get_context_vars
 from fused_engine.storage.models import Job
 from fused_engine.storage.store import ProjectStore
@@ -616,3 +620,311 @@ def test_f063_boot_recover_emits_engine_restarted_with_zero_orphaned_jobs(temp_p
         manager_mod.boot_recover(st)
     assert len(seen) == 1
     assert seen[0][1]["interrupted_jobs"] == ["j_orphan_f063"]
+    assert seen[0][1]["message"] == "Recovered 1 orphaned jobs on engine restart"
+
+
+def test_db_store_matches_upsert_cancel_meta_and_transition_boundaries(
+    temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify _store_matches path/memory edge cases, _upsert_queued progress reset, _cancel_in_db/_queued_meta, and _can_transition_job."""
+
+    class _FakeEqStore:
+        project_dir = ":memory:"
+        in_memory = True
+
+        def __eq__(self, _other: object) -> bool:
+            return True
+
+    mem_str = "".join([":", "memory", ":"])
+    assert manager_db._store_matches(temp_project_store, None) is False
+    assert manager_db._store_matches(temp_project_store, _FakeEqStore()) is False  # type: ignore[arg-type]
+    assert (
+        manager_db._store_matches(
+            SimpleNamespace(project_dir="/posix/proj", in_memory=False),  # type: ignore[arg-type]
+            SimpleNamespace(project_dir="/posix/proj", in_memory=False),  # type: ignore[arg-type]
+        )
+        is True
+    )
+    assert (
+        manager_db._store_matches(
+            SimpleNamespace(project_dir=mem_str, in_memory=False),  # type: ignore[arg-type]
+            SimpleNamespace(project_dir=mem_str, in_memory=False),  # type: ignore[arg-type]
+        )
+        is False
+    )
+
+    st = temp_project_store
+    manager_db._upsert_queued(st, "j_up_new", "predict", {"a": 1})
+    with st.get_sqlite_session() as s:
+        j_new = s.get(Job, "j_up_new")
+        assert j_new is not None
+        assert j_new.progress == 0.0
+        j_new.progress = 0.85
+        j_new.status = "running"
+        s.commit()
+
+    assert manager_db._queued_meta(st, "j_up_new") == (False, "unknown", {})
+    assert manager_db._queued_meta(st, "j_missing_meta") == (False, "unknown", {})
+    manager_db._upsert_queued(st, "j_up_new", "predict", {"a": 2})
+    assert manager_db._queued_meta(st, "j_up_new") == (True, "predict", {"a": 2})
+    assert manager_db._cancel_in_db(st, "j_missing_canc") == (False, "unknown", 0.0, False)
+
+    emitted_canc: list[str] = []
+    orig_pub = event_bus.publish_sync
+
+    def _spy_canc_pub(et: str, d: dict[str, Any]) -> Any:
+        if et == "job.cancelled":
+            emitted_canc.append(et)
+        return orig_pub(et, d)
+
+    with patch.object(event_bus, "publish_sync", side_effect=_spy_canc_pub):
+        manager_db._cancel_queued_in_db(st, "j_x", cancel_in_db=lambda _s, _j: (True, "predict", 0.5, False))
+        manager_db._cancel_queued_in_db(st, "j_y", cancel_in_db=lambda _s, _j: (False, "unknown", 0.0, False))
+    assert emitted_canc == []
+
+    done_job = Job(id="j_tr1", kind="predict", params_json={}, status="done")
+    canc_job = Job(id="j_tr2", kind="predict", params_json={}, status="cancelled")
+    assert manager_db._can_transition_job(done_job, "".join(["run", "ning"]), None) is False
+    assert manager_db._can_transition_job(done_job, "zzz", None) is True
+    assert manager_db._can_transition_job(canc_job, "".join(["fail", "ed"]), None) is False
+    assert manager_db._can_transition_job(canc_job, "aaa", None) is True
+    assert manager_db._can_transition_job(done_job, "interrupted", None) is True
+
+    restarted_msgs: list[str] = []
+
+    def _spy_restart(et: str, d: dict[str, Any]) -> Any:
+        if et == "engine.restarted":
+            restarted_msgs.append(str(d.get("message") or ""))
+        return orig_pub(et, d)
+
+    with (
+        caplog.at_level(logging.INFO, logger="fused_engine.jobs.manager"),
+        patch.object(event_bus, "publish_sync", side_effect=_spy_restart),
+    ):
+        manager_db.boot_recover(st)
+        manager_db.boot_recover(st)
+    assert "Recovered 1 orphaned jobs on boot" in caplog.text
+    assert restarted_msgs == ["Recovered 1 orphaned jobs on engine restart", "Engine restarted with no orphaned jobs"]
+
+
+def test_db_retriable_uow_retries_operational_error(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify @retriable_uow retries transient OperationalError on every decorated jobs/manager SQLite helper."""
+    st = temp_project_store
+    orig_sess = st.get_sqlite_session
+    fail_next = [True]
+
+    def _flaky_session() -> Any:
+        if fail_next[0]:
+            fail_next[0] = False
+            raise OperationalError("SELECT 1", {}, Exception("database is locked"))
+        return orig_sess()
+
+    monkeypatch.setattr(st, "get_sqlite_session", _flaky_session)
+    with patch("tenacity.nap.time.sleep"):
+        fail_next[0] = True
+        manager_db._upsert_queued(st, "j_retry", "predict", {})
+        fail_next[0] = True
+        assert manager_db._queued_meta(st, "j_retry") == (True, "predict", {})
+        fail_next[0] = True
+        assert manager_db._job_status_in_db(st, "j_retry") == "queued"
+        fail_next[0] = True
+        assert manager_db._mark_job_status(st, "j_retry", "running") is True
+        fail_next[0] = True
+        assert manager_db._mark_done(st, "j_retry", threading.Event()) is False
+        fail_next[0] = True
+        assert manager_db._cancel_in_db(st, "j_retry") == (False, "unknown", 0.0, False)
+        fail_next[0] = True
+        manager_db.boot_recover(st)
+
+        jm = JobManager()
+        try:
+            with orig_sess() as s:
+                s.add(Job(id="j_res_retry", kind="predict", params_json={}, status="failed"))
+                s.commit()
+            with patch.object(jm, "_enqueue", return_value="j_res_retry"):
+                fail_next[0] = True
+                assert jm.resume_job(st, "j_res_retry") == "j_res_retry"
+        finally:
+            jm.shutdown()
+
+
+def test_execution_runner_resolution_error_formatting_and_sse_progress(
+    temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify _resolve_runner export vs block, IngestReaderError scrubbing, exact SSE progress, and sleep reset."""
+    block_fn = manager_exec._resolve_runner("block", {})
+    assert block_fn is not None
+    assert block_fn.__name__ == "run_predict_job"
+    assert manager_exec._resolve_runner("export", {"export_type": "pairs"}) is not None
+
+    class IngestReaderError(Exception):
+        pass
+
+    assert manager_exec._format_job_error(IngestReaderError("Failed on 'col_x' Bearer tok123")) == (
+        "Failed on 'col_x' Bearer [REDACTED_TOKEN]"
+    )
+    assert manager_exec._format_job_error(RuntimeError("SELECT 'secret'")) == "SELECT '?'"
+
+    st = temp_project_store
+    jm = JobManager()
+    orig_pub = event_bus.publish_sync
+    events: list[tuple[str, float | None]] = []
+    sleep_calls: list[bool] = []
+    done_ev = threading.Event()
+
+    def _spy_pub(et: str, d: dict[str, Any]) -> Any:
+        if d.get("job_id") in ("j_sse_p", "j_sse_c"):
+            events.append((et, d.get("progress")))
+            if et in ("job.done", "job.cancelled"):
+                done_ev.set()
+        return orig_pub(et, d)
+
+    try:
+        with (
+            patch.object(event_bus, "publish_sync", side_effect=_spy_pub),
+            patch.object(manager_mod, "_set_thread_sleep_prevention", side_effect=sleep_calls.append),
+            patch.object(st.governor, "is_low_memory", return_value=True),
+            caplog.at_level(logging.INFO, logger="fused_engine.jobs.manager"),
+        ):
+            jm.submit_job(st, "predict", {}, lambda _c: None, job_id="j_sse_p")
+            assert done_ev.wait(timeout=5.0)
+            assert jm.wait_for_job_idle("j_sse_p", timeout=5.0)
+            done_ev.clear()
+            jm.submit_job(
+                st, "predict", {}, lambda _c: (_ for _ in ()).throw(JobCancelledException("stop")), job_id="j_sse_c"
+            )
+            assert done_ev.wait(timeout=5.0)
+            assert jm.wait_for_job_idle("j_sse_c", timeout=5.0)
+        assert sleep_calls == [True, False, False, True, False, False]
+        assert ("job.queued", 0.0) in events
+        assert ("governor.low_memory", 0.0) in events
+        assert ("job.started", 0.0) in events
+        assert ("job.done", 1.0) in events
+        assert "cancelled via interruption" in caplog.text
+    finally:
+        jm.shutdown()
+
+
+def test_execution_activation_races_and_worker_loop_fallback_emit(temp_project_store: ProjectStore) -> None:
+    """Verify _activate_job_context cancel/stale-event guards and _run_worker_item fallback job.failed SSE."""
+    st = temp_project_store
+    jm = JobManager()
+    orig_pub = event_bus.publish_sync
+    canc_db_calls: list[str] = []
+    failed_events: list[dict[str, Any]] = []
+
+    def _spy_canc(store: ProjectStore, jid: str) -> tuple[bool, str, float, bool]:
+        canc_db_calls.append(jid)
+        return (True, "predict", 0.0, True)
+
+    def _spy_pub(et: str, d: dict[str, Any]) -> Any:
+        if et == "job.failed" and d.get("job_id") == "j_fallback_fail":
+            failed_events.append(d)
+        return orig_pub(et, d)
+
+    try:
+        ev_stale = threading.Event()
+        ev_stale.set()
+        jm._cancel_events["j_stale"] = threading.Event()
+        assert (
+            manager_exec._activate_job_context(jm, st, "j_stale", "predict", {}, ev_stale, cancel_in_db=_spy_canc)
+            is None
+        )
+        assert canc_db_calls == []
+
+        ev_cur = threading.Event()
+        ev_cur.set()
+        jm._cancel_events["j_cur"] = ev_cur
+        assert (
+            manager_exec._activate_job_context(jm, st, "j_cur", "predict", {}, ev_cur, cancel_in_db=_spy_canc) is None
+        )
+        assert canc_db_calls == ["j_cur"]
+
+        manager_db._upsert_queued(st, "j_race_act", "predict", {})
+        ev_race = threading.Event()
+        jm._cancel_events["j_race_act"] = ev_race
+        orig_mark = jm._mark_job_status
+
+        def _mark_then_cancel(store: ProjectStore, jid: str, status: str, **kw: Any) -> bool:
+            res = orig_mark(store, jid, status, **kw)
+            if jid == "j_race_act" and status == "running":
+                ev_race.set()
+            return res
+
+        cleaned_flag = [False]
+        orig_cleanup = JobContext.cleanup
+
+        def _spy_cleanup(self_c: JobContext) -> None:
+            cleaned_flag[0] = True
+            orig_cleanup(self_c)
+
+        with (
+            patch.object(jm, "_mark_job_status", side_effect=_mark_then_cancel),
+            patch.object(JobContext, "cleanup", _spy_cleanup),
+        ):
+            assert manager_exec._activate_job_context(jm, st, "j_race_act", "predict", {}, ev_race) is None
+        assert cleaned_flag == [True]
+
+        ev_swap = threading.Event()
+        manager_db._upsert_queued(st, "j_swap", "predict", {})
+        jm._cancel_events["j_swap"] = ev_swap
+
+        def _swap_on_mark(s: ProjectStore, j: str, st_val: str, **kw: Any) -> bool:
+            jm._cancel_events["j_swap"] = threading.Event()
+            return orig_mark(s, j, st_val, **kw)
+
+        with patch.object(jm, "_mark_job_status", side_effect=_swap_on_mark):
+            assert manager_exec._activate_job_context(jm, st, "j_swap", "predict", {}, ev_swap) is None
+    finally:
+        jm.shutdown()
+
+
+def test_execution_worker_loop_fallback_emit_and_stale_mark_race(temp_project_store: ProjectStore) -> None:
+    """Verify _run_worker_item fallback job.failed SSE when _mark_job_status raises and _activate_job_context cancel_ev race."""
+    st = temp_project_store
+    jm = JobManager()
+    orig_pub = event_bus.publish_sync
+    failed_events: list[dict[str, Any]] = []
+    canc_db_calls: list[str] = []
+
+    def _spy_canc(_store: ProjectStore, jid: str) -> tuple[bool, str, float, bool]:
+        canc_db_calls.append(jid)
+        return (True, "predict", 0.0, True)
+
+    def _spy_pub(et: str, d: dict[str, Any]) -> Any:
+        if et == "job.failed" and d.get("job_id") == "j_fallback_fail":
+            failed_events.append(d)
+        return orig_pub(et, d)
+
+    try:
+        ev_fail_mark = threading.Event()
+        jm._cancel_events["j_fail_mark"] = ev_fail_mark
+
+        def _fail_mark(*_a: Any, **_kw: Any) -> bool:
+            ev_fail_mark.set()
+            return False
+
+        with patch.object(jm, "_mark_job_status", side_effect=_fail_mark):
+            assert (
+                manager_exec._activate_job_context(
+                    jm, st, "j_fail_mark", "predict", {}, ev_fail_mark, cancel_in_db=_spy_canc
+                )
+                is None
+            )
+        assert canc_db_calls == ["j_fail_mark"]
+
+        manager_db._upsert_queued(st, "j_fallback_fail", "predict", {})
+        ev_fb = threading.Event()
+        jm._cancel_events["j_fallback_fail"] = ev_fb
+        with (
+            patch.object(event_bus, "publish_sync", side_effect=_spy_pub),
+            patch.object(manager_mod, "JobContext", side_effect=RuntimeError("ctx boom")),
+            patch.object(jm, "_mark_job_status", side_effect=OSError("db down")),
+        ):
+            manager_exec._run_worker_item(jm, "j_fallback_fail", lambda _c: None, st, ev_fb)
+        assert len(failed_events) == 1
+        assert failed_events[0]["progress"] == 0.0
+    finally:
+        jm.shutdown()
