@@ -24,6 +24,7 @@ from fused_engine.review import (
     estimate_active_inference_metrics,
     fit_noise_aware_beta_calibration,
 )
+from fused_engine.review.calibration import compute_calibrated_confident_joint
 
 
 def test_calibration_standardize_and_logistic_backtrack_branches() -> None:
@@ -1056,3 +1057,79 @@ def test_oasis_duckdb_order_by_validation_and_determinism(monkeypatch: pytest.Mo
                 compute_oasis_f1_propensities_duckdb(con, "SELECT id, match_probability FROM pop_fwd", order_by="id")
     finally:
         con.close()
+
+
+def test_cleanlab_deterministic_solver_validation_and_pbnr_asymmetric() -> None:
+    """Verify exact deterministic Cleanlab self_conf, input validation, soft 0.5 label, and k_01/k_10 PBNR counts."""
+    feats = [
+        [0.0, 5.0, -2.0, -3.0e-5],
+        [0.0, 5.0, -1.5, -2.0e-5],
+        [0.0, 5.0, -1.0, -1.0e-5],
+        [0.0, 5.0, -0.5, 0.5e-5],
+        [0.0, 5.0, 0.5, -0.5e-5],
+        [0.0, 5.0, 1.0, 1.0e-5],
+        [0.0, 5.0, 1.5, 2.0e-5],
+        [0.0, 5.0, 2.0, 3.0e-5],
+    ]
+    ys = [0, 0, 0, 0, 0.5, 1, 1, 1]
+    m0, c0 = detect_noisy_labels_confident_learning(feats, ys, folds=3, l2=0.0, seed=7)
+    m2, c2 = detect_noisy_labels_confident_learning(feats, ys, folds=3, l2=2.0, seed=7)
+    assert m0 == [True] * 8
+    assert m2 == [True] * 8
+    assert c0 == pytest.approx(
+        [1.0, 0.999999999999, 0.999999979517, 0.999999999978, 0.999999999978, 0.999999979517, 0.999999999999, 1.0],
+        abs=1e-11,
+    )
+    assert c2 == pytest.approx(
+        [
+            0.875865887533,
+            0.807595936511,
+            0.656049154517,
+            0.517666243796,
+            0.517666243796,
+            0.656049154517,
+            0.807595936511,
+            0.875865887533,
+        ],
+        abs=1e-11,
+    )
+
+    f_a = [[-3.0], [-2.5], [-2.0], [-1.5], [2.5], [1.5], [2.0], [2.5], [3.0], [3.5]]
+    k_a, sc_a = detect_noisy_labels_confident_learning(f_a, [0, 0, 0, 0, 0, 1, 1, 1, 1, 1], folds=2, l2=1.0, seed=1)
+    assert k_a == [True, True, True, True, False, True, True, True, True, True]
+    assert sc_a[4] == pytest.approx(0.24107979737118157, abs=1e-11)
+
+    f_b = [[-3.5], [-3.0], [-2.5], [-2.0], [-1.5], [-2.5], [1.5], [2.0], [2.5], [3.0]]
+    k_b, sc_b = detect_noisy_labels_confident_learning(f_b, [0, 0, 0, 0, 0, 1, 1, 1, 1, 1], folds=2, l2=1.0, seed=1)
+    assert k_b == [True, True, True, True, True, False, True, True, True, True]
+    assert sc_b[5] == pytest.approx(0.2564212834937829, abs=1e-11)
+
+    assert detect_noisy_labels_confident_learning([[-2.0], [1.0], [2.0], [3.0]], [0, 1, 1, 1]) == (
+        [True, True, True, True],
+        [1.0, 1.0, 1.0, 1.0],
+    )
+    bad_calls: tuple[tuple[Callable[[], object], str], ...] = (
+        (lambda: detect_noisy_labels_confident_learning([[1.0, 2.0], [1.0]], [0, 1]), "Invalid"),
+        (lambda: detect_noisy_labels_confident_learning([[1.0], [2.0]], [0]), "Invalid"),
+        (lambda: detect_noisy_labels_confident_learning([[1.0], [2.0]], [0, 1.5]), "labels"),
+    )
+    for bad_call, pat in bad_calls:
+        with pytest.raises(ValueError, match=pat):
+            bad_call()
+
+
+def test_calibrated_confident_joint_edges_scaling_and_ties() -> None:
+    """Verify compute_calibrated_confident_joint empty, mismatched, single-class, unconfident scaling, and p1==p0 ties."""
+    assert compute_calibrated_confident_joint([], []) == ((0.0, 0.0), (0.0, 0.0))
+    assert compute_calibrated_confident_joint([0.1, 0.9], [0]) == ((0.0, 0.0), (0.0, 0.0))
+    assert compute_calibrated_confident_joint([0.1], [0, 1]) == ((0.0, 0.0), (0.0, 0.0))
+    assert compute_calibrated_confident_joint([0.1, 0.2], [0, 0]) == ((0.0, 0.0), (0.0, 0.0))
+    assert compute_calibrated_confident_joint([0.8, 0.9], [1, 1]) == ((0.0, 0.0), (0.0, 0.0))
+
+    q_unconf = compute_calibrated_confident_joint([0.1, 0.5, 0.8, 0.9, 0.9, 0.4], [0, 0, 0, 1, 1, 1])
+    assert q_unconf[0] == pytest.approx((0.25, 0.25), abs=1e-12)
+    assert q_unconf[1] == pytest.approx((1.0 / 6.0, 1.0 / 3.0), abs=1e-12)
+
+    q_tie = compute_calibrated_confident_joint([0.9, 0.5, 0.1, 0.1, 0.5], [0, 0, 1, 1, 1])
+    assert q_tie[0] == pytest.approx((0.0, 0.4), abs=1e-12)
+    assert q_tie[1] == pytest.approx((0.4, 0.2), abs=1e-12)

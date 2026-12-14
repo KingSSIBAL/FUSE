@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import itertools
+import logging
 import math
 import random
 import threading
@@ -24,6 +25,7 @@ from sqlalchemy import text
 import fused_engine.predict as pred_mod
 import fused_engine.review as rev_mod
 import fused_engine.training as tr_mod
+from fused_engine import sqlutil as su
 from fused_engine.api.routers.dashboard import (
     compute_ht_f1_ci95_bounds,
     compute_ht_manski_f1_bounds,
@@ -2450,3 +2452,151 @@ def test_holdout_eval_pool_exclusion_fallback_and_error_tiebreaks(t_store: Proje
         con, t_store, mv_linker, t_store.read_config(), lnk_ctx, threshold_w=-10.0, include_errors=True
     )
     assert [(e.src_l, e.src_r) for e in lnk_errs] == [("s1", "s1"), ("s1", "s2"), ("s2", "s2")]
+
+
+@pytest.mark.parametrize(
+    ("cutpoints", "n_per_band", "match"),
+    [
+        ((-4.0, 0.0), 5, "Expected exactly 3 cutpoints"),
+        ((-4.0, 0.0, 2.0, 4.0), 5, "Expected exactly 3 cutpoints"),
+        ((0.0, -1.0, 2.0), 5, "strictly ascending"),
+        ((0.0, 2.0, 1.0), 5, "strictly ascending"),
+        ((0.0, 0.0, 2.0), 5, "strictly ascending"),
+        ((0.0, 2.0, 2.0), 5, "strictly ascending"),
+        ((0.0, float("nan"), 2.0), 5, "finite floats"),
+        ((-4.0, 0.0, 4.0), 0, "positive"),
+        ((-4.0, 0.0, 4.0), -3, "positive"),
+    ],
+)
+def test_holdout_validation_cutpoints_and_n_per_band(cutpoints: tuple[float, ...], n_per_band: int, match: str) -> None:
+    """Verify exact cutpoint count/monotonicity/finiteness and positive n_per_band validation."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE s_v (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+        with pytest.raises(ValueError, match=match):
+            sample_holdout_bands(con, None, "s_v", cutpoints=cutpoints, n_per_band=n_per_band)
+    finally:
+        con.close()
+
+
+def test_holdout_band_shuffle_seed_sql_order_and_probability_preservation() -> None:
+    """Verify exact seed+band+1 shuffling, SQL seed+band sampling, default_mw=c0-2, and explicit match_probability."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE b_full (unique_id_l VARCHAR, unique_id_r VARCHAR); "
+            "CREATE TABLE s_full (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE);"
+        )
+        b_rows: list[tuple[str, str]] = []
+        s_rows: list[tuple[str, str, float, float]] = []
+        for idx in range(18):
+            b_rows.extend(
+                [
+                    (f"a{idx:02d}", f"b{idx:02d}"),
+                    (f"c{idx:02d}", f"d{idx:02d}"),
+                    (f"e{idx:02d}", f"f{idx:02d}"),
+                    (f"g{idx:02d}", f"h{idx:02d}"),
+                ]
+            )
+            s_rows.extend(
+                [
+                    (f"c{idx:02d}", f"d{idx:02d}", -2.0, 0.21),
+                    (f"e{idx:02d}", f"f{idx:02d}", 1.5, 0.73),
+                    (f"g{idx:02d}", f"h{idx:02d}", 6.0, 0.1234),
+                ]
+            )
+        con.executemany("INSERT INTO b_full VALUES (?, ?)", b_rows)
+        con.executemany("INSERT INTO s_full VALUES (?, ?, ?, ?)", s_rows)
+
+        seed, c0 = 3, -3.5
+        res_all = sample_holdout_bands(con, "b_full", "s_full", cutpoints=(c0, 0.0, 4.0), n_per_band=25, seed=seed)
+        assert res_all["N_h"] == [18, 18, 18, 18]
+        assert res_all["band0_truncated"] is False
+        b0_pairs = [p for p in res_all["pairs"] if p["band"] == 0]
+        assert all(p["match_weight"] == pytest.approx(c0 - 2.0) for p in b0_pairs)
+        assert all(p["match_probability"] == pytest.approx(su.match_weight_to_probability(c0 - 2.0)) for p in b0_pairs)
+        assert all(p["match_probability"] == pytest.approx(0.1234) for p in res_all["pairs"] if p["band"] == 3)
+
+        for band in (0, 1, 2, 3):
+            got_keys = [p["pair_key"] for p in res_all["pairs"] if p["band"] == band]
+            expected = sorted(got_keys, key=lambda pk: tuple(pk.split(":::")))
+            random.Random(seed + band + 1).shuffle(expected)
+            assert got_keys == expected
+
+        res_sub = sample_holdout_bands(con, "b_full", "s_full", cutpoints=(c0, 0.0, 4.0), n_per_band=5, seed=seed)
+        for band in (0, 1, 2, 3):
+            pool_keys = sorted(p["pair_key"] for p in res_all["pairs"] if p["band"] == band)
+            top5 = con.execute(
+                "SELECT k FROM UNNEST($ks) t(k) ORDER BY hash(hash($st, 'default', split_part(k,':::',2), 'default', split_part(k,':::',4))) ASC, k ASC LIMIT 5",
+                {"ks": pool_keys, "st": seed + band},
+            ).fetchall()
+            exp_sub = sorted(r[0] for r in top5)
+            random.Random(seed + band + 1).shuffle(exp_sub)
+            assert [p["pair_key"] for p in res_sub["pairs"] if p["band"] == band] == exp_sub
+    finally:
+        con.close()
+
+
+def test_holdout_band0_truncation_flags_and_warning(caplog: pytest.LogCaptureFixture) -> None:
+    """Verify band0_truncated flags and warning emission across blocked_src=None/[]/non-empty and n_h[0]=0/>0."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE b_t (unique_id_l VARCHAR, unique_id_r VARCHAR); "
+            "INSERT INTO b_t VALUES ('1', '2'); "
+            "CREATE TABLE s_t (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO s_t VALUES ('1', '2', 5.0);"
+        )
+        caplog.set_level(logging.WARNING)
+        res_empty_b = sample_holdout_bands(con, [], "s_t", cutpoints=(-4.0, 0.0, 4.0), n_per_band=5, seed=3)
+        assert res_empty_b["band0_truncated"] is True
+        assert any("Band 0 is truncated" in rec.message for rec in caplog.records)
+
+        caplog.clear()
+        res_has_b_zero = sample_holdout_bands(con, "b_t", "s_t", cutpoints=(-4.0, 0.0, 4.0), n_per_band=5, seed=3)
+        assert res_has_b_zero["N_h"][0] == 0
+        assert res_has_b_zero["band0_truncated"] is False
+        assert not caplog.records
+
+        con.execute("INSERT INTO s_t VALUES ('3', '4', -8.0)")
+        caplog.clear()
+        res_none_non_trunc = sample_holdout_bands(con, None, "s_t", cutpoints=(-4.0, 0.0, 4.0), n_per_band=5, seed=3)
+        assert res_none_non_trunc["N_h"][0] == 1
+        assert res_none_non_trunc["band0_truncated"] is False
+        assert not caplog.records
+    finally:
+        con.close()
+
+
+def test_holdout_band0_truncation_single_file_list_and_materialize_defaults(tmp_path: Path) -> None:
+    """Verify single-element blocked_src list band0_truncated=False and materialize_holdout_candidates defaults/top_k."""
+    con = duckdb.connect(":memory:")
+    try:
+        b_pq = tmp_path / "b_single.parquet"
+        pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"]}), b_pq)
+        con.execute(
+            "CREATE TABLE s_one (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+            "INSERT INTO s_one VALUES ('1', '2', 5.0, 0.95)"
+        )
+        res = sample_holdout_bands(con, [b_pq], "s_one", cutpoints=(-4.0, 0.0, 4.0), n_per_band=5, seed=7)
+        assert res["N_h"][0] == 0
+        assert res["band0_truncated"] is False
+
+        pairs: list[dict[str, Any]] = [
+            {"canon_src_l": "default", "uid_l": "a1", "canon_src_r": "default", "uid_r": f"r{i:02d}"} for i in range(50)
+        ]
+        pairs[0]["match_weight"] = -999_999_999.5
+        pairs[0]["match_probability"] = 0.002
+        out_pq = tmp_path / "ho_cands_50.parquet"
+        materialize_holdout_candidates(con, pairs, out_pq, preferred_uid="rec_id")
+        tbl = pq.read_table(out_pq)
+        assert tbl.num_rows == 50
+        assert "rec_id_l" in tbl.column_names
+        assert "rec_id_r" in tbl.column_names
+        rows = con.execute(
+            f"SELECT unique_id_r, match_weight, match_probability FROM read_parquet('{out_pq.as_posix()}') ORDER BY unique_id_r"
+        ).fetchall()
+        assert rows[0] == ("r00", pytest.approx(-999_999_999.5), pytest.approx(0.002))
+        assert rows[1] == ("r01", pytest.approx(-6.0), pytest.approx(0.01))
+    finally:
+        con.close()
