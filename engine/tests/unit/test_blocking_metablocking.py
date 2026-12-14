@@ -598,3 +598,110 @@ def test_pr43_59_metablocking_uncapped_block_size_and_adaptive_papadakis_k() -> 
         assert all(u < v for u, v in pairs)
     finally:
         con.close()
+
+
+def test_metablocking_non_interned_modes_multisource_divergence_and_rule_splitting() -> None:
+    """Kill string-identity (Eq_Is) and multisource ARCS-vs-CBS mutants plus split_metablocking_rule_keys edge cases."""
+    from fused_engine.blocking import has_array_explode_rules
+
+    con = duckdb.connect(":memory:")
+    try:
+        # (a, 1) and (b, 10) share b_tight (size 2 -> ARCS=1.0, CBS=1).
+        # (a, 1) and (b, 20) share b_loose1 and b_loose2 (size 4 each -> ARCS=0.5, CBS=2).
+        # (b, 10) also shares b_x1 and b_x2 (size 3 each) with (a, 98)/(a, 99) -> ARCS=0.67 < 1.0, CBS=2 > 1.
+        rows = [
+            ("a", 1, "T1", "L1", "L2", None, None),
+            ("b", 10, "T1", None, None, "X1", "X2"),
+            ("b", 20, None, "L1", "L2", None, None),
+            ("a", 2, None, "L1", "L2", None, None),
+            ("b", 21, None, "L1", "L2", None, None),
+            ("a", 98, None, None, None, "X1", "X2"),
+            ("a", 99, None, None, None, "X1", "X2"),
+        ]
+        con.execute(
+            "CREATE TABLE ms_div (src VARCHAR, unique_id BIGINT, b_tight VARCHAR, b_loose1 VARCHAR, b_loose2 VARCHAR, b_x1 VARCHAR, b_x2 VARCHAR)"
+        )
+        con.executemany("INSERT INTO ms_div VALUES (?, ?, ?, ?, ?, ?, ?)", rows)
+
+        m_arcs: Any = "".join(["arcs", "_rcnp"])
+        m_cbs: Any = "".join(["cbs", "_cnp"])
+        lt_lo: Any = "".join(["link", "_only"])
+        lt_ld: Any = "".join(["link_and", "_dedupe"])
+        lt_dd: Any = "".join(["dedupe", "_only"])
+        k_auto: Any = "".join(["au", "to"])
+
+        res_arcs = prune_candidate_pairs_metablocking(
+            con,
+            "ms_div",
+            ["b_tight", "b_loose1", "b_loose2", "b_x1", "b_x2"],
+            source_dataset_col="src",
+            link_type=lt_lo,
+            mode=m_arcs,
+            k=1,
+            max_block_size=10,
+        )
+        res_cbs = prune_candidate_pairs_metablocking(
+            con,
+            "ms_div",
+            ["b_tight", "b_loose1", "b_loose2", "b_x1", "b_x2"],
+            source_dataset_col="src",
+            link_type=lt_lo,
+            mode=m_cbs,
+            k=1,
+            max_block_size=10,
+        )
+        assert [p for p in _fetch_ms_pairs(con, res_arcs.output_table) if p[:2] == ("a", 1)] == [("a", 1, "b", 10)]
+        cbs_a1 = [p for p in _fetch_ms_pairs(con, res_cbs.output_table) if p[:2] == ("a", 1)]
+        assert ("a", 1, "b", 20) in cbs_a1
+        assert ("a", 1, "b", 10) not in cbs_a1
+
+        res_ld_auto = prune_candidate_pairs_metablocking(
+            con,
+            "ms_div",
+            ["b_tight", "b_loose1"],
+            source_dataset_col="src",
+            link_type=lt_ld,
+            mode=m_arcs,
+            k=k_auto,
+            max_block_size=None,
+        )
+        ld_auto_pairs = _fetch_ms_pairs(con, res_ld_auto.output_table)
+        assert ("a", 1, "b", 10) in ld_auto_pairs
+        assert all((sl, ul) < (sr, ur) for sl, ul, sr, ur in ld_auto_pairs)
+
+        res_dd = prune_candidate_pairs_metablocking(
+            con, "ms_div", [("b_loose1",)], source_dataset_col="src", link_type=lt_dd, mode=m_cbs, k=2, max_block_size=4
+        )
+        assert _fetch_ms_pairs(con, res_dd.output_table) == [("a", 1, "a", 2), ("b", 20, "b", 21)]
+
+        # Rule splitting edge cases: empty cols, literals, same-side, mismatched col names, duplicates, empty OR branch
+        from types import SimpleNamespace
+
+        empty_con = SimpleNamespace(execute=lambda _q: SimpleNamespace(fetchall=list))
+        assert split_metablocking_rules(empty_con, "empty_cols_tbl", ["l.a = r.a"]) == ([], [])
+        rules = [
+            {"rule_sql": "l.b_tight = 'T1'", "enabled": True},
+            {"rule_sql": "'T1' = r.b_tight", "enabled": True},
+            {"rule_sql": "l.b_tight = l.b_tight", "enabled": True},
+            {"rule_sql": "l.b_tight = r.b_loose1", "enabled": True},
+            {"rule_sql": "l.no_col = r.no_col", "enabled": True},
+            {"rule_sql": "l.b_tight = r.b_tight AND l.b_tight = r.b_tight", "enabled": True},
+            {"rule_sql": "l.b_tight = r.b_tight", "enabled": True},
+            {"rule_sql": "l.b_tight = r.b_tight", "enabled": False},
+        ]
+        specs, passthrough = split_metablocking_rule_keys(con, "ms_div", rules)
+        assert specs == ["b_tight"]
+        assert passthrough == [
+            "l.b_tight = 'T1'",
+            "'T1' = r.b_tight",
+            "l.b_tight = l.b_tight",
+            "l.b_tight = r.b_loose1",
+            "l.no_col = r.no_col",
+        ]
+        assert (
+            has_array_explode_rules([{"rule_sql": "l.a = r.a", "arrays_to_explode": ["a"], "enabled": False}]) is False
+        )
+        assert has_array_explode_rules([{"rule_sql": "l.a = r.a", "arrays_to_explode": [], "enabled": True}]) is False
+        assert has_array_explode_rules([{"rule_sql": "l.a = r.a", "arrays_to_explode": ["a"], "enabled": True}]) is True
+    finally:
+        con.close()
