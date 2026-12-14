@@ -121,6 +121,43 @@ def _record_cluster_threshold_preset(store: Any, model_version: str, preset: str
     _save()
 
 
+def _resolve_correlation_params(eff_cfg: Mapping[str, Any] | None, ctx: JobContext | None) -> dict[str, Any]:
+    params = (ctx.params or {}) if ctx is not None else {}
+    cfg = eff_cfg or {}
+    raw_res = next(
+        (
+            v
+            for v in (
+                params.get("correlation_resolution"),
+                params.get("resolution"),
+                cfg.get("correlation_resolution"),
+                cfg.get("resolution"),
+            )
+            if v is not None
+        ),
+        None,
+    )
+    raw_iters = next(
+        (
+            v
+            for v in (
+                params.get("correlation_n_iterations"),
+                params.get("n_iterations"),
+                cfg.get("correlation_n_iterations"),
+                cfg.get("n_iterations"),
+            )
+            if v is not None
+        ),
+        None,
+    )
+    extra: dict[str, Any] = {}
+    if raw_res is not None:
+        extra["resolution"] = raw_res if isinstance(raw_res, bool) else float(raw_res)
+    if raw_iters is not None:
+        extra["n_iterations"] = raw_iters if isinstance(raw_iters, bool) else int(raw_iters)
+    return extra
+
+
 def _execute_correlation_clustering(
     con: duckdb.DuckDBPyConnection,
     output_table: str,
@@ -131,6 +168,7 @@ def _execute_correlation_clustering(
     cl_pairs: Sequence[tuple[str, str]],
     ml_pairs: Sequence[tuple[str, str]],
     seed: int,
+    eff_cfg: Mapping[str, Any] | None = None,
 ) -> None:
     stream_corr = (
         ctx is not None
@@ -144,6 +182,7 @@ def _execute_correlation_clustering(
         or "SELECT unique_id_l AS unique_id FROM _fused_clustering_edges UNION SELECT unique_id_r AS unique_id FROM _fused_clustering_edges"
     )
     con.execute(f"CREATE OR REPLACE TEMP TABLE _fused_corr_all_nodes AS {nodes_sql}")
+    corr_extra = _resolve_correlation_params(eff_cfg, ctx)
     try:
         cluster_correlation_leiden(
             con=con,
@@ -154,6 +193,7 @@ def _execute_correlation_clustering(
             cannot_link_pairs=cl_pairs,
             must_link_pairs=ml_pairs,
             seed=seed,
+            **corr_extra,
         )
         if stream_corr:
             _materialize_cluster_output(con, output_table, 'SELECT cluster_id, unique_id FROM "_fused_corr_out"', ctx)
@@ -161,6 +201,59 @@ def _execute_correlation_clustering(
         su.drop_rel(con, "_fused_corr_all_nodes")
         if stream_corr:
             su.drop_rel(con, "_fused_corr_out")
+
+
+def _execute_sbl_clustering(
+    con: duckdb.DuckDBPyConnection,
+    output_table: str,
+    all_nodes_sql: str | None,
+    ties_method: str,
+    ctx: JobContext | None,
+    *,
+    seed: int,
+    threshold_match_weight: float | None,
+    has_ms: bool | None,
+    cl_pairs: Sequence[tuple[str, str]],
+    ml_pairs: Sequence[tuple[str, str]],
+) -> None:
+    stream_sbl = (
+        ctx is not None
+        and not getattr(ctx.store, "in_memory", True)
+        and (output_table.startswith("_fused_job_clusters_") or not output_table.startswith("_fused_"))
+    )
+    sbl_target = "_fused_sbl_out" if stream_sbl else output_table
+    su.drop_rel(con, sbl_target)
+    con.execute(
+        f"CREATE OR REPLACE TEMP TABLE _fused_sbl_all_nodes AS {all_nodes_sql or 'SELECT unique_id_l AS unique_id FROM _fused_clustering_edges UNION SELECT unique_id_r AS unique_id FROM _fused_clustering_edges'}"  # noqa: S608
+    )
+    try:
+        sc.cluster_single_best_links_standalone(
+            con=con,
+            nodes_table="_fused_sbl_all_nodes",
+            edges_table="_fused_clustering_edges",
+            output_table_name=sbl_target,
+            ties_method=ties_method,
+            seed=seed,
+            threshold_match_weight=threshold_match_weight,
+            is_multisource=has_ms,
+        )
+        if cl_pairs:
+            q_sbl = su.escape_identifier(sbl_target)
+            con.execute(
+                f"CREATE OR REPLACE TEMP TABLE _fused_cc_nodes AS SELECT unique_id AS node_id, cluster_id FROM {q_sbl}"  # noqa: S608
+            )
+            _repair_cc_cannot_links(con, cl_pairs, ml_pairs, threshold_match_weight=threshold_match_weight)
+            if ctx is not None:
+                ctx.check_cancelled()
+            con.execute(
+                f"CREATE OR REPLACE TABLE {q_sbl} AS SELECT cluster_id, node_id AS unique_id FROM _fused_cc_nodes"  # noqa: S608
+            )
+        if stream_sbl:
+            _materialize_cluster_output(con, output_table, 'SELECT cluster_id, unique_id FROM "_fused_sbl_out"', ctx)
+    finally:
+        su.drop_rel(con, "_fused_sbl_all_nodes")
+        if stream_sbl:
+            su.drop_rel(con, "_fused_sbl_out")
 
 
 def _execute_clustering_mode(
@@ -178,35 +271,18 @@ def _execute_clustering_mode(
     ml_pairs: Sequence[tuple[str, str]] = (),
 ) -> None:
     if use_single_best:
-        stream_sbl = (
-            ctx is not None
-            and not getattr(ctx.store, "in_memory", True)
-            and (output_table.startswith("_fused_job_clusters_") or not output_table.startswith("_fused_"))
+        _execute_sbl_clustering(
+            con,
+            output_table,
+            all_nodes_sql,
+            ties_method,
+            ctx,
+            seed=seed,
+            threshold_match_weight=threshold_match_weight,
+            has_ms=has_ms,
+            cl_pairs=cl_pairs,
+            ml_pairs=ml_pairs,
         )
-        sbl_target = "_fused_sbl_out" if stream_sbl else output_table
-        su.drop_rel(con, sbl_target)
-        con.execute(
-            f"CREATE OR REPLACE TEMP TABLE _fused_sbl_all_nodes AS {all_nodes_sql or 'SELECT unique_id_l AS unique_id FROM _fused_clustering_edges UNION SELECT unique_id_r AS unique_id FROM _fused_clustering_edges'}"  # noqa: S608
-        )
-        try:
-            sc.cluster_single_best_links_standalone(
-                con=con,
-                nodes_table="_fused_sbl_all_nodes",
-                edges_table="_fused_clustering_edges",
-                output_table_name=sbl_target,
-                ties_method=ties_method,
-                seed=seed,
-                threshold_match_weight=threshold_match_weight,
-                is_multisource=has_ms,
-            )
-            if stream_sbl:
-                _materialize_cluster_output(
-                    con, output_table, 'SELECT cluster_id, unique_id FROM "_fused_sbl_out"', ctx
-                )
-        finally:
-            su.drop_rel(con, "_fused_sbl_all_nodes")
-            if stream_sbl:
-                su.drop_rel(con, "_fused_sbl_out")
         return
     if all_nodes_sql:
         con.execute(
@@ -273,6 +349,7 @@ def _dispatch_clustering_method(
             cl_pairs=cl_pairs,
             ml_pairs=ml_pairs,
             seed=seed,
+            eff_cfg=eff_cfg,
         )
         return
     cl_pairs, ml_pairs = _apply_human_mlcl_constraints(

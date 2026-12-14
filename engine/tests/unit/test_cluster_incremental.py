@@ -5220,3 +5220,68 @@ def test_pr43_137_edge_persist_exact_int_type_roundtrip_and_leading_zeros(tmp_pa
             assert inc_rows == [("3000000000", "007")]
         finally:
             con_p.close()
+
+
+def test_f030_incremental_three_source_sbl_enforces_cannot_link(tmp_path: Path) -> None:
+    """F-030: Incremental 3+-source single_best_links must enforce transitive human Cannot-Link constraints."""
+    from fused_engine.storage.models import Label, LabelSet, ModelVersion
+
+    with ProjectStore(tmp_path / "f030_inc_sbl") as st:
+        st.initialize_layout("F030IncSBL")
+        with st.uow() as s:
+            s.add(
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    applied=True,
+                    threshold_weight=0.0,
+                    settings_json={},
+                    metrics_json={"cluster_metrics": {"method": "single_best_links"}},
+                )
+            )
+            s.add(LabelSet(id="ls_f030_inc", name="human", kind="human"))
+            s.flush()
+            s.add(
+                Label(
+                    id="cl_inc_ac",
+                    label_set_id="ls_f030_inc",
+                    uid_l="1",
+                    uid_r="1",
+                    src_l="a",
+                    src_r="c",
+                    clerical_match_score=0.0,
+                    reviewer="qa",
+                    queue_source="al",
+                )
+            )
+        st.write_config(
+            {
+                **st.read_config(),
+                "link_mode": "link_only",
+                "clustering_method": "single_best_links",
+                "sources": [{"name": "a"}, {"name": "b"}, {"name": "c"}],
+            }
+        )
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+                "INSERT INTO clusters VALUES ('a:1', 'a:1'), ('a:1', 'b:1'); "
+                "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+                "INSERT INTO scored_pairs VALUES ('a', '1', 'b', '1', 10.0, 0.999);"
+            )
+            res = incremental.match_incremental_subgraph(
+                con,
+                st,
+                [{"source_dataset": "c", "unique_id": "1", "links": [{"target_id": "b:1", "match_weight": 5.0}]}],
+                model_version="v1",
+                threshold_weight=0.0,
+                persist=True,
+                method="single_best_links",
+            )
+            assert res["assigned"]
+            m = dict(con.execute("SELECT unique_id, cluster_id FROM clusters").fetchall())
+            assert m["a:1"] != m["c:1"]
+            assert m["a:1"] == m["b:1"]
+        finally:
+            con.close()

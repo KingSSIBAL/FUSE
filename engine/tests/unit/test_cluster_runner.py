@@ -2351,3 +2351,104 @@ def test_run_cluster_job_auto_threshold_selection_and_preset_metrics_retry(
             assert mv.metrics_json["threshold_preset"] == "ltt_auto_accept"
             assert mv.metrics_json["cluster_metrics"]["total_clusters"] == 1
             assert mv.metrics_json["cluster_metrics"]["threshold_preset"] == "ltt_auto_accept"
+
+
+def test_f030_three_source_sbl_enforces_human_cannot_link_constraints(tmp_path: Path) -> None:
+    """F-030: Batch 3+-source single_best_links must enforce transitive human Cannot-Link constraints."""
+    with ProjectStore(tmp_path / "f030_batch_sbl") as st:
+        st.initialize_layout("F030BatchSBL")
+        with st.uow() as s:
+            s.add_all(
+                [Job(id="j_f030", kind="cluster", status="running"), LabelSet(id="ls_f030", name="human", kind="human")]
+            )
+            s.flush()
+            s.add(
+                Label(
+                    id="cl_ac",
+                    label_set_id="ls_f030",
+                    uid_l="1",
+                    uid_r="1",
+                    src_l="a",
+                    src_r="c",
+                    clerical_match_score=0.0,
+                    reviewer="qa",
+                    queue_source="al",
+                )
+            )
+        st.write_config(
+            {**st.read_config(), "link_mode": "link_only", "sources": [{"name": "a"}, {"name": "b"}, {"name": "c"}]}
+        )
+        con = st.get_duckdb_cursor()
+        try:
+            con.execute(
+                "CREATE TABLE src_a (unique_id VARCHAR); INSERT INTO src_a VALUES ('1'); "
+                "CREATE TABLE src_b (unique_id VARCHAR); INSERT INTO src_b VALUES ('1'); "
+                "CREATE TABLE src_c (unique_id VARCHAR); INSERT INTO src_c VALUES ('1'); "
+                "CREATE TABLE sc_3 (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+                "INSERT INTO sc_3 VALUES ('a', '1', 'b', '1', 10.0), ('b', '1', 'c', '1', 5.0);"
+            )
+            ctx = JobContext("j_f030", "cluster", {}, st, threading.Event())
+            runner.cluster_predictions(
+                con,
+                scored_table="sc_3",
+                threshold_match_weight=0.0,
+                output_table="cl_3s_cl",
+                method="single_best_links",
+                input_tables=["src_a", "src_b", "src_c"],
+                ctx=ctx,
+            )
+            m = dict(con.execute("SELECT unique_id, cluster_id FROM cl_3s_cl").fetchall())
+            assert m["a:1"] != m["c:1"]
+            assert m["a:1"] == m["b:1"]
+        finally:
+            con.close()
+
+
+def test_f031_batch_correlation_clustering_honors_resolution_and_n_iterations() -> None:
+    """F-031: Batch correlation_clustering honors correlation_resolution and correlation_n_iterations like incremental."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE nodes_cc (unique_id VARCHAR); INSERT INTO nodes_cc VALUES ('1'), ('2'), ('3'), ('4'); "
+            "CREATE TABLE edges_cc (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO edges_cc VALUES ('1', '2', 10.0), ('3', '4', 10.0), ('2', '3', 0.2);"
+        )
+        runner.cluster_predictions(
+            con,
+            scored_table="edges_cc",
+            threshold_match_weight=0.0,
+            output_table="out_lo_res",
+            method="correlation_clustering",
+            input_tables=["nodes_cc"],
+            cfg={"correlation_resolution": 0.01, "correlation_n_iterations": 2},
+        )
+        runner.cluster_predictions(
+            con,
+            scored_table="edges_cc",
+            threshold_match_weight=0.0,
+            output_table="out_hi_res",
+            method="correlation_clustering",
+            input_tables=["nodes_cc"],
+            cfg={"correlation_resolution": 1.5, "correlation_n_iterations": 2},
+        )
+        m_lo = dict(con.execute("SELECT unique_id, cluster_id FROM out_lo_res").fetchall())
+        m_hi = dict(con.execute("SELECT unique_id, cluster_id FROM out_hi_res").fetchall())
+        # Low resolution merges the weak bridge into 1 cluster; high resolution splits into {1,2} and {3,4}
+        assert len(set(m_lo.values())) == 1
+        assert m_hi["1"] == m_hi["2"]
+        assert m_hi["3"] == m_hi["4"]
+        assert m_hi["1"] != m_hi["3"]
+
+        # Forwarding correlation_n_iterations is validated by cluster_correlation_leiden (0 is invalid)
+        with pytest.raises(ValueError, match="n_iterations"):
+            runner.cluster_predictions(
+                con,
+                scored_table="edges_cc",
+                threshold_match_weight=0.0,
+                output_table="out_bad_iter",
+                method="correlation_clustering",
+                input_tables=["nodes_cc"],
+                cfg={"correlation_resolution": 0.5, "correlation_n_iterations": 0},
+            )
+    finally:
+        con.close()

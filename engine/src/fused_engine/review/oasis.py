@@ -223,6 +223,44 @@ def _wald_ci95(est: float, var_val: float) -> tuple[float, float]:
     return max(0.0, min(1.0, est - hw)), max(0.0, min(1.0, est + hw))
 
 
+def _delta_var(ratio: float, a: float, b: float, vt_u: float, ctf_u: float, vf_u: float) -> float:
+    quad = max(0.0, a * a * vt_u + 2.0 * a * b * ctf_u + b * b * vf_u)
+    sd = ratio * math.sqrt(quad)
+    return sd * sd
+
+
+def _oasis_scaled_variances(
+    tp_c: float, fp_c: float, fn_c: float, z_tp: Sequence[float], z_fn: Sequence[float]
+) -> tuple[float, float, float]:
+    n = len(z_tp)
+    s_z = max(max((abs(x) for x in z_tp), default=0.0), max((abs(x) for x in z_fn), default=0.0))
+    if n < 2 or s_z <= 0.0:
+        return 0.0, 0.0, 0.0
+    zt_s = [x / s_z for x in z_tp]
+    zf_s = [x / s_z for x in z_fn]
+    mt_s, mf_s = math.fsum(zt_s) / n, math.fsum(zf_s) / n
+    denom_cov = float(n * (n - 1))
+    vt_u = math.fsum((x - mt_s) * (x - mt_s) for x in zt_s) / denom_cov
+    vf_u = math.fsum((x - mf_s) * (x - mf_s) for x in zf_s) / denom_cov
+    ctf_u = math.fsum((a - mt_s) * (b - mf_s) for a, b in zip(zt_s, zf_s, strict=True)) / denom_cov
+    v_p = v_r = v_f1 = 0.0
+    if (m_p := max(tp_c, fp_c)) > 0.0:
+        r_p = (s_z / m_p) / ((tp_c / m_p) + (fp_c / m_p))
+        v_p = _delta_var(r_p, 1.0, 0.0, vt_u, ctf_u, vf_u)
+    if (m_r := max(tp_c, fn_c)) > 0.0:
+        den_r_u = (tp_c / m_r) + (fn_c / m_r)
+        gp_u, gf_u = (fn_c / m_r) / den_r_u, -(tp_c / m_r) / den_r_u
+        v_r = _delta_var((s_z / m_r) / den_r_u, gp_u, gf_u, vt_u, ctf_u, vf_u)
+    if (m_f := max(tp_c, fp_c, fn_c)) > 0.0:
+        tp_u, fp_u, fn_u = tp_c / m_f, fp_c / m_f, fn_c / m_f
+        den_f_u = 2.0 * tp_u + fp_u + fn_u
+        gt_u, gn_u = (2.0 * (tp_u + fp_u + fn_u)) / den_f_u, (-2.0 * tp_u) / den_f_u
+        v_f1 = _delta_var((s_z / m_f) / den_f_u, gt_u, gn_u, vt_u, ctf_u, vf_u)
+    if not all(map(math.isfinite, (v_p, v_r, v_f1))):
+        raise ValueError("Sampling probability too small; importance-weighted variance overflowed")
+    return v_p, v_r, v_f1
+
+
 def _oasis_variance_and_cis(
     tp: float,
     fp: float,
@@ -233,27 +271,7 @@ def _oasis_variance_and_cis(
     z_tp: Sequence[float],
     z_fn: Sequence[float],
 ) -> dict[str, float]:
-    n = len(z_tp)
-    v_p = v_r = v_f1 = 0.0
-    if n >= 2:
-        m_tp, m_fn = math.fsum(z_tp) / n, math.fsum(z_fn) / n
-        denom_cov = float(n * (n - 1))
-        v_tp = math.fsum((x - m_tp) ** 2 for x in z_tp) / denom_cov
-        v_fn = math.fsum((x - m_fn) ** 2 for x in z_fn) / denom_cov
-        c_tf = math.fsum((a - m_tp) * (b - m_fn) for a, b in zip(z_tp, z_fn, strict=True)) / denom_cov
-        tp_c, fp_c, fn_c = max(0.0, tp), max(0.0, fp), max(0.0, fn)
-        den_p = tp_c + fp_c
-        if den_p > 0.0:
-            v_p = max(0.0, v_tp / (den_p * den_p))
-        den_r = tp_c + fn_c
-        if den_r > 0.0:
-            gp, gf = fn_c / (den_r * den_r), -tp_c / (den_r * den_r)
-            v_r = max(0.0, gp * gp * v_tp + 2.0 * gp * gf * c_tf + gf * gf * v_fn)
-        den_f1 = 2.0 * tp_c + fp_c + fn_c
-        if den_f1 > 0.0:
-            gt = (2.0 * (tp_c + fp_c + fn_c)) / (den_f1 * den_f1)
-            gn = (-2.0 * tp_c) / (den_f1 * den_f1)
-            v_f1 = max(0.0, gt * gt * v_tp + 2.0 * gt * gn * c_tf + gn * gn * v_fn)
+    v_p, v_r, v_f1 = _oasis_scaled_variances(max(0.0, tp), max(0.0, fp), max(0.0, fn), z_tp, z_fn)
     p_lo, p_hi = _wald_ci95(precision, v_p)
     r_lo, r_hi = _wald_ci95(recall, v_r)
     f_lo, f_hi = _wald_ci95(f1, v_f1)

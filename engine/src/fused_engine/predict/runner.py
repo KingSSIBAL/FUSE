@@ -29,6 +29,7 @@ from fused_engine.predict.preflight import (
     estimate_predict_resources,
     get_blocking_cache_dir,
     get_scored_cache_dir,
+    read_scored_floor,
     write_scored_floor,
 )
 from fused_engine.splink_layer import predict as _sp
@@ -266,6 +267,48 @@ def _prune_stale_pair_files(bdir: Path, bfiles: list[Path], sdir: Path, sfiles: 
                 stale.unlink(missing_ok=True)
 
 
+def _latest_scored_floor(base_dir: Path, bhash: str) -> float | None:
+    scored_base = base_dir / "pairs" / bhash / "scored"
+    if not scored_base.is_dir():
+        return None
+    for vd in sorted((p for p in scored_base.iterdir() if p.is_dir()), key=_ver_key, reverse=True):
+        if (stored := read_scored_floor(vd)) is not None:
+            return stored
+    return None
+
+
+def _resolve_reusable_prior_pool(
+    base_dir: Path,
+    bhash: str,
+    mver: str,
+    pfile: Path,
+    mv: ModelVersion | None,
+    *,
+    mode: str,
+    floor: float,
+    link_type: str,
+    seed: int,
+) -> Path | None:
+    if mode != "pool":
+        return None
+    if (prev_pool := _find_prior_pool(pfile.parent, mv, pfile, link_type=link_type, seed=seed)) is None:
+        return None
+    if (cur_floor := read_scored_floor(get_scored_cache_dir(base_dir, bhash, mver))) is not None and cur_floor > (
+        floor + 1e-12
+    ):
+        return None
+    prev_ver = prev_pool.stem.removeprefix("review_pool_")
+    prev_floors = [
+        stored
+        for ver in dict.fromkeys((prev_ver, canonical_model_version_id(prev_ver)))
+        if (stored := read_scored_floor(get_scored_cache_dir(base_dir, bhash, ver))) is not None
+    ]
+    eff_prev_floor = prev_floors[0] if prev_floors else _latest_scored_floor(base_dir, bhash)
+    if eff_prev_floor is not None and eff_prev_floor > (floor + 1e-12):
+        return None
+    return prev_pool
+
+
 def _run_pool_rescore_fast_path(
     con: duckdb.DuckDBPyConnection,
     ctx: JobContext,
@@ -397,10 +440,10 @@ def run_predict_job(ctx: JobContext) -> None:
         pfile = base_dir / "pairs" / bhash / "pool" / f"review_pool_{mver}.parquet"
         eff_seed = su.resolve_project_seed(cfg, params.get("seed"))
         if (
-            mode == "pool"
-            and (prev_pool := _find_prior_pool(pfile.parent, mv, pfile, link_type=eff_link_type, seed=eff_seed))
-            is not None
-        ):
+            prev_pool := _resolve_reusable_prior_pool(
+                base_dir, bhash, mver, pfile, mv, mode=mode, floor=floor, link_type=eff_link_type, seed=eff_seed
+            )
+        ) is not None:
             linker = _create_predict_linker(con, aligned_tables, sdict, temp_dir, ctx.store)
             _run_pool_rescore_fast_path(
                 con,

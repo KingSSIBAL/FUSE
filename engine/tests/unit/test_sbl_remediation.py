@@ -353,3 +353,27 @@ def test_sbl_match_probability_only_no_score_cols_and_extreme_weights() -> None:
         assert m_ov[("a", "1")] == m_ov[("b", "2")]
     finally:
         con.close()
+
+
+def test_f013_two_source_sbl_match_probability_only_preserves_matches() -> None:
+    """F-013: 2-source SBL must compare match_probability-only edges against sigmoid(threshold_match_weight)."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE mp2_n (source_dataset VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO mp2_n VALUES ('a','1'),('a','2'),('a','3'),('b','1'),('b','2'),('b','3'); "
+            "CREATE TABLE mp2_e (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_probability DOUBLE); "
+            "INSERT INTO mp2_e VALUES ('a','1','b','1',0.95),('a','1','b','2',0.85),('a','2','b','2',0.90),('a','3','b','3',0.70);"
+        )
+        # threshold_match_weight=2.0 -> p_thr = 1 / (1 + 2^-2) = 0.8
+        cluster_single_best_links_standalone(con, "mp2_n", "mp2_e", "mp2_out", threshold_match_weight=2.0)
+        m = {
+            (str(s), str(u)): str(c)
+            for c, s, u in con.execute("SELECT cluster_id, source_dataset, unique_id FROM mp2_out").fetchall()
+        }
+        assert m[("a", "1")] == m[("b", "1")]
+        assert m[("a", "2")] == m[("b", "2")]
+        assert m[("a", "1")] != m[("a", "2")]
+        assert m[("a", "3")] != m[("b", "3")]
+    finally:
+        con.close()

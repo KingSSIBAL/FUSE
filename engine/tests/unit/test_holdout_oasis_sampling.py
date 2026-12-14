@@ -167,6 +167,36 @@ def test_pr43_78_and_129_oasis_adaptive_propensities_variance_ci_and_subnormal_g
         estimate_active_inference_metrics([0.8, 0.2], [0], [1], [1e-320], threshold_p=0.5)
 
 
+def test_f018_oasis_variance_tiny_sample_probs_no_overflow() -> None:
+    """F-018: Tiny sample_probs with include_variance=True must compute finite scaled variance without OverflowError."""
+    pop_probs = [0.2, 0.3, 0.7, 0.8]
+    idxs = [0, 1, 2, 3]
+    lbls = [1, 0, 1, 0]
+    tiny_probs = [1e-200, 1e-200, 1e-200, 1e-200]
+    est = estimate_active_inference_metrics(pop_probs, idxs, lbls, tiny_probs, threshold_p=0.5, include_variance=True)
+    for key in (
+        "precision_var",
+        "recall_var",
+        "f1_var",
+        "precision_ci_95_lower",
+        "precision_ci_95_upper",
+        "recall_ci_95_lower",
+        "recall_ci_95_upper",
+        "f1_ci_95_lower",
+        "f1_ci_95_upper",
+    ):
+        assert math.isfinite(est[key]), f"{key} must be finite, got {est[key]}"
+    assert 0.0 <= est["precision_ci_95_lower"] <= est["precision_ci_95_upper"] <= 1.0
+    assert 0.0 <= est["recall_ci_95_lower"] <= est["recall_ci_95_upper"] <= 1.0
+    assert 0.0 <= est["f1_ci_95_lower"] <= est["f1_ci_95_upper"] <= 1.0
+
+    # Exact cancellation with tiny sample_probs whose true variance overflows float64 raises ValueError (not OverflowError)
+    with pytest.raises(ValueError, match=r"overflow|too small"):
+        estimate_active_inference_metrics(
+            [0.5, 0.5], [0, 1], [1, 0], [1e-200, 1e-200], threshold_p=0.5, include_variance=True
+        )
+
+
 def test_pr43_95_and_131_sampling_non_finite_guards() -> None:
     """PR43-95 & PR43-131: apportion_batch_quotas, NaN pool match_weight, and non-finite threshold_weight are guarded."""
     for bad in (float("nan"), float("inf"), float("-inf")):
