@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING, Any
+from datetime import UTC, datetime, timedelta
+from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
 import pytest
+from fastapi import HTTPException
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -19,7 +21,18 @@ from fused_engine.api.routers.dashboard import (
     get_dashboard_errors,
     get_dashboard_kpis,
     get_evaluation_report,
+    ht_linearized_recall_variance,
     query_benchmark_errors,
+)
+from fused_engine.api.routers.dashboard_holdout import HoldoutEvalContext
+from fused_engine.api.routers.dashboard_report import (
+    build_holdout_summary,
+    build_report_lineage,
+    build_round_history,
+    maybe_write_report_dest,
+    render_markdown_report,
+    render_offline_html_report,
+    resolve_report_holdout_contexts,
 )
 from fused_engine.api.routers.dashboard_stats import (
     attach_holdout_intervals,
@@ -30,12 +43,17 @@ from fused_engine.api.routers.dashboard_stats import (
     finite_metric,
     ht_linearized_f1_variance,
     ht_linearized_precision_variance,
-    ht_linearized_recall_variance,
     resolve_opt_threshold,
     safe_float,
 )
 from fused_engine.cluster.runner import compute_pairwise_truth_metrics
 from fused_engine.errors import FuseProblemError
+from fused_engine.schemas.review_outputs import (
+    BenchmarkErrorPair,
+    ClusterDensitySummary,
+    ClusterMetricsDetailResponse,
+    DashboardKpisResponse,
+)
 from fused_engine.storage.models import Label, LabelSet, ModelVersion, ReviewRound
 from tests.conftest import capped_examples
 
@@ -1864,3 +1882,410 @@ def test_dashboard_stats_and_survey_ci_remaining_branches(monkeypatch: pytest.Mo
     assert sci._beta_front_factor(0.5, 2.0, 3.0) is None
     monkeypatch.setattr(sci, "_betacf", lambda *_a: (1e308, True))
     assert sci._betainc_tail(0.2, 2.0, 3.0, 1e308) == 0.0
+
+    # Uncovered branches: parent_version without baseline_f1, non-positive WS cap, max_steps loop exit
+    mv_left_nobase = ModelVersion(
+        version="v5_nobase",
+        kind="labels",
+        blocking_hash="0" * 16,
+        parent_version="v1",
+        settings_json={},
+        metrics_json={"f1": 0.9},
+    )
+    assert ds_mod.compute_model_metric_deltas(mv_left_nobase, mv_lbl)["f1"] == pytest.approx(-0.9)
+    assert sci.wendell_schmee_joint_upper([(100.0, 10)], caps=[0.0]) == 0.0
+    assert sci._ws_joint_integer_greedy([(100, 10, 50)], [0], 10.0, max_steps=1) == 1.0
+
+
+def test_dashboard_report_round_history_and_labels_fallback(temp_project_store: ProjectStore) -> None:
+    """Verify build_round_history holdout detection, kind fallbacks, round numbering, and SQL fallback."""
+    from sqlalchemy import text
+
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    with temp_project_store.get_sqlite_session() as sess:
+        assert build_round_history(sess) == []
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={}))
+        sess.add_all(
+            [
+                LabelSet(id="ls_human", name="Human", kind="human"),
+                LabelSet(id="ls_alpha", name="Alpha", kind="alpha"),
+                LabelSet(id="ls_ho", name="Holdout", kind="".join(["hold", "out"])),
+                LabelSet(id="ls_empty", name="Empty", kind=""),
+            ]
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                ReviewRound(
+                    id="rr_1",
+                    label_set_id="ls_human",
+                    model_in_version="v1",
+                    status="completed",
+                    started_at=t0,
+                    metrics_delta_json={"kind": "other"},
+                ),
+                ReviewRound(
+                    id="rr_2",
+                    label_set_id="ls_alpha",
+                    model_in_version="v1",
+                    status="completed",
+                    started_at=t0 + timedelta(seconds=1),
+                    metrics_delta_json={"kind": "alpha"},
+                ),
+                ReviewRound(
+                    id="rr_3",
+                    label_set_id="ls_ho",
+                    model_in_version="v1",
+                    status="in_progress",
+                    started_at=t0 + timedelta(seconds=2),
+                    metrics_delta_json=None,
+                ),
+                ReviewRound(
+                    id="rr_4",
+                    label_set_id="ls_empty",
+                    model_in_version="v1",
+                    status="completed",
+                    started_at=t0 + timedelta(seconds=3),
+                    metrics_delta_json=None,
+                ),
+                ReviewRound(
+                    id="rr_5",
+                    label_set_id="ls_empty",
+                    model_in_version="v1",
+                    status="completed",
+                    started_at=t0 + timedelta(seconds=4),
+                    metrics_delta_json={"kind": "".join(["holdout_", "4band"])},
+                ),
+                ReviewRound(
+                    id="rr_6",
+                    label_set_id="ls_human",
+                    model_in_version="v1",
+                    status="completed",
+                    started_at=t0 + timedelta(seconds=5),
+                    metrics_delta_json={"kind": "".join(["holdout_", "4band"])},
+                ),
+            ]
+        )
+        sess.flush()
+        sess.add(
+            Label(
+                label_set_id="ls_human",
+                round_id="rr_1",
+                uid_l="1",
+                src_l="a",
+                uid_r="2",
+                src_r="a",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="random",
+            )
+        )
+        sess.execute(text("DROP VIEW IF EXISTS labels_current"))
+        sess.commit()
+        items = build_round_history(sess)
+
+    assert [it.round_number for it in items] == [1, 2, 3, 4, 5, 6]
+    assert (items[0].is_holdout, items[0].label_set_kind, items[0].status, items[0].labeled_count) == (
+        False,
+        "human",
+        "completed",
+        1,
+    )
+    assert (items[1].is_holdout, items[1].label_set_kind, items[1].labeled_count) == (False, "alpha", 0)
+    assert (items[2].is_holdout, items[2].label_set_kind, items[2].status) == (True, "holdout", "in_progress")
+    assert (items[3].is_holdout, items[3].label_set_kind) == (False, None)
+    assert (items[4].is_holdout, items[4].label_set_kind) == (True, "holdout")
+    assert (items[5].is_holdout, items[5].label_set_kind) == (True, "human")
+
+
+def test_dashboard_report_resolve_holdout_contexts_and_precomputed_summary(temp_project_store: ProjectStore) -> None:
+    """Verify resolve_report_holdout_contexts mode/staleness selection and build_holdout_summary precomputed paths."""
+    t0 = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+    with temp_project_store.get_sqlite_session() as sess:
+        assert resolve_report_holdout_contexts(sess, "training", None, None, None) == (None, None)
+        sess.add(ModelVersion(version="v1", kind="em", blocking_hash="0" * 16, settings_json={}))
+        sess.add(LabelSet(id="ls_ho", name="Holdout", kind="holdout"))
+        sess.flush()
+        sess.add_all(
+            [
+                ReviewRound(
+                    id="rr_fresh",
+                    label_set_id="ls_ho",
+                    model_in_version="v1",
+                    status="completed",
+                    started_at=t0,
+                    record_ids_json=["ho:::1:::ho:::2"],
+                    metrics_delta_json={
+                        "kind": "holdout_4band",
+                        "cutpoints": [-4.0, 0.0, 4.0],
+                        "N_h": [100, 0, 0, 10],
+                        "source_row_counts": {"ho": 2},
+                        "pair_band": {"ho:::1:::ho:::2": 0},
+                    },
+                ),
+                ReviewRound(
+                    id="rr_stale",
+                    label_set_id="ls_ho",
+                    model_in_version="v1",
+                    status="completed",
+                    started_at=t0 + timedelta(seconds=10),
+                    record_ids_json=["ho:::1:::ho:::2"],
+                    metrics_delta_json={
+                        "kind": "holdout_4band",
+                        "cutpoints": [-4.0, 0.0, 4.0],
+                        "N_h": [100, 0, 0, 10],
+                        "source_row_counts": {"ho": 99},
+                        "pair_band": {"ho:::1:::ho:::2": 0},
+                    },
+                ),
+            ]
+        )
+        sess.flush()
+        sess.add_all(
+            [
+                Label(
+                    label_set_id="ls_ho",
+                    round_id="rr_fresh",
+                    uid_l="1",
+                    src_l="default",
+                    uid_r="2",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+                Label(
+                    label_set_id="ls_ho",
+                    round_id="rr_stale",
+                    uid_l="3",
+                    src_l="default",
+                    uid_r="4",
+                    src_r="default",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+            ]
+        )
+        sess.commit()
+
+        ho_auto, err_auto = resolve_report_holdout_contexts(sess, "".join(["au", "to"]), None, None, {"ho": 2})
+        assert ho_auto is not None
+        assert err_auto is not None
+        assert ho_auto.round_id == "rr_fresh"
+        assert not ho_auto.stale
+        assert err_auto.round_id == "rr_fresh"
+
+        ho_amode, err_amode = resolve_report_holdout_contexts(sess, "a_mode", None, None, {"ho": 2})
+        assert ho_amode is not None
+        assert ho_amode.round_id == "rr_stale"
+        assert ho_amode.stale
+        assert err_amode is None
+
+        ho_train, err_train = resolve_report_holdout_contexts(sess, "training", None, None, {"ho": 2})
+        assert ho_train is not None
+        assert ho_train.round_id == "rr_stale"
+        assert err_train is None
+
+        ho_train_fresh, err_train_fresh = resolve_report_holdout_contexts(sess, "training", "rr_fresh", None, {"ho": 2})
+        assert ho_train_fresh is not None
+        assert err_train_fresh is not None
+        assert not err_train_fresh.stale
+
+        ho_hold, err_hold = resolve_report_holdout_contexts(sess, "".join(["hold", "out"]), "rr_stale", None, {"ho": 2})
+        assert ho_hold is not None
+        assert err_hold is not None
+        assert err_hold.stale
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ho (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_ho VALUES ('1', 'Ada'), ('2', 'Ada')"
+    )
+    cfg = {**temp_project_store.read_config(), "sources": [{"name": "ho", "unique_id_col": "unique_id"}]}
+    ho_ctx = HoldoutEvalContext(
+        round_id="rr_1",
+        label_set_id="ls_ho",
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[100.0, 0.0, 0.0, 10.0],
+        pair_band_ci={"ho:::1:::ho:::2": 0, "ho:::3:::ho:::4": 3},
+        rows=[("1", "2", 1.0, "default", "default"), ("3", "4", 0.0, "default", "default")],
+    )
+    assert build_holdout_summary(temp_project_store, None, cfg, None, threshold_w=0.0) is None
+    assert (
+        build_holdout_summary(
+            temp_project_store,
+            None,
+            cfg,
+            HoldoutEvalContext(
+                round_id="rr_e", label_set_id="ls", cutpoints=[], band_populations=[], pair_band_ci={}, rows=[]
+            ),
+            threshold_w=0.0,
+        )
+        is None
+    )
+
+    s_zero = build_holdout_summary(
+        temp_project_store, None, cfg, ho_ctx, threshold_w=0.0, precomputed_metrics={}, single_src="ho"
+    )
+    assert s_zero is not None
+    assert (s_zero.precision, s_zero.recall, s_zero.f1) == (0.0, 0.0, 0.0)
+    assert s_zero.effective_sample_size == pytest.approx(1.2)
+
+    s_con = build_holdout_summary(
+        temp_project_store, None, cfg, ho_ctx, threshold_w=0.0, con=con, precomputed_metrics={"f1": 0.5}
+    )
+    assert s_con is not None
+    assert s_con.effective_sample_size == pytest.approx(1.2)
+
+    s_none = build_holdout_summary(
+        temp_project_store, None, cfg, ho_ctx, threshold_w=0.0, con=None, precomputed_metrics={"f1": 0.5}
+    )
+    assert s_none is not None
+    assert s_none.effective_sample_size is None
+
+
+def test_dashboard_report_build_holdout_summary_cursor_paths(temp_project_store: ProjectStore) -> None:
+    """Verify build_holdout_summary live evaluation branches with explicit cursor, fallback cursor, and error handling."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ho (unique_id VARCHAR, fn VARCHAR); "
+        "INSERT INTO src_ho VALUES ('1', 'Ada'), ('2', 'Ada'), ('3', 'Bob'), ('4', 'Cara'); "
+        "CREATE TABLE src_other (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_other VALUES ('9', 'Zed')"
+    )
+    comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" IS NULL OR "fn_r" IS NULL', "is_null_level": True},
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.99, "u_probability": 0.01},
+            {"sql_condition": "ELSE", "m_probability": 0.01, "u_probability": 0.99},
+        ],
+    }
+    mv = ModelVersion(
+        version="v1",
+        kind="em",
+        blocking_hash="0" * 16,
+        threshold_weight=0.0,
+        applied=True,
+        settings_json={
+            "link_type": "dedupe_only",
+            "unique_id_column_name": "unique_id",
+            "probability_two_random_records_match": 0.5,
+            "blocking_rules_to_generate_predictions": ['l."fn" = r."fn"'],
+            "comparisons": [comp],
+        },
+    )
+    ho_ctx = HoldoutEvalContext(
+        round_id="rr_1",
+        label_set_id="ls_ho",
+        cutpoints=[-4.0, 0.0, 4.0],
+        band_populations=[100.0, 0.0, 0.0, 10.0],
+        pair_band_ci={"ho:::1:::ho:::2": 0, "ho:::3:::ho:::4": 3},
+        rows=[("1", "2", 1.0, "default", "default"), ("3", "4", 0.0, "default", "default")],
+    )
+    cfg_two = {
+        **temp_project_store.read_config(),
+        "link_mode": "dedupe_only",
+        "sources": [{"name": "ho", "unique_id_col": "unique_id"}, {"name": "other", "unique_id_col": "unique_id"}],
+    }
+    s_override = build_holdout_summary(
+        temp_project_store, mv, cfg_two, ho_ctx, threshold_w=0.0, con=con, single_src="ho"
+    )
+    assert s_override is not None
+    assert s_override.effective_sample_size == pytest.approx(1.2)
+
+    broken_con = duckdb.connect(":memory:")
+    assert build_holdout_summary(temp_project_store, mv, cfg_two, ho_ctx, threshold_w=0.0, con=broken_con) is None
+    broken_con.close()
+
+    cfg_one = {
+        **temp_project_store.read_config(),
+        "link_mode": "dedupe_only",
+        "sources": [{"name": "ho", "unique_id_col": "unique_id"}],
+    }
+    s_inferred = build_holdout_summary(
+        temp_project_store, mv, cfg_one, ho_ctx, threshold_w=0.0, con=con, single_src=None
+    )
+    assert s_inferred is not None
+    assert s_inferred.effective_sample_size == pytest.approx(1.2)
+
+    s_local = build_holdout_summary(temp_project_store, mv, cfg_one, ho_ctx, threshold_w=0.0, con=None)
+    assert s_local is not None
+    assert s_local.effective_sample_size == pytest.approx(1.2)
+
+
+def test_dashboard_report_lineage_rendering_and_destination_writes(temp_project_store: ProjectStore) -> None:
+    """Verify lineage rounding, markdown/HTML blind lock and 25-row error caps, and export destination dispatch."""
+    cfg = temp_project_store.read_config()
+    lin_none = build_report_lineage(cfg, None, 1.23456)
+    assert lin_none.is_applied is False
+    assert lin_none.threshold_weight == 1.2346
+
+    lin_prob = build_report_lineage(cfg, None, 1.0)
+    assert lin_prob.threshold_probability == 0.666667
+
+    lin_v1 = lin_none.model_copy(update={"model_version": "v1"})
+    kpis = DashboardKpisResponse(precision=0.9, recall=0.8, f1=0.85, total_records=10)
+    cm = ClusterMetricsDetailResponse(
+        total_clusters=2, singletons=1, max_cluster_size=9, density_summary=ClusterDensitySummary()
+    )
+
+    md_locked = render_markdown_report("2026-01-01T00:00:00Z", "Proj", "dedupe_only", kpis, cm, None, lin_v1, 5, True)
+    assert "`v1`" in md_locked
+    assert "Blind Holdout Lock Active" in md_locked
+    assert "Total Benchmark Discrepancy Pairs" not in md_locked
+
+    md_open = render_markdown_report("2026-01-01T00:00:00Z", "Proj", "dedupe_only", kpis, cm, None, lin_v1, 5, False)
+    assert "Total Benchmark Discrepancy Pairs:** 5" in md_open
+    assert "Blind Holdout Lock Active" not in md_open
+
+    errs_26 = [
+        BenchmarkErrorPair(
+            left_id=f"err_{i:02d}",
+            right_id=f"r_{i:02d}",
+            error_type="false_positive",
+            match_weight=1.5,
+            ground_truth=False,
+        )
+        for i in range(26)
+    ]
+    html_locked = render_offline_html_report(
+        "2026-01-01T00:00:00Z", "Proj", "dedupe_only", kpis, cm, None, lin_v1, errs_26, True
+    )
+    assert "Blind holdout lock active" in html_locked
+    assert "Top Discrepancy Pairs" not in html_locked
+
+    html_open = render_offline_html_report(
+        "2026-01-01T00:00:00Z", "Proj", "dedupe_only", kpis, cm, None, lin_v1, errs_26, False
+    )
+    assert "Top Discrepancy Pairs" in html_open
+    assert html_open.count("false_positive") == 25
+    assert "err_24" in html_open
+    assert "err_25" not in html_open
+
+    html_empty = render_offline_html_report(
+        "2026-01-01T00:00:00Z", "Proj", "dedupe_only", kpis, cm, None, lin_v1, [], False
+    )
+    assert "Top Discrepancy Pairs" not in html_empty
+
+    exp = temp_project_store.exports_dir
+    maybe_write_report_dest(None, None, html_open, md_open, temp_project_store)
+
+    p_md = exp / "rep_auto.md"
+    maybe_write_report_dest(str(p_md), None, html_open, md_open, temp_project_store)
+    assert p_md.read_text(encoding="utf-8") == md_open
+
+    p_html = exp / "rep_auto.html"
+    maybe_write_report_dest(str(p_html), None, html_open, md_open, temp_project_store)
+    assert p_html.read_text(encoding="utf-8") == html_open
+
+    with pytest.raises(HTTPException) as exc_dest:
+        maybe_write_report_dest(str(exp / "mismatch.md"), "html", html_open, md_open, temp_project_store)
+    assert exc_dest.value.status_code == 422
+
+    p_nonint = exp / "rep_nonint.md"
+    maybe_write_report_dest(str(p_nonint), cast("Any", "".join(["m", "d"])), html_open, md_open, temp_project_store)
+    assert p_nonint.read_text(encoding="utf-8") == md_open
+
+    p_z = exp / "rep_z.html"
+    maybe_write_report_dest(str(p_z), cast("Any", "z"), html_open, md_open, temp_project_store)
+    assert p_z.read_text(encoding="utf-8") == html_open
