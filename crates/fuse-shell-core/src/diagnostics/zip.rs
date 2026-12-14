@@ -5,7 +5,7 @@
 
 use flate2::write::DeflateEncoder;
 use flate2::{Compression, Crc};
-use rand::RngCore;
+use rand::Rng;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
