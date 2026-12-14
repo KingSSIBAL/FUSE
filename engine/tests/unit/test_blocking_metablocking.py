@@ -16,6 +16,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from sqlglot import exp
 
+import fused_engine.blocking.metablocking as mb_mod
 from fused_engine.blocking import (
     MetaBlockingLinkType,
     MetaBlockingResult,
@@ -703,5 +704,99 @@ def test_metablocking_non_interned_modes_multisource_divergence_and_rule_splitti
         )
         assert has_array_explode_rules([{"rule_sql": "l.a = r.a", "arrays_to_explode": [], "enabled": True}]) is False
         assert has_array_explode_rules([{"rule_sql": "l.a = r.a", "arrays_to_explode": ["a"], "enabled": True}]) is True
+    finally:
+        con.close()
+
+
+def test_metablocking_validation_boundaries_and_dedupe_isolation() -> None:
+    """Kill validation comparison, keyword-only, output_table length, dedupe _src isolation, and rule-splitting mutants."""
+    from types import SimpleNamespace
+
+    bad_calls: tuple[tuple[dict[str, Any], str], ...] = (
+        ({"mode": "a"}, "Unsupported meta-blocking mode"),
+        ({"mode": "zzz"}, "Unsupported meta-blocking mode"),
+        ({"link_type": "zzz"}, "Unsupported link_type"),
+    )
+    for kwargs, match in bad_calls:
+        with pytest.raises(ValueError, match=match):
+            build_arcs_metablocking_sql("people", ["surname"], **kwargs)
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE mb_iso (src VARCHAR, unique_id BIGINT, blk VARCHAR, b1 VARCHAR, b2 VARCHAR)")
+        con.executemany(
+            "INSERT INTO mb_iso VALUES (?, ?, ?, ?, ?)",
+            [
+                ("a", 1, "X", "B1", "B2"),
+                ("a", 2, "X", None, None),
+                ("a", 3, None, "B1", "B2"),
+                ("b", 10, "X", None, None),
+                ("b", 20, "X", None, None),
+            ],
+        )
+        res_kw = prune_candidate_pairs_metablocking(con=con, input_table="mb_iso", block_columns=["blk"])
+        assert len(res_kw.output_table) == 17
+
+        res_dd = prune_candidate_pairs_metablocking(
+            con, "mb_iso", ["blk", "b1", "b2"], source_dataset_col="src", link_type="dedupe_only", mode="cbs_cnp", k=1
+        )
+        assert ("a", 1, "a", 3) in _fetch_ms_pairs(con, res_dd.output_table)
+
+        specs, passthrough = split_metablocking_rule_keys(
+            con,
+            "mb_iso",
+            [
+                {"rule_sql": "l.blk = r.blk", "enabled": False},
+                {"rule_sql": "((l.b1 = r.b1))", "enabled": True},
+                {"rule_sql": "blk = r.blk", "enabled": True},
+                {"rule_sql": "l.b1 = r.blk", "enabled": True},
+            ],
+        )
+        assert specs == ["b1"]
+        assert passthrough == ["blk = r.blk", "l.b1 = r.blk"]
+    finally:
+        con.close()
+
+    mock_con = SimpleNamespace(execute=lambda _sql: SimpleNamespace(fetchall=list, fetchone=lambda: (None,)))
+    res_none = prune_candidate_pairs_metablocking(mock_con, "mb_iso", ["blk"], output_table="mb_mock")
+    assert res_none.pair_count == 0
+
+
+def test_metablocking_internal_sql_builders_non_interned_enums() -> None:
+    """Kill non-interned enum-identity and keyword-only mutants in internal metablocking SQL builders."""
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE mb_s (unique_id BIGINT, b VARCHAR)")
+        lo: Any = "".join(["link", "_only"])
+        dd: Any = "".join(["dedupe", "_only"])
+        m_arcs: Any = "".join(["arcs", "_rcnp"])
+        m_cbs: Any = "".join(["cbs", "_cnp"])
+        k_auto: Any = "".join(["au", "to"])
+
+        assert mb_mod._mb_pair_order_pred(lo, "l", "r", "src", "uid") == "l.src < r.src"
+        assert "l.src = r.src" in mb_mod._mb_pair_order_pred(dd, "l", "r", "src", "uid")
+
+        s_arcs = mb_mod._build_single_source_mb_cte(
+            "mb_s", "unique_id", [('"b"',)], valid_mode=m_arcs, k=k_auto, max_block_size=10
+        )
+        s_cbs = mb_mod._build_single_source_mb_cte(
+            "mb_s", "unique_id", [('"b"',)], valid_mode=m_cbs, k=3, max_block_size=None
+        )
+        assert "_mb_k_param" in s_arcs
+        assert "HAVING COUNT(*) = 2" in s_arcs
+        assert "COUNT(*) AS arcs" in s_cbs
+        assert "SELECT DISTINCT unique_id_l" in s_cbs
+
+        assert "_mb_src_cnts" in mb_mod._multisource_valid_blocks_cte(lo, "_b_rule, _b_key", 10)
+        m_a_sql = mb_mod._build_multisource_mb_cte(
+            "mb_s", "unique_id", "src", [('"b"',)], valid_mode=m_arcs, valid_lt=dd, k=k_auto, max_block_size=10
+        )
+        m_c_sql = mb_mod._build_multisource_mb_cte(
+            "mb_s", "unique_id", "src", [('"b"',)], valid_mode=m_cbs, valid_lt=lo, k=3, max_block_size=None
+        )
+        assert "b._src = v._src" in m_a_sql
+        assert "_mb_scored" in m_a_sql
+        assert "COUNT(*) AS arcs" in m_c_sql
+        assert mb_mod._collect_rule_keys(con, "mb_s", ["l.b = r.b"], allow_compound=False) == (["b"], [])
     finally:
         con.close()
