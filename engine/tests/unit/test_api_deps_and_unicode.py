@@ -5,6 +5,7 @@ from __future__ import annotations
 import concurrent.futures
 import threading
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -410,3 +411,279 @@ def test_f083_deps_find_pool_scored_and_mount_strictly_scope_active_blocking_has
         src_sql,
     ):
         assert (tbl_name, src_sql) == (None, None)
+
+
+def test_deps_validation_auth_and_config_parsing_boundaries(
+    temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover api/deps.py store, token credentials, prob, require_ident/col, parse_config_models, and parse_blocking_rules."""
+    from fastapi.security import HTTPAuthorizationCredentials
+
+    from fused_engine.api.deps import (
+        get_current_store,
+        get_optional_store,
+        parse_blocking_rules,
+        parse_config_models,
+        prob,
+        require_col,
+        require_ident,
+        set_active_store,
+    )
+
+    prev = get_optional_store()
+    try:
+        set_active_store(None)
+        with pytest.raises(HTTPException) as exc_none:
+            get_current_store()
+        assert exc_none.value.status_code == 409
+        set_active_store(temp_project_store)
+        assert get_current_store() is temp_project_store
+    finally:
+        set_active_store(prev)
+
+    monkeypatch.setenv("FUSED_TOKEN", "tok-cred-1")
+    creds_ok = HTTPAuthorizationCredentials(scheme="Bearer", credentials="tok-cred-1")
+    assert verify_token(credentials=creds_ok, authorization=None) is True
+    assert verify_token(credentials=None, authorization="bearer tok-cred-1") is True
+    with pytest.raises(HTTPException):
+        verify_token(credentials=HTTPAuthorizationCredentials(scheme="Bearer", credentials="wrong"), authorization=None)
+
+    p_err = prob(422, "CODE_X", "detail_x", "fix_x", title="Title X")
+    assert (p_err.status_code, p_err.code, p_err.title) == (422, "CODE_X", "Title X")
+
+    assert require_ident("_ok_1", "source") == "_ok_1"
+    for bad_id in (None, "", "1bad", "a-b", "a" * 129):
+        with pytest.raises(FuseProblemError) as e_id:
+            require_ident(bad_id, "source")
+        assert (e_id.value.status_code, e_id.value.code) == (400, "INVALID_IDENTIFIER")
+
+    assert require_col("a" * 256) == "a" * 256
+    for bad_c in (None, "", "   ", "a" * 257, "bad\x00col"):
+        with pytest.raises(FuseProblemError) as e_col:
+            require_col(bad_c)
+        assert (e_col.value.status_code, e_col.value.code) == (400, "INVALID_COLUMN_NAME")
+    with pytest.raises(FuseProblemError):
+        require_col("bad-uid", "unique_id")
+
+    assert parse_config_models({"blocking": "not_list"}, "blocking", BlockingRule) == []
+    r_inst = BlockingRule(id="r0", rule_sql="l.a = r.a")
+    parsed_cfg = parse_config_models(
+        {"blocking": [r_inst, {"id": "r1", "rule_sql": "l.b = r.b"}, {"bogus": 1}]}, "blocking", BlockingRule
+    )
+    assert [r.id for r in parsed_cfg] == ["r0", "r1"]
+
+    assert parse_blocking_rules({"blocking": "bad"}) == []
+    br_list = parse_blocking_rules(
+        {
+            "blocking": (
+                r_inst,
+                "l.c = r.c",
+                {"sql": "l.d = r.d", "description": "d", "enabled": False, "arrays_to_explode": ["x", "", None, "y"]},
+                {"blocking_rule": "l.e = r.e", "arrays_to_explode": "not_seq"},
+                12345,
+            )
+        }
+    )
+    assert [(b.id, b.rule_sql, b.enabled, b.arrays_to_explode) for b in br_list] == [
+        ("r0", "l.a = r.a", True, None),
+        ("rule_2", "l.c = r.c", True, None),
+        ("rule_3", "l.d = r.d", False, ["x", "y"]),
+        ("rule_4", "l.e = r.e", True, None),
+    ]
+
+
+def test_deps_pagination_model_version_and_decided_labels(temp_project_store: ProjectStore) -> None:
+    """Cover api/deps.py paginate_stmt, get_model_version, and count_decided_labels."""
+    from sqlalchemy import func, select, text
+
+    from fused_engine.api.deps import count_decided_labels, get_model_version, paginate_stmt
+    from fused_engine.storage.models import Label, LabelSet, ModelVersion
+
+    st = temp_project_store
+    with st.get_sqlite_session() as s:
+        s.add(LabelSet(id="ls1", name="GT", kind="human"))
+        s.add_all(
+            [
+                ModelVersion(version="v0001", kind="em", settings_json={}, applied=False),
+                ModelVersion(version="v0002", kind="em", settings_json={}, applied=True),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    label_set_id="ls1",
+                    uid_l="1",
+                    src_l="a",
+                    uid_r="2",
+                    src_r="a",
+                    clerical_match_score=1.0,
+                    reviewer="human",
+                    queue_source="queue",
+                ),
+                Label(
+                    label_set_id="ls1",
+                    uid_l="3",
+                    src_l="a",
+                    uid_r="4",
+                    src_r="a",
+                    clerical_match_score=None,
+                    reviewer="human",
+                    queue_source="queue",
+                ),
+            ]
+        )
+        s.commit()
+
+        p1 = paginate_stmt(
+            s,
+            select(ModelVersion).order_by(ModelVersion.version),
+            select(func.count(ModelVersion.version)),
+            0,
+            1,
+            lambda mv: mv.version,
+        )
+        p2 = paginate_stmt(
+            s,
+            select(ModelVersion).order_by(ModelVersion.version),
+            select(func.count(ModelVersion.version)),
+            1,
+            2,
+            lambda mv: mv.version,
+        )
+        assert (p1.rows, p1.total, p1.next_offset) == (["v0001"], 2, 1)
+        assert (p2.rows, p2.total, p2.next_offset) == (["v0002"], 2, None)
+
+        assert get_model_version(s, "v0001") is not None
+        active_mv = get_model_version(s, None)
+        assert active_mv is not None
+        assert active_mv.version == "v0002"
+        with pytest.raises(HTTPException) as exc_404:
+            get_model_version(s, "v9999")
+        assert exc_404.value.status_code == 404
+
+        assert count_decided_labels(s) == 1
+        s.execute(text("DROP VIEW IF EXISTS labels_current"))
+        assert count_decided_labels(s) == 1
+
+
+def test_deps_mount_scored_table_and_mark_seed_stale(temp_project_store: ProjectStore) -> None:
+    """Cover api/deps.py find_scored_source, mount_scored_table, and mark_seed_dependents_stale."""
+    from fused_engine.api.deps import mark_seed_dependents_stale, mount_scored_table
+
+    st = temp_project_store
+    bh = "c" * 16
+    scored_dir = st.project_dir / "pairs" / bh / "scored" / "v0002"
+    scored_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [3.0]}), scored_dir / "p0.parquet"
+    )
+    st.write_config({**st.read_config(), "active_blocking_hash": bh, "active_model_version": "v0002"})
+    assert "read_parquet(" in (find_scored_source(st, "v0002", fallback_any=False) or "")
+
+    con = st.get_duckdb_connection()
+    with mount_scored_table(con, st, "v0002", fallback_any=False) as (tbl_name, src_sql):
+        assert tbl_name is not None
+        assert tbl_name.startswith("_fuse_scored_")
+        assert src_sql is not None
+        assert src_sql.startswith("read_parquet(")
+        assert con.execute(f'SELECT COUNT(*) FROM "{tbl_name}"').fetchone() == (1,)
+    assert con.execute(f"SELECT COUNT(*) FROM duckdb_views() WHERE view_name = '{tbl_name}'").fetchone() == (0,)
+
+    con.execute("CREATE OR REPLACE TABLE scored_custom AS SELECT '1' AS unique_id_l, '2' AS unique_id_r")
+    with (
+        patch("fused_engine.storage.store.find_scored_source_for_con", return_value='"scored_custom"'),
+        mount_scored_table(con, st, None) as (tbl_direct, raw_src),
+    ):
+        assert (tbl_direct, raw_src) == ("scored_custom", '"scored_custom"')
+
+    @cache(expire=60, namespace="profile")
+    def _p_c(v: int) -> int:
+        return v
+
+    @cache(expire=60, namespace="charts")
+    def _c_c(v: int) -> int:
+        return v
+
+    st.mark_stage_done("training")
+    _p_c(1)
+    _c_c(1)
+    mark_seed_dependents_stale(st, 999, clear_caches=True)
+    assert st.get_stage_state()["training"]["status"] == "stale"
+    rp = Response()
+    rc = Response()
+    _p_c(1, __fused_cache_response=rp)  # type: ignore[call-arg]
+    _c_c(1, __fused_cache_response=rc)  # type: ignore[call-arg]
+    assert rp.headers["x-fuse-cache"] == "MISS"
+    assert rc.headers["x-fuse-cache"] == "MISS"
+
+
+def test_deps_fetch_records_by_uids_mappings_and_edge_cases(temp_project_store: ProjectStore) -> None:
+    """Cover api/deps.py fetch_records_by_uids empty guards, config fallback, column mapping, __row, and NULL uids."""
+    from fused_engine.api.deps import fetch_records_by_uids, get_optional_store, set_active_store
+
+    st = temp_project_store
+    con = st.get_duckdb_connection()
+    con.execute(
+        "CREATE OR REPLACE TABLE src_people AS "
+        "SELECT 1 AS __row, '10' AS mapped_pk, 'Ada' AS first_name "
+        "UNION ALL SELECT 2, NULL, 'NullRow'"
+    )
+    con.execute("CREATE OR REPLACE TABLE src_org AS SELECT 1 AS __row, '20' AS __uid_top, 'Acme' AS org_name")
+    cfg = {
+        "unique_id_column_name": "__uid_top",
+        "sources": [
+            {
+                "name": "people",
+                "alias": "src_ppl_alias",
+                "unique_id_col": "raw_pk",
+                "columns": ["raw_pk", "first_name"],
+                "mapping": {"raw_pk": "mapped_pk"},
+            },
+            {"name": "org", "columns": ["__uid_top", "org_name"]},
+        ],
+    }
+    st.write_config({**st.read_config(), **cfg})
+
+    assert fetch_records_by_uids(con, {}, ["10"]) == ({}, {}, "unique_id")
+    assert fetch_records_by_uids(con, {"people": "src_people"}, ["", None]) == ({}, {}, "unique_id")
+
+    prev = get_optional_store()
+    try:
+        set_active_store(None)
+        assert fetch_records_by_uids(con, {"org": "src_org"}, ["20"]) == ({}, {}, "__row")
+        set_active_store(SimpleNamespace(read_config=lambda: (_ for _ in ()).throw(RuntimeError("cfg_err"))))  # type: ignore[arg-type]
+        assert fetch_records_by_uids(con, {"org": "src_org"}, ["20"]) == ({}, {}, "__row")
+        set_active_store(st)
+        by_key, by_uid, ucol = fetch_records_by_uids(
+            con,
+            {"ppl_alias": "src_people", "org": "src_org", "missing": "no_such_tbl"},
+            ["10", "20"],
+            skip_internal_cols=True,
+        )
+    finally:
+        set_active_store(prev)
+
+    assert ucol == "mapped_pk"
+    assert by_key[("ppl_alias", "10")] == {"mapped_pk": "10", "first_name": "Ada"}
+    assert "__row" not in by_key[("ppl_alias", "10")]
+    assert by_key[("ppl_alias", "10")] == by_key[("src_people", "10")]
+    assert by_uid["10"]["first_name"] == "Ada"
+    assert by_uid["ppl_alias:10"]["first_name"] == "Ada"
+    assert by_key[("org", "20")] == {"__uid_top": "20", "org_name": "Acme"}
+    assert "None" not in by_uid
+
+    _, _, ucol_internal_only = fetch_records_by_uids(
+        con,
+        {"only_int": "src_org"},
+        ["20"],
+        skip_internal_cols=True,
+        cfg={"sources": [{"name": "only_int", "unique_id_col": "__row"}]},
+    )
+    assert ucol_internal_only == "__row"
+    con.execute("CREATE OR REPLACE TABLE src_no_uid AS SELECT 'Ada' AS first_name")
+    assert fetch_records_by_uids(con, {"no_uid": "src_no_uid"}, ["10"], cfg={"sources": [{"name": "no_uid"}]}) == (
+        {},
+        {},
+        "first_name",
+    )
