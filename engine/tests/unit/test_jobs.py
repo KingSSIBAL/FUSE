@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import ctypes
+import json
+import logging
+import stat
 import sys
 import threading
 import time
@@ -36,6 +39,8 @@ from fused_engine.storage.models import Job, JobCheckpoint
 from tests.conftest import capped_examples
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from httpx import AsyncClient
 
     from fused_engine.storage.store import ProjectStore
@@ -817,3 +822,162 @@ async def test_f064_subscribe_events_emits_engine_resync_on_replay_gap() -> None
     await gen_ok.aclose()
     assert no_gap_first.event_type == "job.progress"
     assert no_gap_first.seq == 6
+
+
+def test_cancellable_cursor_methods_slow_query_and_interrupt_pulse(
+    temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover CancellableCursor executemany/fetchmany, post-exec cancel, slow-query logging, _ram_summary, and _pulse."""
+    st = temp_project_store
+    ctx_no_gov = JobContext("j_cur_nogov", "predict", {}, SimpleNamespace(governor=None), threading.Event())  # type: ignore[arg-type]
+    raw_err: Any = MagicMock()
+    raw_err.executemany.side_effect = RuntimeError("exec_boom")
+    cur_no_gov = CancellableCursor(raw_err, ctx_no_gov)
+    with pytest.raises(RuntimeError, match="exec_boom"):
+        cur_no_gov.executemany()
+    cur_no_gov.close()
+
+    ctx = JobContext("j_cur_ops", "predict", {}, st, threading.Event())
+    cur = ctx.get_duckdb_cursor()
+    cur.execute("CREATE TEMP TABLE t_cur (id INT)")
+    cur.executemany("INSERT INTO t_cur VALUES (?)", [[1], [2], [3]])
+    cur.execute("SELECT id FROM t_cur ORDER BY id")
+    assert cur.fetchmany(2) == [(1,), (2,)]
+    assert cur.fetchmany(2) == [(3,)]
+
+    ticks = iter([0.0, 3.0])
+    monkeypatch.setattr("fused_engine.jobs.context.time.perf_counter", lambda: next(ticks, 3.0))
+    with caplog.at_level(logging.WARNING, logger="fused_engine.jobs.context"):
+        cur.execute("SELECT 'secret_lit'")
+    assert "Slow DuckDB query" in caplog.text
+    assert any(
+        tr.get("job_id") == "j_cur_ops" and "SELECT '?'" in str(tr.get("masked_sql")) for tr in get_recent_sql_traces()
+    )
+
+    raw_post: Any = MagicMock()
+    raw_post.execute.side_effect = lambda *_a: ctx.cancel_flag.set()
+    with pytest.raises(JobCancelledException):
+        CancellableCursor(raw_post, ctx).execute("SELECT 1")
+
+    raw_pulse: Any = MagicMock()
+    pulsed_twice = threading.Event()
+    raw_pulse.interrupt.side_effect = lambda: pulsed_twice.set() if raw_pulse.interrupt.call_count >= 2 else None
+    pulse_cur = CancellableCursor(raw_pulse, None)
+    waits = iter([False, True])
+    monkeypatch.setattr(pulse_cur._closed, "wait", lambda timeout=0.05: next(waits, True))
+    pulse_cur.interrupt()
+    pulse_cur.interrupt()
+    assert pulsed_twice.wait(timeout=2.0)
+    pulse_cur.close()
+    pulse_cur.close()
+    pulse_cur.interrupt()
+    cur.close()
+
+
+def test_job_context_cleanup_permission_error_and_checkpoint_artifact_paths(
+    temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Cover PermissionError chmod cleanup, missing/JSON/non-Parquet checkpoints, external paths, and missing Job rows."""
+    st = temp_project_store
+    ctx = JobContext("j_cp_missing_row", "predict", {}, st, threading.Event())
+
+    ro_file = st.temp_dir / "readonly.tmp"
+    ro_file.write_text("ro", encoding="utf-8")
+    ctx.register_temp_file(ro_file)
+    orig_unlink = type(ro_file).unlink
+    chmod_calls: list[int] = []
+    orig_chmod = type(ro_file).chmod
+    perm_once = [True]
+
+    def _flaky_unlink(self_p: Path, *, missing_ok: bool = False) -> None:
+        if self_p == ro_file and perm_once[0]:
+            perm_once[0] = False
+            raise PermissionError("read only")
+        orig_unlink(self_p, missing_ok=missing_ok)
+
+    def _spy_chmod(self_p: Path, mode: int) -> None:
+        chmod_calls.append(mode)
+        orig_chmod(self_p, mode)
+
+    monkeypatch.setattr(type(ro_file), "unlink", _flaky_unlink)
+    monkeypatch.setattr(type(ro_file), "chmod", _spy_chmod)
+    ctx.cleanup()
+    assert not ro_file.exists()
+    assert stat.S_IWRITE in chmod_calls
+
+    assert ctx.is_checkpoint_done("s_none", "c_none") is False
+    ctx.report_progress(1, 2, commit_db=True)
+
+    with st.get_sqlite_session() as s:
+        s.add(Job(id="j_cp_json", kind="predict", params_json={}, status="running"))
+        s.commit()
+    ctx_cp = JobContext("j_cp_json", "predict", {}, st, threading.Event())
+
+    json_ok = st.project_dir / "ok.json"
+    json_ok.write_text(json.dumps({"ok": True}), encoding="utf-8")
+    ctx_cp.record_checkpoint("s_json", "ok", str(json_ok), 1, 5)
+    assert ctx_cp.is_checkpoint_done("s_json", "ok") is True
+
+    json_bad = st.project_dir / "bad.json"
+    json_bad.write_text("{not_json", encoding="utf-8")
+    ctx_cp.record_checkpoint("s_json", "bad", str(json_bad), 1, 5)
+    assert ctx_cp.is_checkpoint_done("s_json", "bad") is False
+
+    ext_txt = tmp_path / "external_out.txt"
+    ext_txt.write_text("ext", encoding="utf-8")
+    ctx_cp.record_checkpoint("s_ext", "txt", str(ext_txt), 1, 5)
+    assert ctx_cp.is_checkpoint_done("s_ext", "txt") is True
+
+
+@pytest.mark.asyncio
+async def test_event_bus_project_filter_invalid_replay_and_shutdown_subscribe() -> None:
+    """Cover EngineEvent project_id injection, active_project_id, invalid replay IDs, shutdown subscribe, and _should_deliver."""
+    ev = EngineEvent("job.step", {"step": "x"}, project_id="proj_one")
+    sse = ev.to_sse_event()
+    assert sse.id is None
+    assert sse.data is not None
+    assert json.loads(sse.data)["project_id"] == "proj_one"
+
+    bus = EventBus()
+    bus.set_active_project("proj_one")
+    assert bus.active_project_id == "proj_one"
+    assert bus.get_replay_window("not_an_int") == ([], False)
+    assert bus.get_replay_window(-1) == ([], False)
+
+    ready = asyncio.Event()
+    received: list[str] = []
+
+    async def _sub() -> None:
+        gen = bus.subscribe_events(job_id="j_keep", project_id="proj_one")
+        ready.set()
+        async for item in gen:
+            received.append(str(item.data.get("job_id")))
+            if len(received) == 1:
+                break
+        await gen.aclose()
+
+    task = asyncio.create_task(_sub())
+    await asyncio.wait_for(ready.wait(), timeout=2.0)
+    await asyncio.sleep(0)
+
+    closed_loop = asyncio.new_event_loop()
+    closed_loop.close()
+
+    class _ClosedSub:
+        def __init__(self, loop: asyncio.AbstractEventLoop) -> None:
+            self.queue: asyncio.Queue[EngineEvent | None] = asyncio.Queue()
+            self.loop = loop
+            self.job_id: str | None = None
+            self.project_id: str | None = None
+
+    bus._subscribers.add(_ClosedSub(closed_loop))  # type: ignore[arg-type]
+
+    bus.publish_sync("job.progress", {"job_id": "j_other"}, project_id="proj_one")
+    bus.publish_sync("job.progress", {"job_id": "j_keep"}, project_id="proj_two")
+    bus.publish_sync("job.done", {"job_id": "j_keep"}, project_id="proj_one")
+    await asyncio.wait_for(task, timeout=2.0)
+    assert received == ["j_keep"]
+
+    bus.shutdown()
+    items = [item async for item in bus.subscribe_events()]
+    assert items == []
