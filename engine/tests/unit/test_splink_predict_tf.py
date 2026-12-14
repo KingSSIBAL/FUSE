@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import gc
+import json
 import time
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
@@ -12,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import splink.comparison_library as cl
-from splink import Linker, SettingsCreator, block_on
+from splink import DuckDBAPI, Linker, SettingsCreator, block_on
 
 from fused_engine import review
 from fused_engine.splink_layer import cluster, predict, slt_scoring, training
@@ -63,7 +65,7 @@ def test_v4_relation_registration_and_predict_adapters(
     s1 = predict.score_blocked_pairs_chunk(lnk_p, c1, tmp_path / "s1.parquet", threshold_match_weight=-20.0)
     s1_cols = set(con.read_parquet(str(s1)).columns)
     assert {"match_weight", "match_probability", "unique_id_l", "unique_id_r"} <= s1_cols
-    assert {"fn_l", "fn_r", "gamma_fn", "bf_fn"}.isdisjoint(s1_cols)
+    assert {"fn_l", "fn_r", "gamma_fn", "bf_fn", "mw_fn"}.isdisjoint(s1_cols)
 
 
 def test_compute_splink_graph_metrics_with_node_id_and_missing_probability(
@@ -175,7 +177,7 @@ def test_custom_unique_id_pool_flip_histogram_and_truth_metrics(
         "source_dataset_r",
         "match_weight",
     } <= pool_cols
-    assert {"fn_l", "fn_r", "gamma_fn", "bf_fn"}.isdisjoint(pool_cols)
+    assert {"fn_l", "fn_r", "gamma_fn", "bf_fn", "mw_fn"}.isdisjoint(pool_cols)
     assert {str(r["unique_id"]) for r in sampled} == {"10", "20"}
     assert flips == 1
     assert rate == pytest.approx(1.0)
@@ -1419,3 +1421,466 @@ def test_tf_float_guards_and_reuse_existing_tf(ephemeral_duckdb_con: duckdb.Duck
     con.execute("DROP VIEW tf_city")
     assert splink_tf._can_reuse_existing_tf(con, "tf_city", '"tf_city"', cdir, sig_tf) is True
     assert table_exists(con, "tf_city")
+
+
+def test_predict_linker_inputs_norm_fallback_and_chunk_validation(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify sequence relation inputs, norm_->src_ fallback, nested temp_dir, default validation, and chunk bounds."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE src_alpha (unique_id INT, fn VARCHAR); INSERT INTO src_alpha VALUES (1, 'Ada'); "
+        "CREATE TABLE src_beta (unique_id INT, fn VARCHAR); INSERT INTO src_beta VALUES (2, 'Ada');"
+    )
+    rel_a = con.table("src_alpha")
+    nested_dir = tmp_path / "nested" / "deep_lnk"
+    sc_link = {"link_type": "link_only", "comparisons": [cl.ExactMatch("fn")]}
+
+    lnk_seq = predict.create_splink_linker(con, cast("Any", ["src_beta", rel_a]), sc_link, temp_dir=nested_dir)
+    assert nested_dir.is_dir()
+    assert set(lnk_seq._input_tables_dict) == {"src_beta", rel_a.alias}
+    assert "__input_0" not in lnk_seq._input_tables_dict
+
+    lnk_norm = predict.create_splink_linker(
+        con, {"alpha": "norm_alpha"}, {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}
+    )
+    assert isinstance(lnk_norm, Linker)
+
+    with pytest.raises(ValueError, match="single input table"):
+        predict.create_splink_linker(
+            con, {"a": "src_alpha", "b": "src_beta"}, {"link_type": "dedupe_only", "comparisons": []}
+        )
+
+    for lc, rc in [((0, 1), None), ((2, 1), None), (None, (0, 1)), (None, (2, 1)), (None, (1, 0))]:
+        with pytest.raises(ValueError, match="bounds"):
+            predict.compute_blocked_pairs_for_chunk(lnk_norm, lc, rc, tmp_path / "bad_chunk.parquet")
+
+    dummy_pq = tmp_path / "dummy_blk.parquet"
+    pq.write_table(pa.table({"unique_id_l": [1], "unique_id_r": [2]}), dummy_pq)
+    dead_lnk = cast("Linker", SimpleNamespace(_db_api=SimpleNamespace()))
+    with pytest.raises(ValueError, match="active DuckDB connection"):
+        predict.compute_blocked_pairs_for_chunk(dead_lnk, (1, 1), (1, 1), tmp_path / "dead1.parquet")
+    with pytest.raises(ValueError, match="active DuckDB connection"):
+        predict.score_blocked_pairs_chunk(dead_lnk, dummy_pq, tmp_path / "dead2.parquet")
+    with pytest.raises(ValueError, match="active DuckDB connection"):
+        predict.score_pool_pairs(dead_lnk, dummy_pq, tmp_path / "dead3.parquet")
+
+
+def test_predict_prior_only_chunk_and_threshold_defaults(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify prior-only score_blocked_pairs_chunk, default -8.0 threshold, multi-source join_key splitting, and wide retain flags."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE pr1 (unique_id INT, fn VARCHAR); INSERT INTO pr1 VALUES (1, 'Ada'), (2, 'Ada'); "
+        "CREATE TABLE pr2 (unique_id INT, fn VARCHAR); INSERT INTO pr2 VALUES (3, 'Ada'); "
+        "CREATE TABLE pr3 (unique_id INT, fn VARCHAR); INSERT INTO pr3 VALUES (4, 'Ada');"
+    )
+    p_hi = 1.0 / (1.0 + 2.0**7.5)  # mw = -7.5
+    p_lo = 1.0 / (1.0 + 2.0**8.5)  # mw = -8.5
+    lnk_hi = predict.create_splink_linker(
+        con,
+        "pr1",
+        {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": p_hi,
+            "comparisons": [],
+            "blocking_rules_to_generate_predictions": [block_on("fn")],
+        },
+        validate_settings=False,
+    )
+    lnk_lo = predict.create_splink_linker(
+        con,
+        "pr1",
+        {
+            "link_type": "dedupe_only",
+            "probability_two_random_records_match": p_lo,
+            "comparisons": [],
+            "blocking_rules_to_generate_predictions": [block_on("fn")],
+        },
+        validate_settings=False,
+    )
+    blk1 = predict.compute_blocked_pairs_for_chunk(lnk_hi, (1, 1), (1, 1), tmp_path / "blk1.parquet")
+
+    assert (
+        len(
+            con.read_parquet(str(predict.score_blocked_pairs_chunk(lnk_hi, blk1, tmp_path / "s_hi.parquet"))).fetchall()
+        )
+        == 1
+    )
+    assert (
+        len(
+            con.read_parquet(str(predict.score_blocked_pairs_chunk(lnk_lo, blk1, tmp_path / "s_lo.parquet"))).fetchall()
+        )
+        == 0
+    )
+    assert (
+        len(
+            con.read_parquet(
+                str(
+                    predict.score_blocked_pairs_chunk(
+                        lnk_lo, blk1, tmp_path / "s_none.parquet", threshold_match_weight=None
+                    )
+                )
+            ).fetchall()
+        )
+        == 1
+    )
+    assert (
+        len(
+            con.read_parquet(
+                str(
+                    predict.score_blocked_pairs_chunk(
+                        lnk_hi, blk1, tmp_path / "s_pinf.parquet", threshold_match_weight=float("inf")
+                    )
+                )
+            ).fetchall()
+        )
+        == 0
+    )
+    assert (
+        len(
+            con.read_parquet(
+                str(
+                    predict.score_blocked_pairs_chunk(
+                        lnk_lo, blk1, tmp_path / "s_ninf.parquet", threshold_match_weight=float("-inf")
+                    )
+                )
+            ).fetchall()
+        )
+        == 1
+    )
+
+    lnk_ms2 = predict.create_splink_linker(
+        con,
+        {"s1": "pr1", "s2": "pr2"},
+        {
+            "link_type": "link_only",
+            "probability_two_random_records_match": 0.5,
+            "comparisons": [],
+            "blocking_rules_to_generate_predictions": [block_on("fn")],
+        },
+        validate_settings=False,
+    )
+    blk2 = predict.compute_blocked_pairs_for_chunk(lnk_ms2, (1, 1), (1, 1), tmp_path / "blk2.parquet")
+    sc2 = predict.score_blocked_pairs_chunk(lnk_ms2, blk2, tmp_path / "sc2.parquet")
+    rows2 = con.read_parquet(str(sc2)).fetchall()
+    cols2 = set(con.read_parquet(str(sc2)).columns)
+    assert len(rows2) == 2
+    assert {"source_dataset_l", "unique_id_l", "source_dataset_r", "unique_id_r", "match_key"} <= cols2
+
+    explicit_blk = tmp_path / "explicit_blk.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["s1"],
+                "unique_id_l": [1],
+                "source_dataset_r": ["s2"],
+                "unique_id_r": [3],
+                "match_key": ["2"],
+            }
+        ),
+        explicit_blk,
+    )
+    sc_exp = con.read_parquet(
+        str(predict.score_blocked_pairs_chunk(lnk_ms2, explicit_blk, tmp_path / "sc_exp.parquet"))
+    ).fetchall()
+    assert sc_exp[0][-1] == "2"
+
+    no_mk_blk = tmp_path / "no_mk_blk.parquet"
+    pq.write_table(pa.table({"join_key_l": ["s1-__-1"], "join_key_r": ["s2-__-3"]}), no_mk_blk)
+    sc_nomk = con.read_parquet(
+        str(predict.score_blocked_pairs_chunk(lnk_ms2, no_mk_blk, tmp_path / "sc_nomk.parquet"))
+    ).fetchall()
+    assert sc_nomk[0][-1] == "0"
+
+    lnk_cmp = predict.create_splink_linker(
+        con, "pr1", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    sc_wide = predict.score_blocked_pairs_chunk(
+        lnk_cmp,
+        blk1,
+        tmp_path / "sc_wide.parquet",
+        threshold_match_weight=-20.0,
+        retain_matching_columns=True,
+        retain_intermediate_calculation_columns=True,
+    )
+    assert {"fn_l", "fn_r", "mw_fn"} <= set(con.read_parquet(str(sc_wide)).columns)
+
+
+def test_predict_pool_pairs_variants_and_missing_schema(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify SplinkDataFrame/Path/str pool inputs, single-source default src_dataset fallback, multisource pool scoring, and schema errors."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE pp_a (unique_id INT, fn VARCHAR); INSERT INTO pp_a VALUES (1, 'Ada'), (2, 'Ada'); "
+        "CREATE TABLE pp_b (unique_id INT, fn VARCHAR); INSERT INTO pp_b VALUES (10, 'Ada');"
+    )
+    lnk_1s = predict.create_splink_linker(
+        con, "pp_a", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+    )
+    lnk_1s_prior = predict.create_splink_linker(
+        con,
+        "pp_a",
+        {"link_type": "dedupe_only", "probability_two_random_records_match": 0.5, "comparisons": []},
+        validate_settings=False,
+    )
+    lnk_2s = predict.create_splink_linker(
+        con,
+        {"sa": "pp_a", "sb": "pp_b"},
+        {"link_type": "link_only", "comparisons": [cl.ExactMatch("fn")]},
+        validate_settings=False,
+    )
+
+    con.execute("CREATE TABLE pp_sdf_src (unique_id_l INT, unique_id_r INT); INSERT INTO pp_sdf_src VALUES (1, 2);")
+    pool_sdf = DuckDBAPI(con).register(con.table("pp_sdf_src"), table_name="__splink__pool_in")
+    out_sdf = predict.score_pool_pairs(lnk_1s, pool_sdf, tmp_path / "pool_sdf.parquet")
+    assert len(con.read_parquet(str(out_sdf)).fetchall()) == 1
+
+    pool_pq = tmp_path / "pool_in.parquet"
+    pq.write_table(
+        pa.table(
+            {"unique_id_l": [1], "unique_id_r": [2], "source_dataset_l": ["crm_x"], "source_dataset_r": ["crm_x"]}
+        ),
+        pool_pq,
+    )
+    out_path = predict.score_pool_pairs(lnk_1s, pool_pq, tmp_path / "pool_path.parquet")
+    out_str = predict.score_pool_pairs(
+        lnk_1s_prior, str(pool_pq), tmp_path / "pool_str_prior.parquet", threshold_match_weight=None
+    )
+    assert con.read_parquet(str(out_path)).select("source_dataset_l").fetchone() == ("crm_x",)
+    assert con.read_parquet(str(out_str)).select("source_dataset_l").fetchone() == ("crm_x",)
+
+    con.execute(
+        "CREATE TABLE pp_null_src (unique_id_l INT, unique_id_r INT, source_dataset_l VARCHAR); INSERT INTO pp_null_src VALUES (1, 2, NULL);"
+    )
+    con.execute(
+        "CREATE TABLE pp_blank_src (unique_id_l INT, unique_id_r INT, source_dataset_l VARCHAR); INSERT INTO pp_blank_src VALUES (1, 2, '   ');"
+    )
+    out_null = predict.score_pool_pairs(lnk_1s, "pp_null_src", tmp_path / "pool_null_src.parquet")
+    out_blank = predict.score_pool_pairs(lnk_1s, "pp_blank_src", tmp_path / "pool_blank_src.parquet")
+    assert con.read_parquet(str(out_null)).select("source_dataset_l").fetchone() == ("default",)
+    assert con.read_parquet(str(out_blank)).select("source_dataset_l").fetchone() == ("default",)
+
+    con.execute(
+        "CREATE TABLE pp_ms (source_dataset_l VARCHAR, unique_id_l INT, source_dataset_r VARCHAR, unique_id_r INT); "
+        "INSERT INTO pp_ms VALUES ('sa', 1, 'sb', 10);"
+    )
+    out_ms = predict.score_pool_pairs(lnk_2s, "pp_ms", tmp_path / "pool_ms.parquet")
+    ms_cols = set(con.read_parquet(str(out_ms)).columns)
+    assert "mw_fn" not in ms_cols
+    assert con.read_parquet(str(out_ms)).select("source_dataset_l, source_dataset_r").fetchone() == ("sa", "sb")
+
+    with pytest.raises(FileNotFoundError, match="Pool pairs file does not exist"):
+        predict.score_pool_pairs(lnk_1s, str(tmp_path / "missing_pool_str.parquet"), tmp_path / "missing_out.parquet")
+
+    con.execute("CREATE TABLE pp_bad (foo INT); INSERT INTO pp_bad VALUES (1);")
+    with pytest.raises(ValueError, match="pool_pairs_table schema"):
+        predict.score_pool_pairs(lnk_1s, "pp_bad", tmp_path / "bad_schema.parquet")
+
+
+def test_predict_flip_rate_id_resolution_and_missing_files(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify compute_pool_flip_rate missing files, default threshold=0.0, asymmetric pair_id, source canon, and ID resolution tiers."""
+    con = ephemeral_duckdb_con
+    missing_pq = tmp_path / "nope.parquet"
+
+    p_def_prev = tmp_path / "def_prev.parquet"
+    p_def_curr = tmp_path / "def_curr.parquet"
+    pq.write_table(pa.table({"pair_id": pa.array([1, 2], type=pa.uint64()), "match_weight": [-0.5, 1.5]}), p_def_prev)
+    pq.write_table(pa.table({"pair_id": pa.array([1, 2], type=pa.uint64()), "match_weight": [0.5, 1.5]}), p_def_curr)
+    assert predict.compute_pool_flip_rate(con, missing_pq, p_def_curr) == (0, 0.0)
+    assert predict.compute_pool_flip_rate(con, p_def_prev, missing_pq) == (0, 0.0)
+    assert predict.compute_pool_flip_rate(con, missing_pq, missing_pq) == (0, 0.0)
+    flips_def, rate_def = predict.compute_pool_flip_rate(con, p_def_prev, p_def_curr)
+    assert flips_def == 1
+    assert rate_def == pytest.approx(0.5)
+
+    # Asymmetric pair_id + asymmetric source_dataset_l/r
+    asym_prev = tmp_path / "asym_prev.parquet"
+    asym_curr = tmp_path / "asym_curr.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "pair_id": pa.array([1], type=pa.uint64()),
+                "source_dataset_l": ["a"],
+                "unique_id_l": ["1"],
+                "source_dataset_r": ["b"],
+                "unique_id_r": ["2"],
+                "match_weight": [1.0],
+            }
+        ),
+        asym_prev,
+    )
+    pq.write_table(pa.table({"unique_id_l": ["2"], "unique_id_r": ["1"], "match_weight": [-1.0]}), asym_curr)
+    flips_asym, rate_asym = predict.compute_pool_flip_rate(con, asym_prev, asym_curr)
+    assert flips_asym == 1
+    assert rate_asym == pytest.approx(1.0)
+
+    # Multi-source canon distinguishes ('a','1','b','2') from ('b','1','a','2') even when UIDs {1,2} match
+    ms_prev = tmp_path / "ms_distinct_prev.parquet"
+    ms_curr = tmp_path / "ms_distinct_curr.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a"],
+                "unique_id_l": ["1"],
+                "source_dataset_r": ["b"],
+                "unique_id_r": ["2"],
+                "match_weight": [2.0],
+            }
+        ),
+        ms_prev,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["b"],
+                "unique_id_l": ["1"],
+                "source_dataset_r": ["a"],
+                "unique_id_r": ["2"],
+                "match_weight": [2.0],
+            }
+        ),
+        ms_curr,
+    )
+    flips_ms, rate_ms = predict.compute_pool_flip_rate(con, ms_prev, ms_curr, threshold_weight=0.0)
+    assert flips_ms == 2
+    assert rate_ms == pytest.approx(1.0)
+
+    # Loop 2 (*_id) preferred over plain paired columns (name_l/r) and skips source_dataset_* & unpaired_id_l
+    t2_prev = tmp_path / "t2_prev.parquet"
+    t2_curr = tmp_path / "t2_curr.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a", "a"],
+                "source_dataset_r": ["b", "b"],
+                "name_l": ["same", "same"],
+                "name_r": ["same", "same"],
+                "unpaired_id_l": ["u1", "u2"],
+                "cust_id_l": ["c1", "c2"],
+                "cust_id_r": ["d1", "d2"],
+                "match_weight": [2.0, -2.0],
+            }
+        ),
+        t2_prev,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a", "a"],
+                "source_dataset_r": ["b", "b"],
+                "name_l": ["same", "same"],
+                "name_r": ["same", "same"],
+                "cust_id_l": ["c1", "c2"],
+                "cust_id_r": ["d1", "d2"],
+                "match_weight": [2.0, 2.0],
+            }
+        ),
+        t2_curr,
+    )
+    flips_t2, rate_t2 = predict.compute_pool_flip_rate(con, t2_prev, t2_curr)
+    assert flips_t2 == 1
+    assert rate_t2 == pytest.approx(0.5)
+
+    # Loop 3 (rec_l/rec_r) skips source_dataset_*, tf_*, gamma_*, bf_*, mw_*, and unpaired cols
+    t3_prev = tmp_path / "t3_prev.parquet"
+    t3_curr = tmp_path / "t3_curr.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a", "a"],
+                "source_dataset_r": ["b", "b"],
+                "tf_city_l": [0.5, 0.5],
+                "tf_city_r": [0.5, 0.5],
+                "gamma_fn_l": [1, 1],
+                "gamma_fn_r": [1, 1],
+                "bf_fn_l": [2.0, 2.0],
+                "bf_fn_r": [2.0, 2.0],
+                "mw_fn_l": [1.0, 1.0],
+                "mw_fn_r": [1.0, 1.0],
+                "unpaired_l": ["x", "y"],
+                "rec_l": ["r1", "r2"],
+                "rec_r": ["s1", "s2"],
+                "match_weight": [2.0, -2.0],
+            }
+        ),
+        t3_prev,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["a", "a"],
+                "source_dataset_r": ["b", "b"],
+                "tf_city_l": [0.5, 0.5],
+                "tf_city_r": [0.5, 0.5],
+                "rec_l": ["r1", "r2"],
+                "rec_r": ["s1", "s2"],
+                "match_weight": [2.0, 2.0],
+            }
+        ),
+        t3_curr,
+    )
+    flips_t3, rate_t3 = predict.compute_pool_flip_rate(con, t3_prev, t3_curr)
+    assert flips_t3 == 1
+    assert rate_t3 == pytest.approx(0.5)
+
+    # Fallback to join_key_{side} when no paired id column exists
+    no_id_pq = tmp_path / "no_id.parquet"
+    pq.write_table(pa.table({"only_l": [1], "match_weight": [1.0]}), no_id_pq)
+    with pytest.raises(duckdb.BinderException, match="join_key_l"):
+        predict.compute_pool_flip_rate(con, no_id_pq, no_id_pq)
+
+
+def test_tf_edge_branches_and_invalid_caches(ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path) -> None:
+    """Cover remaining tf.py branches: non-empty inmem invalidation, missing/incomplete meta, deep views, non-col exprs, and mount guards."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE tf_edge (id INT, city VARCHAR); INSERT INTO tf_edge VALUES (1, 'Manila'), (2, 'Cebu');")
+    splink_tf.compute_tf_table(con, "tf_edge", "city", cache_dir=None)
+    assert splink_tf._get_inmem_sig(con, "tf_city") is not None
+    splink_tf.invalidate_tf_cache(con)
+    assert splink_tf._get_inmem_sig(con, "tf_city") is None
+    assert splink_tf._get_inmem_sig(42, "tf_city") is None  # type: ignore[arg-type]
+
+    cdir = tmp_path / "tf_edge_cache"
+    cdir.mkdir()
+    splink_tf.compute_tf_table(con, "tf_edge", "city", cache_dir=cdir)
+    meta_p = cdir / "tf_city.meta.json"
+    meta_p.unlink()
+    assert splink_tf.compute_tf_table(con, "tf_edge", "city", cache_dir=cdir) == "tf_city"
+    assert meta_p.is_file()
+    meta_p.write_text(json.dumps({"column": "city"}), encoding="utf-8")
+    assert splink_tf.compute_tf_table(con, "tf_edge", "city", cache_dir=cdir) == "tf_city"
+
+    pq_src = tmp_path / "tf_view_src.parquet"
+    pq.write_table(pa.table({"id": [1, 2], "city": ["Manila", "Cebu"]}), pq_src)
+    con.execute(f"CREATE VIEW v_expr AS SELECT lower(city) AS city FROM read_parquet({sql_str(pq_src)})")
+    con.execute(f"CREATE VIEW v_subq AS SELECT city FROM (SELECT city FROM read_parquet({sql_str(pq_src)}))")
+    con.execute(f"CREATE VIEW v_star AS SELECT * FROM read_parquet({sql_str(pq_src)})")
+    con.execute("CREATE VIEW v_c1 AS SELECT city FROM v_star")
+    con.execute("CREATE VIEW v_c2 AS SELECT city FROM v_c1")
+    con.execute("CREATE VIEW v_c3 AS SELECT city FROM v_c2")
+    con.execute("CREATE VIEW v_c4 AS SELECT city FROM v_c3")
+    con.execute("CREATE VIEW v_c5 AS SELECT city FROM v_c4")
+    vsqls = splink_tf._load_view_sqls(con)
+    assert splink_tf._parquet_view_fingerprint("v_expr", "city", vsqls) is None
+    assert splink_tf._parquet_view_fingerprint("v_subq", "city", vsqls) is None
+    assert splink_tf._parquet_view_fingerprint("v_c5", "city", vsqls) is None
+    assert splink_tf._parquet_view_fingerprint("v_star", "missing_col", vsqls) is not None
+
+    bad_pq = tmp_path / "bad_tf.parquet"
+    bad_pq.write_text("corrupt", encoding="utf-8")
+    fake_views = {
+        "v_miss": f"CREATE VIEW v_miss AS SELECT city FROM read_parquet({sql_str(tmp_path / 'nope.parquet')})",
+        "v_bad": f"CREATE VIEW v_bad AS SELECT city FROM read_parquet({sql_str(bad_pq)})",
+    }
+    assert splink_tf._parquet_view_fingerprint("v_miss", "city", fake_views) is None
+    assert splink_tf._parquet_view_fingerprint("v_bad", "city", fake_views) is None
+    assert splink_tf._extract_view_ref_tables("SELECT ((((") == []
+    assert splink_tf._extract_view_parquet_paths("SELECT ((((") == []
+    assert splink_tf._relation_describe_sig(con, "no_such_table_xyz") == []
+    assert splink_tf._mount_cached_tf_parquet(con, "tf_city", '"tf_city"', None) is False
+    assert splink_tf._mount_cached_tf_parquet(con, "tf_missing", '"tf_missing"', cdir) is False
