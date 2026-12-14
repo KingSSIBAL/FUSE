@@ -2160,3 +2160,552 @@ async def test_projects_crud_status_stages_and_settings_comparisons(
 
     assert (await client.put("/api/v1/projects/settings", json={"seed": 7})).status_code == 200
     assert temp_project_store.get_stage_state()["training"]["status"] == "stale"
+
+
+def _write_preset_parquets(res_dir: Path) -> None:
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id": ["1", "2"],
+                "first_name": ["Ada", "Bob"],
+                "surname": ["Lovelace", "Builder"],
+                "dob": ["1990-01-01", "1991-02-02"],
+                "city": ["London", "Bristol"],
+                "email": ["ada@example.com", "bob@example.com"],
+                "cluster": ["c1", "c2"],
+            }
+        ),
+        res_dir / "fake_1000.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id": ["h1", "h2"],
+                "first_name": ["Ada", "Bob"],
+                "surname": ["Smith", "Jones"],
+                "dob": ["1850-01-01", "1851-02-02"],
+                "birth_place": ["York", "Bath"],
+                "postcode_fake": ["AB1 2CD", "EF3 4GH"],
+                "occupation": ["Clerk", "Baker"],
+                "gender": ["F", "M"],
+                "cluster": ["hc1", "hc2"],
+            }
+        ),
+        res_dir / "historical_50k.parquet",
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "unique_id": ["u1", "u2", "u3", "u4"],
+                "given_name": ["Ada", "Bob", "Ada", "Cal"],
+                "surname": ["S", "J", "S", "K"],
+                "date_of_birth": ["19900101", "19910202", "19900101", "19920303"],
+                "postcode": ["1000", "2000", "1000", "3000"],
+                "suburb": ["A", "B", "A", "C"],
+                "street_number": ["1", "2", "1", "3"],
+                "address_1": ["St1", "St2", "St1", "St3"],
+                "soc_sec_id": ["11", "22", "11", "33"],
+                "state": ["NSW", "VIC", "NSW", "QLD"],
+                "cluster": ["c1", "c2", "c1", "c3"],
+            }
+        ),
+        res_dir / "febrl3.parquet",
+    )
+
+
+@pytest.mark.asyncio
+async def test_projects_query_tables_list_schema_and_cache_ttl(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify /tables listing types/counts/backends, DuckDB/SQLite schema columns, and @cache TTL bounds."""
+    from typing import Literal, cast
+
+    from fused_engine.api.routers.projects_query import list_tables
+    from fused_engine.cache import invalidate_cache_sync
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE tbl_view_name (id INTEGER NOT NULL, label VARCHAR)")
+    con.execute("CREATE VIEW v_plain AS SELECT 1 AS vcol")
+    con.execute("CREATE TABLE src_prefixed_tbl (x INTEGER)")
+    temp_project_store.update_table_count("tbl_view_name", 42)
+
+    now = [100.0]
+    invalidate_cache_sync()
+    monkeypatch.setattr("fused_engine.cache.time.monotonic", lambda: now[0])
+    try:
+        duck_rows = (await client.get("/api/v1/tables", params={"backend": "duckdb"})).json()
+        by_name = {r["name"]: r for r in duck_rows}
+        assert by_name["tbl_view_name"] == {
+            "name": "tbl_view_name",
+            "type": "table",
+            "backend": "duckdb",
+            "approx_row_count": 42,
+        }
+        assert by_name["v_plain"]["type"] == "view"
+        assert all(r["backend"] == "duckdb" for r in duck_rows)
+
+        con.execute("CREATE TABLE tbl_after_cache (id INT)")
+        now[0] = 159.5
+        assert "tbl_after_cache" not in {
+            r["name"] for r in (await client.get("/api/v1/tables", params={"backend": "duckdb"})).json()
+        }
+        now[0] = 160.5
+        assert "tbl_after_cache" in {
+            r["name"] for r in (await client.get("/api/v1/tables", params={"backend": "duckdb"})).json()
+        }
+
+        view_only = (await client.get("/api/v1/tables", params={"backend": "duckdb", "table_type": "view"})).json()
+        assert [r["name"] for r in view_only] == ["v_plain"]
+        non_interned_view = cast("Literal['table', 'view']", "".join(["v", "i", "e", "w"]))
+        assert [
+            r.name for r in list_tables(backend="duckdb", table_type=non_interned_view, store=temp_project_store)
+        ] == ["v_plain"]
+
+        sql_rows = (await client.get("/api/v1/tables", params={"backend": "sqlite"})).json()
+        sql_by_name = {r["name"]: r for r in sql_rows}
+        assert sql_by_name["jobs"] == {"name": "jobs", "type": "table", "backend": "sqlite", "approx_row_count": None}
+        assert sql_by_name["labels_current"]["type"] == "view"
+
+        now[0] = 100.0
+        sch_duck = (await client.get("/api/v1/tables/tbl_view_name/schema")).json()
+        cols_duck = {c["name"]: c for c in sch_duck["columns"]}
+        assert cols_duck["id"] == {"name": "id", "type": "INTEGER", "nullable": False, "primary_key": False}
+        assert cols_duck["label"] == {"name": "label", "type": "VARCHAR", "nullable": True, "primary_key": False}
+        assert (await client.get("/api/v1/tables/prefixed_tbl/schema")).json()["table_name"] == "src_prefixed_tbl"
+
+        con.execute("ALTER TABLE tbl_view_name ADD COLUMN extra_c INT")
+        now[0] = 219.5
+        assert [c["name"] for c in (await client.get("/api/v1/tables/tbl_view_name/schema")).json()["columns"]] == [
+            "id",
+            "label",
+        ]
+        now[0] = 220.5
+        assert [c["name"] for c in (await client.get("/api/v1/tables/tbl_view_name/schema")).json()["columns"]] == [
+            "id",
+            "label",
+            "extra_c",
+        ]
+
+        sch_sql = (await client.get("/api/v1/tables/jobs/schema")).json()
+        cols_sql = {c["name"]: c for c in sch_sql["columns"]}
+        assert cols_sql["id"] == {"name": "id", "type": "VARCHAR", "nullable": False, "primary_key": True}
+        assert cols_sql["error"] == {"name": "error", "type": "TEXT", "nullable": True, "primary_key": False}
+    finally:
+        invalidate_cache_sync()
+
+
+@pytest.mark.asyncio
+async def test_projects_query_grid_clauses_and_offset_cap(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify grid offset cap boundary (10_000), empty/None filter clauses on DuckDB+SQLite, and require_col checks."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE grid_nulls (id INT, label VARCHAR); INSERT INTO grid_nulls VALUES (1, 'Alpha'), (2, NULL)"
+    )
+
+    r_cap_ok = await client.post(
+        "/api/v1/grid/query", json={"table_name": "grid_nulls", "sort_col": "id", "offset": 10_000}
+    )
+    assert r_cap_ok.status_code == 200
+
+    for f_col, f_val in (("label", ""), ("label", None), (None, "Alpha")):
+        r_duck = await client.post(
+            "/api/v1/grid/query", json={"table_name": "grid_nulls", "filter_col": f_col, "filter_val": f_val}
+        )
+        assert r_duck.status_code == 200
+        assert r_duck.json()["total_rows"] == 2
+
+    for payload in ({"table_name": "grid_nulls", "sort_col": "   "}, {"table_name": "grid_nulls", "filter_col": "   "}):
+        r_bad = await client.post("/api/v1/grid/query", json=payload)
+        assert r_bad.status_code == 400
+        assert r_bad.json()["code"] == "INVALID_COLUMN_NAME"
+
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.add(Job(id="j_sql_null_f", kind="profile", status="queued"))
+        sess.commit()
+    r_sql = await client.post(
+        "/api/v1/grid/query", json={"table_name": "jobs", "filter_col": "kind", "filter_val": None}
+    )
+    assert r_sql.status_code == 200
+    assert r_sql.json()["total_rows"] >= 1
+
+    from typing import cast
+
+    from fastapi import HTTPException
+
+    from fused_engine.api.routers.projects_query import query_grid
+    from fused_engine.schemas import GridQueryRequest
+
+    with pytest.raises(HTTPException, match="Invalid sort direction"):
+        query_grid(
+            GridQueryRequest.model_construct(
+                table_name="grid_nulls", limit=10, offset=0, sort_col="id", sort_dir=cast("Any", "sideways")
+            ),
+            store=temp_project_store,
+        )
+
+
+class _InterruptSpyCursor:
+    def __init__(self, inner: Any, allow_finish: Any, state: dict[str, Any]) -> None:
+        self._inner, self._allow_finish, self._state = inner, allow_finish, state
+
+    def interrupt(self) -> None:
+        self._state["interrupts"] += 1
+        if self._state["interrupts"] >= 2:
+            self._allow_finish.set()
+        self._inner.interrupt()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+def _make_spy_event_cls(query_entered: Any, state: dict[str, Any], orig_event: Any) -> type[Any]:
+    class _SpyEvent:
+        def __init__(self) -> None:
+            self._ev = orig_event()
+
+        def set(self) -> None:
+            self._ev.set()
+
+        def wait(self, timeout: float | None = None) -> bool:
+            if timeout is None:
+                return bool(self._ev.wait(timeout))
+            state["wait_calls"].append(timeout)
+            if timeout == 1.0:
+                query_entered.wait(timeout=2.0)
+                return False
+            return bool(self._ev.is_set())
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._ev, name)
+
+    return _SpyEvent
+
+
+def _make_spy_thread_cls(state: dict[str, Any]) -> type[Any]:
+    import threading
+
+    class _SpyThread(threading.Thread):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            state["daemons"].append(kwargs.get("daemon"))
+            super().__init__(*args, **kwargs)
+
+        def join(self, timeout: float | None = None) -> None:
+            state["joins"].append(timeout)
+            super().join(timeout=timeout)
+
+    return _SpyThread
+
+
+def _install_watchdog_spies(store: ProjectStore, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    import threading
+
+    orig_event = threading.Event
+    query_entered, allow_finish = orig_event(), orig_event()
+    state: dict[str, Any] = {"interrupts": 0, "wait_calls": [], "daemons": [], "joins": []}
+    orig_get_cur = store.get_duckdb_cursor
+
+    def _blocking_page(_c: Any, _s: str, _p: Any = None) -> tuple[list[str], list[dict[str, Any]]]:
+        query_entered.set()
+        allow_finish.wait(timeout=2.0)
+        return ["v"], [{"v": 1}]
+
+    monkeypatch.setattr(store, "get_duckdb_cursor", lambda: _InterruptSpyCursor(orig_get_cur(), allow_finish, state))
+    monkeypatch.setattr(
+        "fused_engine.api.routers.projects_query.threading.Event", _make_spy_event_cls(query_entered, state, orig_event)
+    )
+    monkeypatch.setattr("fused_engine.api.routers.projects_query.threading.Thread", _make_spy_thread_cls(state))
+    monkeypatch.setattr("fused_engine.api.routers.projects_query.fetch_arrow_page", _blocking_page)
+    return state
+
+
+@pytest.mark.asyncio
+async def test_projects_query_execute_watchdog_and_timing(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify duration_ms precision/subtraction and watchdog loop/daemon/join/wait behavior without sleeps."""
+    from types import SimpleNamespace
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            "fused_engine.api.routers.projects_query.time",
+            SimpleNamespace(perf_counter=iter([10.0, 25.123456]).__next__),
+        )
+        r_ok = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS v"})
+    assert r_ok.status_code == 200
+    assert r_ok.json()["duration_ms"] == 15123.46
+
+    spy = _install_watchdog_spies(temp_project_store, monkeypatch)
+    r_to = await client.post("/api/v1/queries/execute", json={"sql": "SELECT 1 AS v", "timeout_s": 1.0})
+    assert r_to.status_code == 400
+    assert "timed out" in r_to.json()["detail"]
+    assert spy["interrupts"] >= 2
+    assert spy["wait_calls"][0] == 1.0
+    assert 0.01 in spy["wait_calls"]
+    assert spy["daemons"] == [True]
+    assert spy["joins"] == [0.05]
+
+
+@pytest.mark.asyncio
+async def test_projects_query_dataset_not_found_and_canonical_dispatch(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify unknown dataset 404 remediation lists all presets, canonical dispatch, config keys, and stage updates."""
+    import fused_engine.api.routers.projects_query.presets as presets_mod
+
+    r_404 = await client.post("/api/v1/projects/datasets/nonexistent_ds/load")
+    assert r_404.status_code == 404
+    remediation = r_404.json()["remediation"]
+    for ds_id in (
+        "fake_1000",
+        "febrl3",
+        "febrl3_link_and_dedupe",
+        "febrl4",
+        "historical_50k",
+        "transactions_origin_destination",
+    ):
+        assert ds_id in remediation
+
+    res_dir = tmp_path / "res_bundle"
+    res_dir.mkdir()
+    _write_preset_parquets(res_dir)
+    temp_project_store.update_config(
+        lambda c: c.update({"sources": [{"name": "other_src", "truth_col": "keep_truth"}]})
+    )
+    temp_project_store.mark_stage_done("training")
+
+    with (
+        patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir),
+        patch("fused_engine.profile.submit_profile_job", return_value="jp_std"),
+    ):
+        r_fake = await client.post("/api/v1/projects/datasets/fake_1000/load")
+        assert r_fake.status_code == 200
+        assert r_fake.json()["row_count"] == 2
+        cfg = temp_project_store.read_config()
+        by_src = {s["name"]: s for s in cfg["sources"]}
+        assert by_src["other_src"]["truth_col"] == "keep_truth"
+        assert by_src["fake_1000"]["truth_col"] == "cluster"
+        assert by_src["fake_1000"]["file_path"] != "sources/fake_1000.parquet"
+        for k in (
+            "link_mode",
+            "semantic_types",
+            "macros",
+            "blocking",
+            "comparisons",
+            "training_rules",
+            "deterministic_matching_rules",
+            "deterministic_recall",
+        ):
+            assert cfg.get(k)
+        stages = temp_project_store.get_stage_state()
+        assert stages["training"]["status"] == "stale"
+        assert (stages["normalize"]["status"], stages["blocking"]["status"], stages["comparisons"]["status"]) == (
+            "done",
+            "done",
+            "done",
+        )
+        assert temp_project_store.get_duckdb_connection().execute("SELECT COUNT(*) FROM norm_fake_1000").fetchone() == (
+            2,
+        )
+
+        r_hist = await client.post("/api/v1/projects/datasets/historical_50k/load")
+        assert r_hist.status_code == 200
+        assert (r_hist.json()["sources"], r_hist.json()["row_count"]) == (["historical_50k"], 2)
+        hist_src = next(s for s in temp_project_store.read_config()["sources"] if s["name"] == "historical_50k")
+        assert hist_src["file_path"] != "sources/historical_50k.parquet"
+
+        monkeypatch.setitem(
+            presets_mod._CANONICAL_DATASET_IDS, "febrl3_link_and_dedupe", "".join(list("febrl3_link_and_dedupe"))
+        )
+        r_febrl = await client.post("/api/v1/projects/datasets/febrl3_link_and_dedupe/load")
+        assert r_febrl.status_code == 200
+        assert r_febrl.json()["sources"] == ["febrl3_a", "febrl3_b"]
+        feb_src = next(s for s in temp_project_store.read_config()["sources"] if s["name"] == "febrl3_a")
+        assert feb_src["file_path"] == "sources/febrl3_a.parquet"
+
+
+@pytest.mark.asyncio
+async def test_presets_store_lock_force_orphan_and_fallback_hex_dir(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify force=True job cancellation, prev-close before rmtree, ignore_errors=True, and 6-hex fallback dir."""
+    import re
+    import shutil
+
+    del temp_project_store
+    data_dir, res_dir = tmp_path / "data_force", tmp_path / "res_force"
+    res_dir.mkdir()
+    _write_preset_parquets(res_dir)
+    monkeypatch.setenv("FUSED_DATA_DIR", str(data_dir))
+    custom_dir = tmp_path / "custom_force_dir"
+
+    try:
+        with (
+            patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir),
+            patch("fused_engine.profile.submit_profile_job", return_value="jp_force"),
+            patch("fused_engine.api.routers.projects_crud.job_manager.has_store_jobs", return_value=True),
+            patch("fused_engine.api.routers.projects_crud.job_manager.cancel_store_jobs", return_value=True),
+        ):
+            r_custom = await client.post("/api/v1/projects/datasets/fake_1000/load", json={"path": str(custom_dir)})
+            assert r_custom.status_code == 200
+
+            r_def = await client.post("/api/v1/projects/datasets/fake_1000/load", json={"create_or_switch": True})
+            assert r_def.status_code == 200
+            default_dir = Path(r_def.json()["path"])
+            prev_store = get_optional_store()
+            assert prev_store is not None
+
+            orphan = data_dir / "presets" / "preset_fake_1000_abcdef"
+            orphan.mkdir(parents=True, exist_ok=True)
+            seen_rmtree: list[tuple[Path, bool, bool]] = []
+            real_rmtree = shutil.rmtree
+
+            def _locked_rmtree(path: Any, ignore_errors: bool = False, *_a: Any, **_kw: Any) -> None:
+                p = Path(path)
+                seen_rmtree.append((p.resolve(), ignore_errors, prev_store.is_closed))
+                if not ignore_errors:
+                    raise PermissionError("locked")
+                if p.resolve() == orphan.resolve():
+                    real_rmtree(p, ignore_errors=True)
+
+            monkeypatch.setattr("fused_engine.api.routers.projects_query.presets.shutil.rmtree", _locked_rmtree)
+            r_fallback = await client.post("/api/v1/projects/datasets/fake_1000/load", json={"create_or_switch": True})
+            assert r_fallback.status_code == 200
+            fb_path = Path(r_fallback.json()["path"])
+            assert fb_path.parent.resolve() == (data_dir / "presets").resolve()
+            assert re.fullmatch(r"preset_fake_1000_[0-9a-f]{6}", fb_path.name)
+            assert any(p == default_dir.resolve() and ign and closed for p, ign, closed in seen_rmtree)
+            assert any(p == orphan.resolve() and ign for p, ign, _ in seen_rmtree)
+    finally:
+        if (cur := get_optional_store()) is not None:
+            set_active_store(None)
+            cur.close()
+
+
+@pytest.mark.asyncio
+async def test_presets_febrl3_split_parity_and_temp_cleanup(
+    client: AsyncClient,
+    temp_project_store: ProjectStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Verify febrl3 parity split (u1/u3 vs u2/u4), store.temp_dir usage, nested temp mkdir, and cleanup."""
+    import logging
+    import tempfile
+
+    from fused_engine.ingest import IngestPipeline
+
+    res_dir = tmp_path / "res_febrl_split"
+    res_dir.mkdir()
+    _write_preset_parquets(res_dir)
+    ingested_parents: list[Path] = []
+    orig_ingest = IngestPipeline.ingest_source
+
+    def _spy_ingest(self: IngestPipeline, source_name: str, file_path: Any, **kwargs: Any) -> Any:
+        ingested_parents.append(Path(file_path).parent.resolve())
+        return orig_ingest(self, source_name=source_name, file_path=file_path, **kwargs)
+
+    with (
+        patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir),
+        patch("fused_engine.profile.submit_profile_job", return_value="jp_split"),
+        monkeypatch.context() as mp,
+    ):
+        mp.setattr(IngestPipeline, "ingest_source", _spy_ingest)
+        r_load = await client.post("/api/v1/projects/datasets/febrl3_link_and_dedupe/load")
+    assert r_load.status_code == 200
+    assert ingested_parents == [temp_project_store.temp_dir.resolve(), temp_project_store.temp_dir.resolve()]
+    assert list(temp_project_store.temp_dir.glob("febrl3_*.parquet")) == []
+
+    r_a = await client.post(
+        "/api/v1/grid/query", json={"table_name": "src_febrl3_a", "sort_col": "unique_id", "sort_dir": "asc"}
+    )
+    r_b = await client.post(
+        "/api/v1/grid/query", json={"table_name": "src_febrl3_b", "sort_col": "unique_id", "sort_dir": "asc"}
+    )
+    assert [row["unique_id"] for row in r_a.json()["rows"]] == ["u1", "u3"]
+    assert [row["unique_id"] for row in r_b.json()["rows"]] == ["u2", "u4"]
+
+    mem_store = ProjectStore(":memory:", in_memory=True)
+    mem_store.initialize_layout("MemNestedTmp")
+    set_active_store(mem_store)
+    try:
+        nested_tmp = tmp_path / "missing_parent" / "sub_tmp"
+        with (
+            patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir),
+            patch("fused_engine.profile.submit_profile_job", return_value="jp_mem"),
+            monkeypatch.context() as mp,
+        ):
+            mp.setattr(tempfile, "gettempdir", lambda: str(nested_tmp))
+            assert (await client.post("/api/v1/projects/datasets/febrl3_link_and_dedupe/load")).status_code == 200
+        assert nested_tmp.is_dir()
+
+        import duckdb
+
+        (res_dir / "febrl3.parquet").write_text("not a parquet file", encoding="utf-8")
+        with (
+            caplog.at_level(logging.ERROR, logger="fused_engine.app"),
+            patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir),
+        ):
+            r_corrupt = await client.post("/api/v1/projects/datasets/febrl3_link_and_dedupe/load")
+        assert r_corrupt.status_code == 500
+        assert any(rec.exc_info and isinstance(rec.exc_info[1], duckdb.InvalidInputException) for rec in caplog.records)
+    finally:
+        set_active_store(temp_project_store)
+        mem_store.close()
+
+
+@pytest.mark.asyncio
+async def test_presets_norm_failure_logging_and_stage_isolation(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Verify norm failure logs exc_info, omits normalize from done stages, and preserves stages when ingest fails."""
+    import logging
+
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    import fused_engine.api.routers.projects_query.presets as presets_mod
+    import fused_engine.presets as presets_cfg_mod
+
+    assert presets_mod._materialize_preset_norm_tables(temp_project_store, [], {"macros": []}) is False
+
+    res_dir = tmp_path / "res_bad_norm"
+    res_dir.mkdir()
+    pq.write_table(pa.table({"unique_id": ["1", "2"], "cluster": ["c1", "c2"]}), res_dir / "fake_1000.parquet")
+
+    with (
+        caplog.at_level(logging.DEBUG, logger="fused_engine.api.routers.projects_query.presets"),
+        patch("fused_engine.api.routers.projects_query.resolve_resources_dir", return_value=res_dir),
+        patch("fused_engine.normalize.materialize_source_norm", side_effect=RuntimeError("norm boom")),
+        patch("fused_engine.profile.submit_profile_job", return_value="jp_bad_norm"),
+    ):
+        r_load = await client.post("/api/v1/projects/datasets/fake_1000/load")
+    assert r_load.status_code == 200
+    stages = temp_project_store.get_stage_state()
+    assert stages["normalize"]["status"] != "done"
+    assert (stages["blocking"]["status"], stages["comparisons"]["status"]) == ("done", "done")
+    assert any(
+        "Failed to materialize normalized table" in rec.message and rec.exc_info is not None for rec in caplog.records
+    )
+
+    temp_project_store.mark_stage_done("training")
+    orig_mark = temp_project_store.mark_stage_done
+
+    def _fail_ingest_mark(stage: Any, *, invalidate_downstream: bool = False, reason: str | None = None) -> Any:
+        if stage == "ingest":
+            raise RuntimeError("ingest mark failed")
+        return orig_mark(stage, invalidate_downstream=invalidate_downstream, reason=reason)
+
+    with (
+        patch.object(temp_project_store, "mark_stage_done", side_effect=_fail_ingest_mark),
+        patch("fused_engine.profile.submit_profile_job", return_value="jp_iso"),
+    ):
+        presets_mod._finalize_preset_stages(
+            temp_project_store, "fake_1000", ["fake_1000"], presets_cfg_mod._PRESET_CONFIGS["fake_1000"]
+        )
+    assert temp_project_store.get_stage_state()["training"]["status"] == "done"
