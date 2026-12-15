@@ -3,7 +3,7 @@
     Signs and verifies Windows Authenticode signatures (RFC 3161 SHA-256) for FUSE release artifacts.
 .DESCRIPTION
     Supports Azure Trusted Signing (AZURE_SIGNING_ENDPOINT, AZURE_SIGNING_ACCOUNT, AZURE_SIGNING_PROFILE)
-    and PFX / certificate-store SignPath signing (FUSE_SIGNING_PFX_PATH or FUSE_SIGNING_CERT_THUMBPRINT).
+    and PFX / certificate-store signing (FUSE_SIGNING_PFX_PATH or FUSE_SIGNING_CERT_THUMBPRINT).
     When no credentials are configured and -RequireSignature is not set, exits 0 with a [DRY-RUN] notice.
 #>
 [CmdletBinding()]
