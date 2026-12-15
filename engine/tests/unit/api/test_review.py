@@ -4257,7 +4257,7 @@ def test_review_tickets_store_defaults_and_cross_project_purge(monkeypatch: pyte
 
     tp_a, _ = ts_purge.issue_ticket_with_nonce("pa", ttl_seconds=50.0, project_key="a")
     tp_b, _ = ts_purge.issue_ticket_with_nonce("pb", ttl_seconds=50.0, project_key="b")
-    assert ts_purge.validate_and_consume(tp_a, project_key="b") is None
+    assert ts_purge.validate_and_consume(tp_a, project_key="a") is None
     assert ts_purge.validate_and_consume(tp_b, project_key=None) is None
 
 
@@ -4535,12 +4535,13 @@ async def test_review_tickets_candidate_parquets_ordering_and_seed_pairs(
         con.execute(f"DROP TABLE {tbl}")
     con.execute(
         "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
-        "INSERT INTO scored_pairs VALUES ('default','x:1','default','y:2',3.5)"
+        "INSERT INTO scored_pairs VALUES ('default','x:a:b','default','y:c',3.5)"
     )
-    _, pg_seed = await _fetch_slt_page(client, {"record_id": "x:1:y:2", "scores_visible": True})
+    _, pg_seed = await _fetch_slt_page(client, {"record_id": "x:a:b:y:c", "scores_visible": True})
     seed_rows = _non_self_slt_rows(_parse_slt_html(pg_seed.text)[0])
     assert len(seed_rows) == 1
     assert seed_rows[0]["match_weight"] == pytest.approx(3.5)
+    assert seed_rows[0]["unique_id_l"] == "x:a:b"
 
 
 @pytest.mark.asyncio
@@ -5008,7 +5009,7 @@ async def test_review_tickets_remaining_boundary_survivors(
     con = temp_project_store.get_duckdb_connection()
     con.execute(
         "CREATE TABLE src_alpha (unique_id VARCHAR, fn VARCHAR); "
-        "INSERT INTO src_alpha VALUES ('1','AlphaOne'),('2','AlphaTwo'),('alpha:4','AlphaFour'),('alpha:bar','AlphaBar')"
+        "INSERT INTO src_alpha VALUES ('1','AlphaOne'),('2','AlphaTwo'),('9','AlphaNine'),('alpha:4','AlphaFour'),('alpha:bar','AlphaBar')"
     )
     con.execute(
         "CREATE TABLE src_zeta (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_zeta VALUES ('3','ZetaThree'),('9','ZetaNine')"
@@ -5016,11 +5017,11 @@ async def test_review_tickets_remaining_boundary_survivors(
     con.execute(
         "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
         "INSERT INTO scored_pairs VALUES "
-        "('src_alpha','alpha:1','DEFAULT','2',5.0),('zeta','3','alpha','1',7.2),('alpha','3','zeta','9',9.9),('alpha','5','zeta','9',9.9),('alpha','4','zeta','9',6.5)"
+        "('src_alpha','alpha:1','DEFAULT','2',5.0),('zeta','3','alpha','1',7.2),('alpha','3','alpha','9',9.9),('alpha','5','zeta','9',9.9),('alpha','4','zeta','9',6.5)"
     )
     con.execute(
         "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
-        "INSERT INTO clusters_v1 VALUES ('cz','3','zeta'),('cz','1','alpha'),('cz','9','zeta')"
+        "INSERT INTO clusters_v1 VALUES ('cz','3','zeta'),('cz','1','alpha'),('cz','9','zeta'),('ca','3','alpha'),('ca','9','alpha'),('cn','zeta:3','alpha'),('cn','1','alpha')"
     )
     temp_project_store.write_config(
         {
@@ -5037,12 +5038,20 @@ async def test_review_tickets_remaining_boundary_survivors(
         s.add_all(
             [
                 BridgeResolution(
-                    id="br_cmp",
+                    id="br_00",
                     incremental_job_id="j_z",
                     uid="3",
                     src="zeta",
-                    candidate_cluster_ids_json=["cz"],
+                    candidate_cluster_ids_json=["ca"],
                     status="completed",
+                ),
+                BridgeResolution(
+                    id="br_01",
+                    incremental_job_id="j_z",
+                    uid="3",
+                    src="zeta",
+                    candidate_cluster_ids_json=["ca"],
+                    status="pending",
                 ),
                 BridgeResolution(
                     id="br_z",
@@ -5057,7 +5066,15 @@ async def test_review_tickets_remaining_boundary_survivors(
                     incremental_job_id="j_z",
                     uid="3",
                     src="alpha",
-                    candidate_cluster_ids_json=["cz"],
+                    candidate_cluster_ids_json=["ca"],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_nstrip",
+                    incremental_job_id="j_z",
+                    uid="zeta:3",
+                    src="alpha",
+                    candidate_cluster_ids_json=["cn"],
                     status="pending",
                 ),
                 BridgeResolution(
@@ -5076,15 +5093,18 @@ async def test_review_tickets_remaining_boundary_survivors(
     az_row = _non_self_slt_rows(_parse_slt_html(pg_az.text)[0])[0]
     assert {az_row["fn_l"], az_row["fn_r"]} == {"AlphaOne", "AlphaTwo"}
 
-    _, pg_bz = await _fetch_slt_page(client, {"bridge_id": "br_z", "queue_source": "bridge"})
+    _, pg_bz = await _fetch_slt_page(client, {"bridge_id": "br_z", "record_id": "zeta:3", "queue_source": "bridge"})
     bz_rows = _non_self_slt_rows(_parse_slt_html(pg_bz.text)[0])
     assert len(bz_rows) == 1
     assert {bz_rows[0]["fn_l"], bz_rows[0]["fn_r"]} == {"ZetaThree", "AlphaOne"}
 
-    _, pg_ba = await _fetch_slt_page(client, {"record_id": "alpha:3", "queue_source": "bridge"})
+    _, pg_ba = await _fetch_slt_page(client, {"bridge_id": "br_a", "queue_source": "bridge"})
     ba_rows = _non_self_slt_rows(_parse_slt_html(pg_ba.text)[0])
     assert len(ba_rows) == 1
-    assert {ba_rows[0]["fn_l"], ba_rows[0]["fn_r"]} == {"ZetaThree", "ZetaNine"}
+    assert {ba_rows[0]["fn_l"], ba_rows[0]["fn_r"]} == {"ZetaThree", "AlphaNine"}
+
+    _, pg_ns = await _fetch_slt_page(client, {"bridge_id": "br_nstrip", "queue_source": "bridge"})
+    assert len(_non_self_slt_rows(_parse_slt_html(pg_ns.text)[0])) == 1
 
     _, pg_bd = await _fetch_slt_page(client, {"bridge_id": "br_d", "queue_source": "bridge"})
     bd_rows = _non_self_slt_rows(_parse_slt_html(pg_bd.text)[0])
@@ -5103,12 +5123,12 @@ async def test_review_tickets_remaining_boundary_survivors(
     pq.write_table(
         pa.table(
             {
-                "anchor_uid": ["alpha:1", "alpha:1"],
-                "source_dataset_l": ["zeta", "default"],
-                "unique_id_l": ["0", "1"],
-                "source_dataset_r": ["zeta", "zeta"],
-                "unique_id_r": ["9", "99"],
-                "match_weight": [99.0, 5.0],
+                "anchor_uid": ["alpha:1", "alpha:1", "alpha:1"],
+                "source_dataset_l": ["alpha", "zeta", "default"],
+                "unique_id_l": ["0", "1", "1"],
+                "source_dataset_r": ["zeta", "zeta", "zeta"],
+                "unique_id_r": ["9", "9", "99"],
+                "match_weight": [99.0, 98.0, 5.0],
             }
         ),
         rdir / "round_rr_anc_only_candidates.parquet",
@@ -5177,3 +5197,23 @@ async def test_review_tickets_upper_id_col_and_z_uid(client: AsyncClient, temp_p
         s.commit()
     _, pg_id = await _fetch_slt_page(client, {"record_id": "1:2"})
     assert _parse_slt_html(pg_id.text)[1]["unique_id_column_name"] == "ID_COL"
+
+    con.execute("DROP TABLE src_upper; DROP TABLE scored_pairs")
+    con.execute("CREATE TABLE src_a (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_a VALUES ('1','A1')")
+    con.execute("CREATE TABLE src_b (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_b VALUES ('2','B2')")
+    con.execute("CREATE TABLE src_c (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_c VALUES ('3','C3')")
+    con.execute(
+        "CREATE TABLE scored_pairs (src_l VARCHAR, unique_id_l VARCHAR, src_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('a','1','b','2',4.0)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "a"}, {"name": "b"}, {"name": "c"}],
+            "comparisons": [_slt_exact_comp("fn")],
+        }
+    )
+    _, pg_3s = await _fetch_slt_page(client, {"record_id": "a:1:b:2"})
+    row_3s = _non_self_slt_rows(_parse_slt_html(pg_3s.text)[0])[0]
+    assert {row_3s["fn_l"], row_3s["fn_r"]} == {"A1", "B2"}
