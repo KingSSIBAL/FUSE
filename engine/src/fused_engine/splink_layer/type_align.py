@@ -120,8 +120,6 @@ def _sanitize_null_type(ctype: str) -> str:
 def _array_dim_suffix(sfx1: str, sfx2: str) -> str | None:
     if not sfx1 and not sfx2:
         return ""
-    if not sfx1 or not sfx2:
-        return None
     d1, d2 = _ARRAY_TOK_RE.findall(sfx1), _ARRAY_TOK_RE.findall(sfx2)
     if len(d1) != len(d2):
         return None
@@ -397,7 +395,7 @@ def prepare_widened_multisource_views(
     if overrides and uid_col and pk_type is not None:
         uid_low = uid_col.lower()
         union_cols[uid_low] = (union_cols[uid_low][0] if uid_low in union_cols else uid_col, pk_type)
-    tok = uuid.uuid4().hex[:8]
+    tok = uuid.uuid4().hex
     out: dict[str, str] = {}
     created_by_act: dict[tuple[str, tuple[str, str, str] | None], str] = {}
     for i, (k, act) in enumerate(resolved.items()):

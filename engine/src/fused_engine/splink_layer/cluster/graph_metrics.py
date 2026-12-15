@@ -34,7 +34,7 @@ def _read_splink_gm_outputs(
     dens: dict[Any, float],
     bridges: list[tuple[Any, Any]],
     *,
-    include_cluster_density: bool = True,
+    include_cluster_density: bool,
 ) -> None:
     chunk_sz = _fetch_chunk_size()
     if include_cluster_density:
@@ -124,7 +124,7 @@ def _fill_uncovered_density(con: _Con, cstats: str, sel_t: str | None, dens: dic
 
 
 def _select_gm_candidate_clusters(con: _Con, cstats: str, cand_edges: int, drop_tbls: list[str]) -> str:
-    sel_t = f"_fused_gm_sel_{uuid.uuid4().hex[:8]}"
+    sel_t = f"_fused_gm_sel_{uuid.uuid4().hex}"
     drop_tbls.append(sel_t)
     max_nc = int(_pkg_attr("GM_MAX_NON_CLIQUE_EDGES", GM_MAX_NON_CLIQUE_EDGES))
     if cand_edges > max_nc:
@@ -158,7 +158,7 @@ def _run_splink_gm_batch(
     dens: dict[Any, float],
     bridges: list[tuple[Any, Any]],
 ) -> None:
-    tok = uuid.uuid4().hex[:8]
+    tok = uuid.uuid4().hex
     b_ids, b_cs, b_es = f"_fused_gm_bids_{tok}", f"_fused_gm_bcs_{tok}", f"_fused_gm_bes_{tok}"
     cs_q, es_q = escape_identifier(cs), escape_identifier(es)
     cs_cols = _cols_sql(con, cs_q)
@@ -217,7 +217,7 @@ def _execute_gm_batches(
         batches.append(cur_cids)
     if len(batches) == 1 and all_covered:
         es_q = escape_identifier(es)
-        es_clean = f"_fused_gm_es_clean_{uuid.uuid4().hex[:8]}"
+        es_clean = f"_fused_gm_es_clean_{uuid.uuid4().hex}"
         con.execute(
             f'CREATE OR REPLACE TEMP VIEW "{es_clean}" AS SELECT {_cols_sql(con, es_q, exclude={"__gm_cid"})} FROM {es_q}'  # noqa: S608
         )

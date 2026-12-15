@@ -56,7 +56,7 @@ def _sbl_score_exprs(ec: set[str], threshold_match_weight: float | None = None) 
     return "0.0::DOUBLE", "0.5::DOUBLE", thr_sql
 
 
-def _sbl_mode_clauses(ties: str, seed: int = 42) -> tuple[str, str, str]:
+def _sbl_mode_clauses(ties: str, seed: int) -> tuple[str, str, str]:
     if ties == "drop":
         valid_sql = (
             "CREATE OR REPLACE TEMP TABLE _fused_sbl_valid AS "
@@ -123,8 +123,8 @@ def _resolve_sbl_sources(
     e_ur: str,
     *,
     hs: bool,
-    is_single_dedupe: bool = False,
-    node_has_src: bool = False,
+    is_single_dedupe: bool,
+    node_has_src: bool,
 ) -> tuple[list[str], str]:
     if is_single_dedupe:
         return [], ""
@@ -163,10 +163,10 @@ def _prepare_sbl_tables(
     e_ur: str,
     ties: str,
     ec: set[str],
-    seed: int = 42,
+    seed: int,
     *,
     src_sql: str = "",
-    build_edges: bool = True,
+    build_edges: bool,
     threshold_match_weight: float | None = None,
 ) -> str:
     w_expr, p_expr, score_where = _sbl_score_exprs(ec, threshold_match_weight)
