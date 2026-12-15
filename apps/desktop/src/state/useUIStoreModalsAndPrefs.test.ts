@@ -325,4 +325,50 @@ describe('applyDocumentZoom root font-size scaling', () => {
     expect(rootStyle.zoom).toBe('');
     expect(rootStyle.fontSize).toBe('');
   });
+
+  it('initializes defaults, zoom, and columnUtils registrations on fresh module import', async () => {
+    const origScreen = Object.getOwnPropertyDescriptor(window, 'screen');
+    const origDpr = Object.getOwnPropertyDescriptor(window, 'devicePixelRatio');
+    const origInnerW = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    Object.defineProperty(window, 'screen', { value: { width: 1366, height: 768 }, configurable: true });
+    Object.defineProperty(window, 'devicePixelRatio', { value: 1.25, configurable: true });
+    Object.defineProperty(window, 'innerWidth', { value: 1093, configurable: true });
+
+    try {
+      vi.resetModules();
+      const { useUIStore: freshUI } = await import('./useUIStore');
+      const { markDownstreamStale: freshMarkStale, getRegisteredProjectId: freshGetProjId } = await import(
+        '@/lib/columnUtils'
+      );
+
+      expect(freshUI.getState().commandPaletteOpen).toBe(false);
+      expect(freshUI.getState().sidebarCollapsed).toBe(false);
+      expect(document.documentElement.style.fontSize).toBe('85%');
+      expect(freshGetProjId()).toBeNull();
+
+      freshUI.getState().setSelectedProject('proj_fresh', {
+        id: 'proj_fresh',
+        name: 'Fresh',
+        path: 'C:/fresh',
+        linkMode: 'dedupe_only',
+        activeModelVersion: 1,
+        isModelApplied: true,
+        hasSources: true,
+        isProfiled: true,
+        isNormalized: true,
+        hasModel: true,
+        hasPredictions: true,
+        hasClusters: true,
+        labelCount: 0,
+      });
+      expect(freshGetProjId()).toBe('proj_fresh');
+      freshMarkStale('blocking', 'Fresh edit');
+      expect(freshUI.getState().stageStatuses.matching.status).toBe('stale');
+    } finally {
+      vi.resetModules();
+      if (origScreen) Object.defineProperty(window, 'screen', origScreen);
+      if (origDpr) Object.defineProperty(window, 'devicePixelRatio', origDpr);
+      if (origInnerW) Object.defineProperty(window, 'innerWidth', origInnerW);
+    }
+  });
 });

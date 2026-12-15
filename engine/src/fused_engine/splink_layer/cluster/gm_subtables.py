@@ -119,17 +119,12 @@ def _finalize_gm_subtables(
 
 
 def _prepare_gm_single_pass(
-    con: _Con,
-    clusters_table: str,
-    edges_table: str,
-    hairball_node_cutoff: int = 500,
-    *,
-    include_cluster_density: bool = True,
+    con: _Con, clusters_table: str, edges_table: str, hairball_node_cutoff: int, *, include_cluster_density: bool
 ) -> tuple[str, str, str | None, dict[Any, float], list[str]]:
     hb_limit = max(1, int(hairball_node_cutoff))
     hb_edge_limit = max(5000, hb_limit * 10)
     ct_q, et_q = escape_identifier(clusters_table), escape_identifier(edges_table)
-    tok = uuid.uuid4().hex[:8]
+    tok = uuid.uuid4().hex
     hn_t = f"_fused_gm_hn_{tok}"
     drops: list[str] = []
     hb_cids, hb_dens = list[str](), dict[Any, float]()
@@ -186,7 +181,7 @@ def _adapt_gm_subtables(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tu
         uid_e = qualify_uid_sql(c_node, "source_dataset") if use_src else escape_identifier(c_node)
         base_cs = _cols_sql(con, cs_q, exclude={"unique_id"})
         cs_sel = f"{base_cs}, {uid_e} AS unique_id" if base_cs else f"{uid_e} AS unique_id"
-        cs_adapt = f"_fused_gm_cs_adapt_{uuid.uuid4().hex[:8]}"
+        cs_adapt = f"_fused_gm_cs_adapt_{uuid.uuid4().hex}"
         con.execute(f'CREATE OR REPLACE TEMP VIEW "{cs_adapt}" AS SELECT {cs_sel} FROM {cs_q}')  # noqa: S608
         cs = cs_adapt
         drop_tbls.append(cs_adapt)
@@ -219,7 +214,7 @@ def _adapt_gm_subtables(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tu
             )
         base_es = _cols_sql(con, es_q, exclude=excl_es)
         es_sel = ", ".join([base_es, *es_extra]) if base_es else ", ".join(es_extra)
-        es_adapt = f"_fused_gm_es_adapt_{uuid.uuid4().hex[:8]}"
+        es_adapt = f"_fused_gm_es_adapt_{uuid.uuid4().hex}"
         con.execute(f'CREATE OR REPLACE TEMP VIEW "{es_adapt}" AS SELECT {es_sel} FROM {es_q}')  # noqa: S608
         es = es_adapt
         drop_tbls.append(es_adapt)

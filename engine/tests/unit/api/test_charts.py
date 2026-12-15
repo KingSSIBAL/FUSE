@@ -1662,3 +1662,196 @@ def test_linker_chart_in_memory_cache_and_uid_fallback() -> None:
             assert spy_ml.call_args.kwargs["settings"]["unique_id_column_name"] == "unique_id"
             assert spy_mmat.call_args.kwargs["cache_dir"] is None
             assert spy_drop.call_args.kwargs["force"] is True
+
+
+def test_splink_charts_settings_accuracy_completeness_and_profile_edge_cases(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Kill charts.py mutants in settings _dummy schema, accuracy dispatch, __row stripping, empty/error profile, and mwh validation."""
+    from fused_engine.splink_layer.charts import (
+        build_splink_accuracy_chart_from_records,
+        generate_charts_for_settings,
+        generate_splink_completeness_chart,
+        generate_splink_match_weights_histogram,
+        generate_splink_profile_column_chart,
+    )
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    con = ephemeral_duckdb_con
+    comp = {
+        "output_column_name": "name",
+        "comparison_levels": [
+            {"sql_condition": '"name_l" = "name_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    dummy_cols: list[str] = []
+
+    def _spy_gen_linker(c: Any, tbl: Any, settings: dict[str, Any], *a: Any, **kw: Any) -> object:
+        dummy_cols.extend(str(r[0]) for r in c.execute("DESCRIBE _dummy").fetchall())
+        return create_splink_linker(c, tbl, settings, *a, **kw)
+
+    with patch("fused_engine.splink_layer.charts.create_splink_linker", side_effect=_spy_gen_linker) as spy_gl:
+        generate_charts_for_settings(
+            {"link_type": "dedupe_only", "unique_id_column_name": "custom_pk", "comparisons": [comp]}
+        )
+    assert dummy_cols[0] == "custom_pk"
+    assert spy_gl.call_args.kwargs["validate_settings"] is False
+
+    recs = [
+        {
+            "truth_threshold": 0.0,
+            "match_weight": 0.0,
+            "precision": 0.5,
+            "recall": 0.5,
+            "specificity": 0.5,
+            "npv": 0.5,
+            "accuracy": 0.5,
+            "f1": 0.5,
+            "tp": 1,
+            "tn": 1,
+            "fp": 1,
+            "fn": 1,
+        }
+    ]
+    thresh_spec = build_splink_accuracy_chart_from_records(recs, "0_threshold")
+    assert "Threshold Selection" in str(thresh_spec.get("title", ""))
+
+    con.execute(
+        "CREATE TABLE row_tbl (__row INT, unique_id VARCHAR, name VARCHAR); INSERT INTO row_tbl VALUES (0, '1', 'Ada')"
+    )
+    comp_spec = generate_splink_completeness_chart(con, ["row_tbl"])
+    assert "__row" not in {r.get("column_name") for r in comp_spec["data"]["values"]}
+
+    con.execute("CREATE TABLE empty_prof (unique_id VARCHAR, name VARCHAR)")
+    with pytest.raises(ValueError, match="is empty"):
+        generate_splink_profile_column_chart(con, "empty_prof", "name")
+
+    con.execute(
+        "CREATE TABLE err_prof (unique_id VARCHAR, name VARCHAR); "
+        "INSERT INTO err_prof VALUES ('1', 'x' || chr(10) || chr(10) || 'LINE 1: y')"
+    )
+    with pytest.raises(ValueError, match="Conversion Error") as exc_prof:
+        generate_splink_profile_column_chart(con, "err_prof", "CAST(concat('Error was: ', name) AS INT)")
+    assert "LINE 1:" not in str(exc_prof.value)
+
+    con.execute(
+        "CREATE TABLE sc_mwh (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO sc_mwh VALUES ('1', '2', 2.0)"
+    )
+    mwh_drops: list[tuple[tuple[Any, ...], bool | None]] = []
+    from fused_engine.splink_layer import predict as _pred_mod
+
+    orig_drop = vars(_pred_mod)["_c"].drop_sdfs
+
+    def _spy_drop(*args: Any, **kwargs: Any) -> Any:
+        mwh_drops.append((args, kwargs.get("force")))
+        return orig_drop(*args, **kwargs)
+
+    with (
+        patch("fused_engine.splink_layer.charts.create_splink_linker", wraps=create_splink_linker) as spy_mwh,
+        patch("fused_engine.splink_layer._compat.drop_sdfs", side_effect=_spy_drop),
+    ):
+        generate_splink_match_weights_histogram(con, "sc_mwh")
+    assert spy_mwh.call_args.kwargs["validate_settings"] is False
+    assert any(len(args) == 1 and frc is True for args, frc in mwh_drops)
+
+    for i in range(257):
+        con.execute(f"CREATE TEMP VIEW c257_{i} AS SELECT '1' AS unique_id")
+    t257 = [f"c257_{i}" for i in range(257)]
+    with patch("fused_engine.splink_layer.charts.splink_exploratory.completeness_chart", return_value={"mark": "bar"}):
+        assert generate_splink_completeness_chart(con, t257, display_names=[f"d{i}" for i in range(257)]) == {
+            "mark": "bar"
+        }
+
+
+def test_generate_unlinkables_chart_sampling_threshold_seed_and_guards(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Kill charts.py generate_unlinkables_chart max_rows, seed=42, max(1, ns), so.as_dict guard, and validate_settings=False mutants."""
+    from unittest.mock import MagicMock
+
+    from fused_engine.splink_layer.charts import generate_unlinkables_chart
+    from fused_engine.splink_layer.predict import create_splink_linker
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE u_small (unique_id VARCHAR, fn VARCHAR); INSERT INTO u_small VALUES ('1','a'),('2','b'),('3','c')"
+    )
+    con.execute(
+        "CREATE TABLE u_big AS SELECT i::VARCHAR AS unique_id, 'x' || (i % 5)::VARCHAR AS fn FROM range(1, 98) t(i)"
+    )
+    comp = {
+        "output_column_name": "fn",
+        "comparison_levels": [
+            {"sql_condition": '"fn_l" = "fn_r"', "m_probability": 0.9, "u_probability": 0.1},
+            {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+        ],
+    }
+    lnk = create_splink_linker(
+        con,
+        {"u_small": "u_small", "u_big": "u_big"},
+        {"link_type": "link_only", "comparisons": [comp]},
+        validate_settings=False,
+    )
+
+    sampled_ids: list[tuple[int, list[str]]] = []
+
+    def _spy_unl_linker(c: Any, tbls: dict[str, str], settings: dict[str, Any], *a: Any, **kw: Any) -> object:
+        s_cnt = int((c.execute(f"SELECT COUNT(*) FROM {tbls['u_small']}").fetchone() or (0,))[0])
+        b_ids = sorted(str(r[0]) for r in c.execute(f"SELECT unique_id FROM {tbls['u_big']}").fetchall())
+        sampled_ids.append((s_cnt, b_ids))
+        return create_splink_linker(c, tbls, settings, *a, **kw)
+
+    from fused_engine.splink_layer import predict as _pred_mod
+
+    orig_drop_u = vars(_pred_mod)["_c"].drop_sdfs
+    u_drops: list[tuple[int, bool | None]] = []
+
+    def _spy_u_drop(*args: Any, **kwargs: Any) -> Any:
+        u_drops.append((len(args), kwargs.get("force")))
+        return orig_drop_u(*args, **kwargs)
+
+    with (
+        patch("fused_engine.splink_layer.charts.create_splink_linker", side_effect=_spy_unl_linker) as spy_u,
+        patch("fused_engine.splink_layer._compat.drop_sdfs", side_effect=_spy_u_drop),
+    ):
+        generate_unlinkables_chart(lnk, max_rows=10)
+        generate_unlinkables_chart(lnk, max_rows=10, seed=42)
+        generate_unlinkables_chart(lnk, max_rows=10, seed=43)
+    assert sampled_ids[0][0] == 1
+    assert sampled_ids[0][1] == sampled_ids[1][1]
+    assert sampled_ids[0][1] != sampled_ids[2][1]
+    assert spy_u.call_args.kwargs["validate_settings"] is False
+    assert any(n_args == 2 and frc is True for n_args, frc in u_drops)
+
+    fake_slnk = MagicMock()
+    fake_slnk.evaluation.unlinkables_chart.return_value = {"mark": "bar"}
+    fake_slnk._input_tables_dict = {}
+    stub_lnk = type(
+        "StubLnk",
+        (),
+        {
+            "_db_api": lnk._db_api,
+            "_input_tables_dict": {
+                "u_small": lnk._input_tables_dict["u_small"],
+                "u_big": lnk._input_tables_dict["u_big"],
+            },
+            "_settings_obj": object(),
+        },
+    )()
+    with patch("fused_engine.splink_layer.charts.create_splink_linker", return_value=fake_slnk) as spy_stub:
+        generate_unlinkables_chart(cast("Any", stub_lnk), max_rows=10)
+    assert spy_stub.call_args.args[2] == {}
+
+    con.execute("CREATE TABLE u50k AS SELECT i::VARCHAR AS unique_id, 'a' AS fn FROM range(50000) t(i)")
+    lnk50 = create_splink_linker(
+        con, {"u50k": "u50k"}, {"link_type": "dedupe_only", "comparisons": [comp]}, validate_settings=False
+    )
+    cast("Any", lnk50).evaluation = MagicMock()
+    cast("Any", lnk50).evaluation.unlinkables_chart.return_value = {"mark": "point"}
+    with patch("fused_engine.splink_layer.charts.create_splink_linker", return_value=fake_slnk) as spy_50:
+        assert generate_unlinkables_chart(lnk50) == {"mark": "point"}
+        assert not spy_50.called
+        con.execute("INSERT INTO u50k VALUES ('50000', 'a')")
+        assert generate_unlinkables_chart(lnk50) == {"mark": "bar"}
+        assert spy_50.called

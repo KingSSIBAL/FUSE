@@ -41,7 +41,7 @@ def cluster_active_nodes_standalone(
     if not active_edges_table:
         _singletons(con, out_q, nid_q, all_n)
         return
-    tok = uuid.uuid4().hex[:8]
+    tok = uuid.uuid4().hex
     e_ns, a_nd = f"_fused_active_edges_{tok}", f"_fused_active_nodes_{tok}"
     eq, aq = escape_identifier(e_ns), escape_identifier(a_nd)
     aet_q, el_q, er_q = map(escape_identifier, (active_edges_table, el, er))

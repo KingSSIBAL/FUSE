@@ -3,7 +3,7 @@ import { markDownstreamStale, getRegisteredProjectId } from '@/lib/columnUtils';
 import { useJobProgressStore } from './useJobProgressStore';
 import { useJobStore } from './useJobStore';
 import { useReviewStore } from './useReviewStore';
-import { useUIStore, persistLinkModeChange } from './useUIStore';
+import { useUIStore, getProjectStateEpoch, persistLinkModeChange } from './useUIStore';
 
 function resetStores(): void {
   useJobProgressStore.getState().resetProgress();
@@ -62,7 +62,16 @@ describe('useUIStore: themePreference ("Follow Windows") & fitToScreenZoom adapt
       useUIStore.getState().setThemePreference('system');
       useUIStore.getState().resetUIStore();
       expect(useUIStore.getState().themePreference).toBe('system');
+      expect(schemeListeners).toHaveLength(1);
 
+      localStorage.setItem('fuse_theme', 'light');
+      useUIStore.getState().resetUIStore();
+      expect(useUIStore.getState().themePreference).toBe('light');
+      expect(useUIStore.getState().theme).toBe('light');
+      expect(schemeListeners).toHaveLength(0);
+
+      useUIStore.getState().setTheme('system');
+      expect(schemeListeners).toHaveLength(1);
       useUIStore.getState().setTheme('dark');
       expect(useUIStore.getState().themePreference).toBe('dark');
       expect(useUIStore.getState().theme).toBe('dark');
@@ -226,7 +235,19 @@ describe('useUIStore: project switching & focus mode resets', () => {
     ui.setActiveStage('review', 'rounds');
     ui.setFocusMode(true);
     ui.setPendingAction('predict');
+    ui.setIncrementalSession({
+      projectId: 'proj_a',
+      bridges: [],
+      stats: { newRecordsIngested: 1, directlyAttached: 1, newSingletons: 0, bridgeItemsQueued: 0 },
+      filePath: 'C:/inc.csv',
+      sourceName: 'src_inc',
+      modelVersion: 'v1',
+      userPickedModel: false,
+      hasRunStats: true,
+    });
+    expect(useUIStore.getState().incrementalSession?.sourceName).toBe('src_inc');
 
+    const epochBeforeSameSelect = getProjectStateEpoch();
     ui.setSelectedProject('proj_a', {
       id: 'proj_a',
       name: 'A renamed',
@@ -242,15 +263,22 @@ describe('useUIStore: project switching & focus mode resets', () => {
       hasClusters: true,
       labelCount: 1,
     });
+    expect(getProjectStateEpoch()).toBe(epochBeforeSameSelect);
     expect(useUIStore.getState().isFocusMode).toBe(true);
     expect(useUIStore.getState().pendingAction).toBe('predict');
     expect(useUIStore.getState().activeSubStep.review).toBe('rounds');
+    expect(useUIStore.getState().incrementalSession?.sourceName).toBe('src_inc');
+
+    ui.setActiveStage('review', 'queue');
+    expect(useUIStore.getState().isFocusMode).toBe(true);
 
     ui.setActiveStage('matching');
     expect(useUIStore.getState().isFocusMode).toBe(false);
 
     ui.setSelectedProject('proj_b');
+    expect(getProjectStateEpoch()).toBe(epochBeforeSameSelect + 1);
     expect(useUIStore.getState().pendingAction).toBeNull();
+    expect(useUIStore.getState().incrementalSession).toBeNull();
     expect(useUIStore.getState().activeSubStep).toEqual({
       projects: 'list',
       ingest: 'sources',
@@ -271,8 +299,9 @@ describe('useUIStore: single store write on system theme resetUIStore (PA2-A8-05
     vi.restoreAllMocks();
   });
 
-  it('commits a single Zustand state update when resetUIStore restores system theme preference', () => {
+  it('commits a single Zustand state update and increments projectStateEpoch when resetUIStore restores system theme preference', () => {
     localStorage.setItem('fuse_theme', 'system');
+    const epochBefore = getProjectStateEpoch();
     let updates = 0;
     const unsub = useUIStore.subscribe(() => {
       updates += 1;
@@ -280,6 +309,7 @@ describe('useUIStore: single store write on system theme resetUIStore (PA2-A8-05
     useUIStore.getState().resetUIStore();
     unsub();
     expect(updates).toBe(1);
+    expect(getProjectStateEpoch()).toBe(epochBefore + 1);
     expect(useUIStore.getState().themePreference).toBe('system');
   });
 });

@@ -241,7 +241,7 @@ def generate_splink_completeness_chart(
 ) -> _Rec:
     if not table_names:
         raise ValueError("At least one table name is required for completeness chart.")
-    raw, tok = getattr(con, "_raw", con), uuid.uuid4().hex[:8]
+    raw, tok = getattr(con, "_raw", con), uuid.uuid4().hex
     raw_names = list(display_names) if display_names else list(table_names)
     if len(raw_names) != len(table_names):
         raise ValueError("display_names must match table_names length.")
@@ -316,7 +316,7 @@ def generate_splink_profile_column_chart(
     bottom_n: int = 10,
     row_count: int | None = None,
 ) -> _Rec:
-    raw, tok = getattr(con, "_raw", con), uuid.uuid4().hex[:8]
+    raw, tok = getattr(con, "_raw", con), uuid.uuid4().hex
     esc_tbl = escape_identifier(table_name)
     tbl_cols = [str(r[0]) for r in raw.execute(f"DESCRIBE {esc_tbl}").fetchall()]
     target_expr = _resolve_profile_column_expr(tbl_cols, column)
@@ -361,7 +361,7 @@ def generate_splink_profile_column_chart(
 
 
 def generate_splink_match_weights_histogram(con: _Con, scored_sql: str) -> _Rec:
-    rs, mwh = scored_sql.strip(), f"_fused_mwh_pred_{uuid.uuid4().hex[:8]}"
+    rs, mwh = scored_sql.strip(), f"_fused_mwh_pred_{uuid.uuid4().hex}"
     te, mq, sdf = escape_identifier(unquote_identifier(rs)), escape_identifier(mwh), None
     sq = rs if rs.lower().startswith(("select", "with")) else f"SELECT match_weight FROM {te}"  # noqa: S608
     con.execute(

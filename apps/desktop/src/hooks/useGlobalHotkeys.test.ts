@@ -144,6 +144,9 @@ describe('useGlobalHotkeys stage switching & synthetic autofill guards', () => {
     expect(press({ key: '¡', code: 'Numpad2', altKey: true }).defaultPrevented).toBe(true);
     expect(useUIStore.getState().activeStage).toBe('matching');
 
+    expect(press({ key: 'Unidentified', code: '1Digit', altKey: true }).defaultPrevented).toBe(false);
+    expect(useUIStore.getState().activeStage).toBe('matching');
+
     expect(press({ key: '4', code: 'Digit4', ctrlKey: true, shiftKey: true }).defaultPrevented).toBe(false);
     expect(useUIStore.getState().activeStage).toBe('matching');
     unmount();

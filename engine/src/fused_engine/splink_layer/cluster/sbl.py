@@ -61,7 +61,7 @@ def _filter_global_tie_pairs(
 
 
 def _solve_bipartite_comp(
-    cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any, *, drop_ties: bool = False
+    cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any, *, drop_ties: bool
 ) -> list[tuple[str, str]]:
     if not cedges:
         return []
@@ -157,7 +157,7 @@ def _flush_bipartite_pairs(con: _Con, raw: Any, buf: list[tuple[str, str]], *, f
         cid = u if (first_is_cid or u <= v) else v
         uids.extend((u, v))
         cids.extend((cid, cid))
-    chunk_name = f"_fused_sbl_bchunk_{uuid.uuid4().hex[:8]}"
+    chunk_name = f"_fused_sbl_bchunk_{uuid.uuid4().hex}"
     raw.register(
         chunk_name,
         pa.table({"unique_id": pa.array(uids, type=pa.string()), "cluster_id": pa.array(cids, type=pa.string())}),
@@ -298,7 +298,7 @@ def _cluster_sbl_multisource_splink(
             f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}"  # noqa: S608
         )
         return
-    tok = uuid.uuid4().hex[:8]
+    tok = uuid.uuid4().hex
     api = DuckDBAPI(connection=raw)
     ns: Any = None
     es: Any = None
