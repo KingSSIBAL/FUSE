@@ -2055,3 +2055,176 @@ def test_predict_pool_flip_rate(ephemeral_duckdb_con: duckdb.DuckDBPyConnection)
     con.execute("CREATE TABLE curr_sc (pair_id UBIGINT, match_weight DOUBLE);")
     res = compute_pool_flip_rate(con, "'pool_sc'", "'curr_sc'", 0.0, 0.0)
     assert res == (0, 0.0)
+
+
+def test_tf_ast_extraction_tracing_and_view_resolution(tmp_path: Path) -> None:
+    """Kill AST parquet extraction, select tracing, multi-hop cast chain, CTE, and cycle mutants in tf.py."""
+    import sqlglot
+    from sqlglot import exp
+
+    extract_pq = splink_tf._extract_parquet_paths
+    rp_name = "".join(["read_", "parquet"])
+    assert extract_pq(exp.Anonymous(this=rp_name, expressions=[exp.Literal.string("a.parquet")])) == ["a.parquet"]
+    assert extract_pq(exp.Anonymous(this="read_csv", expressions=[exp.Literal.string("a.parquet")])) is None
+    assert extract_pq(exp.Anonymous(this="read_z", expressions=[exp.Literal.string("a.parquet")])) is None
+    assert extract_pq(
+        exp.ReadParquet(expressions=[exp.Literal.string("a.parquet"), exp.Literal.string("b.parquet")])
+    ) == ["a.parquet"]
+    assert (
+        extract_pq(exp.ReadParquet(this=exp.Anonymous(this="other_fn", expressions=[exp.Literal.string("a.parquet")])))
+        is None
+    )
+    assert (
+        extract_pq(
+            exp.ReadParquet(this=exp.Array(expressions=[exp.Literal.string("a.parquet"), exp.Literal.number(1)]))
+        )
+        is None
+    )
+    assert extract_pq(exp.ReadParquet(this=exp.Literal.number(7))) is None
+
+    sel_no_star = cast("exp.Select", sqlglot.parse_one("SELECT a, b FROM t", read="duckdb"))
+    assert splink_tf._trace_select_column(sel_no_star, "missing") == (None, None, False)
+    sel_star = cast("exp.Select", sqlglot.parse_one("SELECT *, a AS target FROM t", read="duckdb"))
+    assert splink_tf._trace_select_column(sel_star, "target") == ("a", None, True)
+    sel_tstar = cast("exp.Select", sqlglot.parse_one("SELECT t.*, b FROM t", read="duckdb"))
+    assert splink_tf._trace_select_column(sel_tstar, "other") == ("other", None, True)
+    assert splink_tf._parse_simple_view_select("CREATE VIEW v AS SELECT 1 UNION ALL SELECT 2") is None
+    assert splink_tf._step_parquet_view("CREATE VIEW v AS SELECT a FROM (SELECT a FROM t)", "a", []) == (
+        None,
+        None,
+        None,
+    )
+
+    pq_file = (tmp_path / "src.parquet").resolve()
+    pq.write_table(pa.table({"c0": ["a", None], "c1": [1, 2]}), pq_file)
+    views_cast = {
+        "v1": f"CREATE VIEW v1 AS SELECT CAST(c0 AS VARCHAR) AS c0 FROM read_parquet({sql_str(pq_file)})",
+        "v2": "CREATE VIEW v2 AS SELECT CAST(c0 AS INT) AS c0 FROM v1",
+        "v3": "CREATE VIEW v3 AS SELECT c0 FROM v2",
+        "v4": "CREATE VIEW v4 AS SELECT c0 FROM v3",
+        "v5": "CREATE VIEW v5 AS SELECT c0 FROM v4",
+        "v_null": "CREATE VIEW v_null AS SELECT CAST(NULL AS VARCHAR) AS c0 FROM t",
+        "v_plain": f"CREATE VIEW v_plain AS SELECT c0 FROM read_parquet({sql_str(pq_file)})",
+    }
+    assert splink_tf._resolve_parquet_view_target("v2", "c0", views_cast) == ([pq_file.as_posix()], "c0", "TEXT->INT")
+    assert splink_tf._resolve_parquet_view_target("v4", "c0", views_cast)[0] == [pq_file.as_posix()]
+    assert splink_tf._resolve_parquet_view_target("v5", "c0", views_cast) == (None, None, None)
+    assert splink_tf._resolve_parquet_view_target("v_null", "c0", views_cast) == ([], None, "TEXT")
+    assert splink_tf._resolve_parquet_view_target("v_plain", "c0", views_cast) == ([pq_file.as_posix()], "c0", "")
+
+    assert splink_tf._extract_view_ref_tables(
+        "WITH my_cte AS (SELECT 1 AS a) SELECT a FROM my_cte JOIN base_t ON 1=1"
+    ) == ["base_t"]
+    ref_sigs = splink_tf._parquet_ref_sigs([pq_file.as_posix(), str(tmp_path / "missing.parquet")], "c0")
+    assert len(ref_sigs) == 2
+    assert len(ref_sigs[0]) == 5
+    assert ref_sigs[1][0] == "missing"
+
+
+def test_tf_parquet_meta_fingerprint_and_storage_updates(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Kill parquet col_idx/null_count, nested meta write, cycle visited-union, and storage-update mutants."""
+    import hashlib
+
+    nested_meta = tmp_path / "deep" / "sub" / "tf_x.meta.json"
+    splink_tf._write_tf_meta(nested_meta, "x", 2, "sig123")
+    assert nested_meta.read_text(encoding="utf-8") == '{"column": "x", "num_tables": 2, "signature": "sig123"}'
+
+    pq_file = (tmp_path / "meta.parquet").resolve()
+    pq.write_table(pa.table({"c0": ["a", None], "c1": ["x", "y"]}), pq_file)
+    m0 = splink_tf._parquet_file_col_meta(pq_file, "c0")
+    m1 = splink_tf._parquet_file_col_meta(pq_file, "c1")
+    mm = splink_tf._parquet_file_col_meta(pq_file, "absent")
+    assert len(m0[4]) == 1
+    assert m0[4][0][3] == 1
+    assert len(m1[4]) == 1
+    assert m1[4][0][3] == 0
+    assert mm[4] == []
+
+    v_missing = {"vm": f"CREATE VIEW vm AS SELECT c0 FROM read_parquet({sql_str(tmp_path / 'gone.parquet')})"}
+    assert splink_tf._parquet_view_fingerprint("vm", "c0", v_missing) is None
+
+    v_cast = {"vc": f"CREATE VIEW vc AS SELECT CAST(c0 AS VARCHAR) AS c0 FROM read_parquet({sql_str(pq_file)})"}
+    fp_cast = splink_tf._parquet_view_fingerprint("vc", "c0", v_cast)
+    assert fp_cast is not None
+    expected_digest = hashlib.sha256(
+        json.dumps({"cast": "TEXT", "files": [m0]}, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    assert fp_cast[2] == expected_digest
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE upd_tbl (id INT, city VARCHAR); INSERT INTO upd_tbl VALUES (1, 'a'), (2, 'b');")
+    con.execute("UPDATE upd_tbl SET city = 'c' WHERE id = 1")
+    assert splink_tf._storage_table_has_updates(con, "upd_tbl") is True
+
+    fake_meta_con = SimpleNamespace(
+        execute=lambda _sql: SimpleNamespace(fetchall=lambda: [("t_none", None, None, None)])
+    )
+    assert splink_tf._load_table_meta(cast("Any", fake_meta_con)) == {"t_none": (0, 0, "")}
+    fake_view_con = SimpleNamespace(
+        execute=lambda _sql: SimpleNamespace(fetchall=lambda: [("v_empty", ""), ("v_ok", "SELECT 1")])
+    )
+    assert splink_tf._load_view_sqls(cast("Any", fake_view_con)) == {"v_ok": "SELECT 1"}
+
+    cyc_views = {"v_cyc": "CREATE VIEW v_cyc AS SELECT 1 FROM v_cyc"}
+    _, _, cyc_dig = splink_tf._complex_view_fingerprint(
+        con, "v_cyc", "c0", '"c0"', cyc_views, {}, (0, 0), frozenset({"v_cyc"})
+    )
+    assert len(cyc_dig) == 64
+
+
+def test_tf_reuse_force_multitable_and_materialize_edges(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Kill _view_points_to_parquet, _can_reuse_existing_tf, compute_tf_table force/multi-table, and materialize continue."""
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE t_one (city VARCHAR); INSERT INTO t_one VALUES ('A'), ('A'), ('B');")
+    con.execute("CREATE TABLE t_two (city VARCHAR); INSERT INTO t_two VALUES ('B'), ('B'), ('B');")
+    p1, p2 = (tmp_path / "p1.parquet").resolve(), (tmp_path / "p2.parquet").resolve()
+    pq.write_table(pa.table({"city": ["A"]}), p1)
+    pq.write_table(pa.table({"city": ["B"]}), p2)
+    con.execute("CREATE VIEW v_no_pq AS SELECT 1 AS x")
+    con.execute(f"CREATE VIEW v_two_pq AS SELECT * FROM read_parquet([{sql_str(p1)}, {sql_str(p2)}])")
+    assert splink_tf._view_points_to_parquet(con, "v_no_pq", p1) is False
+    assert splink_tf._view_points_to_parquet(con, "v_two_pq", p1) is False
+
+    splink_tf.compute_tf_table(con, "t_one", "city")
+    sig = splink_tf._get_inmem_sig(con, "tf_city")
+    assert sig is not None
+    assert splink_tf._can_reuse_existing_tf(con, "tf_city", '"tf_city"', None, "".join(list(sig))) is True
+    assert splink_tf._can_reuse_existing_tf(con, "tf_city", '"tf_city"', None, "0" * 64) is False
+    assert splink_tf._can_reuse_existing_tf(con, "tf_city", '"tf_city"', None, "z" * 64) is False
+    assert splink_tf._can_reuse_existing_tf(con, "tf_missing_rel", '"tf_missing_rel"', None, sig) is False
+
+    bad_dir = tmp_path / "bad_cache"
+    bad_dir.mkdir()
+    (bad_dir / "tf_city.parquet").write_bytes(b"not-a-parquet")
+    assert splink_tf._can_reuse_existing_tf(con, "tf_city", '"tf_city"', bad_dir, sig) is False
+
+    cdir = tmp_path / "tf_cache"
+    writes = 0
+    orig_copy = cast("Any", splink_tf).copy_parquet_atomic
+
+    def _spy_copy(*a: Any, **kw: Any) -> Any:
+        nonlocal writes
+        writes += 1
+        return orig_copy(*a, **kw)
+
+    monkeypatch.setattr(splink_tf, "copy_parquet_atomic", _spy_copy)
+    splink_tf.compute_tf_table(con, "t_one", "city", cache_dir=cdir)
+    splink_tf.compute_tf_table(con, "t_one", "city", cache_dir=cdir)
+    assert writes == 1
+    splink_tf.compute_tf_table(con, "t_one", "city", cache_dir=cdir, force=True)
+    assert writes == 2
+
+    splink_tf.compute_tf_table(con, ["t_one", "t_two"], "city", force=True)
+    rows = dict(con.execute("SELECT city, tf_city FROM tf_city").fetchall())
+    assert rows["B"] == pytest.approx(4.0 / 6.0)
+
+    writes = 0
+    assert splink_tf.materialize_tf_tables(con, None, "t_one", cache_dir=cdir, columns=["bad col!", "city"]) == [
+        "tf_city"
+    ]
+    assert splink_tf.materialize_tf_tables(con, None, "t_one", cache_dir=cdir, columns=["city"]) == ["tf_city"]
+    assert writes == 0
