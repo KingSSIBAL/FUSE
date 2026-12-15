@@ -48,17 +48,11 @@ pwsh -File tools/build_portable.ps1
 | [`SECURITY.md`](SECURITY.md) | Offline desktop security model and private vulnerability reporting policy |
 | [`docs/licenses.md`](docs/licenses.md) | Third-party licenses and cryptographic supply-chain inventory |
 
-## Code Signing Policy
+## Release Verification & Code Signing
 
-Free code signing provided by SignPath.io, certificate by SignPath Foundation. SignPath Foundation HSM cutover is scheduled for ~`2026-12-29`; pre-cutover `v0.9.x` builds are unsigned previews.
+Official Windows binaries are published exclusively on [GitHub Releases](https://github.com/KingSSIBAL/FUSE/releases), built from [`.github/workflows/release.yml`](.github/workflows/release.yml) with SHA-256 checksums (`CHECKSUMS.txt`), a CycloneDX v1.6 SBOM, and GitHub Attestations (SLSA Build L2 provenance + SBOM). FUSE is strictly offline-first with zero telemetry, zero auto-updaters, and zero non-loopback network egress (`NFR-S1`).
 
-- **Official Releases:** Signed Windows binaries are published exclusively on [GitHub Releases](https://github.com/KingSSIBAL/FUSE/releases).
-- **Isolated CI Provenance:** Builds and signing requests originate exclusively from the isolated [`.github/workflows/release.yml`](.github/workflows/release.yml) workflow on tagged commits reachable from `main` or `release/*`, paired with SLSA Build L2 provenance and CycloneDX SBOM attestations.
-- **HSM Key Custody:** The private signing key is generated and stored solely inside SignPath Foundation's managed Hardware Security Module (HSM) and is never exported to developer machines or CI runners.
-- **Team Roles & MFA:** Committer, Reviewer, and Approver roles are enforced with multi-factor authentication (MFA) for maintainer Reijel C. Agub (`@KingSSIBAL`).
-- **Privacy & Zero Telemetry:** FUSE is strictly offline-first with zero telemetry, zero analytics, zero auto-updaters, and zero non-loopback network egress (`NFR-S1`); binaries do not transfer personal data to external servers.
-
-See [`SECURITY.md`](SECURITY.md#verifying-releases) for checksum, Authenticode, and attestation verification commands.
+Third-party Windows Authenticode code signing (e.g., SignPath Foundation HSM) is **deferred** until FUSE establishes an active community; current releases are unsigned previews verified via checksums and GitHub Attestations. See [`SECURITY.md`](SECURITY.md#verifying-releases) for verification commands.
 
 ## Methodological Attribution
 
