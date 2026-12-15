@@ -120,6 +120,8 @@ $domainTestMap = @{
     "api/routers/outputs"     = "tests/unit/api/test_outputs.py tests/unit/test_export_security.py tests/unit/test_outputs_clusters_topology_guard.py"
     "api/routers/predict"     = "tests/unit/api/test_predict.py tests/integration/test_wave3_stack_c_wiring.py"
     "api/routers/review"      = "tests/unit/api/test_review.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py tests/unit/test_review_queue.py tests/unit/test_review_holdout.py tests/unit/test_holdout_oasis_sampling.py tests/unit/test_review_slt.py tests/unit/test_calibration_ltt.py tests/integration/test_wave3_oasis_live.py"
+    "api/routers/review_rounds"  = "tests/unit/api/test_review.py tests/unit/test_holdout_oasis_sampling.py tests/unit/test_review_queue.py tests/unit/test_review_holdout.py tests/unit/api/test_review_labels.py tests/unit/test_review_labels.py tests/integration/test_wave3_oasis_live.py"
+    "api/routers/review_tickets" = "tests/unit/api/test_review.py tests/unit/test_review_queue.py tests/unit/test_review_slt.py tests/unit/test_review_holdout.py tests/unit/api/test_review_labels.py"
     "api/routers/system"      = "tests/unit/api/test_system.py tests/unit/test_observability.py tests/unit/test_jobs.py tests/unit/test_core_runtime.py"
     "schemas"                 = "tests/unit/test_guards_and_schemas.py"
 }
