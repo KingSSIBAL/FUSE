@@ -210,7 +210,21 @@ def _make_cid_exists_checker(con: duckdb.DuckDBPyConnection, clusters_table: str
     if not _table_exists(con, clusters_table):
         return None
     q_cl = su.escape_identifier(clusters_table)
-    return lambda cand: (
-        con.execute(f"SELECT 1 FROM {q_cl} WHERE CAST(cluster_id AS VARCHAR) = ? LIMIT 1", [cand]).fetchone()  # noqa: S608
-        is not None
-    )
+    suffixed_cache: set[str] | None = None
+
+    def _exists(cand: str) -> bool:
+        nonlocal suffixed_cache
+        if "__s" in cand:
+            if suffixed_cache is None:
+                rows = con.execute(
+                    f"SELECT DISTINCT CAST(cluster_id AS VARCHAR) FROM {q_cl} "  # noqa: S608
+                    "WHERE instr(CAST(cluster_id AS VARCHAR), '__s') > 0"
+                ).fetchall()
+                suffixed_cache = {str(r[0]) for r in rows}
+            return cand in suffixed_cache
+        return (
+            con.execute(f"SELECT 1 FROM {q_cl} WHERE CAST(cluster_id AS VARCHAR) = ? LIMIT 1", [cand]).fetchone()  # noqa: S608
+            is not None
+        )
+
+    return _exists

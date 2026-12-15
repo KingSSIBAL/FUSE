@@ -1956,6 +1956,13 @@ def test_subgraph_cid_mapping_hungarian_finalize_and_sql() -> None:
         assert chk is not None
         assert chk("c1") is True
         assert chk("c99") is False
+        con.execute("INSERT INTO cl_chk VALUES ('c1__s1','3'),('c1__s2','4')")
+        assert chk("c1__s1") is True
+        assert chk("c1__s2") is True
+        assert chk("c1__s3") is False
+        # Cached after first __s scan: subsequent __s checks do not re-scan the table.
+        con.execute("INSERT INTO cl_chk VALUES ('c1__s3','5')")
+        assert chk("c1__s3") is False
     finally:
         con.close()
 

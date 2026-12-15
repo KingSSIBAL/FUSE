@@ -186,8 +186,8 @@ def test_smoke_zero_egress_ps1_coverage_and_dry_run() -> None:
     assert "[DRY-RUN] Zero-egress smoke configuration valid." in proc.stdout
 
 
-def test_release_yml_fails_closed_on_v1_ga_tags_and_stays_hardened() -> None:
-    """release.yml fails closed on v1.* GA tags without signing credentials while preserving SHA pins and zero run injection."""
+def test_release_yml_optional_signing_and_stays_hardened() -> None:
+    """release.yml preserves SHA pins, zero run injection, and optional signing verification when credentials are configured."""
     rel_path = _REPO_ROOT / ".github/workflows/release.yml"
     raw = rel_path.read_text(encoding="utf-8")
     wf = yaml.safe_load(raw)
@@ -203,16 +203,10 @@ def test_release_yml_fails_closed_on_v1_ga_tags_and_stays_hardened() -> None:
             if run_body is not None:
                 assert "${{" not in str(run_body), f"release.yml:{job_name} expression in run:"
 
-    ga_guard_pattern = r"\$isGaReleaseTag\s*=\s*\$env:RELEASE_REF\s*-match\s*'\^refs/tags/v\[1-9\]\\d\*\\.'"
-    assert len(re.findall(ga_guard_pattern, raw)) == 2
-    assert raw.count("if ($isGaReleaseTag -and -not $hasSigningCreds)") == 2
-    assert 'if ($isGaReleaseTag -or ($hasSigningCreds -and $env:RELEASE_REF.StartsWith("refs/tags/v")))' in raw
+    assert "$isGaReleaseTag" not in raw
+    assert raw.count('if ($hasSigningCreds -and $env:RELEASE_REF.StartsWith("refs/tags/v"))') == 2
     assert "-RequireSignature" in raw
-
-    ga_re = re.compile(r"^refs/tags/v[1-9]\d*\.")
-    assert ga_re.search("refs/tags/v1.0.0-rc1") is not None
-    assert ga_re.search("refs/tags/v1.0.0") is not None
-    assert ga_re.search("refs/tags/v0.9.0") is None
+    assert "-VerifyOnly" in raw
 
 
 def test_release_yml_supports_rc_semver_prerelease_and_release_branch_ancestry() -> None:

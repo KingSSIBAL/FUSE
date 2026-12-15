@@ -1,6 +1,6 @@
 # FUSE Release & Hotfix Runbook
 
-Operational runbook for cutting, signing, verifying, soaking, publishing, and patching FUSE Windows x64 releases (`v0.9.0`, `v1.0.0-rc1`, `v1.0.0`, and `v1.0.x`).
+Runbook for cutting, signing, verifying, soaking, publishing, and patching FUSE Windows x64 releases (`v0.9.0`, `v1.0.0-rc1`, `v1.0.0`, and `v1.0.x`).
 
 All PowerShell commands below run from the repository root using Windows PowerShell 5.1 (`powershell.exe`) or PowerShell 7 (`pwsh`).
 
@@ -107,11 +107,11 @@ Commit the version bump and `CHANGELOG.md` updates and merge to `main` before ta
 
 ---
 
-## 3. Tagging, Fail-Closed Signing & 14-Day RC Freeze Policy
+## 3. Tagging, Optional Signing & 14-Day RC Freeze Policy
 
-### Required Signing Secrets (`.github/workflows/release.yml`)
+### Optional Signing Secrets (`.github/workflows/release.yml`)
 
-Configure one of the following credential sets in GitHub Repository Secrets before pushing any `v1.*` tag:
+Signing is deferred; when ready to enable Authenticode signing, configure one of the following credential sets in GitHub Repository Secrets:
 
 - **Azure Trusted Signing (recommended):**
   - `AZURE_SIGNING_ENDPOINT`
@@ -124,10 +124,10 @@ Configure one of the following credential sets in GitHub Repository Secrets befo
   - `FUSE_SIGNING_PFX_PATH` + `FUSE_SIGNING_PFX_PASSWORD` (imported transiently into `Cert:\CurrentUser\My` and removed in `finally`), **or**
   - `FUSE_SIGNING_CERT_THUMBPRINT` (optional `FUSE_SIGNING_CERT_STORE`)
 
-### Fail-Closed `v1.*` Signing Policy
+### Deferred `v1.*` Signing Policy
 
-- For every tag matching `^refs/tags/v[1-9]\d*\.`, `.github/workflows/release.yml` **fails closed** if signing credentials are absent — unsigned `[DRY-RUN]` fallback is refused.
-- `build_portable.ps1` runs with `-BuildInstallers -SignArtifacts -RunReadOnlySmoke -RunE2ETauri -RequireSignature`, followed by an independent `tools/sign_artifacts.ps1 -VerifyOnly` check on `dist/FUSE/FUSE.exe`, `FUSE-<ver>-win-x64-setup.exe`, and `FUSE-<ver>-win-x64.msi`.
+- Authenticode signing is deferred until SignPath or a signing certificate is configured. If signing secrets are absent, `.github/workflows/release.yml` falls back to unsigned `[DRY-RUN]` packaging even on `v1.*` tags.
+- Whenever signing credentials are configured on any `v*` tag, `build_portable.ps1` passes `-RequireSignature` and `release.yml` runs `tools/sign_artifacts.ps1 -VerifyOnly` on `dist/FUSE/FUSE.exe`, `FUSE-<ver>-win-x64-setup.exe`, and `FUSE-<ver>-win-x64.msi`.
 - `release.yml` also enforces tag-to-`package.json` parity (`v<version>`) and branch ancestry against `origin/main` or `origin/release/<major>.<minor>`.
 
 ### Cutting Release Tags
@@ -171,7 +171,7 @@ Get-Content CHECKSUMS.txt | Where-Object { -not [string]::IsNullOrWhiteSpace($_)
     Write-Host "SHA256 OK: $file"
 }
 
-# 2. Verify Authenticode signatures and RFC 3161 timestamps
+# 2. Verify Authenticode signatures and RFC 3161 timestamps (only when signing secrets are configured)
 Get-AuthenticodeSignature -LiteralPath ".\FUSE-$Ver-win-x64-setup.exe", ".\FUSE-$Ver-win-x64.msi" |
     ForEach-Object {
         if ($_.Status -ne "Valid") { throw "Invalid Authenticode signature on $($_.Path): $($_.Status)" }
@@ -213,7 +213,7 @@ Write-Host "All artifact integrity, signature, attestation, and GPL-3.0 checks P
 
 ## 5. Clean-VM & Air-Gapped LTSC Soak Matrix
 
-Execute this matrix on fresh VM snapshots prior to promoting `v1.0.0-rc1` to `v1.0.0` GA. Zero Sev-1/Sev-2 defects allowed.
+Run this matrix on fresh VM snapshots before promoting `v1.0.0-rc1` to `v1.0.0` GA. Zero Sev-1/Sev-2 defects are allowed.
 
 ### OS & Distribution Matrix
 
@@ -227,29 +227,29 @@ Execute this matrix on fresh VM snapshots prior to promoting `v1.0.0-rc1` to `v1
 
 - [ ] **Read-only install dir:** Launch `.msi`-installed `C:\Program Files\FUSE\FUSE.exe` as a standard (non-admin) user; confirm zero writes under `C:\Program Files\FUSE\` and all logs/WebView2 state land under `%APPDATA%\FUSE\`.
 - [ ] **Portable USB mode:** Place an empty `portable.flag` next to `FUSE.exe` inside the extracted `.zip` folder; confirm logs and WebView2 state write alongside `FUSE.exe` with zero writes to `%APPDATA%\FUSE\`.
-- [ ] **Multi-version `.fuse` workspace upgrades:** Open and exercise real `v0.3.0`, `v0.4.0`, `v0.6.0`, and `v0.8.0` `.fuse` workspaces in the release build; verify `manifest.json` (`1.0.0`), `PRAGMA integrity_check == ok`, preserved models/labels/reviews/clusters, post-upgrade query/predict/cluster, and clean backup.
+- [ ] **Multi-version `.fuse` workspace upgrades:** Open and test real `v0.3.0`, `v0.4.0`, `v0.6.0`, and `v0.8.0` `.fuse` workspaces in the release build; verify `manifest.json` (`1.0.0`), `PRAGMA integrity_check == ok`, preserved models/labels/reviews/clusters, post-upgrade query/predict/cluster, and clean backup.
 - [ ] **Guided tutorials:** Complete both bundled `fake_1000` (deduplication) and `febrl4` (record linkage) end-to-end tutorials including clerical review (`slt.js`), diagnostics charts, and CSV/`.xlsx`/Parquet export.
 - [ ] **10M-row 4 GB spill soak:** Run constrained-RAM scale benchmark and verify `Status: PASS` within the `1.35x` RSS budget and clean temp spill cleanup:
   ```powershell
   uv run --frozen --directory engine python ../tools/bench_10m_scale.py `
     --rows 10000000 --ram-limit-mb 4096 --output-json ../dist/soak_10m.json
   ```
-- [ ] **In-place upgrade & clean uninstall:** Upgrade an older installed `.msi` and `-setup.exe` in place to the new version, confirm existing `.fuse` workspaces remain intact, then uninstall cleanly and verify zero leftover `FUSE.exe` / `python.exe` processes or install-dir binaries.
+- [ ] **In-place upgrade & clean uninstall:** Upgrade an older installed `.msi` and `-setup.exe` in place to the new version, confirm existing `.fuse` workspaces remain intact, then uninstall and verify zero leftover `FUSE.exe` / `python.exe` processes or install-dir binaries.
 
 ---
 
 ## 6. Microsoft Defender & SmartScreen Submission
 
-Embedded-Python Windows executables can trigger heuristic SmartScreen or Defender alerts until reputation warms up. Submit signed binaries **during `v0.9.0` / `v1.0.0-rc1`**, before GA announcement:
+Embedded-Python Windows executables can trigger heuristic SmartScreen or Defender alerts until reputation warms up. Submit release binaries **during `v0.9.0` / `v1.0.0-rc1`** (or before GA announcement):
 
-1. Collect the signed binaries from the release build:
+1. Collect the binaries from the release build:
    - `FUSE.exe` (extracted from `FUSE-<ver>-win-x64.zip`)
    - `FUSE-<ver>-win-x64-setup.exe`
    - `FUSE-<ver>-win-x64.msi`
-2. Navigate to **Microsoft Security Intelligence File Submission**: `https://www.microsoft.com/en-us/wdsi/filesubmission`.
+2. Open **Microsoft Security Intelligence File Submission** (`https://www.microsoft.com/en-us/wdsi/filesubmission`).
 3. Sign in and select **Software developer**.
-4. Upload each signed binary individually (up to portal size limit; include the SHA-256 hash and release URL `https://github.com/KingSSIBAL/FUSE/releases/tag/v<ver>` in notes).
-5. Select **Incorrectly detected as malware/PUA** (or **SmartScreen / reputation review**), confirm Authenticode signature details, and record the submission tracking IDs.
+4. Upload each binary individually (up to portal size limit; include the SHA-256 hash and release URL `https://github.com/KingSSIBAL/FUSE/releases/tag/v<ver>` in notes).
+5. Select **Incorrectly detected as malware/PUA** (or **SmartScreen / reputation review**), confirm Authenticode signature details (when signed), and record the submission tracking IDs.
 6. After Microsoft resolves the submissions as **Clean**, verify locally on a clean Windows 11 24H2 VM:
 
 ```powershell
@@ -342,7 +342,7 @@ git pull --ff-only origin main
 git merge --no-ff release/1.0 -m "chore: back-merge release/1.0 (v$HotfixVer) into main"
 git push origin main
 
-# Tag and push v1.0.x to trigger fail-closed signed release.yml
+# Tag and push v1.0.x to trigger release.yml
 git checkout release/1.0
 git tag -a "v$HotfixVer" -m "FUSE v$HotfixVer"
 git push origin "v$HotfixVer"
