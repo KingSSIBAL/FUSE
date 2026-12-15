@@ -119,12 +119,7 @@ def _finalize_gm_subtables(
 
 
 def _prepare_gm_single_pass(
-    con: _Con,
-    clusters_table: str,
-    edges_table: str,
-    hairball_node_cutoff: int = 500,
-    *,
-    include_cluster_density: bool = True,
+    con: _Con, clusters_table: str, edges_table: str, hairball_node_cutoff: int, *, include_cluster_density: bool
 ) -> tuple[str, str, str | None, dict[Any, float], list[str]]:
     hb_limit = max(1, int(hairball_node_cutoff))
     hb_edge_limit = max(5000, hb_limit * 10)

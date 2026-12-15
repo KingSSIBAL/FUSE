@@ -61,7 +61,7 @@ def _filter_global_tie_pairs(
 
 
 def _solve_bipartite_comp(
-    cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any, *, drop_ties: bool = False
+    cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any, *, drop_ties: bool
 ) -> list[tuple[str, str]]:
     if not cedges:
         return []

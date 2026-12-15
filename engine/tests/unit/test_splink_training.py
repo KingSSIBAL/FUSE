@@ -5262,3 +5262,41 @@ def test_type_align_widen_type(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) 
     _ = widen_type(con, "UNION(a VARCHAR, b BIGINT)", "BIGINT")
     res = widened_union_cols(con, ["a", "b"], {"a": [("x", "SQLNULL")], "b": [("x", "SQLNULL")]})
     assert res["x"][1] == "SQLNULL"
+
+
+def test_type_align_edge_widening_and_uid_overrides(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Kill type_align shard 0/2 mutants for null-array sanitization, union alias/struct compatibility, proj identity, source_dataset fallback, and ordered PK overrides."""
+    con = ephemeral_duckdb_con
+
+    assert type_align.widen_type(con, "NULL", "SQLNULL[]") == "VARCHAR[]"
+    assert (
+        type_align.widen_type(con, "UNION(a INT4, b TEXT)", "UNION(a INTEGER, b VARCHAR)")
+        == "UNION(a INTEGER, b VARCHAR)"
+    )
+    assert type_align.widen_type(con, "STRUCT(u UNION(a INT))", "STRUCT(u INT)") == "VARCHAR"
+
+    c1, c2 = "First_Name", "".join(["First", "_Name"])
+    assert type_align.union_proj_exprs({c1.lower(): (c1, "VARCHAR")}, [(c2, "VARCHAR")]) == [f'"{c1}"']
+
+    con.execute("CREATE TABLE ta_sd (source_dataset VARCHAR); CREATE TABLE tb_sd (source_dataset VARCHAR);")
+    _tgts, ucols = type_align.project_union_targets(
+        con,
+        {"a": "ta_sd", "b": "tb_sd"},
+        {"a": [("source_dataset", "VARCHAR")], "b": [("source_dataset", "VARCHAR")]},
+        synth_uid=True,
+    )
+    assert "source_dataset" in ucols
+
+    con.execute("CREATE TABLE pk_b (id_b INT, name VARCHAR); INSERT INTO pk_b VALUES (1, 'Ada');")
+    con.execute("CREATE TABLE pk_c (id_c VARCHAR, name VARCHAR); INSERT INTO pk_c VALUES ('x2', 'Bob');")
+    tv: list[str] = []
+    vmap = type_align.prepare_widened_multisource_views(
+        con,
+        {"a": "pk_b", "b": "pk_c"},
+        tv,
+        cfg={"sources": [{"name": "a", "unique_id_col": "id_b"}, {"name": "b", "unique_id_col": "id_c"}]},
+        uid_col="id_a",
+    )
+    assert "id_a" in dict(type_align.describe_cols_types(con, vmap["a"]))
+    assert con.execute(f"SELECT id_a FROM {vmap['b']}").fetchall() == [("x2",)]
+    type_align.drop_temp_views(con, tv)
