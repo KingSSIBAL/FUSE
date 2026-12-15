@@ -3432,7 +3432,11 @@ async def test_auto_label_oracle_errors_candidate_parquet_and_unlabeled_truth(
 
     r_ok = await client.post("/api/v1/review/rounds/rr_ora_ok/auto-label")
     assert r_ok.status_code == 200
-    assert (r_ok.json()["status"], r_ok.json()["labeled_count"]) == ("ready_to_retrain", 2)
+    assert (r_ok.json()["status"], r_ok.json()["labeled_count"], r_ok.json()["label_set_kind"]) == (
+        "ready_to_retrain",
+        2,
+        "simulation",
+    )
 
     with temp_project_store.get_sqlite_session() as s:
         lbls = list(s.query(Label).filter(Label.round_id == "rr_ora_ok").all())
@@ -3524,3 +3528,597 @@ async def test_auto_label_without_scored_pairs_and_missing_truth_column(
     assert (r_ea.status_code, r_ea.json()["code"]) == (422, "NO_TRUTH_LABELS_MATCHED")
     r_df = await client.post("/api/v1/review/rounds/rr_def_fb/auto-label")
     assert (r_df.status_code, r_df.json()["status"], r_df.json()["labeled_count"]) == (200, "ready_to_retrain", 0)
+
+
+@pytest.mark.asyncio
+async def test_auto_label_lock_retry_missing_labelset_and_existing_no_truth(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, temp_project_store: ProjectStore
+) -> None:
+    """Verify auto-label retries transient SQLite locks, tolerates missing LabelSet, and allows pre-labeled no-truth rounds."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ent (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_ent VALUES ('1', 'c1'), ('2', 'c1')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "ent"}], "link_mode": "dedupe_only"}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                LabelSet(id="ls_rt", name="Rt", kind="simulation"),
+                ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_rt",
+                    label_set_id="ls_rt",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["1:2"],
+                ),
+                ReviewRound(
+                    id="rr_nol",
+                    label_set_id="ls_rt",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["999:888"],
+                ),
+            ]
+        )
+        s.flush()
+        s.add(
+            Label(
+                id="l_nol",
+                label_set_id="ls_rt",
+                round_id="rr_nol",
+                uid_l="1",
+                src_l="ent",
+                uid_r="2",
+                src_r="ent",
+                clerical_match_score=1.0,
+                reviewer="u",
+                queue_source="manual",
+            )
+        )
+        s.commit()
+
+    orig_commit = Session.commit
+    attempts = {"n": 0}
+
+    def _flaky_commit(self: Session) -> None:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise OperationalError("COMMIT", {}, sqlite3.OperationalError("database is locked"))
+        orig_commit(self)
+
+    with monkeypatch.context() as mp:
+        mp.setattr("tenacity.nap.time.sleep", lambda _secs: None)
+        mp.setattr(Session, "commit", _flaky_commit)
+        r_rt = await client.post("/api/v1/review/rounds/rr_rt/auto-label")
+    assert (r_rt.status_code, attempts["n"] >= 2) == (200, True)
+
+    orig_get = Session.get
+
+    def _missing_ls(self: Session, entity: Any, ident: Any, *args: Any, **kwargs: Any) -> Any:
+        return None if entity is LabelSet else orig_get(self, entity, ident, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Session, "get", _missing_ls)
+        r_nol = await client.post("/api/v1/review/rounds/rr_nol/auto-label")
+    assert (r_nol.status_code, r_nol.json()["labeled_count"], r_nol.json()["label_set_kind"]) == (200, 1, None)
+
+
+@pytest.mark.asyncio
+async def test_export_worksheet_retry_holdout_meta_truth_and_real_xlsx(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify worksheet lock retry, holdout-only round filtering, meta truth exclusion, string Arrow col, and real XLSX bytes."""
+    import csv
+    import io
+    from pathlib import Path as RuntimePath
+
+    from fused_engine.storage.models import Meta
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_alpha (unique_id VARCHAR, City VARCHAR, Meta_Secret VARCHAR, Top_Secret VARCHAR); "
+        "INSERT INTO src_alpha VALUES ('1', 'Boston', 'ms1', 'ts1'), ('2', 'Paris', 'ms2', 'ts2'); "
+        "CREATE TABLE src_beta (unique_id VARCHAR, City VARCHAR); "
+        "INSERT INTO src_beta VALUES ('10', NULL), ('20', NULL)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_and_dedupe",
+            "truth_col": "Top_Secret",
+            "sources": [{"name": "alpha"}, {"name": "beta"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        meta = s.get(Meta, 1)
+        assert meta is not None
+        meta.draft_config_json = {"truth_col": "Meta_Secret"}
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.add(LabelSet(id="ls_ho_clean", name="HoClean", kind="holdout"))
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ho_other",
+                    label_set_id="ls_ho_clean",
+                    model_in_version="v1",
+                    status="completed",
+                    record_ids_json=["alpha:1:beta:20"],
+                ),
+                ReviewRound(
+                    id="rr_ho_target_123456789012345",
+                    label_set_id="ls_ho_clean",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["beta:10:alpha:2", "alpha:1:beta:20"],
+                ),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="l_ho_other",
+                    label_set_id="ls_ho_clean",
+                    round_id="rr_ho_other",
+                    uid_l="1",
+                    src_l="alpha",
+                    uid_r="20",
+                    src_r="beta",
+                    clerical_match_score=0.0,
+                    note="leak_other_round",
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+                Label(
+                    id="l_ho_target",
+                    label_set_id="ls_ho_clean",
+                    round_id="rr_ho_target_123456789012345",
+                    uid_l="2",
+                    src_l="alpha",
+                    uid_r="10",
+                    src_r="beta",
+                    clerical_match_score=1.0,
+                    note="verified_swap",
+                    reviewer="u",
+                    queue_source="holdout",
+                ),
+            ]
+        )
+        s.commit()
+
+    orig_exec = Session.execute
+    calls = {"n": 0}
+
+    def _flaky_exec(self: Session, stmt: Any, *args: Any, **kwargs: Any) -> Any:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise OperationalError("SELECT", {}, sqlite3.OperationalError("database is locked"))
+        return orig_exec(self, stmt, *args, **kwargs)
+
+    csv_dest = tmp_path / "ws_meta.csv"
+    with monkeypatch.context() as mp:
+        mp.setattr("tenacity.nap.time.sleep", lambda _secs: None)
+        mp.setattr(Session, "execute", _flaky_exec)
+        r_csv = await client.post(
+            "/api/v1/review/rounds/rr_ho_target_123456789012345/export-worksheet",
+            json={"destination_path": str(csv_dest), "format": "csv"},
+        )
+    assert (r_csv.status_code, calls["n"] >= 2) == (200, True)
+    cols = r_csv.json()["columns"]
+    assert "Meta_Secret_l" not in cols
+    assert "Top_Secret_l" not in cols
+    rows = list(csv.DictReader(io.StringIO(csv_dest.read_text(encoding="utf-8"))))
+    assert len(rows) == 2
+    assert (rows[0]["City_l"], rows[0]["City_r"], rows[0]["note"]) == ("", "Paris", "verified_swap")
+    assert (rows[1]["City_l"], rows[1]["note"]) == ("Boston", "")
+
+    r_xlsx = await client.post("/api/v1/review/rounds/rr_ho_target_123456789012345/export-worksheet")
+    assert r_xlsx.status_code == 200
+    assert r_xlsx.json()["path"].endswith("holdout_worksheet_rr_ho_target_12345678901.xlsx")
+    assert RuntimePath(r_xlsx.json()["path"]).read_bytes()[:2] == b"PK"
+
+
+@pytest.mark.asyncio
+async def test_export_worksheet_single_source_and_non_dict_or_missing_meta(
+    client: AsyncClient, temp_project_store: ProjectStore, tmp_path: Path
+) -> None:
+    """Verify worksheet default source resolves to single-source name and handles missing or non-dict Meta.draft_config_json."""
+    import csv
+    import io
+
+    from sqlalchemy import text
+
+    from fused_engine.storage.models import Meta
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_ent (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_ent VALUES ('1', 'Ada'), ('2', 'Bob')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "ent"}], "link_mode": "dedupe_only"}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.execute(text("UPDATE meta SET draft_config_json = '[\"not_a_dict\"]' WHERE id = 1"))
+        s.add_all(
+            [
+                ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True),
+                LabelSet(id="ls_ssw", name="Ssw", kind="human"),
+            ]
+        )
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_ssw", label_set_id="ls_ssw", model_in_version="v1", status="in_progress", record_ids_json=["1:2"]
+            )
+        )
+        s.commit()
+
+    p1 = tmp_path / "ssw1.csv"
+    r1 = await client.post(
+        "/api/v1/review/rounds/rr_ssw/export-worksheet", json={"destination_path": str(p1), "format": "csv"}
+    )
+    assert r1.status_code == 200
+    rows1 = list(csv.DictReader(io.StringIO(p1.read_text(encoding="utf-8"))))
+    assert (rows1[0]["source_dataset_l"], rows1[0]["source_dataset_r"]) == ("ent", "ent")
+
+    with temp_project_store.get_sqlite_session() as s:
+        meta = s.get(Meta, 1)
+        if meta is not None:
+            s.delete(meta)
+            s.commit()
+    p2 = tmp_path / "ssw2.csv"
+    assert (
+        await client.post(
+            "/api/v1/review/rounds/rr_ssw/export-worksheet", json={"destination_path": str(p2), "format": "csv"}
+        )
+    ).status_code == 200
+
+
+@pytest.mark.asyncio
+async def test_auto_label_custom_sp_cols_anchor_priority_and_source_filters(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify custom scored_pairs IDs, anchor prio=0>1, right/alpha source predicates, cid_l>cid_r score, scores_visible, and multi-char self-pair."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_alpha (rec_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_alpha VALUES ('alpha:1', 'c2'), ('1', 'c2'), ('2', 'c1'), ('10', 'c2'), ('88', 'c2'), ('alpha:88', 'c1'), ('99', 'c2'), ('user_100', 'c1'), ('', 'c1'); "
+        "CREATE TABLE src_beta (rec_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_beta VALUES ('1', 'c9'), ('3', 'c2'), ('4', 'c1'), ('5', 'c2'), ('10', 'c9'); "
+        "CREATE TABLE src_gamma (rec_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_gamma VALUES ('2', 'c2'), ('9', 'c1'), ('20', 'c1'), ('21', 'c1'), ('22', 'c1'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, rec_id_l VARCHAR, source_dataset_r VARCHAR, rec_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES "
+        "('alpha', 'alpha:1', 'beta', '4', 9.0), "
+        "('alpha', '1', 'beta', '3', 8.0), "
+        "('alpha', '88', 'beta', '4', 8.0), "
+        "('alpha', 'alpha:99', 'beta', '999', 9.0), "
+        "('alpha', '99', 'beta', '4', 8.0), "
+        "('alpha', '', 'beta', '4', 9.0), "
+        "('gamma', '9', 'beta', '5', 9.0), "
+        "('alpha', '10', 'gamma', '20', 9.0), "
+        "('beta', '10', 'gamma', '21', 9.0), "
+        "('custom_src', '11', 'gamma', '22', 9.0)"
+    )
+    con.execute(
+        "CREATE TABLE src_custom_src (rec_id VARCHAR, cluster VARCHAR); INSERT INTO src_custom_src VALUES ('11', 'c1')"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "unique_id_column_name": "rec_id",
+            "link_mode": "link_and_dedupe",
+            "sources": [{"name": "alpha"}, {"name": "beta"}, {"name": "gamma"}, {"name": "custom_src"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                LabelSet(id="ls_anc", name="Anc", kind="simulation"),
+                ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_anc",
+                    label_set_id="ls_anc",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=[
+                        "",
+                        "alpha:1",
+                        "alpha:88",
+                        "alpha:99",
+                        "alpha:5",
+                        "alpha:10",
+                        "default:11",
+                        "alpha:2:alpha:10",
+                        "alpha:user_100:alpha:user_100",
+                    ],
+                )
+            ]
+        )
+        s.commit()
+
+    r = await client.post("/api/v1/review/rounds/rr_anc/auto-label")
+    assert r.status_code == 200
+    with temp_project_store.get_sqlite_session() as s:
+        lbls = {
+            (lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r): (lbl.clerical_match_score, lbl.scores_visible)
+            for lbl in s.query(Label).filter(Label.round_id == "rr_anc").all()
+        }
+    assert lbls[("alpha", "alpha:1", "beta", "4")] == (0.0, False)
+    assert ("alpha", "1", "beta", "3") not in lbls
+    assert ("alpha", "88", "beta", "4") not in lbls
+    assert ("alpha", "99", "beta", "4") not in lbls
+    assert ("alpha", "", "beta", "4") not in lbls
+    assert ("beta", "5", "gamma", "9") not in lbls
+    assert ("alpha", "10", "gamma", "20") in lbls
+    assert ("beta", "10", "gamma", "21") not in lbls
+    assert ("custom_src", "11", "gamma", "22") in lbls
+    assert lbls[("alpha", "2", "alpha", "10")] == (0.0, False)
+    assert ("alpha", "user_100", "alpha", "user_100") not in lbls
+
+
+@pytest.mark.asyncio
+async def test_auto_label_meta_truth_and_link_type_cardinality(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify meta truth fallback, non-interned __none__, and single-table link_mode cardinality enforcement."""
+    from sqlalchemy import text
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, Meta_Cluster VARCHAR, Truth_Cluster VARCHAR, cluster VARCHAR); INSERT INTO src_a VALUES ('1', 'c1', 'c1', 'c1'), ('2', 'c1', 'c1', 'c1')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}], "link_mode": "dedupe_only"}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.execute(text('UPDATE meta SET draft_config_json = \'{"truth_col": "Meta_Cluster"}\' WHERE id = 1'))
+        s.add_all(
+            [
+                LabelSet(id="ls_mt", name="Mt", kind="simulation"),
+                ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True),
+            ]
+        )
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_mt1", label_set_id="ls_mt", model_in_version="v1", status="in_progress", record_ids_json=["1:2"]
+            )
+        )
+        s.commit()
+    assert (await client.post("/api/v1/review/rounds/rr_mt1/auto-label")).status_code == 200
+
+    temp_project_store.write_config({**temp_project_store.read_config(), "truth_col": "Truth_Cluster"})
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ReviewRound(
+                id="rr_tc", label_set_id="ls_mt", model_in_version="v1", status="in_progress", record_ids_json=["1:2"]
+            )
+        )
+        s.commit()
+    assert (await client.post("/api/v1/review/rounds/rr_tc/auto-label")).status_code == 200
+
+    cfg_no_tc = {k: v for k, v in temp_project_store.read_config().items() if k != "truth_col"}
+    temp_project_store.write_config({**cfg_no_tc, "sources": [{"name": "a"}], "link_mode": "dedupe_only"})
+    with temp_project_store.get_sqlite_session() as s:
+        s.execute(text('UPDATE meta SET draft_config_json = \'{"truth_col": "__none__"}\' WHERE id = 1'))
+        s.add(
+            ReviewRound(
+                id="rr_nn", label_set_id="ls_mt", model_in_version="v1", status="in_progress", record_ids_json=["1:2"]
+            )
+        )
+        s.commit()
+    assert (await client.post("/api/v1/review/rounds/rr_nn/auto-label")).json()["code"] == "MISSING_TRUTH_COLUMN"
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.execute(text("UPDATE meta SET draft_config_json = '[\"bad\"]' WHERE id = 1"))
+        s.commit()
+    con.execute(
+        "DROP TABLE src_a; CREATE TABLE src_a (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_a SELECT i::VARCHAR, 'SAME' FROM range(10005) t(i)"
+    )
+    temp_project_store.write_config({"link_mode": "link_only"})
+    assert (await client.post("/api/v1/review/rounds/rr_nn/auto-label")).json()["code"] == "TRUTH_CLUSTER_EXPLOSION"
+
+
+@pytest.mark.asyncio
+async def test_auto_label_multi_source_prefix_dedup_and_fallback(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify two-table link_only mode, src_ prefix truth matching, multi-source seen_pairs dedup, and endpoint fallback."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    from fused_engine.storage.models import Meta
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_a (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_a SELECT i::VARCHAR, 'SAME' FROM range(10005) t(i)"
+    )
+    con.execute(
+        "CREATE TABLE src_b (unique_id VARCHAR, cluster VARCHAR); INSERT INTO src_b VALUES ('u1', 'c9'), ('u3', 'c1'), ('u9', 'c1')"
+    )
+    con.execute("INSERT INTO src_a VALUES ('u1', 'c1'), ('b2', 'c1'), ('b9', 'c1')")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_only",
+            "sources": [{"name": "src_a"}, {"name": "src_b"}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        meta = s.get(Meta, 1)
+        if meta is not None:
+            s.delete(meta)
+        s.add_all(
+            [
+                LabelSet(id="ls_ms2", name="Ms2", kind="simulation"),
+                ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True),
+            ]
+        )
+        s.flush()
+        s.add(
+            ReviewRound(
+                id="rr_ms2",
+                label_set_id="ls_ms2",
+                model_in_version="v1",
+                status="in_progress",
+                record_ids_json=["a:b2:b:u1", "a:b9:b:u9", "default:u3:a:b2", "a:u1:b:u3"],
+            )
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="l_ms1",
+                    label_set_id="ls_ms2",
+                    round_id="rr_ms2",
+                    uid_l="b2",
+                    src_l="src_a",
+                    uid_r="u1",
+                    src_r="src_b",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="l_ms2",
+                    label_set_id="ls_ms2",
+                    round_id="rr_ms2",
+                    uid_l="b9",
+                    src_l="default",
+                    uid_r="u9",
+                    src_r="src_b",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+            ]
+        )
+        s.commit()
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {"source_dataset_l": ["default"], "unique_id_l": ["u3"], "source_dataset_r": ["a"], "unique_id_r": ["b2"]}
+        ),
+        rdir / "round_rr_ms2_candidates.parquet",
+    )
+    r_ms2 = await client.post("/api/v1/review/rounds/rr_ms2/auto-label")
+    assert (r_ms2.status_code, r_ms2.json()["labeled_count"]) == (200, 5)
+    with temp_project_store.get_sqlite_session() as s:
+        ms2_scores = {
+            (lbl.src_l, lbl.uid_l, lbl.src_r, lbl.uid_r): lbl.clerical_match_score
+            for lbl in s.query(Label).filter(Label.round_id == "rr_ms2").all()
+        }
+    assert ms2_scores[("a", "u1", "b", "u3")] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_auto_label_single_source_dedup_and_long_colon_known_pairs(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify single-source seen_pairs source matching, lookup_truth cross-source block, and known_pairs >20-colon UID lookup."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    ul = ":".join(["a"] * 22)
+    ur = ":".join(["b"] * 22)
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_alpha (unique_id VARCHAR, cluster VARCHAR); "
+        "INSERT INTO src_alpha VALUES ('1', 'c1'), ('2', 'c1'), ('3', 'c2'), ('4', 'c2'); "
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR); "
+        "INSERT INTO scored_pairs VALUES ('zeta', '1', 'alpha', '2')"
+    )
+    con.execute("INSERT INTO src_alpha VALUES (?, 'c1'), (?, 'c1')", [ul, ur])
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "alpha"}], "link_mode": "dedupe_only"}
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                LabelSet(id="ls_ss9", name="Ss9", kind="simulation"),
+                ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                ReviewRound(
+                    id="rr_ss_d",
+                    label_set_id="ls_ss9",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["alpha:1:alpha:2", "alpha:3:alpha:4"],
+                ),
+                ReviewRound(
+                    id="rr_ss_blk",
+                    label_set_id="ls_ss9",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=["1"],
+                ),
+                ReviewRound(
+                    id="rr_kp22",
+                    label_set_id="ls_ss9",
+                    model_in_version="v1",
+                    status="in_progress",
+                    record_ids_json=[f"{ul}:{ur}"],
+                ),
+            ]
+        )
+        s.flush()
+        s.add_all(
+            [
+                Label(
+                    id="l_ss_b",
+                    label_set_id="ls_ss9",
+                    round_id="rr_ss_d",
+                    uid_l="1",
+                    src_l="beta",
+                    uid_r="2",
+                    src_r="beta",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+                Label(
+                    id="l_ss_z",
+                    label_set_id="ls_ss9",
+                    round_id="rr_ss_d",
+                    uid_l="3",
+                    src_l="legacy_z",
+                    uid_r="4",
+                    src_r="legacy_z",
+                    clerical_match_score=1.0,
+                    reviewer="u",
+                    queue_source="manual",
+                ),
+            ]
+        )
+        s.commit()
+
+    r_d = await client.post("/api/v1/review/rounds/rr_ss_d/auto-label")
+    assert (r_d.status_code, r_d.json()["labeled_count"]) == (200, 4)
+    r_blk = await client.post("/api/v1/review/rounds/rr_ss_blk/auto-label")
+    assert (r_blk.status_code, r_blk.json()["labeled_count"]) == (200, 0)
+
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"unique_id_l": [ul], "unique_id_r": [ur]}), rdir / "round_rr_kp22_candidates.parquet")
+    r_kp = await client.post("/api/v1/review/rounds/rr_kp22/auto-label")
+    assert (r_kp.status_code, r_kp.json()["labeled_count"]) == (200, 1)
