@@ -192,6 +192,7 @@ def _execute_gm_batches(
     sel_t: str,
     batch_limit: int,
     *,
+    all_covered: bool,
     include_node_centrality: bool,
     include_cluster_density: bool,
     cent: dict[Any, float],
@@ -214,6 +215,26 @@ def _execute_gm_batches(
         cur_edges += ec_i
     if cur_cids:
         batches.append(cur_cids)
+    if len(batches) == 1 and all_covered:
+        es_q = escape_identifier(es)
+        es_clean = f"_fused_gm_es_clean_{uuid.uuid4().hex}"
+        con.execute(
+            f'CREATE OR REPLACE TEMP VIEW "{es_clean}" AS SELECT {_cols_sql(con, es_q, exclude={"__gm_cid"})} FROM {es_q}'  # noqa: S608
+        )
+        try:
+            _run_splink_gm(
+                con,
+                cs,
+                es_clean,
+                include_node_centrality=include_node_centrality,
+                include_cluster_density=include_cluster_density,
+                cent=cent,
+                dens=dens,
+                bridges=bridges,
+            )
+        finally:
+            _drop_tbls(con, es_clean)
+        return
     for batch_cids in batches:
         _run_splink_gm_batch(
             con,
@@ -241,10 +262,12 @@ def _run_batched_splink_gm(
     dens: dict[Any, float],
     bridges: list[tuple[Any, Any]],
 ) -> None:
-    (raw_ce,) = con.execute(
-        f'SELECT COALESCE(SUM(CASE WHEN NOT is_clique AND n_edges > 0 THEN n_edges ELSE 0 END), 0)::BIGINT FROM "{stats_tbl}"'  # noqa: S608
-    ).fetchone() or (0,)
-    cand_edges = int(raw_ce)
+    row = con.execute(
+        f'SELECT COALESCE(SUM(CASE WHEN NOT is_clique AND n_edges > 0 THEN n_edges ELSE 0 END), 0)::BIGINT, COUNT(*)::BIGINT, COUNT(*) FILTER (WHERE NOT is_clique AND n_edges > 0)::BIGINT FROM "{stats_tbl}"'  # noqa: S608
+    ).fetchone()
+    cand_edges = int(row[0]) if row is not None else 0
+    total_clusters = int(row[1]) if row is not None else 0
+    cand_clusters = int(row[2]) if row is not None else 0
     _fill_clique_metrics(
         con,
         cs,
@@ -261,13 +284,16 @@ def _run_batched_splink_gm(
     sel_t = _select_gm_candidate_clusters(con, stats_tbl, cand_edges, drop_tbls)
     if include_cluster_density:
         _fill_uncovered_density(con, stats_tbl, sel_t, dens)
+    max_nc = int(_pkg_attr("GM_MAX_NON_CLIQUE_EDGES", GM_MAX_NON_CLIQUE_EDGES))
     batch_lim = max(1, int(_pkg_attr("GM_BATCH_EDGE_LIMIT", GM_BATCH_EDGE_LIMIT)))
+    all_covered = total_clusters == cand_clusters and cand_edges <= max_nc
     _execute_gm_batches(
         con,
         cs,
         es,
         sel_t,
         batch_lim,
+        all_covered=all_covered,
         include_node_centrality=include_node_centrality,
         include_cluster_density=include_cluster_density,
         cent=cent,

@@ -60,7 +60,7 @@ def cluster_active_nodes_standalone(
         )
         qn = f"CREATE OR REPLACE TEMP TABLE {aq} AS SELECT DISTINCT {nid_q} FROM (SELECT {el_q} AS {nid_q} FROM {eq} UNION ALL SELECT {er_q} AS {nid_q} FROM {eq})"  # noqa: S608
     con.execute(qn)
-    if con.execute(f"SELECT 1 FROM {aq} LIMIT 1").fetchone() is None:  # noqa: S608
+    if not (cnt := con.execute(f"SELECT COUNT(*) FROM {aq}").fetchone()) or int(cnt[0]) == 0:  # noqa: S608
         _singletons(con, out_q, nid_q, all_n)
         _drop_tbls(con, a_nd, e_ns)
         return
@@ -87,7 +87,7 @@ def cluster_active_nodes_standalone(
         )
         con.execute(qf)
     finally:
-        _c.drop_sdfs(cl_df, ns, es)
+        _c.drop_sdfs(cl_df, ns, es, force=True)
         _drop_tbls(
             con,
             getattr(cl_df, "physical_name", ""),

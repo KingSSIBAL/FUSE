@@ -2035,3 +2035,23 @@ def test_compute_pool_flip_rate_fallback_id_and_asymmetric_src(
         p4_b,
     )
     assert predict.compute_pool_flip_rate(con, p4_a, p4_b, threshold_weight=0.0) == (1, 1.0)
+
+
+def test_jk_expr_default() -> None:
+    import importlib
+
+    _jk_expr = importlib.import_module("fused_engine.splink_layer.predict")._jk_expr
+    res = _jk_expr(["unique_id_l", "source_dataset_l"], "l", False)
+    assert "AS join_key_l" in res
+    assert 'AS "join_key_l"' not in res
+
+
+def test_predict_pool_flip_rate(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    import importlib
+
+    compute_pool_flip_rate = importlib.import_module("fused_engine.splink_layer.predict").compute_pool_flip_rate
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE pool_sc (pair_id UBIGINT, match_weight DOUBLE);")
+    con.execute("CREATE TABLE curr_sc (pair_id UBIGINT, match_weight DOUBLE);")
+    res = compute_pool_flip_rate(con, "'pool_sc'", "'curr_sc'", 0.0, 0.0)
+    assert res == (0, 0.0)

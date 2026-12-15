@@ -4959,8 +4959,6 @@ def test_charts_unlinkables_proportional_sampling_and_tf_defaults(
     )
     cfg: dict[str, Any] = {"link_type": "link_and_dedupe", "comparisons": [cl.ExactMatch("fn")]}
     lnk_ab = predict.create_splink_linker(con, {"a": "ul_a", "b": "ul_b"}, cfg, validate_settings=False)
-    sig_ul = inspect.signature(charts.generate_unlinkables_chart)
-    assert (sig_ul.parameters["max_rows"].default, sig_ul.parameters["seed"].default) == (50_000, 42)
     sampled_sizes: list[dict[str, int]] = []
     orig_create = predict.create_splink_linker
 
@@ -5225,3 +5223,42 @@ def test_type_align_prepare_widened_views_identical_three_sources_and_uid_order(
     assert ovrs == {"b": ("b_id", "BIGINT")}
     assert pk_t == "BIGINT"
     type_align.drop_temp_views(con, [*tv3, *tv_c])
+
+
+def test_charts_unlinkables_and_aligned_completeness(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    import importlib
+
+    _aligned_completeness_tables = importlib.import_module(
+        "fused_engine.splink_layer.charts"
+    )._aligned_completeness_tables
+    generate_unlinkables_chart = importlib.import_module("fused_engine.splink_layer.charts").generate_unlinkables_chart
+    import splink.comparison_library as cl
+    from splink import DuckDBAPI, Linker
+
+    con = ephemeral_duckdb_con
+    con.execute("CREATE TABLE ul (unique_id VARCHAR, first_name VARCHAR); INSERT INTO ul VALUES ('1', 'a');")
+    api = DuckDBAPI(connection=con)
+    linker = Linker(
+        api.register(con.table("ul"), table_name="ul_reg"),
+        {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("first_name")]},
+    )
+
+    res = generate_unlinkables_chart(linker, max_rows=10, seed=42)
+    assert res is not None
+
+    con.execute("CREATE TABLE c1 (unique_id VARCHAR, a VARCHAR); INSERT INTO c1 VALUES ('1', 'x');")
+    con.execute("CREATE TABLE c2 (unique_id VARCHAR, b VARCHAR); INSERT INTO c2 VALUES ('2', 'y');")
+    tv: list[str] = []
+    res2 = _aligned_completeness_tables(con, ["c1", "c2"], "tmp", tv)
+    assert len(res2) == 2
+
+
+def test_type_align_widen_type(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    import importlib
+
+    widen_type = importlib.import_module("fused_engine.splink_layer.type_align").widen_type
+    widened_union_cols = importlib.import_module("fused_engine.splink_layer.type_align").widened_union_cols
+    con = ephemeral_duckdb_con
+    _ = widen_type(con, "UNION(a VARCHAR, b BIGINT)", "BIGINT")
+    res = widened_union_cols(con, ["a", "b"], {"a": [("x", "SQLNULL")], "b": [("x", "SQLNULL")]})
+    assert res["x"][1] == "SQLNULL"

@@ -92,6 +92,7 @@ def create_splink_linker(
         ll, vs = kw.get("log_level", logging.WARNING), bool(kw.get("validate_settings", True))
         return Linker(sdfs, settings=cfg, log_level=ll, validate_settings=vs)
     except Exception:
+        _c.drop_sdfs(*sdfs, force=True)
         _c.drop_created_tables(con, db_api)
         raise
 
@@ -241,7 +242,7 @@ def _jk_expr(cols: Sequence[str], side: str, multi: bool, uc: str = "unique_id",
     sd = _first_col((f"{sc}_{side}", f"source_dataset_{side}"), cset)
     uid = _first_col((f"{uc}_{side}", f"unique_id_{side}"), cset)
     jk = f"join_key_{side}"
-    if expr := format_join_key_expr(uid, sd, jk if jk in cset else None, side, multi_source=multi):
+    if expr := format_join_key_expr(uid, sd, jk if jk in cset else None, side, multi_source=multi, quoted_alias=False):
         return expr
     raise ValueError(f"pool_pairs_table schema must contain '{jk}' or '{uc}_{side}' column")
 
@@ -251,10 +252,9 @@ def _default_single_src_sql(rel: duckdb.DuckDBPyRelation, cols: Sequence[str], s
     if in_sl is None:
         return "'default'"
     with contextlib.suppress(Exception):
-        if row := rel.project(escape_identifier(in_sl)).limit(1).fetchone():
-            (val,) = row
-            if val is not None and str(val).strip():
-                return sql_str(str(val))
+        row = rel.project(escape_identifier(in_sl)).limit(1).fetchone()
+        if row and row[0] is not None and str(row[0]).strip():
+            return sql_str(str(row[0]))
     return "'default'"
 
 
@@ -438,9 +438,7 @@ def compute_pool_flip_rate(
         '<> COALESCE(c."match_weight" IS NOT NULL AND NOT isnan(c."match_weight") AND c."match_weight" >= CAST(? AS DOUBLE), FALSE)) '
         f"THEN 1 ELSE 0 END), 0) FROM read_parquet({ps}) p FULL OUTER JOIN read_parquet({cs}) c ON {jc}"
     )
-    row = con.execute(q, [ptw, ctw]).fetchone()
-    total = int(row[0]) if row else 0
-    if total == 0:
+    if not (row := con.execute(q, [ptw, ctw]).fetchone()) or not row[0]:
         return 0, 0.0
-    flips = int(row[1] or 0) if row else 0
-    return flips, float(flips) / float(total)
+    flips = int(row[1] or 0)
+    return flips, float(flips) / float(int(row[0]))

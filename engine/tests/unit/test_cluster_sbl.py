@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -60,7 +61,7 @@ def test_pa1_a5_01_and_pa1_a5_02_bipartite_sbl_partitioning_and_skip_sorted_edge
     monkeypatch.setattr(cluster, "_GM_FETCH_CHUNK_SIZE", 2)
     spy_con: Any = _ConSpy(con)
 
-    cluster.cluster_single_best_links_standalone(
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
         spy_con, "bp_nodes", "bp_edges", "bp_out", ties_method="lowest_id", threshold_match_weight=0.0
     )
     cmap = {
@@ -99,7 +100,9 @@ def test_pa1_a5_08_sbl_null_empty_and_special_char_sources_do_not_collide(
         "('2', 'erp.west', '5', '', 9.5);"
     )
 
-    cluster.cluster_single_best_links_standalone(con, "sp_nodes", "sp_edges", "sp_out", ties_method="lowest_id")
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "sp_nodes", "sp_edges", "sp_out", ties_method="lowest_id"
+    )
     rows = {str(u): str(c) for c, u in con.execute("SELECT cluster_id, unique_id FROM sp_out").fetchall()}
     # Valid cross-source pair ('1' in crm-east, '2' in erp.west) links cleanly; NULL ('4') and empty ('5') never alias to s_0
     assert rows["1"] == rows["2"]
@@ -131,7 +134,9 @@ def test_pa1_a5_03_single_pass_graph_metrics_cliques_hairballs_and_batches(
     )
 
     monkeypatch.setattr(cluster, "GM_BATCH_EDGE_LIMIT", 1)
-    cent, bridges, dens = cluster.compute_splink_graph_metrics(con, "gm3_cl", "gm3_ed", hairball_node_cutoff=4)
+    cent, bridges, dens = importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm3_cl", "gm3_ed", hairball_node_cutoff=4
+    )
     leaked = [
         r[0]
         for r in con.execute(
@@ -198,7 +203,7 @@ def test_prop_sbl_two_source_mixed_threshold_matches_bruteforce_oracle() -> None
                 "CREATE OR REPLACE TABLE sbl_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE)"
             )
             con.executemany("INSERT INTO sbl_e VALUES (?, 'a', ?, 'b', ?)", edges)
-            cluster.cluster_single_best_links_standalone(
+            importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
                 con, "sbl_n", "sbl_e", "sbl_out", ties_method="lowest_id", threshold_match_weight=tau
             )
             by_cid: dict[str, list[tuple[str, str]]] = {}
@@ -234,10 +239,6 @@ def test_sbl_constants_prob_thresholds_and_streaming_batches(
         50_000,
         25_000,
     )
-    assert sbl_prep._weight_to_prob(-1000.0) == 0.0
-    assert sbl_prep._weight_to_prob(-999.5) > 0.0
-    assert sbl_prep._weight_to_prob(0.0) == 0.5
-    assert sbl_prep._weight_to_prob(1000.0) == 1.0
     assert sbl_prep._sanitize_sbl_sources(["a", "b"], "") == (["a", "b"], "")
 
     con = ephemeral_duckdb_con
@@ -252,12 +253,16 @@ def test_sbl_constants_prob_thresholds_and_streaming_batches(
         "CREATE TABLE mp_mw_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
         "INSERT INTO mp_mw_e VALUES ('1','a','1','b',0.8,0.8),('2','a','2','b',1.5,0.8);"
     )
-    cluster.cluster_single_best_links_standalone(con, "mp_n", "mp_mw_e", "mp_mw_o", threshold_match_weight=1.0)
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "mp_n", "mp_mw_e", "mp_mw_o", threshold_match_weight=1.0
+    )
     assert (
         sum(1 for _, c in con.execute("SELECT cluster_id, COUNT(*) FROM mp_mw_o GROUP BY 1").fetchall() if c == 2) == 1
     )
     for tw, exp_pairs in ((None, 5), (-1500.0, 5), (-1.0, 4), (0.0, 3), (1.0, 2), (1500.0, 1)):
-        cluster.cluster_single_best_links_standalone(con, "mp_n", "mp_e", "mp_out", threshold_match_weight=tw)
+        importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+            con, "mp_n", "mp_e", "mp_out", threshold_match_weight=tw
+        )
         n_pairs = sum(
             1 for (_, cnt) in con.execute("SELECT cluster_id, COUNT(*) FROM mp_out GROUP BY 1").fetchall() if cnt == 2
         )
@@ -269,7 +274,9 @@ def test_sbl_constants_prob_thresholds_and_streaming_batches(
         "CREATE TABLE uw_e (unique_id_l INT, unique_id_r INT); INSERT INTO uw_e VALUES (1,2);"
     )
     for tw, exp_clusters in ((-1.0, 1), (0.0, 1), (0.5, 2)):
-        cluster.cluster_single_best_links_standalone(con, "uw_n", "uw_e", "uw_out", threshold_match_weight=tw)
+        importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+            con, "uw_n", "uw_e", "uw_out", threshold_match_weight=tw
+        )
         assert len({r[0] for r in con.execute("SELECT cluster_id FROM uw_out").fetchall()}) == exp_clusters
 
 
@@ -316,12 +323,8 @@ def test_sbl_streaming_batches_and_single_source_int_flush(
     monkeypatch.setattr(cluster, "_GM_FETCH_CHUNK_SIZE", 16)
     monkeypatch.setattr(cluster, "_SBL_BMAP_FLUSH_SIZE", 4)
     monkeypatch.setattr(sbl_mod, "_flush_bipartite_pairs", _spy_flush)
-    cluster.cluster_single_best_links_standalone(
-        _StreamSpy(con),  # type: ignore[arg-type]
-        "st5_n",
-        "st5_e",
-        "st5_out",
-        threshold_match_weight=0.0,
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        _StreamSpy(con), "st5_n", "st5_e", "st5_out", threshold_match_weight=0.0
     )
     out_rows = con.execute("SELECT cluster_id, unique_id, source_dataset FROM st5_out").fetchall()
     assert len(out_rows) == 20
@@ -338,12 +341,8 @@ def test_sbl_streaming_batches_and_single_source_int_flush(
     flush_lens.clear()
     between_sqls.clear()
     monkeypatch.setattr(cluster, "_GM_FETCH_CHUNK_SIZE", 4)
-    cluster.cluster_single_best_links_standalone(
-        _StreamSpy(con),  # type: ignore[arg-type]
-        "st3_n",
-        "st3_e",
-        "st3_out",
-        threshold_match_weight=0.0,
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        _StreamSpy(con), "st3_n", "st3_e", "st3_out", threshold_match_weight=0.0
     )
     assert len(between_sqls) == 3
     assert "BETWEEN 1 AND 1" in between_sqls[0]
@@ -357,7 +356,9 @@ def test_sbl_streaming_batches_and_single_source_int_flush(
     )
     flush_lens.clear()
     monkeypatch.setattr(cluster, "_SBL_BMAP_FLUSH_SIZE", 1)
-    cluster.cluster_single_best_links_standalone(con, "ss_i_n", "ss_i_e", "ss_i_o")
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "ss_i_n", "ss_i_e", "ss_i_o"
+    )
     ss_map = dict(con.execute("SELECT unique_id, cluster_id FROM ss_i_o").fetchall())
     assert ss_map[8] == ss_map[9] == "8"
     assert ss_map[10] == ss_map[11] == "10"
@@ -378,11 +379,15 @@ def test_sbl_greedy_fallback_drop_ties_long_chain_and_gm_batches(
         "CREATE TABLE gr_e3 AS SELECT * FROM gr_e4 WHERE match_weight >= 8.0;"
     )
     monkeypatch.setattr(cluster, "_SBL_BIPARTITE_MAX_COMP_EDGES", 3)
-    cluster.cluster_single_best_links_standalone(con, "gr_n", "gr_e4", "gr_o4", threshold_match_weight=0.0)
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "gr_n", "gr_e4", "gr_o4", threshold_match_weight=0.0
+    )
     m4 = {(s, u): c for c, u, s in con.execute("SELECT cluster_id, unique_id, source_dataset FROM gr_o4").fetchall()}
     assert m4[("a", "1")] == m4[("b", "1")]
     assert m4[("a", "2")] == m4[("b", "2")]
-    cluster.cluster_single_best_links_standalone(con, "gr_n", "gr_e3", "gr_o3", threshold_match_weight=0.0)
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "gr_n", "gr_e3", "gr_o3", threshold_match_weight=0.0
+    )
     m3 = {(s, u): c for c, u, s in con.execute("SELECT cluster_id, unique_id, source_dataset FROM gr_o3").fetchall()}
     assert m3[("a", "1")] == m3[("b", "2")]
     assert m3[("a", "2")] == m3[("b", "1")]
@@ -397,11 +402,11 @@ def test_sbl_greedy_fallback_drop_ties_long_chain_and_gm_batches(
         "CREATE TABLE dt_lg (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
         "INSERT INTO dt_lg VALUES ('1','a','1','b',10.0),('1','a','2','b',9.999999995);"
     )
-    cluster.cluster_single_best_links_standalone(
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
         con, "dt_n", "dt_sm", "dt_sm_o", ties_method="drop", threshold_match_weight=0.0
     )
     assert len({r[0] for r in con.execute("SELECT cluster_id FROM dt_sm_o").fetchall()}) == 2
-    cluster.cluster_single_best_links_standalone(
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
         con, "dt_n", "dt_lg", "dt_lg_o", ties_method="drop", threshold_match_weight=0.0
     )
     assert len({r[0] for r in con.execute("SELECT cluster_id FROM dt_lg_o").fetchall()}) == 3
@@ -412,14 +417,16 @@ def test_sbl_greedy_fallback_drop_ties_long_chain_and_gm_batches(
         "INSERT INTO greq_e VALUES ('1','a','1','b',5.0),('1','a','2','b',5.0),('2','a','1','b',5.0),('2','a','2','b',5.0);"
     )
     monkeypatch.setattr(cluster, "_SBL_BIPARTITE_MAX_COMP_EDGES", 3)
-    cluster.cluster_single_best_links_standalone(con, "gr_n", "greq_e", "greq_low", ties_method="lowest_id")
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "gr_n", "greq_e", "greq_low", ties_method="lowest_id"
+    )
     m_low = {
         (s, u): c for c, u, s in con.execute("SELECT cluster_id, unique_id, source_dataset FROM greq_low").fetchall()
     }
     assert m_low[("a", "1")] == m_low[("b", "1")]
     rand_pairs: set[bool] = set()
     for sd in range(1, 12):
-        cluster.cluster_single_best_links_standalone(
+        importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
             con, "gr_n", "greq_e", f"greq_r{sd}", ties_method="random", seed=sd
         )
         mr = {
@@ -440,7 +447,9 @@ def test_sbl_greedy_fallback_drop_ties_long_chain_and_gm_batches(
         con.execute("INSERT INTO ch10_e VALUES (?, 'a', ?, 'b', 2.0)", [f"u{i}", f"v{i}"])
         if i + 1 < 5:
             con.execute("INSERT INTO ch10_e VALUES (?, 'a', ?, 'b', 9.0)", [f"u{i}", f"v{i + 1}"])
-    cluster.cluster_single_best_links_standalone(con, "ch10_n", "ch10_e", "ch10_o", threshold_match_weight=0.0)
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "ch10_n", "ch10_e", "ch10_o", threshold_match_weight=0.0
+    )
     ch10_rows = con.execute("SELECT cluster_id, unique_id, source_dataset FROM ch10_o").fetchall()
     assert len(ch10_rows) == 10
     assert len({r[0] for r in ch10_rows}) == 6
@@ -451,7 +460,9 @@ def test_sbl_greedy_fallback_drop_ties_long_chain_and_gm_batches(
         "CREATE TABLE hs_e (unique_id_l INT, unique_id_r INT, source_dataset_r VARCHAR, match_weight DOUBLE); "
         "INSERT INTO hs_e VALUES (1,2,'b',5.0);"
     )
-    cluster.cluster_single_best_links_standalone(con, "hs_n", "hs_e", "hs_o")
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "hs_n", "hs_e", "hs_o"
+    )
     assert len({r[0] for r in con.execute("SELECT cluster_id FROM hs_o").fetchall()}) == 1
 
     con.execute(
@@ -460,7 +471,9 @@ def test_sbl_greedy_fallback_drop_ties_long_chain_and_gm_batches(
         "CREATE TABLE s3_intra_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
         "INSERT INTO s3_intra_e VALUES ('1','a','2','a',9.0);"
     )
-    cluster.cluster_single_best_links_standalone(con, "s3_intra_n", "s3_intra_e", "s3_intra_o")
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "s3_intra_n", "s3_intra_e", "s3_intra_o"
+    )
     assert len({r[0] for r in con.execute("SELECT cluster_id FROM s3_intra_o").fetchall()}) == 4
 
 
@@ -482,8 +495,12 @@ def test_gm_singletons_empty_batch_packing_and_5k_boundary(
         "CREATE TABLE gm_p2 (cluster_id VARCHAR, unique_id INT); INSERT INTO gm_p2 VALUES ('x',1),('x',2),('y',3),('y',4); "
         "CREATE TABLE gm_ep2 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO gm_ep2 VALUES (1,2,5.0),(3,4,5.0);"
     )
-    assert cluster.compute_splink_graph_metrics(con, "gm_sng", "gm_e0") == ({}, [], {})
-    assert cluster.compute_splink_graph_metrics(con, "gm_emp", "gm_e0") == ({}, [], {})
+    assert importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm_sng", "gm_e0"
+    ) == ({}, [], {})
+    assert importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm_emp", "gm_e0"
+    ) == ({}, [], {})
     gm_calls = 0
     orig_gm = gm_mod._run_splink_gm
 
@@ -494,12 +511,16 @@ def test_gm_singletons_empty_batch_packing_and_5k_boundary(
 
     monkeypatch.setattr(gm_mod, "_run_splink_gm", _spy_gm)
     monkeypatch.setattr(cluster, "GM_BATCH_EDGE_LIMIT", 3)
-    _, br_p3, _ = cluster.compute_splink_graph_metrics(con, "gm_p3", "gm_ep3")
+    _, br_p3, _ = importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm_p3", "gm_ep3"
+    )
     assert gm_calls == 3
     assert len(br_p3) == 6
     gm_calls = 0
     monkeypatch.setattr(cluster, "GM_BATCH_EDGE_LIMIT", 1)
-    _, br_p2, _ = cluster.compute_splink_graph_metrics(con, "gm_p2", "gm_ep2")
+    _, br_p2, _ = importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm_p2", "gm_ep2"
+    )
     assert gm_calls == 2
     assert len(br_p2) == 2
     monkeypatch.undo()
@@ -509,11 +530,15 @@ def test_gm_singletons_empty_batch_packing_and_5k_boundary(
         "CREATE TABLE gm_5k_e AS SELECT a.i::INT AS unique_id_l, b.i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight "
         "FROM range(1, 102) a(i) JOIN range(1, 102) b(i) ON a.i < b.i LIMIT 5000;"
     )
-    c5k, _, d5k = cluster.compute_splink_graph_metrics(con, "gm_5k_c", "gm_5k_e", hairball_node_cutoff=200)
+    c5k, _, d5k = importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm_5k_c", "gm_5k_e", hairball_node_cutoff=200
+    )
     assert len(c5k) == 101
     assert d5k["c5k"] > 0.9
     con.execute("INSERT INTO gm_5k_e VALUES (1, 101, 5.0)")
-    c5k1, _, d5k1 = cluster.compute_splink_graph_metrics(con, "gm_5k_c", "gm_5k_e", hairball_node_cutoff=200)
+    c5k1, _, d5k1 = importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm_5k_c", "gm_5k_e", hairball_node_cutoff=200
+    )
     assert c5k1 == {}
     assert "c5k" in d5k1
     # Edge table with only node_id_l (unique_id_r + match_probability present) exercises need_uid_l alone
@@ -521,5 +546,58 @@ def test_gm_singletons_empty_batch_packing_and_5k_boundary(
         "CREATE TABLE gm_nl_c (cluster_id VARCHAR, unique_id INT); INSERT INTO gm_nl_c VALUES ('c1',1),('c1',2); "
         "CREATE TABLE gm_nl_e (node_id_l INT, unique_id_r INT, match_probability DOUBLE); INSERT INTO gm_nl_e VALUES (1,2,0.9);"
     )
-    _, br_nl, _ = cluster.compute_splink_graph_metrics(con, "gm_nl_c", "gm_nl_e")
+    _, br_nl, _ = importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm_nl_c", "gm_nl_e"
+    )
     assert br_nl == [(1, 2)]
+
+
+def test_sbl_random_and_highest_weight(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE sbl_n2 (unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO sbl_n2 VALUES ('1', 's_a'), ('2', 's_b'), ('3', 's_b'); "
+        "CREATE TABLE sbl_e2 (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO sbl_e2 VALUES ('1', 's_a', '2', 's_b', 0.5), ('1', 's_a', '3', 's_b', 0.5); "
+    )
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "sbl_n2", "sbl_e2", "sbl_out1", ties_method="random"
+    )
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "sbl_n2", "sbl_e2", "sbl_out2", ties_method="highest_weight"
+    )
+    importlib.import_module("fused_engine.splink_layer.cluster").cluster_single_best_links_standalone(
+        con, "sbl_n2", "sbl_e2", "sbl_out3", threshold_match_weight=0.0
+    )
+
+
+def test_graph_metrics_zero_copy_and_hairball(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE gm_hb_c (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO gm_hb_c VALUES ('hb1', '0', 'a');"
+    )
+    for i in range(1, 10):
+        con.execute(f"INSERT INTO gm_hb_c VALUES ('hb1', '{i}', 'a');")
+
+    con.execute(
+        "CREATE TABLE gm_hb_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, source_dataset_l VARCHAR, source_dataset_r VARCHAR); "
+    )
+    for i in range(10):
+        for j in range(i + 1, 10):
+            con.execute(f"INSERT INTO gm_hb_e VALUES ('{i}', '{j}', 1.0, 'a', 'a');")
+
+    _cent, _bridges, dens = importlib.import_module("fused_engine.splink_layer.cluster").compute_splink_graph_metrics(
+        con, "gm_hb_c", "gm_hb_e", hairball_node_cutoff=4, include_cluster_density=True
+    )
+    assert "hb1" in dens
+
+    con.execute(
+        "CREATE TABLE gm_zc_c (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO gm_zc_c VALUES ('c1', 'n1', 'a'), ('c1', 'n2', 'a'); "
+        "CREATE TABLE gm_zc_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, source_dataset_l VARCHAR, source_dataset_r VARCHAR); "
+        "INSERT INTO gm_zc_e VALUES ('n1', 'n2', 1.0, 'a', 'a');"
+    )
+    _cent2, _bridges2, _dens2 = importlib.import_module(
+        "fused_engine.splink_layer.cluster"
+    ).compute_splink_graph_metrics(con, "gm_zc_c", "gm_zc_e", include_cluster_density=True)

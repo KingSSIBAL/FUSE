@@ -140,15 +140,9 @@ def generate_charts_for_settings(settings_dict: _Rec, temp_dir: Any = None) -> _
 
 
 def generate_unlinkables_chart(
-    linker: Linker,
-    x_col: Literal["match_weight", "match_probability"] = "match_weight",
-    *,
-    max_rows: int = 50_000,
-    seed: int = 42,
-    **kw: Any,
+    linker: Linker, x_col: Literal["match_weight", "match_probability"] = "match_weight", **kw: Any
 ) -> _Rec:
-    del kw
-    max_rows, seed, con = int(max_rows), int(seed), _c.get_linker_duckdb_con(linker)
+    max_rows, seed, con = int(kw.get("max_rows", 50_000)), int(kw.get("seed", 42)), _c.get_linker_duckdb_con(linker)
     idfs, cnts = (getattr(linker, "_input_tables_dict", None) or {}), dict[str, int]()
     samp_tables: list[str] = []
     slnk = None
@@ -157,14 +151,16 @@ def generate_unlinkables_chart(
         if con is not None:
             with contextlib.suppress(Exception):
                 for nm, sdf in idfs.items():
-                    (c_val,) = con.execute(
-                        f"SELECT COUNT(*) FROM {escape_identifier(sdf.physical_name)}"  # noqa: S608
-                    ).fetchone() or (0,)
-                    cnts[nm] = int(c_val)
+                    cnts[nm] = int(
+                        (
+                            con.execute(f"SELECT COUNT(*) FROM {escape_identifier(sdf.physical_name)}").fetchone()  # noqa: S608
+                            or (0,)
+                        )[0]
+                    )
         if (tot := sum(cnts.values())) > max_rows and con is not None:
             samp: dict[str, str] = {}
             for idx, (nm, sdf) in enumerate(sorted(idfs.items())):
-                pq, ns = escape_identifier(sdf.physical_name), max(1, round(max_rows * cnts[nm] / tot))
+                pq, ns = escape_identifier(sdf.physical_name), max(1, round(max_rows * cnts.get(nm, 0) / tot))
                 csql = ", ".join(escape_identifier(str(r[0])) for r in con.execute(f"DESCRIBE {pq}").fetchall())
                 tmp_tbl = f"_fuse_unlink_samp_{uuid.uuid4().hex}"
                 t_seed = derive_table_sample_seed(seed, idx)
@@ -186,6 +182,8 @@ def generate_unlinkables_chart(
         if con is not None:
             for t in samp_tables:
                 drop_rel(con, t)
+            if slnk is not None:
+                _c.drop_sdfs(*(getattr(slnk, "_input_tables_dict", None) or {}).values(), force=True)
             _c.drop_created_tables(con, linker, before)
             _c.drop_created_tables(con, slnk)
 
@@ -212,20 +210,17 @@ def _strip_internal_row_col(cols: list[tuple[str, str]]) -> list[tuple[str, str]
 
 
 def _aligned_completeness_tables(raw: Any, table_names: Sequence[str], tok: str, temp_views: list[str]) -> list[str]:
+    descs = [_strip_internal_row_col(describe_cols_types(raw, t)) for t in table_names]
     if len(table_names) == 1:
-        t0 = table_names[0]
-        raw_desc = describe_cols_types(raw, t0)
-        stripped = _strip_internal_row_col(raw_desc)
-        if len(stripped) == len(raw_desc):
-            return [t0]
+        if len(descs[0]) == len(describe_cols_types(raw, table_names[0])):
+            return list(table_names)
         vn = f"_fuse_comp_v0_{tok}"
-        cols_sql = ", ".join(escape_identifier(c) for c, _ in stripped)
+        cols_sql = ", ".join(escape_identifier(c) for c, _ in descs[0])
         raw.execute(
-            f"CREATE TEMP VIEW {escape_identifier(vn)} AS SELECT {cols_sql} FROM {escape_identifier(t0)}"  # noqa: S608
+            f"CREATE TEMP VIEW {escape_identifier(vn)} AS SELECT {cols_sql} FROM {escape_identifier(table_names[0])}"  # noqa: S608
         )
         temp_views.append(vn)
         return [vn]
-    descs = [_strip_internal_row_col(describe_cols_types(raw, t)) for t in table_names]
     keys = [f"t{i}" for i in range(len(table_names))]
     t_desc = dict(zip(keys, descs, strict=True))
     union_cols = widened_union_cols(raw, keys, t_desc, skip_col_low="source_dataset") or widened_union_cols(
@@ -325,11 +320,11 @@ def generate_splink_profile_column_chart(
     esc_tbl = escape_identifier(table_name)
     tbl_cols = [str(r[0]) for r in raw.execute(f"DESCRIBE {esc_tbl}").fetchall()]
     target_expr = _resolve_profile_column_expr(tbl_cols, column)
-    if row_count is not None:
-        total_rows = int(row_count)
-    else:
-        (cnt_val,) = raw.execute(f"SELECT COUNT(*) FROM {esc_tbl}").fetchone() or (0,)  # noqa: S608
-        total_rows = int(cnt_val or 0)
+    total_rows = (
+        int(row_count)
+        if row_count is not None
+        else int((raw.execute(f"SELECT COUNT(*) FROM {esc_tbl}").fetchone() or (0,))[0] or 0)  # noqa: S608
+    )
     if total_rows <= 0:
         raise ValueError(f"Source table '{table_name}' is empty.")
     tmp_tbl: str | None = None
@@ -353,7 +348,7 @@ def generate_splink_profile_column_chart(
         if "No non-null column expressions" in msg:
             return {}
         summary = (
-            msg.partition("Error was:")[2].partition("\n\nLINE ")[0].strip()
+            msg.split("Error was:", 1)[1].split("\n\nLINE ", 1)[0].strip()
             if "Error was:" in msg
             else msg.splitlines()[0]
         )
@@ -391,5 +386,7 @@ def generate_splink_match_weights_histogram(con: _Con, scored_sql: str) -> _Rec:
             return normalize_splink_chart_spec(lnk.visualisations.match_weights_histogram(sdf))
     finally:
         _c.drop_sdfs(sdf)
+        if lnk is not None:
+            _c.drop_sdfs(*(getattr(lnk, "_input_tables_dict", None) or {}).values(), force=True)
         drop_rel(con, mwh)
         _c.drop_created_tables(con, lnk)

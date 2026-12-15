@@ -26,10 +26,6 @@ _VALID_TIES = frozenset({"drop", "lowest_id", "highest_weight", "random"})
 _SBL_SAFE_SRC_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
 
-def _weight_to_prob(tw: float) -> float:
-    return 0.0 if tw <= -1000.0 else 1.0 / (1.0 + math.pow(2.0, -tw))
-
-
 def _sbl_score_exprs(ec: set[str], threshold_match_weight: float | None = None) -> tuple[str, str, str]:
     has_mw, has_mp = "match_weight" in ec, "match_probability" in ec
     if has_mw:
@@ -52,13 +48,15 @@ def _sbl_score_exprs(ec: set[str], threshold_match_weight: float | None = None) 
         mp_ok = f"match_probability IS NOT NULL AND isfinite({mp_val})"
         thr_sql = ""
         if threshold_match_weight is not None:
-            thr_sql = f" AND {mp_val} >= {_weight_to_prob(float(threshold_match_weight))}"
+            tw = float(threshold_match_weight)
+            p_thr = 0.0 if tw <= -1000.0 else (1.0 if tw >= 1000.0 else 1.0 / (1.0 + math.pow(2.0, -tw)))
+            thr_sql = f" AND {mp_val} >= {p_thr}"
         return f"MAX({mp_val})", f"MAX(LEAST(1.0, GREATEST(0.0, {mp_val})))", f" AND {mp_ok}{thr_sql}"
     thr_sql = " AND 1=0" if (threshold_match_weight is not None and float(threshold_match_weight) > 0.0) else ""
     return "0.0::DOUBLE", "0.5::DOUBLE", thr_sql
 
 
-def _sbl_mode_clauses(ties: str, seed: int) -> tuple[str, str, str]:
+def _sbl_mode_clauses(ties: str, seed: int = 42) -> tuple[str, str, str]:
     if ties == "drop":
         valid_sql = (
             "CREATE OR REPLACE TEMP TABLE _fused_sbl_valid AS "
@@ -90,10 +88,10 @@ def _resolve_sbl_colon_sources(
     con: _Con, nt_q: str, et_q: str, n_uid: str, e_ul: str, e_ur: str, *, node_has_src: bool
 ) -> tuple[list[str], str]:
     if node_has_src:
-        (n_src,) = con.execute(
+        n_src_row = con.execute(
             f"SELECT COUNT(DISTINCT LOWER(TRIM(CAST(source_dataset AS VARCHAR)))) FROM {nt_q} WHERE source_dataset IS NOT NULL AND TRIM(CAST(source_dataset AS VARCHAR)) != ''"  # noqa: S608
-        ).fetchone() or (0,)
-        if int(n_src) == 1:
+        ).fetchone()
+        if n_src_row and int(n_src_row[0]) == 1:
             return [], ""
     bad_colon = con.execute(
         f"SELECT 1 FROM {nt_q} WHERE {n_uid} IS NOT NULL AND strpos(CAST({n_uid} AS VARCHAR), ':') <= 1 "  # noqa: S608
@@ -110,7 +108,7 @@ def _resolve_sbl_colon_sources(
         f"UNION SELECT LOWER(split_part(CAST({e_ur} AS VARCHAR), ':', 1)) AS p FROM {et_q} WHERE {e_ur} IS NOT NULL"
         f") WHERE p IS NOT NULL AND p != ''"
     )
-    psrcs = sorted(str(p) for (p,) in con.execute(pq).fetchall())
+    psrcs = sorted(str(r[0]) for r in con.execute(pq).fetchall())
     if len(psrcs) >= 2:
         return psrcs, f"LOWER(split_part(CAST({n_uid} AS VARCHAR), ':', 1))"
     return [], ""
@@ -125,8 +123,8 @@ def _resolve_sbl_sources(
     e_ur: str,
     *,
     hs: bool,
-    is_single_dedupe: bool,
-    node_has_src: bool,
+    is_single_dedupe: bool = False,
+    node_has_src: bool = False,
 ) -> tuple[list[str], str]:
     if is_single_dedupe:
         return [], ""
@@ -138,7 +136,7 @@ def _resolve_sbl_sources(
             f"UNION SELECT LOWER(TRIM(CAST(source_dataset_r AS VARCHAR))) AS s FROM {et_q}"
             f") WHERE s IS NOT NULL AND s != ''"
         )
-        srcs = sorted(str(s) for (s,) in con.execute(q).fetchall())
+        srcs = sorted(str(r[0]) for r in con.execute(q).fetchall())
         return (srcs, "LOWER(TRIM(CAST(source_dataset AS VARCHAR)))") if len(srcs) >= 2 else ([], "")
     return _resolve_sbl_colon_sources(con, nt_q, et_q, n_uid, e_ul, e_ur, node_has_src=node_has_src)
 
@@ -165,10 +163,10 @@ def _prepare_sbl_tables(
     e_ur: str,
     ties: str,
     ec: set[str],
-    seed: int,
+    seed: int = 42,
     *,
-    src_sql: str,
-    build_edges: bool,
+    src_sql: str = "",
+    build_edges: bool = True,
     threshold_match_weight: float | None = None,
 ) -> str:
     w_expr, p_expr, score_where = _sbl_score_exprs(ec, threshold_match_weight)

@@ -101,7 +101,7 @@ def describe_cols_types(con: _Con, target: Any) -> list[tuple[str, str]]:
 
 
 def _type_family(base_type: str) -> str:
-    head = base_type.partition("(")[0].strip().upper()
+    head = base_type.split("(", 1)[0].strip().upper()
     return _TYPE_FAMILIES.get(head, head)
 
 
@@ -135,8 +135,7 @@ def _parse_dtype(type_str: str) -> exp.DataType | None:
 def _canonical_typeof(con: _Con, type_str: str) -> str | None:
     with contextlib.suppress(Exception):
         if row := con.execute(f"SELECT typeof(NULL::{type_str})").fetchone():
-            (val,) = row
-            return str(val)
+            return str(row[0])
     return None
 
 
@@ -217,13 +216,15 @@ def widen_type(con: _Con, t1: str, t2: str) -> str:
         return f"VARCHAR{sfx}" if nb1 and nb2 else f"{b2 if nb1 else b1}{sfx}"
     if not _bases_compatible(con, b1, b2):
         return f"VARCHAR{sfx}"
+    if _type_family(b1) == "union":
+        canon = _canonical_typeof(con, b1)
+        return f"{canon}{sfx}" if canon is not None and canon == _canonical_typeof(con, b2) else f"VARCHAR{sfx}"
     q1, q2 = f"{b1}{sfx}", f"{b2}{sfx}"
     with contextlib.suppress(Exception):
         if row := con.execute(
             f"SELECT typeof(u) FROM (SELECT NULL::{q1} AS u UNION ALL SELECT NULL::{q2} AS u) LIMIT 1"  # noqa: S608
         ).fetchone():
-            (val,) = row
-            return str(val)
+            return str(row[0])
     return f"VARCHAR{sfx}"
 
 
@@ -249,7 +250,8 @@ def widened_union_cols(
                 union_cols[clow] = (cname, ctype)
             else:
                 prev_name, prev_type = union_cols[clow]
-                union_cols[clow] = (prev_name, widen_type(con, prev_type, ctype))
+                if prev_type.strip().upper() != ctype.strip().upper():
+                    union_cols[clow] = (prev_name, widen_type(con, prev_type, ctype))
     return union_cols
 
 
@@ -353,7 +355,8 @@ def _widened_uid_overrides(
     pk_types = [ct for _, ct in src_pks.values()]
     pk_type = pk_types[0]
     for ct in pk_types[1:]:
-        pk_type = widen_type(con, pk_type, ct)
+        if pk_type.strip().upper() != ct.strip().upper():
+            pk_type = widen_type(con, pk_type, ct)
     return {k: pk for k, pk in src_pks.items() if pk[0].lower() != uid_low}, pk_type
 
 
