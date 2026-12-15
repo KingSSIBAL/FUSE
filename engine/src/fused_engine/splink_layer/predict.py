@@ -8,7 +8,7 @@ import math
 import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import duckdb
 import pyarrow.parquet as pq
@@ -28,9 +28,10 @@ from fused_engine.sqlutil import (
 from . import _compat as _c
 from .settings import compile_settings
 
-type _Con = duckdb.DuckDBPyConnection
-type _P = Path | str
-type _Chk = tuple[int, int] | None
+if TYPE_CHECKING:
+    type _Con = duckdb.DuckDBPyConnection
+    type _P = Path | str
+    type _Chk = tuple[int, int] | None
 
 
 def _normalize_linker_inputs(
@@ -79,7 +80,7 @@ def create_splink_linker(
         Path(temp_dir).resolve().mkdir(parents=True, exist_ok=True)
     db_api = DuckDBAPI(connection=getattr(con, "_raw", con))
     tmap = _normalize_linker_inputs(input_tables)
-    tok = uuid.uuid4().hex[:8]
+    tok = uuid.uuid4().hex
     sdfs: list[_c.SplinkDataFrame] = []
     try:
         for i, (alias, ref) in enumerate(tmap.items()):
@@ -89,9 +90,8 @@ def create_splink_linker(
             sdfs.append(sdf)
         cfg = _prepare_linker_settings(settings)
         ll, vs = kw.get("log_level", logging.WARNING), bool(kw.get("validate_settings", True))
-        return Linker(sdfs[0] if len(sdfs) == 1 else sdfs, settings=cfg, log_level=ll, validate_settings=vs)
+        return Linker(sdfs, settings=cfg, log_level=ll, validate_settings=vs)
     except Exception:
-        _c.drop_sdfs(*sdfs, force=True)
         _c.drop_created_tables(con, db_api)
         raise
 
@@ -108,7 +108,7 @@ def compute_blocked_pairs_for_chunk(
     del kw
     tgt = _check_pq_path(output_path)
     for nm, chk in (("left_chunk", left_chunk), ("right_chunk", right_chunk)):
-        if chk is not None and (chk[1] < 1 or chk[0] < 1 or chk[0] > chk[1]):
+        if chk is not None and (chk[0] < 1 or chk[0] > chk[1]):
             raise ValueError(f"Invalid {nm} bounds: {chk}")
     if (con := _c.get_linker_duckdb_con(linker)) is None:
         raise ValueError("Linker db_api does not have an active DuckDB connection")
@@ -182,7 +182,7 @@ def score_blocked_pairs_chunk(linker: Linker, blocked_pairs_path: _P, output_pat
         api = cast("Any", eff_lnk)._db_api
         sdf = cast(
             "_c.SplinkDataFrame",
-            api.register(con.read_parquet(str(inp)), table_name=f"__splink__in_{uuid.uuid4().hex[:8]}"),
+            api.register(con.read_parquet(str(inp)), table_name=f"__splink__in_{uuid.uuid4().hex}"),
         )
         eff_lnk.table_management.register_blocked_pairs_for_predict(sdf)
         scored = eff_lnk.inference.predict(threshold_match_weight=tmw, warning_mode="never")
@@ -241,7 +241,7 @@ def _jk_expr(cols: Sequence[str], side: str, multi: bool, uc: str = "unique_id",
     sd = _first_col((f"{sc}_{side}", f"source_dataset_{side}"), cset)
     uid = _first_col((f"{uc}_{side}", f"unique_id_{side}"), cset)
     jk = f"join_key_{side}"
-    if expr := format_join_key_expr(uid, sd, jk if jk in cset else None, side, multi_source=multi, quoted_alias=False):
+    if expr := format_join_key_expr(uid, sd, jk if jk in cset else None, side, multi_source=multi):
         return expr
     raise ValueError(f"pool_pairs_table schema must contain '{jk}' or '{uc}_{side}' column")
 
@@ -251,9 +251,10 @@ def _default_single_src_sql(rel: duckdb.DuckDBPyRelation, cols: Sequence[str], s
     if in_sl is None:
         return "'default'"
     with contextlib.suppress(Exception):
-        row = rel.project(escape_identifier(in_sl)).limit(1).fetchone()
-        if row and row[0] is not None and str(row[0]).strip():
-            return sql_str(str(row[0]))
+        if row := rel.project(escape_identifier(in_sl)).limit(1).fetchone():
+            (val,) = row
+            if val is not None and str(val).strip():
+                return sql_str(str(val))
     return "'default'"
 
 
@@ -295,8 +296,8 @@ def _score_pool_prior_only(
 ) -> Path:
     mw, mp = _c.linker_prior_mw_mp(linker)
     id_sql = _prior_side_id_exprs(set(), uc, sc_cfg, multi)
-    tmp_in = f"_fuse_pool_in_{uuid.uuid4().hex[:8]}"
-    tmp_sc = f"_fuse_pool_sc_{uuid.uuid4().hex[:8]}"
+    tmp_in = f"_fuse_pool_in_{uuid.uuid4().hex}"
+    tmp_sc = f"_fuse_pool_sc_{uuid.uuid4().hex}"
     con.register(tmp_in, adapted)
     try:
         where_sql = _prior_threshold_where_sql(mw, tmw)
@@ -336,7 +337,7 @@ def score_pool_pairs(linker: Linker, pool_pairs_table: Any, output_path: _P, **k
     try:
         sdf = cast(
             "_c.SplinkDataFrame",
-            cast("Any", eff_lnk)._db_api.register(adapted, table_name=f"__splink__in_{uuid.uuid4().hex[:8]}"),
+            cast("Any", eff_lnk)._db_api.register(adapted, table_name=f"__splink__in_{uuid.uuid4().hex}"),
         )
         eff_lnk.table_management.register_blocked_pairs_for_predict(sdf)
         scored = eff_lnk.inference.predict(threshold_match_weight=tmw, warning_mode="never")
@@ -437,7 +438,9 @@ def compute_pool_flip_rate(
         '<> COALESCE(c."match_weight" IS NOT NULL AND NOT isnan(c."match_weight") AND c."match_weight" >= CAST(? AS DOUBLE), FALSE)) '
         f"THEN 1 ELSE 0 END), 0) FROM read_parquet({ps}) p FULL OUTER JOIN read_parquet({cs}) c ON {jc}"
     )
-    if not (row := con.execute(q, [ptw, ctw]).fetchone()) or not row[0]:
+    row = con.execute(q, [ptw, ctw]).fetchone()
+    total = int(row[0]) if row else 0
+    if total == 0:
         return 0, 0.0
-    flips = int(row[1] or 0)
-    return flips, float(flips) / float(int(row[0]))
+    flips = int(row[1] or 0) if row else 0
+    return flips, float(flips) / float(total)

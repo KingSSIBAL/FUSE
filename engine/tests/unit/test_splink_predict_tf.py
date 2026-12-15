@@ -1884,3 +1884,154 @@ def test_tf_edge_branches_and_invalid_caches(ephemeral_duckdb_con: duckdb.DuckDB
     assert splink_tf._relation_describe_sig(con, "no_such_table_xyz") == []
     assert splink_tf._mount_cached_tf_parquet(con, "tf_city", '"tf_city"', None) is False
     assert splink_tf._mount_cached_tf_parquet(con, "tf_missing", '"tf_missing"', cdir) is False
+
+
+def test_predict_default_validation_prior_only_single_and_temp_cleanup(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify create_splink_linker defaults validate_settings=True, prior-only single-table output omits source_dataset, and scoring drops __splink__in_%."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE p_val (unique_id INT, fn VARCHAR); INSERT INTO p_val VALUES (1, 'Alice'), (2, 'Alice'), (3, 'Bob');"
+    )
+    with pytest.raises(ValueError, match="single input table"):
+        predict.create_splink_linker(con, {"a": "p_val", "b": "p_val"}, {"link_type": "dedupe_only", "comparisons": []})
+
+    prior_lnk = predict.create_splink_linker(
+        con, {"p_val": "p_val"}, {"link_type": "dedupe_only", "comparisons": []}, validate_settings=False
+    )
+    blk_pq = tmp_path / "prior_blk.parquet"
+    pq.write_table(pa.table({"join_key_l": [1], "join_key_r": [2]}), blk_pq)
+    scored_prior = predict.score_blocked_pairs_chunk(
+        prior_lnk, blk_pq, tmp_path / "prior_scored.parquet", threshold_match_weight=None
+    )
+    prior_cols = set(con.read_parquet(str(scored_prior)).columns)
+    assert {"unique_id_l", "unique_id_r", "match_weight", "match_probability"} <= prior_cols
+    assert "source_dataset_l" not in prior_cols
+
+    cmp_lnk = predict.create_splink_linker(
+        con,
+        {"p_val": "p_val"},
+        SettingsCreator(
+            link_type="dedupe_only",
+            comparisons=[cl.ExactMatch("fn")],
+            blocking_rules_to_generate_predictions=[block_on("fn")],
+        ),
+    )
+    c1 = predict.compute_blocked_pairs_for_chunk(cmp_lnk, (1, 1), (1, 1), tmp_path / "clean_blk.parquet")
+    predict.score_blocked_pairs_chunk(cmp_lnk, c1, tmp_path / "clean_scored.parquet", threshold_match_weight=-20.0)
+    predict.score_pool_pairs(cmp_lnk, c1, tmp_path / "clean_pool.parquet", threshold_match_weight=None)
+    leaked_in = [
+        r[0]
+        for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()
+        if str(r[0]).startswith("__splink__in_")
+    ]
+    assert leaked_in == []
+
+
+def test_compute_pool_flip_rate_fallback_id_and_asymmetric_src(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, tmp_path: Path
+) -> None:
+    """Verify compute_pool_flip_rate priority ID loop, paired suffix > 'source_dataset', and asymmetric source_dataset fallback."""
+    con = ephemeral_duckdb_con
+    # 1. Priority loop: unique_id_l/r beats preceding org_id_l/r
+    p1_a, p1_b = tmp_path / "prio_a.parquet", tmp_path / "prio_b.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "org_id_l": [1, 1],
+                "org_id_r": [2, 2],
+                "unique_id_l": [10, 20],
+                "unique_id_r": [11, 21],
+                "match_weight": [2.0, -2.0],
+            }
+        ),
+        p1_a,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "org_id_l": [9, 9],
+                "org_id_r": [8, 8],
+                "unique_id_l": [10, 20],
+                "unique_id_r": [11, 21],
+                "match_weight": [2.0, 2.0],
+            }
+        ),
+        p1_b,
+    )
+    assert predict.compute_pool_flip_rate(con, p1_a, p1_b, threshold_weight=0.0) == (1, 0.5)
+
+    # 2. Unpaired extra_id_r + paired user_id_l/r ('user_id' > 'source_dataset') + non-id zkey_l/r ('zkey' > 'source_dataset')
+    p2_a, p2_b = tmp_path / "uid_gt_a.parquet", tmp_path / "uid_gt_b.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["s1", "s1"],
+                "source_dataset_r": ["s2", "s2"],
+                "extra_id_r": [99, 99],
+                "user_id_l": ["u1", "u2"],
+                "user_id_r": ["v1", "v2"],
+                "match_weight": [1.0, -1.0],
+            }
+        ),
+        p2_a,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["s1", "s1"],
+                "source_dataset_r": ["s2", "s2"],
+                "extra_id_r": [88, 88],
+                "user_id_l": ["u1", "u2"],
+                "user_id_r": ["v1", "v2"],
+                "match_weight": [-1.0, -1.0],
+            }
+        ),
+        p2_b,
+    )
+    assert predict.compute_pool_flip_rate(con, p2_a, p2_b, threshold_weight=0.0) == (1, 0.5)
+
+    p3_a, p3_b = tmp_path / "zkey_a.parquet", tmp_path / "zkey_b.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["s1", "s1"],
+                "source_dataset_r": ["s2", "s2"],
+                "zkey_l": ["a", "b"],
+                "zkey_r": ["c", "d"],
+                "match_weight": [1.0, -1.0],
+            }
+        ),
+        p3_a,
+    )
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["s1", "s1"],
+                "source_dataset_r": ["s2", "s2"],
+                "zkey_l": ["a", "b"],
+                "zkey_r": ["c", "d"],
+                "match_weight": [1.0, 1.0],
+            }
+        ),
+        p3_b,
+    )
+    assert predict.compute_pool_flip_rate(con, p3_a, p3_b, threshold_weight=0.0) == (1, 0.5)
+
+    # 3. Asymmetric source_dataset_l/r presence (only curr has source_dataset_l/r)
+    p4_a, p4_b = tmp_path / "asym_a.parquet", tmp_path / "asym_b.parquet"
+    pq.write_table(pa.table({"unique_id_l": ["1"], "unique_id_r": ["2"], "match_weight": [1.0]}), p4_a)
+    pq.write_table(
+        pa.table(
+            {
+                "source_dataset_l": ["s1"],
+                "source_dataset_r": ["s2"],
+                "unique_id_l": ["1"],
+                "unique_id_r": ["2"],
+                "match_weight": [-1.0],
+            }
+        ),
+        p4_b,
+    )
+    assert predict.compute_pool_flip_rate(con, p4_a, p4_b, threshold_weight=0.0) == (1, 1.0)

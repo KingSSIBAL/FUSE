@@ -4828,3 +4828,400 @@ def test_type_align_multisource_uid_widening_and_view_cache(ephemeral_duckdb_con
         ).fetchall()
         == []
     )
+
+
+def test_charts_normalize_settings_and_accuracy_chart_variants() -> None:
+    """Verify normalize_splink_chart_spec range guards, generate_charts_for_settings column discovery, and all 4 accuracy chart kinds."""
+    from fused_engine.splink_layer import charts
+
+    raw_spec = {
+        "alpha": ["red", "green"],
+        "zebra": ["red"],
+        "range": "red",
+        "scale": {"".join(["ran", "ge"]): ["red", "green", "grey"]},
+    }
+    norm = charts.normalize_splink_chart_spec(raw_spec)
+    assert norm["alpha"] == ["red", "green"]
+    assert norm["zebra"] == ["red"]
+    assert norm["range"] == "red"
+    assert norm["scale"]["range"] == ["#D55E00", "#0072B2", "#94a3b8"]
+
+    c_settings: dict[str, Any] = {
+        "link_type": "dedupe_only",
+        "unique_id_column_name": "person_id",
+        "comparisons": [
+            {
+                "column_name": "surname",
+                "comparison_levels": [
+                    {"sql_condition": '"surname_l" IS NULL OR "surname_r" IS NULL', "is_null_level": True},
+                    {"sql_condition": '"surname_l" = "surname_r"', "m_probability": 0.9, "u_probability": 0.1},
+                    {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                ],
+            },
+            {
+                "col_name": "city",
+                "comparison_levels": [
+                    {"sql_condition": '"city_l" IS NULL OR "city_r" IS NULL', "is_null_level": True},
+                    {"sql_condition": '"city_l" = "city_r"', "m_probability": 0.8, "u_probability": 0.2},
+                    {"sql_condition": "ELSE", "m_probability": 0.2, "u_probability": 0.8},
+                ],
+            },
+        ],
+    }
+    assert charts._collect_chart_cols(c_settings, "person_id")[0] == ["surname", "city"]
+    assert charts._collect_chart_cols({"comparisons": [{"output_column_name": "only_out"}]}, "unique_id")[0] == [
+        "only_out"
+    ]
+    assert charts._collect_chart_cols({"comparisons": [{"column_name": "only_col"}]}, "unique_id")[0] == ["only_col"]
+    assert charts._collect_chart_cols(
+        {"comparisons": [{"comparison_levels": [{"sql_condition": '"postal_code_l" = "postal_code_r"'}]}]}, "unique_id"
+    )[0] == ["postal_code"]
+    assert charts._collect_chart_cols({"comparisons": []}, "unique_id")[0] == ["first_name", "surname", "dob"]
+    c_multi = charts.generate_charts_for_settings(c_settings)
+    assert "match_weights_chart" in c_multi
+    c_empty = charts.generate_charts_for_settings({"link_type": "link_only", "comparisons": []})
+    assert "m_u_parameters_chart" in c_empty
+    c_uid_col = charts.generate_charts_for_settings(
+        {
+            "link_type": "dedupe_only",
+            "unique_id_column_name": "person_id",
+            "comparisons": [
+                {
+                    "output_column_name": "unique_id",
+                    "comparison_levels": [
+                        {"sql_condition": '"unique_id_l" = "unique_id_r"', "m_probability": 0.9, "u_probability": 0.1},
+                        {"sql_condition": "ELSE", "m_probability": 0.1, "u_probability": 0.9},
+                    ],
+                }
+            ],
+        }
+    )
+    assert "match_weights_chart" in c_uid_col
+
+    recs = [
+        {
+            "truth_threshold": 0.5,
+            "match_weight": 0.0,
+            "row_count": 10,
+            "p": 5,
+            "n": 5,
+            "tp": 4,
+            "tn": 4,
+            "fp": 1,
+            "fn": 1,
+            "P_rate": 0.5,
+            "N_rate": 0.5,
+            "tp_rate": 0.8,
+            "tn_rate": 0.8,
+            "fp_rate": 0.2,
+            "fn_rate": 0.2,
+            "precision": 0.8,
+            "recall": 0.8,
+            "specificity": 0.8,
+            "npv": 0.8,
+            "accuracy": 0.8,
+            "f1": 0.8,
+            "f2": 0.8,
+            "f0_5": 0.8,
+            "p4": 0.8,
+            "phi": 0.6,
+        }
+    ]
+    pr_spec = charts.build_splink_accuracy_chart_from_records(recs, "".join(["precision", "_recall"]))
+    roc_spec = charts.build_splink_accuracy_chart_from_records(recs, "roc")
+    acc_spec = charts.build_splink_accuracy_chart_from_records(recs, "".join(["acc", "uracy"]))
+    tst_spec = charts.build_splink_accuracy_chart_from_records(recs, "threshold_selection_tool")
+    assert (
+        "precision" in str(pr_spec.get("title", "")).lower()
+        or pr_spec.get("encoding", {}).get("y", {}).get("field") == "precision"
+    )
+    assert (
+        "roc" in str(roc_spec.get("title", "")).lower()
+        or roc_spec.get("encoding", {}).get("x", {}).get("field") == "fp_rate"
+    )
+    assert {"vconcat", "hconcat", "concat"}.isdisjoint(acc_spec)
+    assert "vconcat" in tst_spec or "hconcat" in tst_spec or "concat" in tst_spec
+
+
+def test_charts_unlinkables_proportional_sampling_and_tf_defaults(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify generate_unlinkables_chart proportional multi-table sampling, boundary, and generate_tf_adjustment_chart defaults."""
+    import inspect
+
+    from fused_engine.splink_layer import charts
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE ul_a AS SELECT i::INT AS unique_id, 'A' || (i % 4)::VARCHAR AS fn FROM range(1, 11) t(i); "
+        "CREATE TABLE ul_b AS SELECT (100 + i)::INT AS unique_id, 'A' || (i % 4)::VARCHAR AS fn FROM range(1, 31) t(i); "
+        "CREATE TABLE ul_tiny AS SELECT i::INT AS unique_id, 'A1' AS fn FROM range(1, 4) t(i);"
+    )
+    cfg: dict[str, Any] = {"link_type": "link_and_dedupe", "comparisons": [cl.ExactMatch("fn")]}
+    lnk_ab = predict.create_splink_linker(con, {"a": "ul_a", "b": "ul_b"}, cfg, validate_settings=False)
+    sig_ul = inspect.signature(charts.generate_unlinkables_chart)
+    assert (sig_ul.parameters["max_rows"].default, sig_ul.parameters["seed"].default) == (50_000, 42)
+    sampled_sizes: list[dict[str, int]] = []
+    orig_create = predict.create_splink_linker
+
+    def _spy_create(c: Any, tbls: Any, s: Any, *a: Any, **kw: Any) -> Any:
+        if isinstance(tbls, dict):
+            sampled_sizes.append(
+                {k: int((c.execute(f'SELECT COUNT(*) FROM "{v}"').fetchone() or (0,))[0]) for k, v in tbls.items()}
+            )
+        return orig_create(c, tbls, s, *a, **kw)
+
+    monkeypatch.setattr(charts, "create_splink_linker", _spy_create)
+    # Boundaries: tot < max_rows (40 < 50) and tot == max_rows (40 == 40) must NOT sample; tot > 8 samples (2, 6)
+    charts.generate_unlinkables_chart(lnk_ab, max_rows=50)
+    charts.generate_unlinkables_chart(lnk_ab, max_rows=40)
+    assert sampled_sizes == []
+    charts.generate_unlinkables_chart(lnk_ab, max_rows=8, seed=42)
+    assert sampled_sizes[-1] == {"a": 2, "b": 6}
+    # 3-row table + 30-row table with max_rows=4 clamps small table to max(1, round(4*3/33)=0) == 1 (kills max(2, ...))
+    lnk_tiny = predict.create_splink_linker(con, {"t": "ul_tiny", "b": "ul_b"}, cfg, validate_settings=False)
+    charts.generate_unlinkables_chart(lnk_tiny, max_rows=4, seed=42)
+    assert sampled_sizes[-1] == {"t": 1, "b": 4}
+    # Defaults check for unlinkables & tf_adjustment (25 values with distinct frequencies -> top 10 + bottom 10 = 20 rows)
+    sig_tf = inspect.signature(charts.generate_tf_adjustment_chart)
+    assert (sig_tf.parameters["n_most_freq"].default, sig_tf.parameters["n_least_freq"].default) == (10, 10)
+    con.execute(
+        "CREATE TABLE tf_many AS SELECT row_number() OVER ()::INT AS unique_id, 'V' || i::VARCHAR AS fn "
+        "FROM range(1, 26) t(i), range(0, i) r(j);"
+    )
+    lnk_tf = predict.create_splink_linker(
+        con,
+        "tf_many",
+        {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn").configure(term_frequency_adjustments=True)]},
+        validate_settings=False,
+    )
+    tf_spec = charts.generate_tf_adjustment_chart(lnk_tf, "fn")
+    assert len(tf_spec["datasets"]["data"]) == 18
+
+
+def test_charts_completeness_and_profile_column_boundaries(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify completeness __row/display_names/source_dataset fallbacks and profile_column sampling, expression, and error branches."""
+    import inspect
+
+    import splink.exploratory as splink_expl
+
+    from fused_engine.splink_layer import charts
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        'CREATE TABLE cmp_row ("__row" INT, "0col" VARCHAR, first_name VARCHAR, surname VARCHAR); '
+        "INSERT INTO cmp_row SELECT i, 'x' || i::VARCHAR, 'Fn' || (i % 15)::VARCHAR, 'Sn' || i::VARCHAR FROM range(1, 25) t(i); "
+        "CREATE TABLE cmp_plain (first_name VARCHAR); INSERT INTO cmp_plain VALUES ('Ada'); "
+        "CREATE TABLE cmp_src1 (source_dataset VARCHAR); INSERT INTO cmp_src1 VALUES ('s1'); "
+        "CREATE TABLE cmp_src2 (source_dataset VARCHAR); INSERT INTO cmp_src2 VALUES ('s2');"
+    )
+    sp_row = charts.generate_splink_completeness_chart(con, ["cmp_row"])
+    col_names = {r["column_name"] for r in sp_row["data"]["values"]}
+    assert '"0col"' in col_names
+    assert "__row" not in col_names
+    tv_plain: list[str] = []
+    assert charts._aligned_completeness_tables(con, ["cmp_plain"], "t1", tv_plain) == ["cmp_plain"]
+    assert tv_plain == []
+    assert charts.generate_splink_completeness_chart(con, ["cmp_plain"])["data"]["values"]
+    assert charts.generate_splink_completeness_chart(con, ["cmp_src1", "cmp_src2"])["data"]["values"]
+    with pytest.raises(ValueError, match="display_names"):
+        charts.generate_splink_completeness_chart(con, ["cmp_row", "cmp_plain"], display_names=["only_one"])
+
+    # Profile column defaults, sampling boundary (== vs >), || expression, quoted col, row_count=1/0/-1, and SplinkException formatting
+    sig = inspect.signature(charts.generate_splink_profile_column_chart)
+    assert (
+        sig.parameters["seed"].default,
+        sig.parameters["max_rows"].default,
+        sig.parameters["top_n"].default,
+        sig.parameters["bottom_n"].default,
+    ) == (42, 100_000, 10, 10)
+    seen_counts: list[tuple[int, bool]] = []
+    orig_prof = splink_expl.profile_columns
+
+    def _spy_prof(sdf: Any, **kw: Any) -> Any:
+        cnt = int((con.execute(f'SELECT COUNT(*) FROM "{sdf.physical_name}"').fetchone() or (0,))[0])
+        has_samp = any(
+            str(r[0]).startswith("_fuse_prof_samp_")
+            for r in con.execute("SELECT table_name FROM information_schema.tables").fetchall()
+        )
+        seen_counts.append((cnt, has_samp))
+        return orig_prof(sdf, **kw)
+
+    monkeypatch.setattr(splink_expl, "profile_columns", _spy_prof)
+    assert charts._resolve_profile_column_expr(["first_name"], '"first_name"') == '"first_name"'
+    assert (
+        charts._validate_scalar_col_ast(
+            "first_name || surname", {"first_name": "first_name", "surname": "surname"}
+        ).raw_sql_expression
+        == "first_name || surname"
+    )
+    charts.generate_splink_profile_column_chart(con, "cmp_row", '"first_name"', max_rows=50)
+    charts.generate_splink_profile_column_chart(con, "cmp_row", '"first_name"', max_rows=24)
+    assert seen_counts == [(24, False), (24, False)]
+    charts.generate_splink_profile_column_chart(con, "cmp_row", "first_name || ' ' || surname", max_rows=10)
+    assert seen_counts[-1] == (10, True)
+    assert charts.generate_splink_profile_column_chart(con, "cmp_plain", "first_name")
+    for bad_cnt in (0, -1):
+        with pytest.raises(ValueError, match="is empty"):
+            charts.generate_splink_profile_column_chart(con, "cmp_row", "first_name", row_count=bad_cnt)
+
+    for raw_msg, expected in (
+        ("Prefix\nError was: bad cast here\n\nLINE 1: SELECT 1", "bad cast here"),
+        ("First summary line\nSecond detail line", "First summary line"),
+        ("Error was:   \n\nLINE 1: x", "Column expression evaluation failed."),
+    ):
+
+        def _fail_prof(*_a: Any, _m: str = raw_msg, **_kw: Any) -> Any:
+            raise _compat.SplinkException(_m)
+
+        monkeypatch.setattr(splink_expl, "profile_columns", _fail_prof)
+        with pytest.raises(ValueError, match=expected):
+            charts.generate_splink_profile_column_chart(con, "cmp_plain", "first_name")
+
+
+def test_type_align_widening_projection_and_multisource_edges(ephemeral_duckdb_con: duckdb.DuckDBPyConnection) -> None:
+    """Verify type_align widening, union_proj_exprs SQL strings, deterministic_synth_uid_expr, and prepare_widened_multisource_views."""
+    con = ephemeral_duckdb_con
+    assert type_align.widen_type(con, "DECIMAL(10, 2)", "INTEGER") != "VARCHAR"
+    assert type_align.widen_type(con, "INT[][]", "INT[]") == "VARCHAR"
+    assert type_align.widen_type(con, "INT[3]", "INT[2]") == "INTEGER[]"
+    assert type_align.widen_type(con, "STRUCT(v FLOAT[2])", "STRUCT(v FLOAT[3])") == "VARCHAR"
+    assert type_align.widen_type(con, "STRUCT(v FLOAT[3])", "STRUCT(v FLOAT[2])") == "VARCHAR"
+    assert type_align.widen_type(con, "STRUCT(x INT[])", "STRUCT(x VARCHAR)") == "VARCHAR"
+    assert type_align.widen_type(con, "STRUCT(a INT)", "INTEGER") == "VARCHAR"
+    assert type_align.widen_type(con, "MAP(INT, VARCHAR)", "MAP(INT, INT)") == "VARCHAR"
+    assert type_align.widen_type(con, "UNION(a INT, c VARCHAR)", "UNION(a INT, b VARCHAR)") == "VARCHAR"
+    assert type_align.widen_type(con, "BOOLEAN", "INTEGER") == "VARCHAR"
+    assert type_align.widen_type(con, "INT", "INT") == "INT"
+    assert type_align.widen_type(con, "FOO_B(", "FOO_A(") == "VARCHAR"
+    assert type_align._bases_compatible(con, "Z_BAD(((", "A_BAD(((") is False
+    assert (
+        type_align._list_compatible(
+            con, exp.DataType.build("INT[]", dialect="duckdb"), exp.DataType.build("INT", dialect="duckdb")
+        )
+        is False
+    )
+    assert (
+        type_align._dt_compatible(
+            con, exp.DataType.build("INT", dialect="duckdb"), exp.DataType.build("INT[]", dialect="duckdb")
+        )
+        is False
+    )
+    dt_int = exp.DataType.build("INT", dialect="duckdb")
+    dt_f2 = exp.DataType.build("FLOAT[2]", dialect="duckdb")
+    dt_f3 = exp.DataType.build("FLOAT[3]", dialect="duckdb")
+    dt_u1 = exp.DataType.build("UNION(a INT, b VARCHAR)", dialect="duckdb")
+    dt_u2 = exp.DataType.build("UNION(a INT, c VARCHAR)", dialect="duckdb")
+    assert type_align._list_compatible(con, dt_f2, dt_f3) is False
+    assert type_align._list_compatible(con, dt_f3, dt_f2) is False
+    assert type_align._union_compatible(con, dt_u1, dt_u2) is False
+    assert type_align._union_compatible(con, dt_u2, dt_u1) is False
+    assert type_align._union_compatible(con, dt_u1, dt_u1) is True
+    assert type_align._children_compatible(con, [dt_int, dt_int], [dt_int], 1) is False
+    assert type_align._children_compatible(con, [dt_int], [dt_int, dt_int], 1) is False
+    assert type_align._children_compatible(con, [], [dt_int], 1) is False
+    assert type_align._children_compatible(con, [dt_int], [], 1) is False
+
+    proj = type_align.union_proj_exprs(
+        {"a": ("a", "INTEGER"), "b": ("b", "VARCHAR"), "c": ("c", "DOUBLE"), "d": ("d", "VARCHAR")},
+        [("a", "INTEGER"), ("B", "VARCHAR"), ("c", "BIGINT")],
+    )
+    assert proj == ['"a"', '"B" AS "b"', 'TRY_CAST("c" AS DOUBLE) AS "c"', 'NULL::VARCHAR AS "d"']
+    proj_ovr = type_align.union_proj_exprs(
+        {"uid": ("uid", "BIGINT")}, [("other", "BIGINT")], col_override=("uid", "other", "BIGINT")
+    )
+    assert proj_ovr == ['"other" AS "uid"']
+    assert '"0_col"' in type_align.deterministic_synth_uid_expr([("0_col", "INT"), ("__fuse_uid", "INT")])
+    type_align.drop_temp_views(None, ["v_noop"])
+
+    con.execute(
+        "CREATE TABLE ta_u1 (__fuse_uid INT, source_dataset VARCHAR, a INT, b INT); INSERT INTO ta_u1 VALUES (9, 's1', 1, 2); "
+        "CREATE TABLE ta_s_only (source_dataset VARCHAR); INSERT INTO ta_s_only VALUES ('s1');"
+    )
+    tgts, _ = type_align.project_union_targets(
+        con, {"u1": "ta_u1"}, {"u1": type_align.describe_cols_types(con, "ta_u1")}, synth_uid=True
+    )
+    assert list(tgts["u1"].columns) == ["__fuse_uid", "a", "b"]
+    tgts_so, _ = type_align.project_union_targets(
+        con, {"s": "ta_s_only"}, {"s": [("source_dataset", "VARCHAR")]}, synth_uid=True
+    )
+    assert "source_dataset" in tgts_so["s"].columns
+
+
+def test_type_align_prepare_widened_views_identical_three_sources_and_uid_order(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection,
+) -> None:
+    """Verify prepare_widened_multisource_views handles 0/1/2 identical tables, 3-table dedupe cache continue, and ordered UID overrides."""
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE tw_id1 (a_id INT, fn VARCHAR); INSERT INTO tw_id1 VALUES (1, 'A'); "
+        "CREATE TABLE tw_id2 (a_id INT, fn VARCHAR); INSERT INTO tw_id2 VALUES (2, 'B'); "
+        "CREATE TABLE tw_one_src (a_id INT, source_dataset VARCHAR); INSERT INTO tw_one_src VALUES (1, 's1'); "
+        "CREATE TABLE tw_z (z_id BIGINT, fn VARCHAR); INSERT INTO tw_z VALUES (3, 'C'); "
+        "CREATE TABLE tw_case (person_id INT, origin VARCHAR, fn VARCHAR); INSERT INTO tw_case VALUES (4, 'o1', 'D');"
+    )
+    tv_empty: list[str] = []
+    assert type_align.prepare_widened_multisource_views(con, {}, tv_empty) == {}
+    assert type_align.prepare_widened_multisource_views(con, {"a": "tw_one_src"}, tv_empty) == {"a": "tw_one_src"}
+    assert type_align.prepare_widened_multisource_views(con, {"a": "tw_id1", "b": "tw_id2"}, tv_empty) == {
+        "a": "tw_id1",
+        "b": "tw_id2",
+    }
+    assert tv_empty == []
+
+    # 3 tables where first two share physical table and third is distinct (kills continue -> break)
+    tv3: list[str] = []
+    out3 = type_align.prepare_widened_multisource_views(con, {"a": "tw_id1", "b": "tw_id1", "c": "tw_z"}, tv3)
+    assert out3["a"] == out3["b"]
+    assert set(out3) == {"a", "b", "c"}
+    assert len(tv3) == 2
+
+    # Ordered UID overrides: a_id < m_id < z_id in both (INT, BIGINT) and (BIGINT, INT) orders + custom source_dataset_column_name
+    for tbl_map, srcs in (
+        (
+            {"a": "tw_id1", "b": "tw_z"},
+            [{"name": "a", "unique_id_col": "a_id"}, {"name": "b", "unique_id_col": "z_id"}],
+        ),
+        (
+            {"b": "tw_z", "a": "tw_id1"},
+            [{"name": "b", "unique_id_col": "z_id"}, {"name": "a", "unique_id_col": "a_id"}],
+        ),
+    ):
+        tv_o: list[str] = []
+        out_o = type_align.prepare_widened_multisource_views(con, tbl_map, tv_o, cfg={"sources": srcs}, uid_col="m_id")
+        assert len(tv_o) == 2
+        assert dict(type_align.describe_cols_types(con, out_o["a"]))["m_id"] == "BIGINT"
+        assert dict(type_align.describe_cols_types(con, out_o["b"]))["m_id"] == "BIGINT"
+        type_align.drop_temp_views(con, tv_o)
+
+    tv_c: list[str] = []
+    out_c = type_align.prepare_widened_multisource_views(
+        con,
+        {"c1": "tw_case", "c2": "tw_z"},
+        tv_c,
+        cfg={
+            "source_dataset_column_name": "origin",
+            "sources": [{"name": "c1", "unique_id_col": "person_id"}, {"name": "c2", "unique_id_col": "z_id"}],
+        },
+        uid_col="Person_ID",
+    )
+    cols_c = dict(type_align.describe_cols_types(con, out_c["c1"]))
+    assert "person_id" in cols_c
+    assert cols_c["person_id"] == "BIGINT"
+    assert "origin" not in cols_c
+    # Both tables contain 'id', but source b specifies unique_id_col='b_id' -> cfg_src_uids must trigger override only for b
+    con.execute(
+        "CREATE TABLE tw_both_a (id INT, fn VARCHAR); CREATE TABLE tw_both_b (id INT, b_id BIGINT, fn VARCHAR);"
+    )
+    ovrs, pk_t = type_align._widened_uid_overrides(
+        con,
+        {"a": "tw_both_a", "b": "tw_both_b"},
+        {"a": [("id", "INTEGER"), ("fn", "VARCHAR")], "b": [("id", "INTEGER"), ("b_id", "BIGINT"), ("fn", "VARCHAR")]},
+        {"sources": [{"name": "a", "unique_id_col": "id"}, {"name": "b", "unique_id_col": "b_id"}]},
+        "id",
+    )
+    assert ovrs == {"b": ("b_id", "BIGINT")}
+    assert pk_t == "BIGINT"
+    type_align.drop_temp_views(con, [*tv3, *tv_c])

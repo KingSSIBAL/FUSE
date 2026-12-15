@@ -24,6 +24,7 @@ from fused_engine.splink_layer.cluster.sbl_prep import (
     _prepare_sbl_tables,
     _resolve_sbl_sources,
     _sanitize_sbl_sources,
+    _weight_to_prob,
 )
 from fused_engine.sqlutil import escape_identifier, iter_rows, sql_str
 from fused_engine.sqlutil.identifiers import injective_uid_sql
@@ -61,7 +62,7 @@ def _filter_global_tie_pairs(
 
 
 def _solve_bipartite_comp(
-    cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any, *, drop_ties: bool = False
+    cedges: list[tuple[int, int, float, int]], all_nodes: list[str], ig_mod: Any, *, drop_ties: bool
 ) -> list[tuple[str, str]]:
     if not cedges:
         return []
@@ -119,8 +120,7 @@ def _match_bipartite_component(
         for u, v, w, tb in rows
         if math.isfinite(w) and math.isfinite(w - tau)
     ]
-    cedges = sorted(raw_edges, key=(lambda e: (e[3], e[0], e[1])) if ties == "random" else (lambda e: (e[0], e[1])))
-    return _solve_bipartite_comp(cedges, all_nodes, ig_mod, drop_ties=(ties == "drop"))
+    return _solve_bipartite_comp(raw_edges, all_nodes, ig_mod, drop_ties=(ties == "drop"))
 
 
 def _propagate_bipartite_components_sql(con: _Con) -> int:
@@ -133,17 +133,17 @@ def _propagate_bipartite_components_sql(con: _Con) -> int:
             "SELECT e.l_id, e.r_id, e.w, e.tb, pj.cid AS comp_id, (e.comp_id != pj.cid) AS chg "
             "FROM _fused_sbl_comp e JOIN pj ON e.l_id = pj.l_id"
         )
-        chg = con.execute("SELECT COUNT(*) FROM _fused_sbl_comp_nxt WHERE chg").fetchone()
+        has_chg = con.execute("SELECT 1 FROM _fused_sbl_comp_nxt WHERE chg LIMIT 1").fetchone() is not None
         con.execute(
             "CREATE OR REPLACE TEMP TABLE _fused_sbl_comp AS SELECT l_id, r_id, w, tb, comp_id FROM _fused_sbl_comp_nxt"
         )
-        if not chg or int(chg[0]) == 0:
+        if not has_chg:
             break
     con.execute(
         "CREATE OR REPLACE TEMP TABLE _fused_sbl_comp_nxt AS SELECT DENSE_RANK() OVER (ORDER BY comp_id)::BIGINT AS comp_rn, l_id, r_id, w, tb FROM _fused_sbl_comp"
     )
-    max_row = con.execute("SELECT COALESCE(MAX(comp_rn), 0) FROM _fused_sbl_comp_nxt").fetchone()
-    return int(max_row[0]) if max_row else 0
+    (max_rn,) = con.execute("SELECT COALESCE(MAX(comp_rn), 0) FROM _fused_sbl_comp_nxt").fetchone() or (0,)
+    return int(max_rn)
 
 
 def _flush_bipartite_pairs(con: _Con, raw: Any, buf: list[tuple[str, str]], *, first_is_cid: bool = False) -> None:
@@ -157,7 +157,7 @@ def _flush_bipartite_pairs(con: _Con, raw: Any, buf: list[tuple[str, str]], *, f
         cid = u if (first_is_cid or u <= v) else v
         uids.extend((u, v))
         cids.extend((cid, cid))
-    chunk_name = f"_fused_sbl_bchunk_{uuid.uuid4().hex[:8]}"
+    chunk_name = f"_fused_sbl_bchunk_{uuid.uuid4().hex}"
     raw.register(
         chunk_name,
         pa.table({"unique_id": pa.array(uids, type=pa.string()), "cluster_id": pa.array(cids, type=pa.string())}),
@@ -232,8 +232,7 @@ def _stream_nontrivial_bipartite_components(con: _Con, raw: Any, ties: str, tau:
 def _bipartite_effective_threshold(ec: set[str], threshold_match_weight: float | None) -> float | None:
     if threshold_match_weight is None or "match_weight" in ec or "match_probability" not in ec:
         return threshold_match_weight
-    tw = float(threshold_match_weight)
-    return 0.0 if tw <= -1000.0 else (1.0 if tw >= 1000.0 else 1.0 / (1.0 + math.pow(2.0, -tw)))
+    return _weight_to_prob(float(threshold_match_weight))
 
 
 def _cluster_sbl_bipartite_exact(
@@ -281,8 +280,7 @@ def _cluster_sbl_bipartite_exact(
         "SELECT e.l_id, e.r_id, e.w, e.tb, e.l_id AS comp_id FROM _fused_sbl_xe e "
         "WHERE NOT EXISTS (SELECT 1 FROM _fused_sbl_iso m WHERE m.l_id = e.l_id)"
     )
-    nt_cnt = con.execute("SELECT COUNT(*) FROM _fused_sbl_comp").fetchone()
-    if nt_cnt and int(nt_cnt[0]) > 0:
+    if con.execute("SELECT 1 FROM _fused_sbl_comp LIMIT 1").fetchone() is not None:
         _stream_nontrivial_bipartite_components(con, raw, ties, tau)
     con.execute(
         f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(c.cluster_id, CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN _fused_sbl_bmap c ON CAST({uj} AS VARCHAR) = c.unique_id"  # noqa: S608
@@ -292,13 +290,12 @@ def _cluster_sbl_bipartite_exact(
 def _cluster_sbl_multisource_splink(
     con: _Con, raw: Any, out_q: str, nt_q: str, n_uid: str, uj: str, cs_u: str, sbl_srcs: list[str], ties: str
 ) -> None:
-    ec_cnt = con.execute("SELECT COUNT(*) FROM _fused_sbl_edges").fetchone()
-    if not ec_cnt or int(ec_cnt[0]) == 0:
+    if con.execute("SELECT 1 FROM _fused_sbl_edges LIMIT 1").fetchone() is None:
         con.execute(
             f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}"  # noqa: S608
         )
         return
-    tok = uuid.uuid4().hex[:8]
+    tok = uuid.uuid4().hex
     api = DuckDBAPI(connection=raw)
     ns: Any = None
     es: Any = None
@@ -313,7 +310,7 @@ def _cluster_sbl_multisource_splink(
             f"CREATE OR REPLACE TABLE {out_q} AS SELECT COALESCE(CAST(c.cluster_id AS VARCHAR), CAST({uj} AS VARCHAR)) AS cluster_id, {cs_u} FROM {nt_q} u LEFT JOIN {rq} c ON CAST({uj} AS VARCHAR) = CAST(c.unique_id AS VARCHAR)"  # noqa: S608
         )
     finally:
-        _c.drop_sdfs(ns, es, force=True)
+        _c.drop_sdfs(ns, es)
         _drop_tbls(con, rt, getattr(ns, "physical_name", ""), getattr(es, "physical_name", ""))
         _c.drop_created_tables(con, api)
 
@@ -350,10 +347,12 @@ def cluster_single_best_links_standalone(
     n_uid = injective_uid_sql("unique_id", "source_dataset") if hs else "unique_id"
     e_ul = injective_uid_sql("unique_id_l", "source_dataset_l") if hs else "unique_id_l"
     e_ur = injective_uid_sql("unique_id_r", "source_dataset_r") if hs else "unique_id_r"
-    cnt = con.execute(
-        f"SELECT COUNT(*) FROM {et_q} WHERE {e_ul} IS NOT NULL AND {e_ur} IS NOT NULL AND {e_ul} != {e_ur}"  # noqa: S608
-    ).fetchone()
-    if not cnt or int(cnt[0]) == 0:
+    if (
+        con.execute(
+            f"SELECT 1 FROM {et_q} WHERE {e_ul} IS NOT NULL AND {e_ur} IS NOT NULL AND {e_ul} != {e_ur} LIMIT 1"  # noqa: S608
+        ).fetchone()
+        is None
+    ):
         con.execute(
             f"CREATE OR REPLACE TABLE {out_q} AS SELECT CAST({n_uid} AS VARCHAR) AS cluster_id, {_cols_sql(con, nt_q)} FROM {nt_q}"  # noqa: S608
         )
@@ -398,5 +397,5 @@ def cluster_single_best_links_standalone(
             return
         _cluster_sbl_multisource_splink(con, raw, out_q, nt_q, n_uid, uj, cs_u, sbl_srcs, ties)
     finally:
-        _c.drop_sdfs(force=True)
+        _c.drop_sdfs()
         _drop_tbls(con, *_SBL_TMPS)

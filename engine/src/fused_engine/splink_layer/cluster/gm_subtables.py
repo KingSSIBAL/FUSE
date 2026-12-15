@@ -79,7 +79,6 @@ def _finalize_gm_subtables(
     ie_t: str,
     hs_t: str,
     tok: str,
-    hb_cids: list[str],
     hb_dens: dict[Any, float],
     drops: list[str],
     *,
@@ -98,41 +97,26 @@ def _finalize_gm_subtables(
     )
     ie_cols = _cols_sql(con, f'"{ie_t}"', exclude={"__gm_ns", "__gm_pair"})
     dedup_qual = "QUALIFY ROW_NUMBER() OVER (PARTITION BY __gm_cid, __gm_pair ORDER BY __gm_cid) = 1"
-    if not hb_cids:
-        cs_out = mc_t if has_sng else clusters_table
-        es_out = f"_fused_gm_sub_edges_{tok}"
-        con.execute(
-            f'CREATE OR REPLACE TEMP TABLE "{es_out}" AS SELECT {ie_cols} FROM "{ie_t}" WHERE __gm_ns {dedup_qual}'  # noqa: S608
-        )
-        _drop_tbls(con, *(t for t in drops if t != cs_out))
-        out_drops.extend([*([mc_t] if has_sng else ()), es_out])
-        return cs_out, es_out, cstats_t, hb_dens, out_drops
-    hb_t, cs_out, es_out = f"_fused_gm_hb_{tok}", f"_fused_gm_sub_clust_{tok}", f"_fused_gm_sub_edges_{tok}"
-    con.execute(f'CREATE OR REPLACE TEMP TABLE "{hb_t}" AS SELECT UNNEST(?::VARCHAR[]) AS cluster_id', [hb_cids])
+    cs_out = mc_t if has_sng else clusters_table
+    es_out = f"_fused_gm_sub_edges_{tok}"
     con.execute(
-        f'CREATE OR REPLACE TEMP TABLE "{cs_out}" AS SELECT {_cols_sql(con, f"{escape_identifier(mc_t)}", "c")} FROM "{mc_t}" c WHERE CAST(c.cluster_id AS VARCHAR) NOT IN (SELECT cluster_id FROM "{hb_t}" WHERE cluster_id IS NOT NULL); '  # noqa: S608
-        f'CREATE OR REPLACE TEMP TABLE "{es_out}" AS SELECT {ie_cols} FROM "{ie_t}" WHERE __gm_ns AND __gm_cid NOT IN (SELECT cluster_id FROM "{hb_t}" WHERE cluster_id IS NOT NULL) {dedup_qual};'
+        f'CREATE OR REPLACE TEMP TABLE "{es_out}" AS SELECT {ie_cols} FROM "{ie_t}" WHERE __gm_ns {dedup_qual}'  # noqa: S608
     )
-    _drop_tbls(con, *drops)
-    out_drops.extend([hb_t, cs_out, es_out])
+    _drop_tbls(con, *(t for t in drops if t != cs_out))
+    out_drops.extend([*([mc_t] if has_sng else ()), es_out])
     return cs_out, es_out, cstats_t, hb_dens, out_drops
 
 
 def _prepare_gm_single_pass(
-    con: _Con,
-    clusters_table: str,
-    edges_table: str,
-    hairball_node_cutoff: int = 500,
-    *,
-    include_cluster_density: bool = True,
+    con: _Con, clusters_table: str, edges_table: str, hairball_node_cutoff: int, *, include_cluster_density: bool
 ) -> tuple[str, str, str | None, dict[Any, float], list[str]]:
     hb_limit = max(1, int(hairball_node_cutoff))
     hb_edge_limit = max(5000, hb_limit * 10)
     ct_q, et_q = escape_identifier(clusters_table), escape_identifier(edges_table)
-    tok = uuid.uuid4().hex[:8]
+    tok = uuid.uuid4().hex
     hn_t = f"_fused_gm_hn_{tok}"
     drops: list[str] = []
-    hb_cids, hb_dens = list[str](), dict[Any, float]()
+    hb_dens = dict[Any, float]()
     try:
         n_expr, e_ul, e_ur, jl, jr = _gm_join_exprs(con, ct_q, et_q)
         con.execute(
@@ -146,15 +130,14 @@ def _prepare_gm_single_pass(
         if not (sng_row and sng_row[1]):
             return _empty_multi_gm_result(con, clusters_table, edges_table, ct_q, et_q, tok, drops, has_sng=has_sng)
         mc_t, ie_t, hs_t = _build_gm_intra_tables(con, ct_q, et_q, hn_t, tok, drops, e_ul=e_ul, e_ur=e_ur, jl=jl, jr=jr)
-        for rc, cid, v, e in iter_rows(
-            con,
-            f'SELECT rc, cid, n_nodes, n_edges FROM "{hs_t}" WHERE n_nodes > {hb_limit} OR raw_ec > {hb_edge_limit}',  # noqa: S608
-            chunk_size=_fetch_chunk_size(),
-        ):
-            hb_cids.append(str(cid))
-            if include_cluster_density:
+        if include_cluster_density:
+            for rc, cid, v, e in iter_rows(
+                con,
+                f'SELECT rc, cid, n_nodes, n_edges FROM "{hs_t}" WHERE n_nodes > {hb_limit} OR raw_ec > {hb_edge_limit}',  # noqa: S608
+                chunk_size=_fetch_chunk_size(),
+            ):
                 mx = float(v) * (float(v) - 1.0) / 2.0
-                hb_dens[rc] = hb_dens[str(cid)] = round(min(1.0, max(0.0, float(e) / mx)) if mx > 0 else 1.0, 4)
+                hb_dens[rc] = hb_dens[str(cid)] = round(float(e) / mx, 4)
     except Exception as exc:
         _drop_tbls(con, *drops)
         logger.warning("Failed filtering hairball subtables: %s", exc)
@@ -166,7 +149,6 @@ def _prepare_gm_single_pass(
         ie_t,
         hs_t,
         tok,
-        hb_cids,
         hb_dens,
         drops,
         hb_limit=hb_limit,
@@ -186,7 +168,7 @@ def _adapt_gm_subtables(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tu
         uid_e = qualify_uid_sql(c_node, "source_dataset") if use_src else escape_identifier(c_node)
         base_cs = _cols_sql(con, cs_q, exclude={"unique_id"})
         cs_sel = f"{base_cs}, {uid_e} AS unique_id" if base_cs else f"{uid_e} AS unique_id"
-        cs_adapt = f"_fused_gm_cs_adapt_{uuid.uuid4().hex[:8]}"
+        cs_adapt = f"_fused_gm_cs_adapt_{uuid.uuid4().hex}"
         con.execute(f'CREATE OR REPLACE TEMP VIEW "{cs_adapt}" AS SELECT {cs_sel} FROM {cs_q}')  # noqa: S608
         cs = cs_adapt
         drop_tbls.append(cs_adapt)
@@ -219,7 +201,7 @@ def _adapt_gm_subtables(con: _Con, cs: str, es: str, drop_tbls: list[str]) -> tu
             )
         base_es = _cols_sql(con, es_q, exclude=excl_es)
         es_sel = ", ".join([base_es, *es_extra]) if base_es else ", ".join(es_extra)
-        es_adapt = f"_fused_gm_es_adapt_{uuid.uuid4().hex[:8]}"
+        es_adapt = f"_fused_gm_es_adapt_{uuid.uuid4().hex}"
         con.execute(f'CREATE OR REPLACE TEMP VIEW "{es_adapt}" AS SELECT {es_sel} FROM {es_q}')  # noqa: S608
         es = es_adapt
         drop_tbls.append(es_adapt)

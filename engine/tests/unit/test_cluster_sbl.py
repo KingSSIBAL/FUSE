@@ -221,3 +221,305 @@ def test_prop_sbl_two_source_mixed_threshold_matches_bruteforce_oracle() -> None
         _check()
     finally:
         con.close()
+
+
+def test_sbl_constants_prob_thresholds_and_streaming_batches(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify SBL default constants, match_probability threshold conversion boundaries, unweighted thresholds, and multi-batch component streaming."""
+    from fused_engine.splink_layer.cluster import sbl_prep
+
+    assert (cluster._GM_FETCH_CHUNK_SIZE, cluster._SBL_BIPARTITE_MAX_COMP_EDGES, cluster._SBL_BMAP_FLUSH_SIZE) == (
+        10_000,
+        50_000,
+        25_000,
+    )
+    assert sbl_prep._weight_to_prob(-1000.0) == 0.0
+    assert sbl_prep._weight_to_prob(-999.5) > 0.0
+    assert sbl_prep._weight_to_prob(0.0) == 0.5
+    assert sbl_prep._weight_to_prob(1000.0) == 1.0
+    assert sbl_prep._sanitize_sbl_sources(["a", "b"], "") == (["a", "b"], "")
+
+    con = ephemeral_duckdb_con
+    # 1. 2-source match_probability-only thresholds + both match_weight & match_probability precedence
+    con.execute(
+        "CREATE TABLE mp_n (unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO mp_n VALUES ('1','a'),('2','a'),('3','a'),('4','a'),('5','a'),"
+        "('1','b'),('2','b'),('3','b'),('4','b'),('5','b'); "
+        "CREATE TABLE mp_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_probability DOUBLE); "
+        "INSERT INTO mp_e VALUES "
+        "('1','a','1','b',0.1),('2','a','2','b',0.4),('3','a','3','b',0.6),('4','a','4','b',0.8),('5','a','5','b',1.0); "
+        "CREATE TABLE mp_mw_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO mp_mw_e VALUES ('1','a','1','b',0.8,0.8),('2','a','2','b',1.5,0.8);"
+    )
+    cluster.cluster_single_best_links_standalone(con, "mp_n", "mp_mw_e", "mp_mw_o", threshold_match_weight=1.0)
+    assert (
+        sum(1 for _, c in con.execute("SELECT cluster_id, COUNT(*) FROM mp_mw_o GROUP BY 1").fetchall() if c == 2) == 1
+    )
+    for tw, exp_pairs in ((None, 5), (-1500.0, 5), (-1.0, 4), (0.0, 3), (1.0, 2), (1500.0, 1)):
+        cluster.cluster_single_best_links_standalone(con, "mp_n", "mp_e", "mp_out", threshold_match_weight=tw)
+        n_pairs = sum(
+            1 for (_, cnt) in con.execute("SELECT cluster_id, COUNT(*) FROM mp_out GROUP BY 1").fetchall() if cnt == 2
+        )
+        assert n_pairs == exp_pairs
+
+    # Unweighted single-source threshold: -1.0 keeps, 0.0 keeps, 0.5 drops
+    con.execute(
+        "CREATE TABLE uw_n (unique_id INT); INSERT INTO uw_n VALUES (1),(2); "
+        "CREATE TABLE uw_e (unique_id_l INT, unique_id_r INT); INSERT INTO uw_e VALUES (1,2);"
+    )
+    for tw, exp_clusters in ((-1.0, 1), (0.0, 1), (0.5, 2)):
+        cluster.cluster_single_best_links_standalone(con, "uw_n", "uw_e", "uw_out", threshold_match_weight=tw)
+        assert len({r[0] for r in con.execute("SELECT cluster_id FROM uw_out").fetchall()}) == exp_clusters
+
+
+def test_sbl_streaming_batches_and_single_source_int_flush(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify multi-batch component streaming (chunk_sz=12 -> step=3), flush_sz=4, and single-source int ID flushes."""
+    from fused_engine.splink_layer.cluster import sbl as sbl_mod
+
+    con = ephemeral_duckdb_con
+    # 5 nontrivial 2x2 components streamed in 2 batches (chunk_sz=12 -> step=3: [1..3],[4..6]) and flushed at flush_sz=4
+    con.execute("CREATE TABLE st5_n (unique_id VARCHAR, source_dataset VARCHAR)")
+    con.execute(
+        "CREATE TABLE st5_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE)"
+    )
+    for c in range(5):
+        u0, u1 = f"c{c}_0", f"c{c}_1"
+        con.executemany("INSERT INTO st5_n VALUES (?, ?)", [(u0, "aa"), (u1, "aa"), (u0, "b"), (u1, "b")])
+        con.executemany(
+            "INSERT INTO st5_e VALUES (?, 'aa', ?, 'b', ?)",
+            [(u0, u0, 9.0), (u0, u1, 5.0), (u1, u0, 5.0), (u1, u1, 9.0)],
+        )
+    flush_lens: list[int] = []
+    between_sqls: list[str] = []
+    orig_flush = sbl_mod._flush_bipartite_pairs
+
+    def _spy_flush(c: Any, r: Any, buf: list[tuple[str, str]], **kw: Any) -> None:
+        if buf:
+            flush_lens.append(len(buf))
+        orig_flush(c, r, buf, **kw)
+
+    class _StreamSpy:
+        def __init__(self, raw: duckdb.DuckDBPyConnection) -> None:
+            self._raw = raw
+
+        def execute(self, sql: str, params: Any = None) -> Any:
+            if "WHERE comp_rn BETWEEN" in sql:
+                between_sqls.append(sql)
+            return self._raw.execute(sql, params) if params is not None else self._raw.execute(sql)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._raw, name)
+
+    monkeypatch.setattr(cluster, "_GM_FETCH_CHUNK_SIZE", 16)
+    monkeypatch.setattr(cluster, "_SBL_BMAP_FLUSH_SIZE", 4)
+    monkeypatch.setattr(sbl_mod, "_flush_bipartite_pairs", _spy_flush)
+    cluster.cluster_single_best_links_standalone(
+        _StreamSpy(con),  # type: ignore[arg-type]
+        "st5_n",
+        "st5_e",
+        "st5_out",
+        threshold_match_weight=0.0,
+    )
+    out_rows = con.execute("SELECT cluster_id, unique_id, source_dataset FROM st5_out").fetchall()
+    assert len(out_rows) == 20
+    assert len(between_sqls) == 2
+    assert "BETWEEN 1 AND 4" in between_sqls[0]
+    assert "BETWEEN 5 AND 8" in between_sqls[1]
+    assert flush_lens == [8, 2]
+    assert all(str(r[0]).startswith("S1:b:") for r in out_rows)
+    assert len({r[0] for r in out_rows}) == 10
+
+    # step=1 streaming (chunk_sz=4) with flush_sz=4 on 3 components (2 pairs each) -> flushes [4, 2], NOT [2, 2, 2]
+    con.execute("CREATE TABLE st3_n AS SELECT * FROM st5_n WHERE unique_id < 'c3_0'")
+    con.execute("CREATE TABLE st3_e AS SELECT * FROM st5_e WHERE unique_id_l < 'c3_0'")
+    flush_lens.clear()
+    between_sqls.clear()
+    monkeypatch.setattr(cluster, "_GM_FETCH_CHUNK_SIZE", 4)
+    cluster.cluster_single_best_links_standalone(
+        _StreamSpy(con),  # type: ignore[arg-type]
+        "st3_n",
+        "st3_e",
+        "st3_out",
+        threshold_match_weight=0.0,
+    )
+    assert len(between_sqls) == 3
+    assert "BETWEEN 1 AND 1" in between_sqls[0]
+    assert flush_lens == [4, 2]
+
+    # Single-source integer IDs (9, 10) + multi-chunk flush (flush_sz=1)
+    con.execute(
+        "CREATE TABLE ss_i_n (unique_id INT); INSERT INTO ss_i_n VALUES (8),(9),(10),(11),(12),(13); "
+        "CREATE TABLE ss_i_e (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+        "INSERT INTO ss_i_e VALUES (8,9,10.0),(9,10,9.0),(10,11,8.0),(11,12,7.0),(12,13,6.0);"
+    )
+    flush_lens.clear()
+    monkeypatch.setattr(cluster, "_SBL_BMAP_FLUSH_SIZE", 1)
+    cluster.cluster_single_best_links_standalone(con, "ss_i_n", "ss_i_e", "ss_i_o")
+    ss_map = dict(con.execute("SELECT unique_id, cluster_id FROM ss_i_o").fetchall())
+    assert ss_map[8] == ss_map[9] == "8"
+    assert ss_map[10] == ss_map[11] == "10"
+    assert flush_lens == [1, 1, 1]
+
+
+def test_sbl_greedy_fallback_drop_ties_long_chain_and_gm_batches(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify SBL greedy fallback, drop-ties weight scaling, 10-node chain propagation, and 3-source empty cross-edges."""
+    con = ephemeral_duckdb_con
+    # 1. Greedy fallback on 4-edge component with _SBL_BIPARTITE_MAX_COMP_EDGES=3 vs exact on 3-edge component
+    con.execute(
+        "CREATE TABLE gr_n (unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO gr_n VALUES ('1','a'),('2','a'),('1','b'),('2','b'); "
+        "CREATE TABLE gr_e4 (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO gr_e4 VALUES ('1','a','1','b',9.0),('1','a','2','b',8.0),('2','a','1','b',8.0),('2','a','2','b',1.0); "
+        "CREATE TABLE gr_e3 AS SELECT * FROM gr_e4 WHERE match_weight >= 8.0;"
+    )
+    monkeypatch.setattr(cluster, "_SBL_BIPARTITE_MAX_COMP_EDGES", 3)
+    cluster.cluster_single_best_links_standalone(con, "gr_n", "gr_e4", "gr_o4", threshold_match_weight=0.0)
+    m4 = {(s, u): c for c, u, s in con.execute("SELECT cluster_id, unique_id, source_dataset FROM gr_o4").fetchall()}
+    assert m4[("a", "1")] == m4[("b", "1")]
+    assert m4[("a", "2")] == m4[("b", "2")]
+    cluster.cluster_single_best_links_standalone(con, "gr_n", "gr_e3", "gr_o3", threshold_match_weight=0.0)
+    m3 = {(s, u): c for c, u, s in con.execute("SELECT cluster_id, unique_id, source_dataset FROM gr_o3").fetchall()}
+    assert m3[("a", "1")] == m3[("b", "2")]
+    assert m3[("a", "2")] == m3[("b", "1")]
+    monkeypatch.undo()
+
+    # 2. Drop-ties tolerance scaling (small 0.5 vs 0.5-1.5e-9 kept; large 10.0 vs 10.0-5e-9 dropped) + default seed=42
+    con.execute(
+        "CREATE TABLE dt_n (unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO dt_n VALUES ('1','a'),('1','b'),('2','b'); "
+        "CREATE TABLE dt_sm (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO dt_sm VALUES ('1','a','1','b',0.5),('1','a','2','b',0.4999999985); "
+        "CREATE TABLE dt_lg (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO dt_lg VALUES ('1','a','1','b',10.0),('1','a','2','b',9.999999995);"
+    )
+    cluster.cluster_single_best_links_standalone(
+        con, "dt_n", "dt_sm", "dt_sm_o", ties_method="drop", threshold_match_weight=0.0
+    )
+    assert len({r[0] for r in con.execute("SELECT cluster_id FROM dt_sm_o").fetchall()}) == 2
+    cluster.cluster_single_best_links_standalone(
+        con, "dt_n", "dt_lg", "dt_lg_o", ties_method="drop", threshold_match_weight=0.0
+    )
+    assert len({r[0] for r in con.execute("SELECT cluster_id FROM dt_lg_o").fetchall()}) == 3
+
+    # Greedy fallback with equal weights checks (e[3], e[0], e[1]) tie-breaking across random seeds
+    con.execute(
+        "CREATE TABLE greq_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO greq_e VALUES ('1','a','1','b',5.0),('1','a','2','b',5.0),('2','a','1','b',5.0),('2','a','2','b',5.0);"
+    )
+    monkeypatch.setattr(cluster, "_SBL_BIPARTITE_MAX_COMP_EDGES", 3)
+    cluster.cluster_single_best_links_standalone(con, "gr_n", "greq_e", "greq_low", ties_method="lowest_id")
+    m_low = {
+        (s, u): c for c, u, s in con.execute("SELECT cluster_id, unique_id, source_dataset FROM greq_low").fetchall()
+    }
+    assert m_low[("a", "1")] == m_low[("b", "1")]
+    rand_pairs: set[bool] = set()
+    for sd in range(1, 12):
+        cluster.cluster_single_best_links_standalone(
+            con, "gr_n", "greq_e", f"greq_r{sd}", ties_method="random", seed=sd
+        )
+        mr = {
+            (s, u): c
+            for c, u, s in con.execute(f"SELECT cluster_id, unique_id, source_dataset FROM greq_r{sd}").fetchall()
+        }
+        rand_pairs.add(mr[("a", "1")] == mr[("b", "1")])
+    assert rand_pairs == {True, False}
+    monkeypatch.undo()
+
+    # Alternating heavy 10-node chain requiring multi-iter pointer jumping (single iter splits components & duplicates nodes)
+    con.execute("CREATE TABLE ch10_n (unique_id VARCHAR, source_dataset VARCHAR)")
+    con.execute(
+        "CREATE TABLE ch10_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE)"
+    )
+    for i in range(5):
+        con.executemany("INSERT INTO ch10_n VALUES (?, ?)", [(f"u{i}", "a"), (f"v{i}", "b")])
+        con.execute("INSERT INTO ch10_e VALUES (?, 'a', ?, 'b', 2.0)", [f"u{i}", f"v{i}"])
+        if i + 1 < 5:
+            con.execute("INSERT INTO ch10_e VALUES (?, 'a', ?, 'b', 9.0)", [f"u{i}", f"v{i + 1}"])
+    cluster.cluster_single_best_links_standalone(con, "ch10_n", "ch10_e", "ch10_o", threshold_match_weight=0.0)
+    ch10_rows = con.execute("SELECT cluster_id, unique_id, source_dataset FROM ch10_o").fetchall()
+    assert len(ch10_rows) == 10
+    assert len({r[0] for r in ch10_rows}) == 6
+
+    # Edge table with only source_dataset_r (no source_dataset on nodes) must keep hs=False
+    con.execute(
+        "CREATE TABLE hs_n (unique_id INT); INSERT INTO hs_n VALUES (1),(2); "
+        "CREATE TABLE hs_e (unique_id_l INT, unique_id_r INT, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO hs_e VALUES (1,2,'b',5.0);"
+    )
+    cluster.cluster_single_best_links_standalone(con, "hs_n", "hs_e", "hs_o")
+    assert len({r[0] for r in con.execute("SELECT cluster_id FROM hs_o").fetchall()}) == 1
+
+    con.execute(
+        "CREATE TABLE s3_intra_n (unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO s3_intra_n VALUES ('1','a'),('2','a'),('1','b'),('1','c'); "
+        "CREATE TABLE s3_intra_e (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO s3_intra_e VALUES ('1','a','2','a',9.0);"
+    )
+    cluster.cluster_single_best_links_standalone(con, "s3_intra_n", "s3_intra_e", "s3_intra_o")
+    assert len({r[0] for r in con.execute("SELECT cluster_id FROM s3_intra_o").fetchall()}) == 4
+
+
+def test_gm_singletons_empty_batch_packing_and_5k_boundary(
+    ephemeral_duckdb_con: duckdb.DuckDBPyConnection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify graph metrics singletons/empty tables, batch packing (limit=3 and limit=1), and exact 5000-edge hairball boundary."""
+    from fused_engine.splink_layer.cluster import graph_metrics as gm_mod
+
+    con = ephemeral_duckdb_con
+    con.execute(
+        "CREATE TABLE gm_sng (cluster_id VARCHAR, unique_id INT); INSERT INTO gm_sng VALUES ('s1',1),('s2',2); "
+        "CREATE TABLE gm_emp (cluster_id VARCHAR, unique_id INT); "
+        "CREATE TABLE gm_e0 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+        "CREATE TABLE gm_p3 (cluster_id VARCHAR, unique_id INT); "
+        "INSERT INTO gm_p3 VALUES ('a',1),('a',2),('a',3),('b',4),('b',5),('b',6),('c',7),('c',8),('c',9); "
+        "CREATE TABLE gm_ep3 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); "
+        "INSERT INTO gm_ep3 VALUES (1,2,5.0),(2,3,5.0),(4,5,5.0),(5,6,5.0),(7,8,5.0),(8,9,5.0); "
+        "CREATE TABLE gm_p2 (cluster_id VARCHAR, unique_id INT); INSERT INTO gm_p2 VALUES ('x',1),('x',2),('y',3),('y',4); "
+        "CREATE TABLE gm_ep2 (unique_id_l INT, unique_id_r INT, match_weight DOUBLE); INSERT INTO gm_ep2 VALUES (1,2,5.0),(3,4,5.0);"
+    )
+    assert cluster.compute_splink_graph_metrics(con, "gm_sng", "gm_e0") == ({}, [], {})
+    assert cluster.compute_splink_graph_metrics(con, "gm_emp", "gm_e0") == ({}, [], {})
+    gm_calls = 0
+    orig_gm = gm_mod._run_splink_gm
+
+    def _spy_gm(*a: Any, **kw: Any) -> None:
+        nonlocal gm_calls
+        gm_calls += 1
+        orig_gm(*a, **kw)
+
+    monkeypatch.setattr(gm_mod, "_run_splink_gm", _spy_gm)
+    monkeypatch.setattr(cluster, "GM_BATCH_EDGE_LIMIT", 3)
+    _, br_p3, _ = cluster.compute_splink_graph_metrics(con, "gm_p3", "gm_ep3")
+    assert gm_calls == 3
+    assert len(br_p3) == 6
+    gm_calls = 0
+    monkeypatch.setattr(cluster, "GM_BATCH_EDGE_LIMIT", 1)
+    _, br_p2, _ = cluster.compute_splink_graph_metrics(con, "gm_p2", "gm_ep2")
+    assert gm_calls == 2
+    assert len(br_p2) == 2
+    monkeypatch.undo()
+    # Exact 5000-edge boundary (not hairball) vs 5001 edges (hairball) at cutoff=200 (max(5000, 2000) == 5000)
+    con.execute(
+        "CREATE TABLE gm_5k_c AS SELECT 'c5k' AS cluster_id, i::INT AS unique_id FROM range(1, 102) t(i); "
+        "CREATE TABLE gm_5k_e AS SELECT a.i::INT AS unique_id_l, b.i::INT AS unique_id_r, 5.0::DOUBLE AS match_weight "
+        "FROM range(1, 102) a(i) JOIN range(1, 102) b(i) ON a.i < b.i LIMIT 5000;"
+    )
+    c5k, _, d5k = cluster.compute_splink_graph_metrics(con, "gm_5k_c", "gm_5k_e", hairball_node_cutoff=200)
+    assert len(c5k) == 101
+    assert d5k["c5k"] > 0.9
+    con.execute("INSERT INTO gm_5k_e VALUES (1, 101, 5.0)")
+    c5k1, _, d5k1 = cluster.compute_splink_graph_metrics(con, "gm_5k_c", "gm_5k_e", hairball_node_cutoff=200)
+    assert c5k1 == {}
+    assert "c5k" in d5k1
+    # Edge table with only node_id_l (unique_id_r + match_probability present) exercises need_uid_l alone
+    con.execute(
+        "CREATE TABLE gm_nl_c (cluster_id VARCHAR, unique_id INT); INSERT INTO gm_nl_c VALUES ('c1',1),('c1',2); "
+        "CREATE TABLE gm_nl_e (node_id_l INT, unique_id_r INT, match_probability DOUBLE); INSERT INTO gm_nl_e VALUES (1,2,0.9);"
+    )
+    _, br_nl, _ = cluster.compute_splink_graph_metrics(con, "gm_nl_c", "gm_nl_e")
+    assert br_nl == [(1, 2)]
