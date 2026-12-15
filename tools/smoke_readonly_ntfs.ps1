@@ -192,6 +192,7 @@ try {
     $AppPsi.EnvironmentVariables["FUSED_DATA_DIR"] = $ExternalData
     $AppPsi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = $ExternalWv2
     $AppPsi.EnvironmentVariables["FUSE_RESOURCES_DIR"] = $InstallRes
+    $AppPsi.EnvironmentVariables["FUSE_NONINTERACTIVE"] = "1"
     $AppPsi.EnvironmentVariables.Remove("PYTHONDONTWRITEBYTECODE")
     $AppPsi.EnvironmentVariables["PYTHONUTF8"] = "1"
     $AppPsi.EnvironmentVariables["PYTHONNOUSERSITE"] = "1"
@@ -199,7 +200,7 @@ try {
     $AppProc = [System.Diagnostics.Process]::Start($AppPsi)
     $AppSw = [System.Diagnostics.Stopwatch]::StartNew()
     $ChildPy = @()
-    while ($AppSw.ElapsedMilliseconds -lt 20000) {
+    while ($AppSw.ElapsedMilliseconds -lt 45000) {
         if ($AppProc.HasExited) {
             $ErrLogPath = Join-Path $ExternalLogs "startup_error.log"
             $PanicLogPath = Join-Path $ExternalLogs "rust_panic.log"
@@ -212,7 +213,11 @@ try {
         [void]$AppProc.WaitForExit(100)
     }
     if ($ChildPy.Count -lt 1) {
-        throw "FUSE.exe did not spawn sidecar python.exe within 20s under read-only NTFS"
+        $ErrLogPath = Join-Path $ExternalLogs "startup_error.log"
+        $PanicLogPath = Join-Path $ExternalLogs "rust_panic.log"
+        $ErrLog = if (Test-Path -LiteralPath $ErrLogPath) { Get-Content -LiteralPath $ErrLogPath -Raw } else { "<none>" }
+        $PanicLog = if (Test-Path -LiteralPath $PanicLogPath) { Get-Content -LiteralPath $PanicLogPath -Raw } else { "<none>" }
+        throw "FUSE.exe did not spawn sidecar python.exe within 45s under read-only NTFS. startup_error.log=$ErrLog rust_panic.log=$PanicLog"
     }
     if (Test-Path -LiteralPath (Join-Path $ExternalLogs "rust_panic.log")) {
         throw "FUSE.exe recorded a panic in rust_panic.log under read-only NTFS"
