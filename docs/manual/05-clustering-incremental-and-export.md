@@ -14,7 +14,7 @@ Under **Stage 2 → Predict & Cluster** or **Stage 4 → Clusters**, choose how 
 
 ### Atomic Human ML / CL Constraints
 
-Adjudicated **non-holdout** human labels (`1.0` Must-Link, `0.0` Cannot-Link) are enforced atomically during clustering (`cluster/correlation/constraints.py`): ML edges override threshold cuts and CL pairs are prohibited from co-clustering (when ML and CL conflict transitively, Cannot-Link takes strict priority while non-conflicting ML components remain preserved).
+Adjudicated **non-holdout** human labels (`1.0` Must-Link, `0.0` Cannot-Link) are enforced atomically during clustering (`cluster/correlation/constraints.py`): ML edges override threshold cuts and CL pairs are prohibited from co-clustering (when ML and CL conflict transitively, Cannot-Link takes priority while non-conflicting ML components are preserved).
 
 ## 2. Topology Diagnostics: $k$-Truss, Fiedler Value & MaxST
 
@@ -29,9 +29,9 @@ Before running `compute_graph_metrics()`, FUSE filters clusters exceeding **`500
 
 On **Stage 4 → Incremental**, ingest new delta records (`POST /api/v1/outputs/incremental`) or mark retracted records as **tombstones** (`GET /api/v1/outputs/tombstones`):
 
-1. **Touched-Subgraph Re-Clustering:** FUSE scores new records against the active corpus and re-clusters only the induced subgraph of touched clusters—never re-clustering untouched clusters.
+1. **Touched-Subgraph Re-Clustering:** FUSE scores new records against the active corpus and re-clusters only the induced subgraph of touched clusters, leaving untouched clusters unchanged.
 2. **Hungarian Cluster ID Stability:** Component-decomposed bipartite Hungarian matching (`match_cluster_ids_hungarian`; Kuhn, 1955; Csárdi & Nepusz, 2006) preserves historical `cluster_id` identifiers across incremental batches by maximizing member overlap.
-3. **Tombstone Retraction:** Retracted `unique_id`s are excluded from future incremental candidates, active bridge resolution, and golden-record exports while preserving full lineage audit logs.
+3. **Tombstone Retraction:** Retracted `unique_id`s are excluded from future incremental candidates, active bridge resolution, and golden-record exports while preserving lineage audit logs.
 4. **Sequential E-C2ST Drift Monitor & Shock-Gated Online EM:** Step 0 snapshots an immutable baseline reference (`drift_ref_<mv>.parquet`, up to 4,000 rows in deterministic hash order) so later batches never contaminate the baseline. Each batch runs an anytime-valid Ville supermartingale Classifier Two-Sample Test (`SequentialEC2STMonitor`; Pandeva et al., 2024) at $\alpha = 0.05$ (`e_value = 1 / alpha = 20.0` rejection threshold) alongside optional shock-gated Cappé–Moulines (2009) online EM $m$-updates.
 
 ## 4. Golden-Record Survivorship (FD-MPD) & Posterior Multiple Imputation Export

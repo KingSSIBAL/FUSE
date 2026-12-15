@@ -1,14 +1,14 @@
 # 01. Ingest, Profiling, Macros & Synonym Libraries
 
-**Stage 1 (`Ctrl+1`)** brings tabular data into an isolated `.fuse` workspace, detects data-quality issues, and compiles deterministic, out-of-core DuckDB normalization pipelines.
+**Stage 1 (`Ctrl+1`)** loads tabular data into an isolated `.fuse` workspace, detects data-quality issues, and compiles deterministic, out-of-core DuckDB normalization pipelines.
 
 ## 1. Source Ingestion & Pre-Ingest Preview
 
-FUSE reads **CSV**, **TSV**, **Excel (`.xlsx`)**, and **Parquet** files strictly locally:
+FUSE reads **CSV**, **TSV**, **Excel (`.xlsx`)**, and **Parquet** files locally:
 
 - **CSV/TSV Charset Sniffing:** FUSE strips UTF-8 BOM markers and sniffs the first `64 KB` of headers to detect `UTF-8`, `UTF-16`, and `cp1252` encodings; non-UTF-8/16/latin-1 streams are transcoded via Python `codecs` before DuckDB ingestion.
-- **Excel (`.xlsx`) Support:** Powered by DuckDB's bundled `excel` extension (`read_xlsx`), with sheet selection in the **Pre-Ingest Preview** modal.
-- **Primary Keys & Ground Truth:** Designate one `unique_id` column per source (`BIGINT` or `VARCHAR`). If your dataset carries an existing ground-truth entity identifier (such as `cluster`), assign it as `truth_col` (via **Source Designations** or `PUT /api/v1/sources/truth-column`) to unlock oracle auto-labeling and empirical B³ / Pairwise accuracy evaluation.
+- **Excel (`.xlsx`) Support:** DuckDB's bundled `excel` extension (`read_xlsx`) reads `.xlsx` files directly, with sheet selection in the **Pre-Ingest Preview** modal.
+- **Primary Keys & Ground Truth:** Designate one `unique_id` column per source (`BIGINT` or `VARCHAR`). If your dataset carries an existing ground-truth entity identifier (such as `cluster`), assign it as `truth_col` (via **Source Designations** or `PUT /api/v1/sources/truth-column`) to enable oracle auto-labeling and empirical B³ / Pairwise accuracy evaluation.
 - **Link Modes:**
   - `dedupe` (`dedupe_only`): single-table deduplication.
   - `link_only`: cross-source matching across 2+ tables without within-table dedupe.
@@ -21,7 +21,7 @@ Click **Run Profile** on the **Profile** tab to compute per-column null rates, d
 
 ## 3. Normalization Macros (`Macro Chain`)
 
-Macros transform raw columns into normalized columns (`norm_<source>`) using **spillable DuckDB SQL** — never in-memory Python loops over full tables:
+Macros compile to **spillable DuckDB SQL** to produce normalized columns (`norm_<source>`), avoiding in-memory Python loops over full tables:
 
 - **`@distinct_values` Optimization:** Whenever a column's distinct ratio is `< 25%` or a step uses phonetics (`soundex`, `metaphone`), `token_sort`, or synonym library lookups, FUSE evaluates the transform over `SELECT DISTINCT raw_col` and hash-joins back, keeping memory and CPU bounded.
 - **Standard Cleaning Steps:** `trim`, `lowercase`, `uppercase`, `unicode_nfkc` (UAX #15), `collapse_whitespace`, `strip_punctuation`, `null_if`, `iso_date`, `e164_phone` (with ISO 3166-1 alpha-2 country codes), `rfc5321_email`, `token_sort`, `soundex`, `double_metaphone`, and `library_replace`.
@@ -31,18 +31,18 @@ Macros transform raw columns into normalized columns (`norm_<source>`) using **s
 
 FUSE includes three specialized spillable macros for noisy multi-token and corporate strings:
 
-1. **`strip_dba_boilerplate`** (aliases: `strip_dba`, `dba_strip`): Strips trailing trade-name clauses (`DBA`, `d/b/a`, `doing business as`, `doing business under the name [and style] of`, `trading as`, `t/a`) and trailing punctuation cleanly in DuckDB SQL.
+1. **`strip_dba_boilerplate`** (aliases: `strip_dba`, `dba_strip`): Strips trailing trade-name clauses (`DBA`, `d/b/a`, `doing business as`, `doing business under the name [and style] of`, `trading as`, `t/a`) and trailing punctuation in DuckDB SQL.
 2. **`B1` Rare-Token IDF (`rare_token_idf`)** (aliases: `idf_rare_tokens`, `b1_idf`):
-   - Tokenizes text (`[\p{L}\p{N}]{2,}`), computes corpus document frequency across active source(s), keeps informative tokens with **`2 <= df <= 200`** by default (`min_df=2`, `max_df=200`), and emits up to **`top_k=2`** rarest tokens as a DuckDB `VARCHAR[]` array column for Splink `arrays_to_explode` blocking.
+   - Tokenizes text (`[\p{L}\p{N}]{2,}`), computes corpus document frequency across active source(s), keeps tokens with **`2 <= df <= 200`** by default (`min_df=2`, `max_df=200`), and emits up to **`top_k=2`** rarest tokens as a DuckDB `VARCHAR[]` array column for Splink `arrays_to_explode` blocking.
    - Must write to a **derived** `output_column` (cannot overwrite `input_column` in-place, and cannot be followed by later steps in the same macro).
 3. **`S2_br` Opt-In 128-Bit Org SimHash (`org_simhash_128`)** (aliases: `simhash_128`, `s2_br`):
-   - **Use ONLY for multi-token organization/business names** — do not enable on short person names, dates, or atomic IDs.
+   - **Use ONLY for multi-token organization/business names.** Do not enable on short person names, dates, or atomic IDs.
    - Extracts deterministic, word-order-invariant word tokens (`w:<token>`) and per-word character 3-grams (`g:<tri>`), projects them via SHA-256 + Box–Muller Gaussian hyperplanes into a `STRUCT(lo UBIGINT, hi UBIGINT)` 128-bit signature (Charikar, 2002; default `seed=42`), and pairs with the **branch-number conflict gate** (detecting explicit branch/store/unit/plant/outlet/br./no./# designators such as `Branch 1` vs `Branch 2` while ignoring street numbers, years, or ordinals).
    - Must write to a **derived** column (conventionally `<col>_s2br`) and cannot be followed by later steps in the same macro.
 
 ## 4. Synonym Libraries & Bundled Seed Lists
 
-The **Libraries** tab lets you manage domain-specific canonicalization dictionaries (`term -> canonical` + variants) used by `library_replace` macro steps and custom placeholder filters. FUSE ships three curated offline CSV seed libraries in `resources/libraries/seed/`:
+The **Libraries** tab manages domain-specific canonicalization dictionaries (`term -> canonical` + variants) used by `library_replace` macro steps and custom placeholder filters. FUSE ships three offline CSV seed libraries in `resources/libraries/seed/`:
 
 | Seed Library | Entries | Highlights |
 | :--- | :---: | :--- |

@@ -3,7 +3,7 @@
  * Do not edit manually.
  * FUSE Engine API
  * FUSE record linkage, deduplication, and entity resolution engine REST API
- * OpenAPI spec version: 0.9.0
+ * OpenAPI spec version: 1.0.0
  */
 
 export type GetDashboardErrorsApiV1DashboardErrorsGetEvaluationMode = typeof GetDashboardErrorsApiV1DashboardErrorsGetEvaluationMode[keyof typeof GetDashboardErrorsApiV1DashboardErrorsGetEvaluationMode] | null;

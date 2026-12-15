@@ -16,11 +16,12 @@ FUSE organizes entity resolution into **Stage 0** (workspaces) plus **4 sequenti
 
 ## Global Navigation & Shell Controls
 
-- **Command Palette:** `Ctrl+K` searches across stages, sub-tabs, presets, and Focus Mode toggles.
-- **Save Configuration:** `Ctrl+S` persists workspace settings to `project.sqlite` (`meta.draft_config_json`).
-- **Job Drawer:** `Ctrl+J` opens or closes the live background job progress drawer (`Cancel All` / `Clear Failed`).
-- **Help & Shortcuts:** `F1` opens the current screen guide; `?` opens the keyboard shortcuts reference; `Esc` closes open dialogs/drawers (or exits Focus Mode when no modal is open).
-- **Staleness Banner:** When an upstream change (e.g., editing macros, blocking rules, or comparison levels) invalidates downstream artifacts, FUSE displays a non-blocking staleness banner with a 1-click navigation link to re-run the affected stage.
+- `Ctrl+K` opens the Command Palette to search across stages, sub-tabs, presets, and Focus Mode toggles.
+- `Ctrl+S` saves workspace settings to `project.sqlite` (`meta.draft_config_json`).
+- `Ctrl+J` toggles the background job progress drawer (`Cancel All` / `Clear Failed`).
+- `F1` opens the current screen guide, `?` opens the keyboard shortcuts reference, and `Esc` closes open dialogs or drawers (or exits Focus Mode when no modal is open).
+
+When an upstream change (such as editing macros, blocking rules, or comparison levels) invalidates downstream artifacts, FUSE shows a non-blocking staleness banner with a 1-click link to re-run the affected stage.
 
 ## Further Reading
 

@@ -56,6 +56,31 @@ describe('columnUtils helpers and query key', () => {
     expect(getRegisteredProjectId()).toBeNull();
   });
 
+  it('pins the exact EXCLUDED_AUTO_MAPPING_COLUMNS members and size', () => {
+    expect(EXCLUDED_AUTO_MAPPING_COLUMNS.size).toBe(16);
+    expect(Array.from(EXCLUDED_AUTO_MAPPING_COLUMNS)).toStrictEqual([
+      'cluster',
+      'ground_truth',
+      'rec_id',
+      '__raw_rec_id',
+      '__fuse_truth_cluster',
+      'unique_id',
+      'source_dataset',
+      'source_id',
+      '__source_id',
+      '__fuse_uid',
+      '__row',
+      'cluster_id',
+      'pair_id',
+      'clerical_match_score',
+      'match_weight',
+      'match_probability',
+    ]);
+    for (const col of ['cluster', 'unique_id', 'match_weight', 'match_probability', 'pair_id'] as const) {
+      expect(EXCLUDED_AUTO_MAPPING_COLUMNS.has(col)).toBe(true);
+    }
+  });
+
   it('builds project-scoped column query keys with default includeInternal=false', () => {
     expect(getProjectColumnsQueryKey('p1')).toEqual(['projects', 'config', 'p1', 'columns', false]);
     expect(getProjectColumnsQueryKey(null, true)).toEqual(['projects', 'config', 'columns', true]);
@@ -407,5 +432,181 @@ describe('columnUtils mutation edge cases', () => {
       expect(state?.status).toBe('error');
       expect(state?.error?.message).toContain('unique schema err');
     });
+  });
+});
+
+describe('columnUtils Stryker survivor regressions (lib-column-utils)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    registerProjectIdGetter(() => null);
+  });
+
+  it('returns exactly [] (not a placeholder) when disabled / before data arrives', () => {
+    const client = new ApiClient(ENDPOINT);
+    const { wrapper } = makeWrapper();
+    const { result: noClient } = renderHook(() => useProjectColumns(null, false, 'p_disabled_a'), { wrapper });
+    expect(noClient.current).toStrictEqual([]);
+    const { result: noProject } = renderHook(() => useProjectColumns(client, false, null), { wrapper });
+    expect(noProject.current).toStrictEqual([]);
+  });
+
+  it('anchors INTERNAL_VIEW_RE at start and matches bare clusters/scored, but not clustersx/scoredx', async () => {
+    const client = new ApiClient(ENDPOINT);
+    const { wrapper } = makeWrapper();
+    const schemaCalls: string[] = [];
+
+    server.use(
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() => buildProjectConfig({ sources: [] })),
+      http.get('http://127.0.0.1:8001/api/v1/tables', () =>
+        HttpResponse.json({
+          tables: [
+            { name: 'my_profile_data' },
+            { name: 'customer_tf_table' },
+            { name: 'clusters' },
+            { name: 'scored' },
+            { name: 'clusters_v2' },
+            { name: 'scored_v1' },
+            { name: 'clustersx' },
+            { name: 'scoredx' },
+          ],
+        }),
+      ),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(({ params }) => {
+        const tbl = String(params.tableName);
+        schemaCalls.push(tbl);
+        return buildTableSchemaResponse({
+          table_name: tbl,
+          columns: tbl === 'my_profile_data'
+            ? [{ name: 'marker_col', type: 'VARCHAR', nullable: true, primary_key: false }]
+            : [],
+        });
+      }),
+    );
+
+    const { result } = renderHook(() => useProjectColumns(client, false, 'p_internal_anchor'), { wrapper });
+    await waitFor(() => expect(result.current).toStrictEqual(['marker_col']));
+    expect([...schemaCalls].sort()).toStrictEqual(['clustersx', 'customer_tf_table', 'my_profile_data', 'scoredx']);
+  });
+
+  it('dedupes src_ against the sliced name, including the chained src_src_ case', async () => {
+    const client = new ApiClient(ENDPOINT);
+    const { wrapper } = makeWrapper();
+    const schemaCalls: string[] = [];
+    const schemaHandler = getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(({ params }) => {
+      const tbl = String(params.tableName);
+      schemaCalls.push(tbl);
+      return buildTableSchemaResponse({
+        table_name: tbl,
+        columns: [{ name: 'marker_col', type: 'VARCHAR', nullable: true, primary_key: false }],
+      });
+    });
+
+    server.use(
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() => buildProjectConfig({ sources: [] })),
+      http.get('http://127.0.0.1:8001/api/v1/tables', () =>
+        HttpResponse.json({ tables: [{ name: 'people' }, { name: 'src_people' }] }),
+      ),
+      schemaHandler,
+    );
+    const simple = renderHook(() => useProjectColumns(client, false, 'p_src_simple'), { wrapper });
+    await waitFor(() => expect(simple.result.current).toStrictEqual(['marker_col']));
+    // Actual line-111 behavior: src_people present => its slice "people" is deleted, src_people kept.
+    expect([...schemaCalls].sort()).toStrictEqual(['src_people']);
+
+    schemaCalls.length = 0;
+    server.use(
+      http.get('http://127.0.0.1:8001/api/v1/tables', () =>
+        HttpResponse.json({
+          tables: [{ name: 'src_src_people' }, { name: 'src_people' }, { name: 'people' }],
+        }),
+      ),
+      schemaHandler,
+    );
+    const chained = renderHook(() => useProjectColumns(client, false, 'p_src_chain'), { wrapper });
+    await waitFor(() => expect(chained.result.current).toStrictEqual(['marker_col']));
+    expect([...schemaCalls].sort()).toStrictEqual(['src_src_people']);
+  });
+
+  it('does not probe default when config yields a real source even if table discovery fails', async () => {
+    const client = new ApiClient(ENDPOINT);
+    const { wrapper } = makeWrapper();
+    const schemaCalls: string[] = [];
+
+    server.use(
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() =>
+        buildProjectConfig({ sources: [{ name: 'real_src', columns: ['alpha'] }] }),
+      ),
+      http.get('http://127.0.0.1:8001/api/v1/tables', () => new HttpResponse(null, { status: 500 })),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(({ params }) => {
+        const tbl = String(params.tableName);
+        schemaCalls.push(tbl);
+        return buildTableSchemaResponse({ table_name: tbl, columns: [] });
+      }),
+    );
+
+    const { result } = renderHook(() => useProjectColumns(client, false, 'p_no_default_when_src'), { wrapper });
+    await waitFor(() => expect(result.current).toStrictEqual(['alpha']));
+    expect(schemaCalls).toStrictEqual(['real_src']);
+    expect(schemaCalls).not.toContain('default');
+  });
+});
+
+describe('columnUtils fresh dynamic import (module-level constants)', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    registerProjectIdGetter(() => null);
+  });
+
+  it('evaluates module-level constants cleanly on fresh dynamic import', async () => {
+    vi.resetModules();
+    const FreshReact = await import('react');
+    const { QueryClient: FreshQueryClient, QueryClientProvider: FreshQueryClientProvider } =
+      await import('@tanstack/react-query');
+    const { renderHook: freshRenderHook, waitFor: freshWaitFor } = await import('@testing-library/react');
+    const fresh = await import('./columnUtils');
+
+    expect(fresh.EXCLUDED_AUTO_MAPPING_COLUMNS.size).toBe(16);
+    expect(fresh.EXCLUDED_AUTO_MAPPING_COLUMNS.has('cluster')).toBe(true);
+    expect(fresh.EXCLUDED_AUTO_MAPPING_COLUMNS.has('match_weight')).toBe(true);
+
+    const client = new ApiClient(ENDPOINT);
+    const qc = new FreshQueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: React.ReactNode }): React.JSX.Element =>
+      FreshReact.createElement(FreshQueryClientProvider, { client: qc }, children);
+    const { result: disabledRes } = freshRenderHook(
+      () => fresh.useProjectColumns(null, false, 'p_fresh_disabled'),
+      { wrapper },
+    );
+    expect(disabledRes.current).toStrictEqual([]);
+
+    const schemaCalls: string[] = [];
+    server.use(
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() => buildProjectConfig({ sources: [] })),
+      http.get('http://127.0.0.1:8001/api/v1/tables', () =>
+        HttpResponse.json({
+          tables: [
+            { name: 'my_profile_data' },
+            { name: 'clusters' },
+            { name: 'scored' },
+            { name: 'clustersx' },
+            { name: 'scoredx' },
+          ],
+        }),
+      ),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(({ params }) => {
+        const tbl = String(params.tableName);
+        schemaCalls.push(tbl);
+        return buildTableSchemaResponse({
+          table_name: tbl,
+          columns: tbl === 'my_profile_data'
+            ? [{ name: 'fresh_col', type: 'VARCHAR', nullable: true, primary_key: false }]
+            : [],
+        });
+      }),
+    );
+
+    const { result } = freshRenderHook(() => fresh.useProjectColumns(client, false, 'p_fresh_regex'), { wrapper });
+    await freshWaitFor(() => expect(result.current).toStrictEqual(['fresh_col']));
+    expect([...schemaCalls].sort()).toStrictEqual(['clustersx', 'my_profile_data', 'scoredx']);
   });
 });

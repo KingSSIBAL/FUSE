@@ -41,7 +41,7 @@
 
 1. **Zero Runtime Network Calls:** WebView2 launches with `--disable-background-networking` and W3C CSP Level 3 (`frame-src http://127.0.0.1:*` only for the local `slt.js` viewer); DuckDB sets `autoinstall_known_extensions=false` and `autoload_known_extensions=false`; fonts (`@fontsource-variable/{inter,jetbrains-mono}`), `d3`, `stdlib.js`, datasets, and seed libraries are bundled offline.
 2. **Process Supervision & Graceful Shutdown:** The Rust shell (`apps/desktop/src-tauri/src/` and `crates/fuse-shell-core/src/`) spawns `python.exe -m fused_engine` (`CREATE_NO_WINDOW`, `PYTHONUTF8=1`) inside a Win32 Job Object (`KILL_ON_JOB_CLOSE`), monitors `/health` via a circuit-breaker watchdog (`watchdog.rs`), and runs a `CloseRequested` cancel-and-drain guard (`close_guard.rs`) before teardown.
-3. **Zero Pandas / NumPy & Out-of-Core Execution:** `fused_engine` uses DuckDB relations (`duckdb.DuckDBPyRelation`) and `pyarrow.Table` exclusively (enforced via `import-linter`). Large tables stream via `ZSTD` Parquet (`ROW_GROUP_SIZE 122880`), `MemoryGovernor` (`governor.py`) memory/thread caps, and 1D coarse blocking slices (`MAX_AUTO_BLOCK_SLICES = 256`) partitioned into 2M-pair chunks.
+3. **Zero Pandas / NumPy & Out-of-Core Execution:** `fused_engine` uses only DuckDB relations (`duckdb.DuckDBPyRelation`) and `pyarrow.Table` (enforced via `import-linter`). Large tables stream via `ZSTD` Parquet (`ROW_GROUP_SIZE 122880`), `MemoryGovernor` (`governor.py`) memory/thread caps, and 1D coarse blocking slices (`MAX_AUTO_BLOCK_SLICES = 256`) partitioned into 2M-pair chunks.
 
 ---
 
@@ -49,7 +49,7 @@
 
 ### Python Engine (`engine/src/fused_engine/`)
 
-Module boundaries are enforced by `import-linter` (`api -> jobs -> feature modules -> splink_layer / storage / governor / schemas`; `splink.internals` quarantined strictly to `splink_layer/_compat.py`):
+Module boundaries are enforced by `import-linter` (`api -> jobs -> feature modules -> splink_layer / storage / governor / schemas`; `splink.internals` is quarantined to `splink_layer/_compat.py`):
 
 | Package / Module | Responsibility |
 | :--- | :--- |
@@ -75,18 +75,18 @@ Module boundaries are enforced by `import-linter` (`api -> jobs -> feature modul
 
 ## 3. `/api/v1` OpenAPI Stability Guarantees
 
-The sidecar HTTP surface is defined canonically by [`openapi.json`](openapi.json) (`93` paths / `102` operations across `14` routers, verified against FastAPI and Orval-generated TypeScript clients on every commit by `tools/check_drift.py` and Schemathesis stateful contract tests).
+The sidecar HTTP surface is defined by [`openapi.json`](openapi.json) (`93` paths / `102` operations across `14` routers, verified against FastAPI and Orval-generated TypeScript clients on every commit by `tools/check_drift.py` and Schemathesis stateful contract tests).
 
 1. **Versioned Prefix (`/api/v1`):** All workbench endpoints live under `/api/v1/*` (except the unauthenticated liveness probe `GET /health` and sandboxed `slt.js` ticket page routes).
-2. **Additive Compatibility Within `v1`:** Within the `1.x` / `/api/v1` contract line, existing path signatures, required request fields, enum literals, and RFC 9457 `application/problem+json` error envelopes (`status`, `title`, `detail`, `code`, `remediation`) will not incur unannounced breaking removals or renames; new capabilities are introduced via additive optional fields with defaults or new endpoints.
+2. **Additive Compatibility Within `v1`:** Within the `1.x` / `/api/v1` contract line, existing path signatures, required request fields, enum literals, and RFC 9457 `application/problem+json` error envelopes (`status`, `title`, `detail`, `code`, `remediation`) will not be removed or renamed without notice; new features use optional fields with defaults or new endpoints.
 3. **Contract & Drift Enforcement:** Any schema modification must regenerate `openapi.json` and `apps/desktop/src/api/generated/` atomically (`scripts/generate_client.ps1`), passing `tools/check_drift.py` and `engine/tests/contract/`.
-4. **Loopback Authentication:** Every `/api/v1/*` request requires `Authorization: Bearer <FUSED_TOKEN>` (except the SSE stream query-token handshake where browser `EventSource` headers require explicit bearer/fetch handling) and binds strictly to `127.0.0.1`.
+4. **Loopback Authentication:** Every `/api/v1/*` request requires `Authorization: Bearer <FUSED_TOKEN>` (except the SSE stream query-token handshake where browser `EventSource` headers require explicit bearer/fetch handling) and binds only to `127.0.0.1`.
 
 ---
 
 ## 4. `.fuse` `1.0.0` Storage Format Stability & Rollback Guarantees
 
-A FUSE workspace directory is governed by the **frozen `.fuse` `1.0.0` format** (`engine/src/fused_engine/storage/manifest.py`):
+A FUSE workspace directory uses the **frozen `.fuse` `1.0.0` format** (`engine/src/fused_engine/storage/manifest.py`):
 
 ```text
 <project>/
@@ -106,10 +106,10 @@ A FUSE workspace directory is governed by the **frozen `.fuse` `1.0.0` format** 
 
 ### Stability & Recovery Commitments
 
-1. **Canonical Authority:** `project.sqlite` (`meta.draft_config_json` with `schema_version: "1.0.0"`) is the single source of truth for workspace configuration; legacy `project.yaml` files are read-only migration inputs only, and legacy `.link_type` sidecars are automatically migrated into embedded Parquet `fuse_pool_meta` schema metadata on open.
-2. **Portable Relative POSIX Paths:** Source and artifact paths persisted inside `draft_config_json` are normalized to project-relative POSIX paths (`normalize_project_rel_posix`) so `.fuse` directories can be moved across drives or workstations cleanly.
+1. **Canonical Authority:** `project.sqlite` (`meta.draft_config_json` with `schema_version: "1.0.0"`) is the single source of truth for workspace configuration; legacy `project.yaml` files are read-only migration inputs, and legacy `.link_type` sidecars are automatically migrated into embedded Parquet `fuse_pool_meta` schema metadata on open.
+2. **Portable Relative POSIX Paths:** Source and artifact paths persisted inside `draft_config_json` are normalized to project-relative POSIX paths (`normalize_project_rel_posix`) so `.fuse` directories can be moved across drives or workstations.
 3. **Forward-Safe Fail-Closed Rejection:** Opening a workspace whose `manifest.json` `format_version` (`> 1.0.0`) or JSON blob `schema_version` exceeds the running binary's supported version fails closed with HTTP `409` (`PROJECT_FORMAT_NEWER_THAN_APP` / `PROJECT_SCHEMA_NEWER_THAN_APP`), preventing silent data corruption by older FUSE binaries.
-4. **Upcast & Rollback Guarantee:** Opening older golden `v0.3`/`v0.4`/`v0.5` workspaces creates a raw `project.sqlite.pre_migrate.bak` snapshot before running explicit `Meta` / `ModelVersion` JSON blob upcasters (`upcast_draft_config_dict`), rolling back cleanly on any migration failure. Post-round `VACUUM INTO 'project.sqlite.bak'` snapshots provide fast point-in-time recovery.
+4. **Upcast & Rollback Guarantee:** Opening older golden `v0.3`/`v0.4`/`v0.5` workspaces creates a raw `project.sqlite.pre_migrate.bak` snapshot before running explicit `Meta` / `ModelVersion` JSON blob upcasters (`upcast_draft_config_dict`), and rolls back on any migration failure. Post-round `VACUUM INTO 'project.sqlite.bak'` snapshots provide point-in-time recovery.
 
 ---
 
@@ -134,7 +134,7 @@ Every mathematical subsystem is verified across **`R = 10,000` independent Monte
 
 ### 4-Pillar Formal Verification Certificate (`21/21` Checks)
 
-In addition to Monte Carlo testing, `tools/verify_math_formal.py` (`just verify-formal`, zero runtime dependency bloat via ephemeral `uv --with`) verifies **`21/21` formal checks (`all_passed = true`, `24.809 s`)** committed in [`docs/perf/math_formal_cert.json`](docs/perf/math_formal_cert.json) (`z3 5.5.0`, `scipy 1.18.1`, `mpmath 1.3.0`, `sympy 1.14.0`, `networkx 3.7`):
+In addition to Monte Carlo testing, `tools/verify_math_formal.py` (`just verify-formal`, adding no runtime dependencies via ephemeral `uv --with`) verifies **`21/21` formal checks (`all_passed = true`, `24.809 s`)** committed in [`docs/perf/math_formal_cert.json`](docs/perf/math_formal_cert.json) (`z3 5.5.0`, `scipy 1.18.1`, `mpmath 1.3.0`, `sympy 1.14.0`, `networkx 3.7`):
 
 | Pillar | Checks | Verified Formal Properties | Status |
 | :--- | :---: | :--- | :---: |

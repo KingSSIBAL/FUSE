@@ -9932,3 +9932,218 @@ def test_wave7_persist_backup_mutant_kills(tmp_path: Path, monkeypatch: pytest.M
         assert seen_nc == [(2, 4)]
     finally:
         con_b.close()
+
+
+def test_inc_subgraph_edges_kwonly_selfloop_cl_overlap_and_defaults() -> None:
+    """Cover incremental_subgraph/edges.py kw-only seams, non-interned self-loops, same_cluster_only, CL/ML overlap, and defaults."""
+    from fused_engine.cluster.incremental_subgraph import edges as e_mod
+
+    # Keyword-only `*` seams: passing pre-* params by keyword & extra positional arg raising TypeError
+    assert e_mod._unbacked_cluster_edges(members=["a", "b"], max_clique=4) == [("a", "b")]
+    with pytest.raises(TypeError):
+        e_mod._unbacked_cluster_edges(["a", "b"], 4)  # type: ignore[call-arg]
+    assert e_mod._append_missing_fallback_edges(
+        found=[], intra_edges=[("a", "b")], eligible={"a", "b"}, fallback_w=1.0, backed_nodes=frozenset()
+    ) == [("a", "b", 1.0)]
+    assert e_mod._resolve_raw_mlcl_pairs(
+        store=None, eff_canon={}, is_ms=False, is_link_only=False, cfg=None, use_sbl=None, preloaded_mlcl=None
+    ) == ((), ())
+    assert e_mod._apply_mlcl_to_unweighted_edges(
+        edges=[("a", "b")], cl_keys=set(), active_ml=[], is_ms=False, source_canon_map=None
+    ) == [("a", "b")]
+    assert (
+        e_mod._collect_subgraph_negative_edges(neg_links_by_uid=None, all_nodes=[], is_ms=False, source_canon_map=None)
+        == []
+    )
+
+    # Non-interned self-loop (u_node == v_node vs `is`)
+    u_a = "".join(["node_", "self_999"])
+    u_b = "".join(["node_", "self_999"])
+    assert u_a == u_b
+    assert u_a is not u_b
+    assert (
+        e_mod._collect_real_intra_cluster_edges(
+            {u_a: [{"target_uid": u_b, "match_weight": 5.0}]},
+            {u_a: u_a},
+            {u_a: "c1"},
+            {},
+            is_ms=False,
+            threshold_weight=0.0,
+        )
+        == []
+    )
+
+    # Overlapping CL + ML pair in _apply_mlcl_to_weighted_edges (`cl_keys | ml_keys` vs `^` or `-`)
+    w_out = e_mod._apply_mlcl_to_weighted_edges(
+        [("a", "b", 1.0)], {("a", "b")}, [("a", "b")], is_ms=False, source_canon_map=None, threshold_weight=2.0
+    )
+    assert len(w_out) == 1
+    assert w_out[0][2] > 2.0
+
+    # _load_subgraph_mlcl_constraints: nu > nv in ASCII ("a:1" > "Z:1") kills `nu != nv` -> `nu < nv`
+    _, active_cl, _ = e_mod._load_subgraph_mlcl_constraints(
+        None,
+        ["a:1", "Z:1"],
+        is_ms=True,
+        source_canon_map=None,
+        is_link_only=False,
+        cfg=None,
+        use_sbl=False,
+        preloaded_mlcl=([("a:1", "Z:1")], []),
+    )
+    assert active_cl == [("a:1", "Z:1")]
+
+    # same_cluster_only=True in rescored/non-rescored loaders + exact threshold boundary + defaults (0.0, 1e-6)
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO clusters VALUES ('c1', 'a'), ('c1', 'b'), ('c2', 'c'), ('c2', 'd'); "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('a', 'b', 0.5), ('a', 'c', 9.0), ('c', 'd', -0.5);"
+        )
+        node_to_cid = {"a": "c1", "b": "c1", "c": "c2", "d": "c2"}
+        resc = e_mod._rebuild_rescored_cluster_edges(
+            con,
+            {"c1": ["a", "b"], "c2": ["c", "d"]},
+            node_to_cid,
+            frozenset(),
+            "scored_pairs",
+            (),
+            {},
+            is_ms=False,
+            threshold_weight=0.5,
+        )
+        assert resc == [("a", "b")]
+
+        non_resc = e_mod._load_non_rescored_cluster_edges(
+            con,
+            {"c1": ["a", "b"], "c2": ["c", "d"]},
+            node_to_cid,
+            "scored_pairs",
+            (),
+            {},
+            is_ms=False,
+            threshold_weight=0.5,
+        )
+        assert ("a", "b") in non_resc
+        assert ("a", "c") not in non_resc
+
+        _, def_edges = e_mod._fetch_touched_cluster_nodes_and_edges(con, "clusters", {"c1", "c2"})
+        assert ("a", "b") in def_edges
+        assert ("c", "d") not in def_edges
+
+        fb_w = e_mod._lookup_intra_edge_weights(
+            con, "missing_scored", [("a", "b")], node_to_cid, (), {}, is_ms=False, threshold_weight=2.0
+        )
+        assert len(fb_w) == 1
+        assert fb_w[0][:2] == ("a", "b")
+        assert fb_w[0][2] == pytest.approx(2.0 + 1e-6, abs=1e-9)
+    finally:
+        con.close()
+
+
+def test_inc_subgraph_cid_mapping_edge_guards(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover cid_mapping empty-component skip, multi tie-break, Hungarian early-return guard, singleton_ids, and singleton sort."""
+    from fused_engine.cluster.incremental_subgraph import cid_mapping as cm_mod
+
+    # _claim_multi_cids ignores len==0 (kills >1 -> !=1) and breaks identical-member ties by comp key kv[0]
+    c_map, _ = cm_mod._claim_multi_cids(
+        {"empty": [], "c_b": ["a", "b"], "c_a": ["a", "b"]}, {"a": "a", "b": "b"}, singleton_ids=set()
+    )
+    assert "empty" not in c_map
+    assert c_map["c_a"] == "a"
+    assert c_map["c_b"] == "b"
+
+    # _apply_hungarian_pass short-circuits when EITHER avail_old OR pending is empty (kills `or` -> `and`)
+    def _never_called(*_a: Any, **_kw: Any) -> list[str | None]:
+        raise AssertionError("match_cluster_ids_hungarian should not be called")
+
+    monkeypatch.setattr(cm_mod, "match_cluster_ids_hungarian", _never_called)
+    c_out: dict[str, str] = {}
+    cm_mod._apply_hungarian_pass([("comp1", ["a"])], {}, c_out, set())
+    cm_mod._apply_hungarian_pass([], {"c1": {"a"}}, c_out, set())
+    assert c_out == {}
+    monkeypatch.undo()
+
+    # _map_components_to_cids: singleton_ids prevents multi component from stealing singleton's ID, and multiple singletons hit rem sort
+    mapped = cm_mod._map_components_to_cids(
+        {"comp_m": ["y1", "y2"], "comp_s1": ["z"], "comp_s2": ["w"]},
+        {"y1": "z", "y2": "y2", "z": "cid_res", "w": "cid_res"},
+        reserved_cids={"cid_res"},
+        new_node_ids={"y1", "y2"},
+    )
+    assert mapped["comp_s1"] == "z"
+    assert mapped["comp_s2"] == "w"
+    assert mapped["comp_m"] != "z"
+
+
+def test_inc_subgraph_recluster_cl_split_exclude_reserved_and_method_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Cover recluster.py _split_cc_cluster_for_cl, _enforce_cc_cl_splits continue/clamp, exclude_nodes, reserved overlap, and method dispatch."""
+    from fused_engine.cluster.incremental_subgraph import recluster as rc_mod
+
+    # _split_cc_cluster_for_cl: single remaining node with weak attraction to v (0.25 < 1.0) kills best_key=(-1,-1)->(+1,-1) and i==0->i==1
+    part_a, part_b = rc_mod._split_cc_cluster_for_cl(
+        ["u", "v", "m1"], "u", "v", {"m1": {"v": 0.25}, "v": {"m1": 0.25}}, {}
+    )
+    assert "m1" in part_b
+    assert "u" in part_a
+
+    # _enforce_cc_cl_splits: self-loop first exercises `continue` (not `break`), and sub-threshold edge exercises max(fw-tau, 0.0)
+    cc_rows = [("a", "c1"), ("z_mid", "c1"), ("z", "c1")]
+    split_rows = rc_mod._enforce_cc_cl_splits(
+        cc_rows,
+        active_cl=[("a", "z")],
+        active_ml=[],
+        weighted_edges=[("a", "a", 99.0), ("a", "z_mid", 10.0), ("z_mid", "z", 1.0)],
+        threshold_weight=5.0,
+    )
+    by_n = dict(split_rows)
+    assert by_n["a"] != by_n["z"]
+    assert by_n["z_mid"] == by_n["a"]
+
+    # _recluster_induced_subgraph: exclude_nodes drops half-excluded intra_edges, reserved_cids overlapping untouched CID stays reserved, and unknown method falls back to CC
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute(
+            "CREATE TABLE clusters (cluster_id VARCHAR, unique_id VARCHAR); "
+            "INSERT INTO clusters VALUES ('c1', 'u1'), ('c1', 'u2'), ('u3', 'untouched_x'); "
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+            "INSERT INTO scored_pairs VALUES ('u1', 'u2', 6.0);"
+        )
+        # Overlap: 'u3' is in BOTH reserved_cids AND untouched clusters ('u3' -> 'untouched_x') -> kills `|` -> `^`
+        ass_res, _ = rc_mod._recluster_induced_subgraph(
+            con,
+            [("u3", [])],
+            {"u1": "c1", "u2": "c1"},
+            "clusters",
+            exclude_nodes={"u1"},
+            extra_touched_cids={"c1"},
+            reserved_cids={"u3"},
+        )
+        by_u = {a["unique_id"]: a["cluster_id"] for a in ass_res}
+        assert "u1" not in by_u
+        assert by_u["u3"] != "u3"
+
+        # Method name lexicographically > "correlation_clustering" kills `==` -> `>=` at L516
+        monkeypatch.setattr(rc_mod, "_resolve_incremental_clustering_method", lambda *_a, **_kw: "zzz_fallback")
+        ass_m, _ = rc_mod._recluster_induced_subgraph(
+            con, [("new1", [{"target_uid": "u2", "match_weight": 5.0}])], {"u1": "c1", "u2": "c1"}, "clusters"
+        )
+        by_m = {a["unique_id"]: a["cluster_id"] for a in ass_m}
+        assert by_m["new1"] == "c1"
+        # Ensure correlation_clustering was NOT invoked for "zzz_fallback"
+        called_corr = False
+
+        def _boom_corr(*_a: Any, **_kw: Any) -> list[dict[str, Any]]:
+            nonlocal called_corr
+            called_corr = True
+            return []
+
+        monkeypatch.setattr(rc_mod, "_assign_subgraph_correlation", _boom_corr)
+        rc_mod._recluster_induced_subgraph(
+            con, [("new2", [{"target_uid": "u2", "match_weight": 5.0}])], {"u1": "c1", "u2": "c1"}, "clusters"
+        )
+        assert called_corr is False
+    finally:
+        con.close()

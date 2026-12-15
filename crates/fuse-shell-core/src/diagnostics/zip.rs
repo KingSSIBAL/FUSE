@@ -103,20 +103,30 @@ fn create_unique_tmp_file_with(
     ))
 }
 
-/// Return `true` when `meta` represents a symbolic link or Windows reparse point (e.g. NTFS junction).
-pub(crate) fn is_symlink_or_reparse_metadata(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
+/// Return `true` when Windows file attributes indicate a symlink or non-cloud reparse point
+/// (e.g., an NTFS junction), while allowing cloud-synced folders such as `OneDrive` Known Folder Move.
+#[cfg(any(windows, test))]
+pub(crate) const fn is_windows_reparse_blocklisted(is_symlink: bool, file_attributes: u32) -> bool {
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    const FILE_ATTRIBUTE_CLOUD_MASK: u32 = 0x0004_0000 | 0x0008_0000 | 0x0010_0000 | 0x0040_0000;
+    if is_symlink {
         return true;
     }
+    (file_attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        && (file_attributes & FILE_ATTRIBUTE_CLOUD_MASK) == 0
+}
+
+/// Return `true` when `meta` represents a symbolic link or non-cloud Windows reparse point (e.g. NTFS junction).
+pub(crate) fn is_symlink_or_reparse_metadata(meta: &fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        is_windows_reparse_blocklisted(meta.file_type().is_symlink(), meta.file_attributes())
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 pub(super) fn reject_symlink_or_reparse(path: &Path) -> io::Result<()> {
@@ -335,6 +345,25 @@ mod tests {
         })();
         let _ = fs::remove_dir_all(&dir);
         res
+    }
+
+    #[test]
+    fn windows_reparse_blocklist_allows_onedrive_cloud_folders_and_blocks_symlinks_and_junctions() {
+        const REPARSE: u32 = 0x0400;
+        const DIR: u32 = 0x0010;
+        assert!(!is_windows_reparse_blocklisted(false, DIR));
+        assert!(is_windows_reparse_blocklisted(true, DIR));
+        assert!(is_windows_reparse_blocklisted(false, DIR | REPARSE));
+        for cloud_bit in [0x0004_0000_u32, 0x0008_0000, 0x0010_0000, 0x0040_0000] {
+            assert!(!is_windows_reparse_blocklisted(
+                false,
+                DIR | REPARSE | cloud_bit
+            ));
+            assert!(is_windows_reparse_blocklisted(
+                true,
+                DIR | REPARSE | cloud_bit
+            ));
+        }
     }
 
     #[test]

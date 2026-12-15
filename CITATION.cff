@@ -6,7 +6,7 @@ authors:
   - family-names: "Agub"
     given-names: "Reijel C."
     alias: "KingSSIBAL"
-version: "0.9.0"
+version: "1.0.0"
 date-released: "2026-12-15"
 license: "GPL-3.0-or-later"
 repository-code: "https://github.com/KingSSIBAL/FUSE"
