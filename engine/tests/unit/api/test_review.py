@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import json
+import os
+import re
 import sqlite3
+import time
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
@@ -24,14 +28,12 @@ from fused_engine.schemas import ReviewRoundCreateRequest
 from fused_engine.splink_layer.slt_scoring import score_pairs_wide
 from fused_engine.sqlutil import normalize_link_mode
 from fused_engine.storage.models import BridgeResolution, Job, Label, LabelSet, ModelVersion, ReviewRound
-from fused_engine.storage.store import find_scored_parquets
+from fused_engine.storage.store import ProjectStore, find_scored_parquets
 
 if TYPE_CHECKING:
     from pathlib import Path
 
     from httpx import AsyncClient
-
-    from fused_engine.storage.store import ProjectStore
 
 
 def test_fetch_records_by_uids_retains_row_internal_unique_id(temp_project_store: ProjectStore) -> None:
@@ -4122,3 +4124,550 @@ async def test_auto_label_single_source_dedup_and_long_colon_known_pairs(
     pq.write_table(pa.table({"unique_id_l": [ul], "unique_id_r": [ur]}), rdir / "round_rr_kp22_candidates.parquet")
     r_kp = await client.post("/api/v1/review/rounds/rr_kp22/auto-label")
     assert (r_kp.status_code, r_kp.json()["labeled_count"]) == (200, 1)
+
+
+def _slt_exact_comp(col: str) -> dict[str, Any]:
+    return {
+        "output_column_name": col,
+        "comparison_levels": [
+            {"sql_condition": f'"{col}_l" IS NULL OR "{col}_r" IS NULL', "is_null_level": True},
+            {"sql_condition": f'"{col}_l" = "{col}_r"'},
+            {"sql_condition": "ELSE"},
+        ],
+    }
+
+
+def _parse_slt_html(html_text: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    recs_m = re.search(r"window\.pairwise_comparison_data_from_splink = (\[[\s\S]*?\]);", html_text)
+    set_m = re.search(r"window\.splink_settings_from_splink = (\{[\s\S]*?\});", html_text)
+    assert recs_m is not None
+    assert set_m is not None
+    return json.loads(recs_m.group(1)), json.loads(set_m.group(1))
+
+
+def _non_self_slt_rows(recs: list[dict[str, Any]], uid_col: str = "unique_id") -> list[dict[str, Any]]:
+    kl, kr = f"{uid_col}_l", f"{uid_col}_r"
+    return [
+        r
+        for r in recs
+        if str(r.get(kl)) != str(r.get(kr)) or str(r.get("source_dataset_l")) != str(r.get("source_dataset_r"))
+    ]
+
+
+async def _fetch_slt_page(
+    client: AsyncClient,
+    ticket_params: dict[str, Any],
+    *,
+    page_params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> tuple[dict[str, Any], Any]:
+    tk_resp = await client.get("/api/v1/review/tool-ticket", params=ticket_params, headers=headers)
+    assert tk_resp.status_code == 200
+    tk = tk_resp.json()
+    pg = await client.get(tk["url"], params=page_params)
+    assert pg.status_code == 200
+    return tk, pg
+
+
+def test_review_tickets_store_eviction_expiry_and_project_isolation(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify TicketStore clock boundaries, capacity eviction, non-interned project_key matching, and None-key isolation."""
+    from fused_engine.api.routers.review_tickets import TicketStore
+
+    now = [1000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    ts = TicketStore(max_capacity=2)
+    p1_a, p1_b = "".join(["p", "1"]), "".join(["p", "1"])
+
+    t_zero, nonce = ts.issue_ticket_with_nonce("rz", ttl_seconds=0.0, project_key=p1_a)
+    assert len(nonce) == 32
+    t_same, _ = ts.issue_ticket_with_nonce("rs", ttl_seconds=10.0, project_key=p1_b)
+    info_zero = ts.validate_and_consume(t_zero, project_key=p1_b)
+    assert info_zero is not None
+    assert info_zero["scores_visible"] is False
+    assert ts.validate_and_consume(t_same, project_key=p1_a) is not None
+
+    t_exp, _ = ts.issue_ticket_with_nonce("re", ttl_seconds=1.0, project_key="p1")
+    now[0] = 1002.0
+    t_a, _ = ts.issue_ticket_with_nonce("ra", ttl_seconds=50.0, project_key="p1")
+    t_b, _ = ts.issue_ticket_with_nonce("rb", ttl_seconds=50.0, project_key="p1")
+    assert ts.validate_and_consume(t_exp, project_key="p1") is None
+    t_c, _ = ts.issue_ticket_with_nonce("rc", ttl_seconds=50.0, project_key="p1")
+    assert ts.validate_and_consume(t_a, project_key="p1") is None
+
+    t_none, _ = ts.issue_ticket_with_nonce("rn", ttl_seconds=50.0, project_key=None)
+    assert ts.validate_and_consume(t_none, project_key=None) is not None
+    t_none2, _ = ts.issue_ticket_with_nonce("rn2", ttl_seconds=50.0, project_key=None)
+    assert ts.validate_and_consume(t_b, project_key=None) is None
+    assert ts.validate_and_consume("missing", project_key="p2") is None
+    assert ts.validate_and_consume(t_c, project_key="p1") is None
+    assert ts.validate_and_consume(t_none2, project_key="p2") is not None
+
+    t_lo, _ = ts.issue_ticket_with_nonce("rlo", ttl_seconds=5.0, project_key="a")
+    assert ts.validate_and_consume(t_lo, project_key="b") is None
+    t_hi, _ = ts.issue_ticket_with_nonce("rhi", ttl_seconds=5.0, project_key="b")
+    assert ts.validate_and_consume(t_hi, project_key="a") is None
+    t_hi2, _ = ts.issue_ticket_with_nonce("rhi2", ttl_seconds=5.0, project_key="b")
+    now[0] = 1007.0
+    assert ts.validate_and_consume(t_hi2, project_key="b") is not None
+
+    t_exact, _ = ts.issue_ticket_with_nonce("rex", ttl_seconds=5.0, project_key="p3")
+    now[0] = 1012.0
+    assert ts.validate_and_consume(t_exact, project_key="p3") is not None
+    t_past, _ = ts.issue_ticket_with_nonce("rpa", ttl_seconds=5.0, project_key="p3")
+    now[0] = 1017.1
+    assert ts.validate_and_consume(t_past, project_key="p3") is None
+
+
+@pytest.mark.asyncio
+async def test_review_tickets_dev_ports_ttl_and_visibility_flags(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify FUSE_DEV_MODE port bounds (0/1/65535/65536), TTL 60s expiry, holdout-free visibility matrix, and sqlite error fallback."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_t (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_t VALUES ('1','Ada'),('2','Ada')")
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('1','2',3.2,0.9)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "t"}],
+            "comparisons": [_slt_exact_comp("fn")],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(ModelVersion(version="v1", kind="em", blocking_hash="h", applied=True))
+        s.commit()
+
+    monkeypatch.setenv("FUSE_DEV_MODE", "".join(["1"]))
+    for bad_port in ("0", "65536"):
+        monkeypatch.setenv("FUSED_FRONTEND_PORT", bad_port)
+        resp = await client.get("/api/v1/review/tool-ticket", headers={"Origin": f"http://127.0.0.1:{bad_port}"})
+        assert resp.status_code == 403
+    for ok_port, host in (("1", "127.0.0.1"), ("65535", "localhost")):
+        monkeypatch.setenv("FUSED_FRONTEND_PORT", ok_port)
+        tk, pg = await _fetch_slt_page(client, {"record_id": "1:2"}, headers={"Origin": f"http://{host}:{ok_port}"})
+        assert len(tk["nonce"]) == 32
+        assert tk["expires_in_s"] == 60
+        assert f"http://{host}:{ok_port}" in pg.headers["content-security-policy"]
+
+    _, pg_def = await _fetch_slt_page(client, {"record_id": "1:2"}, page_params={"scores_visible": True})
+    assert "const FUSE_HOLDOUT_LOCKED = false;" in pg_def.text
+    assert '<body class="scores-hidden">' in pg_def.text
+
+    _, pg_vis = await _fetch_slt_page(client, {"record_id": "1:2", "scores_visible": True})
+    assert '<body class="scores-hidden">' not in pg_vis.text
+    recs_vis, _ = _parse_slt_html(pg_vis.text)
+    assert _non_self_slt_rows(recs_vis)[0]["fn_l"] == "Ada"
+
+    _, pg_hide = await _fetch_slt_page(
+        client, {"record_id": "1:2", "scores_visible": True}, page_params={"scores_visible": False}
+    )
+    assert '<body class="scores-hidden">' in pg_hide.text
+
+    now = [2000.0]
+    monkeypatch.setattr(time, "time", lambda: now[0])
+    tk_ok = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"})).json()
+    now[0] = 2059.5
+    assert (await client.get(tk_ok["url"])).status_code == 200
+    now[0] = 2000.0
+    tk_late = (await client.get("/api/v1/review/tool-ticket", params={"record_id": "1:2"})).json()
+    now[0] = 2060.5
+    assert (await client.get(tk_late["url"])).status_code == 401
+
+    monkeypatch.setattr(
+        "fused_engine.api.routers.review_tickets.has_blind_locked_holdout_round",
+        lambda _s: (_ for _ in ()).throw(RuntimeError("db down")),
+    )
+    _, pg_err = await _fetch_slt_page(client, {"record_id": "1:2", "scores_visible": True})
+    assert "const FUSE_HOLDOUT_LOCKED = false;" in pg_err.text
+
+
+@pytest.mark.asyncio
+async def test_review_tickets_settings_resolution_and_target_pair_matching(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify settings fallback/stripping/model selection and exact target_pair matching across reversed, competing, alias, and absent pairs."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_crm (person_id VARCHAR, fn VARCHAR, ln VARCHAR); "
+        "INSERT INTO src_crm VALUES ('1','Ada','Lovelace'),('7','Grace','Hopper')"
+    )
+    con.execute(
+        "CREATE TABLE src_erp (person_id VARCHAR, fn VARCHAR, ln VARCHAR); "
+        "INSERT INTO src_erp VALUES ('2','TargetTwo','Byron'),('8','TargetEight','Murray'),('9','DecoyNine','X')"
+    )
+    con.execute(
+        "CREATE TABLE src_other (person_id VARCHAR, fn VARCHAR, ln VARCHAR); INSERT INTO src_other VALUES ('2','WrongOther','Two')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (src_l VARCHAR, person_id_l VARCHAR, src_r VARCHAR, person_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES "
+        "('erp','2','norm_crm','1',4.2),('crm','1','erp','9',9.5),('crm','1','other','2',8.5),('default','7','erp','8',2.2)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_only",
+            "sources": [
+                {"name": "crm", "unique_id_col": "person_id"},
+                {"name": "erp", "unique_id_col": "person_id"},
+                {"name": "other", "unique_id_col": "person_id"},
+            ],
+            "comparisons": [_slt_exact_comp("fn")],
+            "blocking": ["l.fn = r.fn"],
+        }
+    )
+
+    _, pg_nomv = await _fetch_slt_page(client, {"record_id": "crm:1:erp:2", "scores_visible": True})
+    recs0, set0 = _parse_slt_html(pg_nomv.text)
+    assert set0["unique_id_column_name"] == "person_id"
+    assert set0["blocking_rules_to_generate_predictions"] == ["l.fn = r.fn"]
+    row0 = _non_self_slt_rows(recs0, "person_id")[0]
+    assert {row0["fn_l"], row0["fn_r"]} == {"Ada", "TargetTwo"}
+
+    with temp_project_store.get_sqlite_session() as s:
+        s.add_all(
+            [
+                ModelVersion(
+                    version="v1",
+                    kind="em",
+                    blocking_hash="h1",
+                    settings_json={
+                        "__fuse_secret": 1,
+                        "unique_id_column_name": "unique_id",
+                        "comparisons": [_slt_exact_comp("fn")],
+                    },
+                ),
+                ModelVersion(
+                    version="v2",
+                    kind="em",
+                    blocking_hash="h2",
+                    applied=True,
+                    settings_json={"unique_id_column_name": "mv_uid", "comparisons": [_slt_exact_comp("ln")]},
+                ),
+            ]
+        )
+        s.commit()
+
+    _, pg_v1 = await _fetch_slt_page(
+        client, {"record_id": "crm:7:erp:8", "model_version": "v1", "scores_visible": True}
+    )
+    recs1, set1 = _parse_slt_html(pg_v1.text)
+    assert "__fuse_secret" not in set1
+    assert set1["unique_id_column_name"] == "person_id"
+    assert set1["comparisons"][0]["output_column_name"] == "fn"
+    row1 = _non_self_slt_rows(recs1, "person_id")[0]
+    assert {row1["fn_l"], row1["fn_r"]} == {"Grace", "TargetEight"}
+
+    _, pg_ws = await _fetch_slt_page(client, {"record_id": "crm:1:erp:99", "model_version": "  "})
+    recs_ws, set_ws = _parse_slt_html(pg_ws.text)
+    assert set_ws["unique_id_column_name"] == "mv_uid"
+    assert set_ws["comparisons"][0]["output_column_name"] == "ln"
+    assert len(_non_self_slt_rows(recs_ws, "mv_uid")) == 1
+
+    with temp_project_store.get_sqlite_session() as s:
+        mv2 = s.get(ModelVersion, "v2")
+        assert mv2 is not None
+        mv2.settings_json = {"unique_id_column_name": "  ", "comparisons": [_slt_exact_comp("ln")]}
+        s.commit()
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "crm", "unique_id_col": "person_id"}],
+        }
+    )
+    _, pg_ss = await _fetch_slt_page(client, {"record_id": "1:7"})
+    recs_ss, set_ss = _parse_slt_html(pg_ss.text)
+    assert set_ss["unique_id_column_name"] == "person_id"
+    non_self_ss = _non_self_slt_rows(recs_ss, "person_id")
+    assert len(non_self_ss) == 1
+    assert {non_self_ss[0]["person_id_l"], non_self_ss[0]["person_id_r"]} == {"1", "7"}
+
+
+@pytest.mark.asyncio
+async def test_review_tickets_candidate_parquets_ordering_and_seed_pairs(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify candidate parquet mtime[:2] + corrupt skip, anchor_uid sort priority, is_bridge multi-row vs [:1], and _seed_known_pairs fallback."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_crm (unique_id VARCHAR, fn VARCHAR); "
+        "INSERT INTO src_crm VALUES ('1','Ada'),('old_u','OldRec'),('mid_u','MidRec'),('new_u','NewRec')"
+    )
+    con.execute(
+        "CREATE TABLE src_erp (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_erp VALUES ('2','B2'),('3','B3'),('4','B4'),('99','B99')"
+    )
+    con.execute("CREATE TABLE src_other (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_other VALUES ('4','O4')")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "link_only",
+            "sources": [{"name": "crm"}, {"name": "erp"}, {"name": "other"}],
+            "comparisons": [_slt_exact_comp("fn")],
+        }
+    )
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    base_ts = time.time()
+    for stem, uid, offset in (("old", "old_u", -300), ("mid", "mid_u", -200), ("new", "new_u", -100)):
+        p = rdir / f"round_{stem}_candidates.parquet"
+        pq.write_table(
+            pa.table(
+                {
+                    "source_dataset_l": ["crm"],
+                    "unique_id_l": [uid],
+                    "source_dataset_r": ["erp"],
+                    "unique_id_r": ["2"],
+                    "match_weight": [1.5],
+                }
+            ),
+            p,
+        )
+        os.utime(p, (base_ts + offset, base_ts + offset))
+    (rdir / "round_bad.tmp_candidates.parquet").write_bytes(b"NOT_PARQUET")
+    os.utime(rdir / "round_bad.tmp_candidates.parquet", (base_ts, base_ts))
+
+    _, pg_new = await _fetch_slt_page(client, {"record_id": "crm:new_u", "scores_visible": True})
+    assert _non_self_slt_rows(_parse_slt_html(pg_new.text)[0])[0]["fn_l"] == "NewRec"
+    _, pg_mid = await _fetch_slt_page(client, {"record_id": "crm:mid_u", "scores_visible": True})
+    assert _non_self_slt_rows(_parse_slt_html(pg_mid.text)[0])[0]["fn_l"] == "MidRec"
+    _, pg_old = await _fetch_slt_page(client, {"record_id": "crm:old_u", "scores_visible": True})
+    assert "OldRec" not in pg_old.text
+
+    (rdir / "round_corrupt_candidates.parquet").write_bytes(b"NOT_PARQUET")
+    os.utime(rdir / "round_corrupt_candidates.parquet", (base_ts + 50, base_ts + 50))
+    _, pg_new2 = await _fetch_slt_page(client, {"record_id": "crm:new_u", "scores_visible": True})
+    assert _non_self_slt_rows(_parse_slt_html(pg_new2.text)[0])[0]["fn_l"] == "NewRec"
+
+    pq.write_table(
+        pa.table(
+            {
+                "anchor_uid": ["norm_crm:1"],
+                "source_dataset_l": ["src_crm"],
+                "unique_id_l": ["1"],
+                "source_dataset_r": ["erp"],
+                "unique_id_r": ["2"],
+                "match_weight": [4.1],
+            }
+        ),
+        rdir / "round_rr_anc_candidates.parquet",
+    )
+    _, pg_anc_norm = await _fetch_slt_page(
+        client, {"record_id": "src_crm:1", "round_id": "rr_anc", "scores_visible": True}
+    )
+    assert _non_self_slt_rows(_parse_slt_html(pg_anc_norm.text)[0])[0]["fn_l"] == "Ada"
+
+    pq.write_table(
+        pa.table(
+            {
+                "anchor_uid": ["crm:9", "crm:1", "crm:1", "crm:1"],
+                "source_dataset_l": ["crm", "crm", "crm", "erp"],
+                "unique_id_l": ["1", "1", "1", "1"],
+                "source_dataset_r": ["erp", "erp", "erp", "other"],
+                "unique_id_r": ["99", "2", "3", "4"],
+                "match_weight": [9.5, 1.0, 5.0, 9.9],
+            }
+        ),
+        rdir / "round_rr_ord_candidates.parquet",
+    )
+    _, pg_br = await _fetch_slt_page(
+        client, {"record_id": "crm:1", "round_id": "rr_ord", "queue_source": "bridge", "scores_visible": True}
+    )
+    br_rows = _non_self_slt_rows(_parse_slt_html(pg_br.text)[0])
+    assert [r["unique_id_l"] if r["unique_id_r"] == "1" else r["unique_id_r"] for r in br_rows] == ["3", "2", "99"]
+
+    _, pg_one = await _fetch_slt_page(client, {"record_id": "crm:1", "round_id": "rr_ord", "scores_visible": True})
+    one_rows = _non_self_slt_rows(_parse_slt_html(pg_one.text)[0])
+    assert len(one_rows) == 1
+    assert (one_rows[0]["unique_id_l"] if one_rows[0]["unique_id_r"] == "1" else one_rows[0]["unique_id_r"]) == "3"
+
+    for tbl in ("src_crm", "src_erp", "src_other"):
+        con.execute(f"DROP TABLE {tbl}")
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, unique_id_l VARCHAR, source_dataset_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('default','x:1','default','y:2',3.5)"
+    )
+    _, pg_seed = await _fetch_slt_page(client, {"record_id": "x:1:y:2", "scores_visible": True})
+    seed_rows = _non_self_slt_rows(_parse_slt_html(pg_seed.text)[0])
+    assert len(seed_rows) == 1
+    assert seed_rows[0]["match_weight"] == pytest.approx(3.5)
+
+
+@pytest.mark.asyncio
+async def test_review_tickets_hydration_case_uid_and_in_memory_fallback(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify fallback_ucol case/custom overrides, wide mk backfill, and in-memory score_pairs_wide error fallback."""
+    from fused_engine.api.routers import review as rev_mod
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_case (\"PERSON_ID\" VARCHAR, fn VARCHAR); INSERT INTO src_case VALUES ('1','Alice'),('2','Alicia')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, person_id_l VARCHAR, source_dataset_r VARCHAR, person_id_r VARCHAR, match_weight DOUBLE, match_probability DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('default','1','case','2',2.75,0.88)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "case"}],
+            "comparisons": [_slt_exact_comp("fn")],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="hc",
+                applied=True,
+                settings_json={"unique_id_column_name": "person_id", "comparisons": [_slt_exact_comp("fn")]},
+            )
+        )
+        s.commit()
+
+    _, pg_case = await _fetch_slt_page(client, {"record_id": "1:2", "scores_visible": True})
+    recs_c, set_c = _parse_slt_html(pg_case.text)
+    assert set_c["unique_id_column_name"] == "PERSON_ID"
+    row_c = _non_self_slt_rows(recs_c, "PERSON_ID")[0]
+    assert {row_c["fn_l"], row_c["fn_r"]} == {"Alice", "Alicia"}
+
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            rev_mod,
+            "score_pairs_wide",
+            lambda **kw: [{"PERSON_ID_l": "1", "PERSON_ID_r": "2", "fn_l": "Alice", "fn_r": "Alicia"}],
+        )
+        _, pg_fill = await _fetch_slt_page(client, {"record_id": "1:2", "scores_visible": True})
+        fill_row = _non_self_slt_rows(_parse_slt_html(pg_fill.text)[0], "PERSON_ID")[0]
+        assert fill_row["match_weight"] == pytest.approx(2.75)
+        assert fill_row["match_probability"] == pytest.approx(0.88)
+
+    with ProjectStore(":memory:", in_memory=True) as mem:
+        mem.initialize_layout("Mem")
+        mcon = mem.get_duckdb_connection()
+        mcon.execute("CREATE TABLE src_row (__row BIGINT, fn VARCHAR); INSERT INTO src_row VALUES (1,'One'),(2,'Two')")
+        mcon.execute(
+            "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('1','2',1.9)"
+        )
+        mem.write_config(
+            {
+                **mem.read_config(),
+                "link_mode": "dedupe_only",
+                "sources": [{"name": "row"}],
+                "comparisons": [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": "BAD SQL ((("}]}],
+            }
+        )
+        tid_m, _ = ticket_store.issue_ticket_with_nonce("1:2", scores_visible=True, project_key=f"mem:{id(mem)}")
+        pg_mem = get_tool_page(tid_m, store=mem)
+        mem_rows = _non_self_slt_rows(_parse_slt_html(bytes(pg_mem.body).decode("utf-8"))[0])
+        assert mem_rows[0]["match_weight"] == pytest.approx(1.9)
+
+
+@pytest.mark.asyncio
+async def test_review_tickets_multisource_hydration_and_bridge_synthesis(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify prefixed/stripped multi-source hydration, pending BridgeResolution lookup, and bridge cluster synthesis with weights."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_crm (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_crm VALUES ('1','Ada'),('3','CrmThree'),('5','CrmFive')"
+    )
+    con.execute(
+        "CREATE TABLE norm_erp (unique_id VARCHAR, fn VARCHAR); INSERT INTO norm_erp VALUES ('erp:2','ErpTwo'),('erp:3','ErpThree')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (src_l VARCHAR, unique_id_l VARCHAR, src_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_crm','crm:1','src_erp','2',6.1)"
+    )
+    con.execute(
+        "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); "
+        "INSERT INTO clusters_v1 VALUES ('c9','3','erp'),('c9','3','crm'),('c9','crm:1',NULL),('c9','5',NULL)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "crm"}, {"name": "erp"}],
+            "comparisons": [_slt_exact_comp("fn")],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="hc",
+                applied=True,
+                settings_json={"unique_id_column_name": "unique_id", "comparisons": [_slt_exact_comp("fn")]},
+            )
+        )
+        s.add(Job(id="j_br2", kind="incremental", status="completed"))
+        s.flush()
+        s.add_all(
+            [
+                BridgeResolution(
+                    id="br_old",
+                    incremental_job_id="j_br2",
+                    uid="3",
+                    src="erp",
+                    candidate_cluster_ids_json=["c9"],
+                    status="resolved",
+                ),
+                BridgeResolution(
+                    id="br_pend",
+                    incremental_job_id="j_br2",
+                    uid="erp:3",
+                    src="src_erp",
+                    candidate_cluster_ids_json=[{"id": "c9", "weight": 4.75}],
+                    status="pending",
+                ),
+                BridgeResolution(
+                    id="br_def",
+                    incremental_job_id="j_br2",
+                    uid="5",
+                    src="default",
+                    candidate_cluster_ids_json=["c9"],
+                    status="pending",
+                ),
+            ]
+        )
+        s.commit()
+
+    _, pg_ms = await _fetch_slt_page(client, {"record_id": "crm:1:erp:2", "scores_visible": True})
+    ms_row = _non_self_slt_rows(_parse_slt_html(pg_ms.text)[0])[0]
+    assert {ms_row["fn_l"], ms_row["fn_r"]} == {"Ada", "ErpTwo"}
+
+    _, pg_br_uid = await _fetch_slt_page(
+        client, {"record_id": "erp:3", "queue_source": "bridge", "scores_visible": True}
+    )
+    br_uid_rows = _non_self_slt_rows(_parse_slt_html(pg_br_uid.text)[0])
+    assert len(br_uid_rows) == 3
+
+    _, pg_br_def = await _fetch_slt_page(
+        client, {"bridge_id": "br_def", "queue_source": "bridge", "scores_visible": True}
+    )
+    br_def_rows = _non_self_slt_rows(_parse_slt_html(pg_br_def.text)[0])
+    assert len(br_def_rows) == 4
+
+    with temp_project_store.get_sqlite_session() as s:
+        mv = s.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.settings_json = {
+            "unique_id_column_name": "unique_id",
+            "comparisons": [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": "BAD SQL ((("}]}],
+        }
+        s.commit()
+    _, pg_br_w = await _fetch_slt_page(client, {"record_id": "erp:3", "queue_source": "bridge", "scores_visible": True})
+    br_w_rows = _non_self_slt_rows(_parse_slt_html(pg_br_w.text)[0])
+    assert len(br_w_rows) == 3
+    assert all(r["match_weight"] == pytest.approx(4.75) for r in br_w_rows)
