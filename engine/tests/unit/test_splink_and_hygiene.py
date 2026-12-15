@@ -6,6 +6,7 @@ import dataclasses
 import decimal
 import importlib.util
 import json
+import math
 import subprocess
 import sys
 import uuid
@@ -769,3 +770,283 @@ def test_splink_compat_fallback_guards(monkeypatch: pytest.MonkeyPatch) -> None:
     )
     _c.drop_sdfs(evict_linker=evict_stub)
     assert dropped_bp == [True]
+
+
+class _AlwaysEqStub:
+    def __init__(self, **kw: Any) -> None:
+        self.__dict__.update(kw)
+
+    def __eq__(self, _other: object) -> bool:
+        return True
+
+
+def test_compat_link_type_comparisons_and_prior_edges() -> None:
+    """Kill _compat.py link_type, has_comparisons, and prior clamp/default mutants."""
+    lt_empty = SimpleNamespace(
+        misc=SimpleNamespace(save_model_to_json=lambda: {"link_type": ""}),
+        _settings_obj=SimpleNamespace(_link_type="dedupe_only"),
+    )
+    assert _c.linker_link_type(lt_empty) == "dedupe_only"
+    lt_nonstr = SimpleNamespace(
+        misc=SimpleNamespace(save_model_to_json=lambda: {"link_type": 123}),
+        _settings_obj=SimpleNamespace(_link_type=""),
+    )
+    assert _c.linker_link_type(lt_nonstr, default="fallback") == "fallback"
+
+    assert _c.linker_has_comparisons(SimpleNamespace(_settings_obj=SimpleNamespace(comparisons=[]))) is False
+    assert _c.linker_has_comparisons(SimpleNamespace(_settings_obj=SimpleNamespace(comparisons=[object()]))) is True
+    assert (
+        _c.linker_has_comparisons(SimpleNamespace(misc=SimpleNamespace(save_model_to_json=lambda: {"comparisons": []})))
+        is False
+    )
+    assert (
+        _c.linker_has_comparisons(
+            SimpleNamespace(misc=SimpleNamespace(save_model_to_json=lambda: {"comparisons": [{}]}))
+        )
+        is True
+    )
+    assert _c.linker_has_comparisons(SimpleNamespace()) is True
+
+    mw_def, p_def = _c.linker_prior_mw_mp(SimpleNamespace())
+    assert p_def == pytest.approx(0.0001, rel=0, abs=1e-12)
+    assert mw_def == pytest.approx(math.log2(0.0001 / (1.0 - 0.0001)), rel=0, abs=1e-12)
+    hi_stub = SimpleNamespace(
+        misc=SimpleNamespace(save_model_to_json=lambda: {"probability_two_random_records_match": 2.0})
+    )
+    mw_hi, p_hi = _c.linker_prior_mw_mp(hi_stub)
+    assert p_hi == pytest.approx(1.0 - 1e-9, rel=0, abs=1e-15)
+    assert mw_hi == pytest.approx(math.log2(p_hi / (1.0 - p_hi)), rel=0, abs=1e-12)
+
+
+def test_compat_tf_copy_clone_and_sync_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill _compat.py _copy_tf_cache_entries, clone_linker_with_settings, and sync_trained_linker_params mutants."""
+    import splink as splink_pkg
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE t_a (unique_id INT, fn VARCHAR); INSERT INTO t_a VALUES (1, 'A');")
+        con.execute("CREATE TABLE t_b (unique_id INT, fn VARCHAR); INSERT INTO t_b VALUES (2, 'B');")
+        lnk1 = create_splink_linker(
+            con, "t_a", {"link_type": "dedupe_only", "comparisons": [cl.ExactMatch("fn")]}, validate_settings=False
+        )
+        same_lt = "".join(["dedupe", "_only"])
+        assert _c.clone_linker_with_settings(lnk1, link_type=same_lt) is lnk1
+
+        real_sdf = next(iter(lnk1._input_tables_dict.values()))
+        reg_calls: list[tuple[Any, str]] = []
+        dst_stub = _AlwaysEqStub(
+            table_management=SimpleNamespace(register_term_frequency_lookup=lambda v, c: reg_calls.append((v, c)))
+        )
+        _c._copy_tf_cache_entries(_AlwaysEqStub(_intermediate_table_cache=[]), dst_stub)
+        assert reg_calls == []
+        src_same = _AlwaysEqStub(
+            _intermediate_table_cache={"__splink__df_tf_fn": real_sdf},
+            table_management=SimpleNamespace(register_term_frequency_lookup=lambda v, c: reg_calls.append((v, c))),
+        )
+        _c._copy_tf_cache_entries(src_same, src_same)
+        assert reg_calls == []
+        src_ok = _AlwaysEqStub(
+            _intermediate_table_cache={
+                "__splink__df_tf_first_name": real_sdf,
+                "__splink__df_tf_bad": object(),
+                "__splink__other": real_sdf,
+            },
+            _settings_obj=SimpleNamespace(_term_frequency_columns=[SimpleNamespace(name='"first name"')]),
+        )
+        _c._copy_tf_cache_entries(
+            src_ok, SimpleNamespace(table_management=SimpleNamespace(register_term_frequency_lookup=42))
+        )
+        _c._copy_tf_cache_entries(src_ok, dst_stub)
+        assert reg_calls == [(real_sdf, "first name")]
+
+        seen_init: list[tuple[Any, Any]] = []
+        orig_linker = splink_pkg.Linker
+
+        class _SpyMeta(type):
+            def __instancecheck__(cls, inst: object) -> bool:
+                return isinstance(inst, orig_linker)
+
+        class _SpyLinker(metaclass=_SpyMeta):
+            def __new__(cls, dfs: Any, *a: Any, **kw: Any) -> Any:
+                seen_init.append((dfs, kw.get("validate_settings")))
+                return orig_linker(dfs, *a, **kw)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(splink_pkg, "Linker", _SpyLinker)
+            cloned1 = _c.clone_linker_with_settings(lnk1, max_iterations=3)
+            assert cloned1 is not lnk1
+            assert not isinstance(seen_init[-1][0], list)
+            assert seen_init[-1][1] is False
+
+            lnk2 = create_splink_linker(
+                con,
+                {"a": "t_a", "b": "t_b"},
+                {"link_type": "link_only", "comparisons": [cl.ExactMatch("fn")]},
+                validate_settings=False,
+            )
+            cloned2 = _c.clone_linker_with_settings(lnk2, max_iterations=4)
+            assert cloned2 is not lnk2
+            assert isinstance(seen_init[-1][0], list)
+            assert len(seen_init[-1][0]) == 2
+    finally:
+        con.close()
+
+    captured: list[dict[str, Any]] = []
+
+    def _fake_clone(_d: Any, **kw: Any) -> str:
+        captured.append(kw)
+        return "CLONED"
+
+    eq_src = _AlwaysEqStub(
+        misc=SimpleNamespace(save_model_to_json=lambda: {"probability_two_random_records_match": 1.5})
+    )
+    eq_dst = _AlwaysEqStub()
+    with monkeypatch.context() as mp:
+        mp.setattr(_c, "clone_linker_with_settings", _fake_clone)
+        assert _c.sync_trained_linker_params(eq_src, eq_src) is eq_src
+        assert _c.sync_trained_linker_params(eq_src, eq_dst) == "CLONED"
+    assert captured == [{"probability_two_random_records_match": pytest.approx(1.0 - 1e-9, rel=0, abs=1e-15)}]
+
+
+def test_compat_projection_uid_id_like_tf_names_and_labelling(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Kill _compat.py projection, uid/src, is_id_like_col, tf_column_names, register_tf, and labelling mutants."""
+    stub_empty_src = SimpleNamespace(
+        _settings_obj=SimpleNamespace(
+            column_info_settings=SimpleNamespace(unique_id_column_name=None, source_dataset_column_name=""),
+            _unique_id_column_name="uid2",
+            source_dataset_column_name="src2",
+        )
+    )
+    assert _c.blocked_label_projection_cols(stub_empty_src) == ["uid2_l", "uid2_r", "clerical_match_score", "match_key"]
+    assert _c.linker_uid_and_src_cols(linker=stub_empty_src, default_src="def_s") == ("uid2", "src2")
+    uid_fn: Any = _c.linker_uid_and_src_cols
+    with pytest.raises(TypeError):
+        uid_fn(stub_empty_src, "pos_default")
+
+    stub_with_src = SimpleNamespace(
+        _settings_obj=SimpleNamespace(
+            column_info_settings=SimpleNamespace(unique_id_column_name="rec_id", source_dataset_column_name="ds")
+        )
+    )
+    assert _c.blocked_label_projection_cols(stub_with_src) == [
+        "rec_id_l",
+        "rec_id_r",
+        "ds_l",
+        "ds_r",
+        "clerical_match_score",
+        "match_key",
+    ]
+
+    assert _c.is_id_like_col(col="__row") is False
+    assert _c.is_id_like_col("__row", allow_row=True) is True
+    assert _c.is_id_like_col("__a", allow_row=True) is False
+    id_fn: Any = _c.is_id_like_col
+    with pytest.raises(TypeError):
+        id_fn("__row", True)
+
+    tf_stub = SimpleNamespace(
+        _settings_obj=SimpleNamespace(
+            _term_frequency_columns=[
+                SimpleNamespace(name='"city"'),
+                SimpleNamespace(unquote=lambda: SimpleNamespace(name='"surname"')),
+            ]
+        )
+    )
+    assert _c.linker_tf_column_names(tf_stub) == ["city", "surname"]
+
+    reg_names: list[str] = []
+
+    def _fake_reg(rel: Any, table_name: str) -> Any:
+        reg_names.append(table_name)
+        return rel
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute("CREATE TABLE tf_src (x VARCHAR)")
+        fake_lnk = SimpleNamespace(
+            _db_api=SimpleNamespace(register=_fake_reg),
+            table_management=SimpleNamespace(register_term_frequency_lookup=lambda sdf, col: (sdf, col)),
+        )
+        _c.register_linker_tf_lookup(fake_lnk, con, "tf_src", "x")
+    finally:
+        con.close()
+    assert len(reg_names) == 1
+    assert reg_names[0].startswith("__splink__tf_")
+    assert len(reg_names[0].removeprefix("__splink__tf_")) == 8
+
+    assert _c.labelling_template_fragments() == {
+        "prediction_control": "",
+        "labels_textarea": "",
+        "prediction_inspector": "",
+        "labels_inspector": "",
+    }
+    both_frags = _c.labelling_template_fragments(view_in_jupyter=True, show_splink_predictions_in_interface=True)
+    assert all(both_frags.values())
+
+    import splink.internals.labelling_tool as slt_mod
+
+    with monkeypatch.context() as mp:
+        mp.setattr(slt_mod, "read_resource", None, raising=False)
+        d3_txt = _c.read_splink_labelling_resource("".join(["d3", ".js"]))
+        std_txt = _c.read_splink_labelling_resource("stdlib.js")
+        assert d3_txt != std_txt
+        assert "d3" in d3_txt.lower()
+        for bad in ("a.js", "z.js"):
+            with pytest.raises(FileNotFoundError):
+                _c.read_splink_labelling_resource(bad)
+
+
+def test_compat_prob_snapshots_table_names_and_sibling_drop() -> None:
+    """Kill safe_level_probabilities, trained_prob_snapshots, splink_table_names, and drop_created_tables mutants."""
+    assert _c.safe_level_probabilities(lvl={"m_probability": 0.5, "u_probability": 0.1}) == (0.5, 0.1)
+    safe_fn: Any = _c.safe_level_probabilities
+    with pytest.raises(TypeError):
+        safe_fn({"m_probability": 0.5}, True)
+    assert _c.safe_level_probabilities(SimpleNamespace(m_probability=0.4, u_probability=0.2)) == (0.4, 0.2)
+
+    lv_m_sub = SimpleNamespace(m_probability=0.5, u_probability=0.5, _m_probability=5e-7, _u_probability=0.5)
+    lv_u_sub = SimpleNamespace(m_probability=0.5, u_probability=0.5, _m_probability=0.5, _u_probability=5e-7)
+    lv_eq = SimpleNamespace(m_probability=0.5, u_probability=0.5, _m_probability=1e-6, _u_probability=1e-6)
+    lv_hi = SimpleNamespace(m_probability=0.5, u_probability=0.5, _m_probability=2e-6, _u_probability=2e-6)
+    snap_lnk = SimpleNamespace(
+        _settings_obj=SimpleNamespace(
+            comparisons=[
+                SimpleNamespace(output_column_name="c_m", _comparison_levels_excluding_null=[lv_m_sub]),
+                SimpleNamespace(output_column_name="c_u", _comparison_levels_excluding_null=[lv_u_sub]),
+                SimpleNamespace(output_column_name="c_eq", _comparison_levels_excluding_null=[lv_eq]),
+                SimpleNamespace(output_column_name="c_hi", _comparison_levels_excluding_null=[lv_hi]),
+            ]
+        )
+    )
+    _, subfloor = _c.trained_prob_snapshots(snap_lnk)
+    assert subfloor == {"c_m", "c_u"}
+
+    overlap_owner = SimpleNamespace(
+        _db_api=SimpleNamespace(
+            _created_tables={"__splink__a"}, _registered_table_names={"__splink__a", "__splink__b", "plain_tbl"}
+        )
+    )
+    assert _c.splink_table_names(overlap_owner) == {"__splink__a", "__splink__b"}
+
+    con = duckdb.connect(":memory:")
+    try:
+        con.execute('CREATE TABLE "__splink__df_main_abc1234" (x INT)')
+        con.execute('CREATE TABLE "__splink__bridges_abc1234" (x INT)')
+        con.execute('CREATE TABLE "__splink__q""x_abc1234" (x INT)')
+        con.execute('CREATE TABLE "__splink__keep_zzz9999" (x INT)')
+        created = {"__splink__df_main_abc1234", "__splink__keep_zzz9999"}
+        reg = {"__splink__df_main_abc1234", "__splink__keep_zzz9999"}
+        owner = SimpleNamespace(_db_api=SimpleNamespace(_created_tables=created, _registered_table_names=reg))
+        _c.drop_created_tables(con, owner, keep={"__splink__keep_zzz9999", "not_created_keep"})
+
+        rem = {
+            r[0]
+            for r in con.execute(
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE '__splink__%'"
+            ).fetchall()
+        }
+        assert rem == {"__splink__keep_zzz9999"}
+        assert created == {"__splink__keep_zzz9999"}
+        assert reg == {"__splink__keep_zzz9999"}
+    finally:
+        con.close()

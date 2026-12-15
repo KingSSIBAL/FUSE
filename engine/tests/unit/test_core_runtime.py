@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import ctypes
+import errno
 import faulthandler
+import gc
+import importlib
 import io
 import json
 import logging
 import os
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -1629,3 +1634,898 @@ def test_w1b_lifespan_waits_for_worker_unwind_before_store_close(
         if not st.is_closed:
             orig_close()
     assert events == ["worker_unwound", "store_close"]
+
+
+def _named_exc(name: str, bases: tuple[type[BaseException], ...] = (Exception,)) -> Any:
+    return type(name, bases, {})
+
+
+def _fake_request(path: str, headers: list[tuple[bytes, bytes]], app_obj: Any = None) -> Any:
+    from starlette.requests import Request
+
+    scope: Any = {"type": "http", "method": "GET", "path": path, "headers": headers}
+    if app_obj is not None:
+        scope["app"] = app_obj
+    return Request(scope)
+
+
+def _body(resp: Any) -> dict[str, Any]:
+    return dict(json.loads(bytes(resp.body).decode("utf-8")))
+
+
+def test_app_exception_map_exact_tuples_subclass_and_precedence() -> None:
+    """Pin every _EXCEPTION_MAP entry, MRO subclass lookup, ingest fallback, and disk-full precedence."""
+    from fused_engine.storage.locking import ProjectLockError
+
+    expected: dict[str, tuple[int, str, str, str]] = {
+        "ReadOnlySQLViolationError": (
+            403,
+            "Read-Only SQL Violation",
+            "SQL_READ_ONLY_VIOLATION",
+            "Only read-only SELECT expressions and approved macros are permitted.",
+        ),
+        "ProjectLockError": (
+            409,
+            "Project Locked",
+            "PROJECT_LOCKED",
+            "Close any other FUSE window or process using this project directory.",
+        ),
+        "ProjectStoreClosedError": (
+            409,
+            "Project Closed",
+            "PROJECT_CLOSED",
+            "Reopen the project and retry the operation.",
+        ),
+        "UnsupportedFormatError": (
+            400,
+            "Unsupported File Format",
+            "UNSUPPORTED_FORMAT",
+            "Provide .csv, .tsv, .parquet, .jsonl, .ndjson, or .xlsx.",
+        ),
+        "LegacyExcelFormatError": (
+            422,
+            "Legacy Excel Format",
+            "LEGACY_EXCEL_FORMAT",
+            "Convert legacy binary .xls files to .xlsx or CSV.",
+        ),
+        "EmptyFileError": (
+            422,
+            "Empty File",
+            "EMPTY_FILE",
+            "Provide a non-empty data file containing at least one header or row.",
+        ),
+        "SheetNotFoundError": (
+            422,
+            "Sheet Not Found",
+            "SHEET_NOT_FOUND",
+            "Verify that the requested sheet name exists in the workbook.",
+        ),
+        "CorruptedFileError": (
+            422,
+            "Corrupted File",
+            "CORRUPTED_FILE",
+            "Verify the file is not corrupted, truncated, or password-protected.",
+        ),
+        "ValidationError": (
+            422,
+            "Validation Error",
+            "FUSE_VALIDATION_ERROR",
+            "Fix the invalid fields in the request payload or configuration.",
+        ),
+        "IntegrityError": (
+            409,
+            "Database Constraint Conflict",
+            "INTEGRITY_CONFLICT",
+            "Verify referenced identifiers exist and unique constraints hold.",
+        ),
+    }
+    assert expected == app_mod._EXCEPTION_MAP
+    for name, tup in expected.items():
+        cls = _named_exc(name)
+        assert app_mod._map_unhandled_exception(cls("exact detail")) == tup
+        sub = _named_exc("Sub" + name, (cls,))
+        assert app_mod._map_unhandled_exception(sub("sub detail")) == tup
+    assert (
+        app_mod._map_unhandled_exception(su.ReadOnlySQLViolationError("bad sql"))
+        == expected["ReadOnlySQLViolationError"]
+    )
+    assert app_mod._map_unhandled_exception(ProjectLockError("locked")) == expected["ProjectLockError"]
+    assert app_mod._map_unhandled_exception(sqlite3.IntegrityError("fk")) == expected["IntegrityError"]
+    disk = (507, "Insufficient Storage", "DISK_FULL", "Free disk space on the project or temporary drive and retry.")
+    val_cls = _named_exc("ValidationError")
+    assert app_mod._map_unhandled_exception(val_cls("database or disk is full")) == disk
+    ingest_cls = _named_exc("IngestReaderError")
+    ingest = (400, "Ingestion Reader Error", "INGEST_READER_ERROR", "Verify file format, permissions, and encoding.")
+    assert app_mod._map_unhandled_exception(ingest_cls("bad csv")) == ingest
+    assert app_mod._map_unhandled_exception(_named_exc("SubIngest", (ingest_cls,))("bad")) == ingest
+    both = _named_exc("BothKinds", (ingest_cls, val_cls))
+    assert app_mod._map_unhandled_exception(both("both")) == expected["ValidationError"]
+    assert app_mod._map_unhandled_exception(RuntimeError("plain")) is None
+    assert app_mod._map_unhandled_exception(ValueError("database or disk is full")) == disk
+
+
+def test_app_disk_full_detection_matrix() -> None:
+    """Cover ENOSPC/orig/sqlite_errorname/sqlite_errorcode/text branches with both-sides-independent cases."""
+
+    class _Wrapped(Exception):
+        pass
+
+    def _wrapped(orig: Any, msg: str = "boom") -> _Wrapped:
+        exc = _Wrapped(msg)
+        exc.orig = orig  # type: ignore[attr-defined]
+        return exc
+
+    assert app_mod._is_disk_full_error(OSError(errno.ENOSPC, "No space left")) is True
+    assert app_mod._is_disk_full_error(OSError(errno.EACCES, "denied")) is False
+    fake_errno = RuntimeError("x")
+    fake_errno.errno = errno.ENOSPC  # type: ignore[attr-defined]
+    assert app_mod._is_disk_full_error(fake_errno) is False
+    assert app_mod._is_disk_full_error(_wrapped(OSError(errno.ENOSPC, "space"))) is True
+    assert app_mod._is_disk_full_error(_wrapped(OSError(errno.EIO, "io"))) is False
+    assert app_mod._is_disk_full_error(_wrapped(fake_errno)) is False
+    named = RuntimeError("boom")
+    named.sqlite_errorname = "SQLITE_FULL"  # type: ignore[attr-defined]
+    assert app_mod._is_disk_full_error(named) is True
+    assert app_mod._is_disk_full_error(_wrapped(named)) is True
+    coded = RuntimeError("boom")
+    coded.sqlite_errorcode = sqlite3.SQLITE_FULL  # type: ignore[attr-defined]
+    coded.sqlite_errorname = "SQLITE_CONSTRAINT"  # type: ignore[attr-defined]
+    assert app_mod._is_disk_full_error(coded) is True
+    assert app_mod._is_disk_full_error(_wrapped(coded)) is True
+    other_code = RuntimeError("boom")
+    other_code.sqlite_errorcode = sqlite3.SQLITE_CONSTRAINT  # type: ignore[attr-defined]
+    other_code.sqlite_errorname = "SQLITE_CONSTRAINT"  # type: ignore[attr-defined]
+    assert app_mod._is_disk_full_error(other_code) is False
+    str_code = RuntimeError("boom")
+    str_code.sqlite_errorcode = str(sqlite3.SQLITE_FULL)  # type: ignore[attr-defined]
+    assert app_mod._is_disk_full_error(str_code) is False
+    assert app_mod._is_disk_full_error(RuntimeError("DATABASE OR DISK IS FULL")) is True
+    assert app_mod._is_disk_full_error(RuntimeError("prefix database or disk is full suffix")) is True
+    assert app_mod._is_disk_full_error(RuntimeError("failed: SQLITE_FULL")) is True
+    assert app_mod._is_disk_full_error(RuntimeError("x sqlite_full y")) is True
+    assert app_mod._is_disk_full_error(RuntimeError("disk almost full")) is False
+    assert app_mod._is_disk_full_error(RuntimeError("sqlite ful")) is False
+    assert app_mod._is_disk_full_error(RuntimeError("ordinary")) is False
+
+
+def test_app_port_suffix_and_loopback_host_boundaries() -> None:
+    """Pin port 0/1/65535/65536, bare colon, non-ASCII digits, whitespace/comma, and bracketed hosts."""
+    port_cases: list[tuple[str, bool]] = [
+        ("", True),
+        (":", False),
+        (":0", False),
+        (":1", True),
+        (":80", True),
+        (":00080", True),
+        (":65535", True),
+        (":65536", False),
+        (":99999", False),
+        (": 80", False),
+        (":80 ", False),
+        (":-1", False),
+        (":+80", False),
+        (":80x", False),
+        ("80", False),
+        ("::80", False),
+        (":\u0661\u0662", False),
+        (":\uff11\uff12", False),
+    ]
+    for rest, exp in port_cases:
+        assert app_mod._valid_port_suffix(rest) is exp, rest
+    host_cases: list[tuple[list[str], bool]] = [
+        ([], False),
+        (["127.0.0.1", "localhost"], False),
+        (["127.0.0.1", "localhost", "x"], False),
+        ([""], False),
+        ([" "], False),
+        (["127.0.0.1 "], False),
+        (["127.0.0.1\t"], False),
+        (["127 .0.0.1"], False),
+        (["127.0.0.1,localhost"], False),
+        (["127.0.0.1:80,90"], False),
+        (["127.0.0.1"], True),
+        (["127.0.0.1:1"], True),
+        (["127.0.0.1:65535"], True),
+        (["127.0.0.1:0"], False),
+        (["127.0.0.1:65536"], False),
+        (["LOCALHOST"], True),
+        (["LocalHost:8080"], True),
+        (["localhost:"], False),
+        (["localhost:80:90"], False),
+        (["1ocalhost"], False),
+        (["[::1]"], True),
+        (["[::1]:1"], True),
+        (["[::1]:65535"], True),
+        (["[::1]:0"], False),
+        (["[::1]:65536"], False),
+        (["[::1]:"], False),
+        (["[::1"], False),
+        (["[::1]extra"], False),
+        (["[::2]"], False),
+        (["::1"], False),
+        (["evil.com"], False),
+        (["evil.com:80"], False),
+    ]
+    for hosts, exp in host_cases:
+        assert app_mod._is_allowed_loopback_host(hosts) is exp, hosts
+
+
+def test_app_cors_origins_env_port_boundaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin dev/non-dev origin lists and FUSED_FRONTEND_PORT boundaries/strip/non-ASCII handling."""
+    tauri = ["tauri://localhost", "http://tauri.localhost", "https://tauri.localhost"]
+    dev = ["http://localhost:1420", "http://127.0.0.1:1420", "http://localhost:5173", "http://127.0.0.1:5173"]
+    monkeypatch.setenv("FUSED_FRONTEND_PORT", "5173")
+    assert app_mod._allowed_cors_origins(dev_mode=False) == tauri
+    for raw, extra in [
+        ("0", []),
+        ("1", ["http://localhost:1", "http://127.0.0.1:1"]),
+        ("65535", ["http://localhost:65535", "http://127.0.0.1:65535"]),
+        ("65536", []),
+        (" 5173 ", ["http://localhost:5173", "http://127.0.0.1:5173"]),
+        ("  ", []),
+        ("", []),
+        ("abc", []),
+        ("-1", []),
+        ("+80", []),
+        ("\uff15\uff11\uff17\uff13", []),
+        ("080", ["http://localhost:080", "http://127.0.0.1:080"]),
+    ]:
+        monkeypatch.setenv("FUSED_FRONTEND_PORT", raw)
+        assert app_mod._allowed_cors_origins(dev_mode=True) == [*tauri, *dev, *extra], raw
+
+
+def test_app_problem_response_context_header_and_null_branches(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin request_id ctx-over-header fallback, job_id stringification, context, and headers."""
+    from fused_engine.errors import FuseProblemError
+
+    req = _fake_request("/probe", [(b"x-request-id", b"hdr-9")])
+    err = FuseProblemError(
+        418,
+        "teapot detail",
+        title="Teapot",
+        code="TEAPOT",
+        remediation="Brew.",
+        problem_type="https://x/teapot",
+        context={"a": 1},
+        headers={"X-One": "1"},
+    )
+    monkeypatch.setattr(app_mod, "get_context_vars", lambda: {"request_id": "ctx-9", "job_id": "job-7"})
+    resp = app_mod._problem_response(req, err)
+    assert resp.status_code == 418
+    assert resp.headers["x-one"] == "1"
+    assert resp.headers["content-type"].startswith("application/problem+json")
+    assert _body(resp) == {
+        "type": "https://x/teapot",
+        "title": "Teapot",
+        "status": 418,
+        "detail": "teapot detail",
+        "instance": "/probe",
+        "remediation": "Brew.",
+        "code": "TEAPOT",
+        "request_id": "ctx-9",
+        "job_id": "job-7",
+        "context": {"a": 1},
+    }
+    monkeypatch.setattr(app_mod, "get_context_vars", lambda: {"request_id": "", "job_id": None})
+    assert _body(app_mod._problem_response(req, err))["request_id"] == "hdr-9"
+    assert _body(app_mod._problem_response(req, err))["job_id"] is None
+    monkeypatch.setattr(app_mod, "get_context_vars", lambda: {"request_id": "0", "job_id": "0"})
+    zero_body: dict[str, Any] = _body(app_mod._problem_response(req, err))
+    assert (zero_body["request_id"], zero_body["job_id"]) == ("0", "0")
+    monkeypatch.setattr(app_mod, "get_context_vars", dict)
+    bare_req = _fake_request("/bare", [])
+    bare_body: dict[str, Any] = _body(app_mod._problem_response(bare_req, FuseProblemError(400, "bad")))
+    assert bare_body["request_id"] is None
+    assert bare_body["job_id"] is None
+    assert bare_body["context"] == {}
+    assert bare_body["title"] == "Bad Request"
+    assert bare_body["code"] == "FUSE_BAD_REQUEST"
+    assert bare_body["type"] == "https://fuse.local/problems/fuse-bad-request"
+    empty_hdr = app_mod._problem_response(bare_req, FuseProblemError(400, "bad", headers={}))
+    assert "x-one" not in empty_hdr.headers
+
+
+def test_app_http_problem_response_non_str_title_and_headers() -> None:
+    """Pin non-string detail stringification, preserved title, about:blank type, and header propagation."""
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from fused_engine.errors import FuseProblemError
+
+    req = _fake_request("/http-probe", [(b"x-request-id", b"hdr-http")])
+    fuse_err = FuseProblemError(
+        409, "mine", title="Mine", code="MINE", remediation="Fix.", problem_type="https://x/mine", context={"k": 2}
+    )
+    fuse_body: dict[str, Any] = _body(app_mod._http_problem_response(req, fuse_err))
+    assert fuse_body["title"] == "Mine"
+    assert fuse_body["type"] == "https://x/mine"
+    assert fuse_body["context"] == {"k": 2}
+    dict_resp = app_mod._http_problem_response(req, StarletteHTTPException(404, detail={"field": "x"}))  # type: ignore[arg-type]
+    dict_body: dict[str, Any] = _body(dict_resp)
+    assert dict_resp.status_code == 404
+    assert dict_body["detail"] == "{'field': 'x'}"
+    assert dict_body["title"] == "Not Found"
+    assert dict_body["type"] == "about:blank"
+    assert dict_body["code"] == "FUSE_NOT_FOUND"
+    list_body: dict[str, Any] = _body(
+        app_mod._http_problem_response(req, StarletteHTTPException(400, detail=["a"]))  # type: ignore[arg-type]
+    )
+    assert list_body["detail"] == "['a']"
+    assert list_body["title"] == "Bad Request"
+    titled = StarletteHTTPException(400, "plain detail")
+    titled.title = "Custom Title"  # type: ignore[attr-defined]
+    titled_body: dict[str, Any] = _body(app_mod._http_problem_response(req, titled))
+    assert titled_body["title"] == "Custom Title"
+    assert titled_body["detail"] == "plain detail"
+    assert titled_body["code"] == "FUSE_BAD_REQUEST"
+    hdr_resp = app_mod._http_problem_response(
+        req,
+        StarletteHTTPException(403, detail=123, headers={"X-H": "v"}),  # type: ignore[arg-type]
+    )
+    hdr_body: dict[str, Any] = _body(hdr_resp)
+    assert hdr_resp.headers["x-h"] == "v"
+    assert hdr_body["detail"] == "123"
+    assert hdr_body["title"] == "Forbidden"
+    assert hdr_body["type"] == "about:blank"
+
+
+def _handler_probe_app(monkeypatch: pytest.MonkeyPatch) -> Any:
+    from fastapi.exceptions import RequestValidationError
+    from starlette.exceptions import HTTPException as StarletteHTTPException
+
+    from fused_engine.errors import FuseProblemError
+    from fused_engine.storage.locking import ProjectLockError
+
+    class ValidationError(Exception):
+        pass
+
+    monkeypatch.setenv("FUSED_TOKEN", "handler-token")
+    app = create_app(defer_warmup=False)
+    assert StarletteHTTPException in app.exception_handlers
+    assert RequestValidationError in app.exception_handlers
+    assert Exception in app.exception_handlers
+
+    @app.get("/t-readonly")
+    async def _t_readonly() -> None:
+        raise su.ReadOnlySQLViolationError("DROP TABLE x")
+
+    @app.get("/t-lock")
+    async def _t_lock() -> None:
+        raise ProjectLockError("locked exact")
+
+    @app.get("/t-validation")
+    async def _t_validation() -> None:
+        raise ValidationError("payload invalid")
+
+    @app.get("/t-integrity")
+    async def _t_integrity() -> None:
+        raise sqlite3.IntegrityError("fk exact")
+
+    @app.get("/t-http")
+    async def _t_http() -> None:
+        raise StarletteHTTPException(418, "short and stout", headers={"X-Tea": "green"})
+
+    @app.get("/t-problem")
+    async def _t_problem() -> None:
+        raise FuseProblemError(
+            409,
+            "mine detail",
+            title="Mine Title",
+            code="MINE",
+            remediation="Fix mine.",
+            problem_type="https://x/mine",
+            context={"k": 2},
+            headers={"X-Mine": "1"},
+        )
+
+    @app.get("/t-two")
+    async def _t_two(a: int, b: int) -> dict[str, int]:
+        return {"a": a, "b": b}
+
+    return app
+
+
+def test_app_exception_handlers_exact_via_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin exact mapped/http/problem bodies via TestClient."""
+    app = _handler_probe_app(monkeypatch)
+    hdrs = {"Authorization": "Bearer handler-token", "x-request-id": "req-handler"}
+    with TestClient(app, base_url="http://127.0.0.1", headers=hdrs, raise_server_exceptions=False) as client:
+        r = client.get("/t-readonly")
+        assert r.status_code == 403
+        assert r.json()["title"] == "Read-Only SQL Violation"
+        assert r.json()["code"] == "SQL_READ_ONLY_VIOLATION"
+        assert r.json()["remediation"] == "Only read-only SELECT expressions and approved macros are permitted."
+        assert r.json()["type"] == "about:blank"
+        assert r.json()["detail"] == "DROP TABLE x"
+        assert r.json()["request_id"] == "req-handler"
+        r = client.get("/t-lock")
+        assert r.status_code == 409
+        assert r.json()["title"] == "Project Locked"
+        assert r.json()["code"] == "PROJECT_LOCKED"
+        assert r.json()["remediation"] == "Close any other FUSE window or process using this project directory."
+        assert r.json()["detail"] == "locked exact"
+        r = client.get("/t-validation")
+        assert r.status_code == 422
+        assert r.json()["title"] == "Validation Error"
+        assert r.json()["code"] == "FUSE_VALIDATION_ERROR"
+        assert r.json()["remediation"] == "Fix the invalid fields in the request payload or configuration."
+        r = client.get("/t-integrity")
+        assert r.status_code == 409
+        assert r.json()["title"] == "Database Constraint Conflict"
+        assert r.json()["code"] == "INTEGRITY_CONFLICT"
+        assert r.json()["remediation"] == "Verify referenced identifiers exist and unique constraints hold."
+        r = client.get("/t-http")
+        assert r.status_code == 418
+        assert r.json()["title"] == "I'm a Teapot"
+        assert r.json()["type"] == "about:blank"
+        assert r.json()["code"] == "FUSE_ERROR"
+        assert r.json()["remediation"] == "Check parameters and retry."
+        assert r.headers["x-tea"] == "green"
+        r = client.get("/t-problem")
+        assert r.status_code == 409
+        assert r.json()["context"] == {"k": 2}
+        assert r.json()["type"] == "https://x/mine"
+        assert r.headers["x-mine"] == "1"
+
+
+def test_app_validation_handler_error_counts_via_client(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin RequestValidationError context counts and unmatched-route 404 body."""
+    app = _handler_probe_app(monkeypatch)
+    hdrs = {"Authorization": "Bearer handler-token", "x-request-id": "req-handler"}
+    with TestClient(app, base_url="http://127.0.0.1", headers=hdrs, raise_server_exceptions=False) as client:
+        r = client.get("/t-two")
+        assert r.status_code == 422
+        assert r.json()["title"] == "Unprocessable Entity"
+        assert r.json()["type"] == "about:blank"
+        assert r.json()["context"] == {"errors": 2}
+        assert r.json()["code"] == "FUSE_VALIDATION_ERROR"
+        assert "missing" in r.json()["detail"]
+        r = client.get("/t-two", params={"a": 1})
+        assert r.json()["context"] == {"errors": 1}
+        r = client.get("/definitely-missing")
+        assert r.status_code == 404
+        assert r.json()["title"] == "Not Found"
+        assert r.json()["code"] == "FUSE_NOT_FOUND"
+        assert r.json()["type"] == "about:blank"
+
+
+def test_app_premount_direct_store_variants(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Pin premount []/populated id-name-path and name fallback for empty/missing/zero names."""
+    monkeypatch.setenv("FUSED_TOKEN", "premount-token")
+    auth = [(b"authorization", b"Bearer premount-token")]
+
+    def _premount_with(store: Any) -> Any:
+        fake_app = SimpleNamespace(dependency_overrides={get_optional_store: lambda: store})
+        return app_mod._premount_projects_response(_fake_request("/api/v1/projects", auth, fake_app))
+
+    empty_resp = _premount_with(None)
+    assert empty_resp.status_code == 200
+    assert json.loads(bytes(empty_resp.body).decode()) == []
+    proj_dir = tmp_path / "projx"
+    named = _premount_with(SimpleNamespace(project_dir=proj_dir, read_config=lambda: {"name": "ProjX"}))
+    assert json.loads(bytes(named.body).decode()) == [
+        {"id": str(proj_dir), "name": "ProjX", "path": str(proj_dir), "created_at": None}
+    ]
+    for cfg in ({"name": None}, {"name": ""}, {"name": 0}, {}):
+        resp = _premount_with(SimpleNamespace(project_dir=proj_dir, read_config=lambda c=cfg: c))
+        body: list[dict[str, Any]] = json.loads(bytes(resp.body).decode())
+        assert body[0]["name"] == "Active Project"
+        assert body[0]["id"] == str(proj_dir)
+    unauth = app_mod._premount_projects_response(
+        _fake_request("/api/v1/projects", [], SimpleNamespace(dependency_overrides={get_optional_store: lambda: None}))
+    )
+    assert unauth.status_code == 401
+    assert _body(unauth)["code"] == "FUSE_UNAUTHORIZED"
+    assert _body(unauth)["title"] == "Unauthorized"
+    assert _body(unauth)["type"] == "about:blank"
+
+
+def test_app_warmup_gate_light_paths_and_premount_edges(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin rstrip/is_proj/light-shell, warmup-error body, trailing slash, and mounted fall-through."""
+    monkeypatch.setenv("FUSED_TOKEN", "gate-token")
+    auth = {"Authorization": "Bearer gate-token", "x-request-id": "req-gate"}
+    app = create_app(defer_warmup=True)
+    app.dependency_overrides[get_optional_store] = lambda: None
+    app.state.warmup_complete.set()
+    app.state.warmup_error = None
+    client = TestClient(app, base_url="http://127.0.0.1", headers=auth, raise_server_exceptions=False)
+    assert client.get("/api/v1/projects").json() == []
+    assert client.get("/api/v1/projects/").json() == []
+    assert client.get("/api/v1/projects//").json() == []
+    post_resp = client.post("/api/v1/projects")
+    assert post_resp.status_code == 404
+    assert post_resp.json()["code"] == "FUSE_NOT_FOUND"
+    app.state.warmup_error = RuntimeError("warmup exploded")
+    assert client.get("/health").status_code == 200
+    assert client.get("/api/v1/health").status_code == 200
+    assert client.get("/api/v1/system/info").status_code == 200
+    assert client.get("/health/").status_code == 200
+    for path in ("/api/v1/sources", "/api/v1/projects"):
+        r = client.get(path)
+        assert r.status_code == 500, path
+        assert r.json()["title"] == "Engine Warmup Failed"
+        assert r.json()["code"] == "WARMUP_FAILED"
+        assert (
+            r.json()["remediation"] == "Inspect logs/fused_engine.log, verify bundled DuckDB extensions, and restart."
+        )
+        assert r.json()["type"] == "https://fuse.local/problems/warmup-failed"
+        assert r.json()["detail"] == "warmup exploded"
+        assert r.json()["status"] == 500
+    app.state.warmup_error = None
+    app.state.routers_mounted = True
+    assert client.get("/api/v1/projects").status_code == 404
+    assert client.get("/").status_code == 404
+
+
+def test_app_create_app_dev_mode_docs_and_initial_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin FUSE_DEV_MODE docs/openapi gating, explicit overrides, and defer/mounted initial state."""
+    monkeypatch.setenv("FUSE_DEV_MODE", "1")
+    dev_app = create_app(defer_warmup=True, title="T", version="9.9")
+    assert dev_app.docs_url == "/docs"
+    assert dev_app.openapi_url == "/openapi.json"
+    assert dev_app.title == "T"
+    assert dev_app.version == "9.9"
+    assert dev_app.state.routers_mounted is False
+    assert dev_app.state.warmup_error is None
+    assert dev_app.state.warmup_complete.is_set() is False
+    assert dev_app.state.shutdown_event.is_set() is False
+    explicit = create_app(defer_warmup=True, docs_url="/custom-docs", openapi_url="/custom.json")
+    assert explicit.docs_url == "/custom-docs"
+    assert explicit.openapi_url == "/custom.json"
+    for val in ("0", "true", "2", "1 ", ""):
+        monkeypatch.setenv("FUSE_DEV_MODE", val)
+        plain = create_app(defer_warmup=True)
+        assert plain.docs_url is None, val
+        assert plain.openapi_url is None, val
+    monkeypatch.delenv("FUSE_DEV_MODE", raising=False)
+    assert create_app(defer_warmup=True).docs_url is None
+    eager = create_app(defer_warmup=False)
+    assert eager.state.routers_mounted is True
+    assert eager.state.warmup_complete.is_set() is True
+
+
+def test_app_security_headers_preserve_and_host_guard_exact() -> None:
+    """Pin setdefault header preservation and exact host-guard problem body/port outcomes."""
+    from starlette.responses import Response
+
+    custom = Response(status_code=200, headers={"X-Content-Type-Options": "custom"})
+    returned = app_mod._apply_security_headers(custom)
+    assert returned.headers["x-content-type-options"] == "custom"
+    assert returned.headers["referrer-policy"] == "no-referrer"
+    fresh = app_mod._apply_security_headers(Response())
+    assert fresh.headers["x-content-type-options"] == "nosniff"
+    app = create_app(defer_warmup=False)
+    hdrs = {"x-request-id": "req-host"}
+    with TestClient(app, base_url="http://127.0.0.1", headers=hdrs, raise_server_exceptions=False) as client:
+        assert client.get("/health", headers={"Host": "LOCALHOST:65535"}).status_code == 200
+        assert client.get("/health", headers={"Host": "[::1]:1"}).status_code == 200
+        assert client.get("/health", headers={"Host": "127.0.0.1:65536"}).status_code == 400
+        assert client.get("/health", headers={"Host": "127.0.0.1:0"}).status_code == 400
+        bad = client.get("/health", headers={"Host": "evil.example"})
+        assert bad.status_code == 400
+        assert bad.json() == {
+            "type": "https://fuse.local/problems/invalid-host-header",
+            "title": "Invalid Host Header",
+            "status": 400,
+            "detail": "Invalid or disallowed Host header.",
+            "instance": "/health",
+            "remediation": "Send requests strictly to loopback (127.0.0.1, localhost, or [::1]).",
+            "code": "INVALID_HOST_HEADER",
+            "request_id": "req-host",
+            "job_id": None,
+            "context": {},
+        }
+        assert bad.headers["x-content-type-options"] == "nosniff"
+
+
+def test_app_trim_heap_and_warmup_imports(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Pin gc.collect, linux malloc_trim(0), warmup import order/list, failure stop, and verify call."""
+    with patch.object(gc, "collect") as collect_spy:
+        monkeypatch.setattr(sys, "platform", "win32")
+        app_mod._trim_process_heap()
+        collect_spy.assert_called_once_with()
+    monkeypatch.undo()
+    fake_lib = SimpleNamespace(malloc_trim=MagicMock())
+    with patch.object(gc, "collect") as collect_spy, patch.object(ctypes, "CDLL", return_value=fake_lib) as cdll_spy:
+        monkeypatch.setattr(sys, "platform", "linux")
+        app_mod._trim_process_heap()
+        collect_spy.assert_called_once_with()
+        cdll_spy.assert_called_once_with("libc.so.6")
+        fake_lib.malloc_trim.assert_called_once_with(0)
+        assert fake_lib.malloc_trim.argtypes == (ctypes.c_size_t,)
+    with patch.object(gc, "collect"), patch.object(ctypes, "CDLL", side_effect=OSError("no libc")):
+        monkeypatch.setattr(sys, "platform", "linux")
+        app_mod._trim_process_heap()
+    monkeypatch.undo()
+
+    compat_mod: Any = sys.modules.get("fused_engine.splink_layer._compat") or importlib.import_module(
+        "fused_engine.splink_layer._compat"
+    )
+    recorded: list[str] = []
+
+    def _fake_import(name: str) -> object:
+        recorded.append(name)
+        return SimpleNamespace(router=object())
+
+    with (
+        patch.object(importlib, "import_module", side_effect=_fake_import),
+        patch.object(compat_mod, "verify_splink_compat") as verify_spy,
+    ):
+        app_mod._warmup_heavy_imports()
+        verify_spy.assert_called_once_with()
+    routers = [
+        "projects",
+        "ingest",
+        "profile",
+        "normalize",
+        "libraries",
+        "blocking",
+        "comparisons",
+        "training",
+        "predict",
+        "review",
+        "dashboard",
+        "outputs",
+        "charts",
+    ]
+    assert recorded == [
+        "duckdb",
+        "pyarrow",
+        "sqlglot",
+        "splink",
+        "igraph",
+        *[f"fused_engine.api.routers.{n}" for n in routers],
+    ]
+    recorded.clear()
+
+    def _failing_import(name: str) -> object:
+        recorded.append(name)
+        if name == "splink":
+            raise ImportError("splink broken")
+        return SimpleNamespace(router=object())
+
+    with (
+        patch.object(importlib, "import_module", side_effect=_failing_import),
+        patch.object(compat_mod, "verify_splink_compat") as verify_spy,
+        pytest.raises(ImportError, match="splink broken"),
+    ):
+        app_mod._warmup_heavy_imports()
+    verify_spy.assert_not_called()
+    assert recorded == ["duckdb", "pyarrow", "sqlglot", "splink"]
+
+
+def test_app_mount_all_routers_exact_and_idempotent() -> None:
+    """Pin mounting every router once with /api/v1 prefix and early return on second call."""
+    recorded: list[str] = []
+
+    def _fake_import(name: str) -> Any:
+        recorded.append(name)
+        return SimpleNamespace(router=f"router:{name}")
+
+    fake_app: Any = SimpleNamespace(
+        state=SimpleNamespace(routers_mounted=False), include_router=MagicMock(), openapi_schema="stale"
+    )
+    with patch.object(importlib, "import_module", side_effect=_fake_import):
+        app_mod._mount_all_routers(fake_app)
+        assert fake_app.include_router.call_count == 13
+        assert fake_app.state.routers_mounted is True
+        assert fake_app.openapi_schema is None
+        app_mod._mount_all_routers(fake_app)
+        assert fake_app.include_router.call_count == 13
+    assert len(recorded) == 13
+    prefixes = [c.kwargs["prefix"] for c in fake_app.include_router.call_args_list]
+    assert prefixes == ["/api/v1"] * 13
+
+
+@pytest.mark.asyncio
+async def test_app_shutdown_engine_resources_branches(caplog: pytest.LogCaptureFixture) -> None:
+    """Pin shutdown_event, warmup cancel, invalidate suppression, 1.0s unwind wait, and not-drained warning."""
+    import fused_engine.jobs.manager as jm_mod
+
+    fake_store: Any = SimpleNamespace(close=MagicMock())
+    fake_manager = SimpleNamespace(
+        shutdown=MagicMock(),
+        has_store_jobs=MagicMock(return_value=True),
+        wait_for_store_idle=MagicMock(return_value=True),
+    )
+    invalidated: list[str] = []
+    cleared: list[Any] = []
+
+    async def _never() -> None:
+        await asyncio.Event().wait()
+
+    app = create_app(defer_warmup=True)
+    task = asyncio.create_task(_never())
+    fake_bus = SimpleNamespace(shutdown=MagicMock())
+    with (
+        patch.object(app_mod, "event_bus", fake_bus),
+        patch.object(jm_mod, "job_manager", fake_manager),
+        patch.object(app_mod, "invalidate_cache_sync", side_effect=lambda: invalidated.append("inv")),
+        patch.object(app_mod, "get_optional_store", lambda: fake_store),
+        patch.object(app_mod, "set_active_store", lambda v: cleared.append(v)),
+        caplog.at_level(logging.WARNING, logger="fused_engine.app"),
+    ):
+        await app_mod._shutdown_engine_resources(app, task)
+    assert task.done() is True
+    assert task.cancelled() is True
+    assert app.state.shutdown_event.is_set() is True
+    assert fake_bus.shutdown.call_count == 1
+    assert invalidated == ["inv"]
+    assert cleared == [None]
+    fake_manager.shutdown.assert_called_once_with(permanent=True)
+    fake_manager.wait_for_store_idle.assert_called_once_with(fake_store, 1.0)
+    assert fake_store.close.call_count == 1
+    assert "Timed out waiting" not in caplog.text
+
+    done_task = asyncio.create_task(asyncio.sleep(0))
+    await done_task
+    fake_manager.shutdown.reset_mock()
+    fake_manager.has_store_jobs.reset_mock()
+    fake_manager.wait_for_store_idle.reset_mock()
+    fake_store.close.reset_mock()
+    caplog.clear()
+    with (
+        patch.object(app_mod, "event_bus", SimpleNamespace(shutdown=MagicMock())),
+        patch.object(jm_mod, "job_manager", fake_manager),
+        patch.object(app_mod, "invalidate_cache_sync", side_effect=RuntimeError("inv fail")),
+        patch.object(app_mod, "get_optional_store", lambda: fake_store),
+        patch.object(app_mod, "set_active_store", lambda v: None),
+        caplog.at_level(logging.WARNING, logger="fused_engine.app"),
+    ):
+        await app_mod._shutdown_engine_resources(app, done_task)
+    fake_manager.wait_for_store_idle.assert_called_once_with(fake_store, 1.0)
+    assert "Timed out waiting" not in caplog.text
+    assert fake_store.close.call_count == 1
+
+    fake_manager.wait_for_store_idle.reset_mock(return_value=True)
+    fake_manager.wait_for_store_idle.side_effect = None
+    fake_manager.wait_for_store_idle.return_value = False
+    fake_manager.shutdown.reset_mock()
+    fake_store.close.reset_mock()
+    caplog.clear()
+    with (
+        patch.object(app_mod, "event_bus", SimpleNamespace(shutdown=MagicMock())),
+        patch.object(jm_mod, "job_manager", fake_manager),
+        patch.object(app_mod, "invalidate_cache_sync", lambda: None),
+        patch.object(app_mod, "get_optional_store", lambda: fake_store),
+        patch.object(app_mod, "set_active_store", lambda v: None),
+        caplog.at_level(logging.WARNING, logger="fused_engine.app"),
+    ):
+        await app_mod._shutdown_engine_resources(app, None)
+    assert "Timed out waiting for active store jobs to unwind before closing store" in caplog.text
+    assert fake_store.close.call_count == 1
+
+
+@pytest.mark.asyncio
+async def test_app_shutdown_store_gating_branches() -> None:
+    """Pin has_store_jobs=False gate, shutdown-failure suppression, and store-None gating."""
+    import fused_engine.jobs.manager as jm_mod
+
+    fake_store: Any = SimpleNamespace(close=MagicMock())
+    fake_manager = SimpleNamespace(
+        shutdown=MagicMock(),
+        has_store_jobs=MagicMock(return_value=False),
+        wait_for_store_idle=MagicMock(return_value=True),
+    )
+    app = create_app(defer_warmup=True)
+    with (
+        patch.object(app_mod, "event_bus", SimpleNamespace(shutdown=MagicMock())),
+        patch.object(jm_mod, "job_manager", fake_manager),
+        patch.object(app_mod, "invalidate_cache_sync", lambda: None),
+        patch.object(app_mod, "get_optional_store", lambda: fake_store),
+        patch.object(app_mod, "set_active_store", lambda v: None),
+    ):
+        await app_mod._shutdown_engine_resources(app, None)
+    fake_manager.has_store_jobs.assert_called_once_with(fake_store)
+    fake_manager.wait_for_store_idle.assert_not_called()
+    assert fake_store.close.call_count == 1
+
+    fake_manager.shutdown.reset_mock()
+    fake_manager.shutdown.side_effect = RuntimeError("shutdown fail")
+    fake_manager.has_store_jobs.reset_mock()
+    fake_store.close.reset_mock()
+    with (
+        patch.object(app_mod, "event_bus", SimpleNamespace(shutdown=MagicMock())),
+        patch.object(jm_mod, "job_manager", fake_manager),
+        patch.object(app_mod, "invalidate_cache_sync", lambda: None),
+        patch.object(app_mod, "get_optional_store", lambda: fake_store),
+        patch.object(app_mod, "set_active_store", lambda v: None),
+    ):
+        await app_mod._shutdown_engine_resources(app, None)
+    fake_manager.has_store_jobs.assert_not_called()
+    assert fake_store.close.call_count == 1
+
+    fake_manager.shutdown.reset_mock()
+    fake_manager.shutdown.side_effect = None
+    fake_manager.has_store_jobs.reset_mock()
+    with (
+        patch.object(app_mod, "event_bus", SimpleNamespace(shutdown=MagicMock())),
+        patch.object(jm_mod, "job_manager", fake_manager),
+        patch.object(app_mod, "invalidate_cache_sync", lambda: None),
+        patch.object(app_mod, "get_optional_store", lambda: None),
+        patch.object(app_mod, "set_active_store", lambda v: None),
+    ):
+        await app_mod._shutdown_engine_resources(app, None)
+    fake_manager.has_store_jobs.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_app_lifespan_reset_and_task_branches() -> None:
+    """Pin lifespan job_manager.reset only when module loaded, invalidate, and warmup task pass-through."""
+    import fused_engine.jobs.manager as jm_mod
+
+    shutdown_calls: list[tuple[Any, Any]] = []
+
+    async def _fake_shutdown(app_arg: Any, task_arg: Any) -> None:
+        shutdown_calls.append((app_arg, task_arg))
+
+    reset_spy = MagicMock()
+    invalidated: list[str] = []
+    mounted_app = create_app(defer_warmup=True)
+    mounted_app.state.routers_mounted = True
+    with (
+        patch.object(jm_mod, "job_manager", SimpleNamespace(reset=reset_spy)),
+        patch.object(app_mod, "invalidate_cache_sync", side_effect=lambda: invalidated.append("inv")),
+        patch.object(app_mod, "_shutdown_engine_resources", _fake_shutdown),
+    ):
+        async with app_mod.lifespan(mounted_app):
+            reset_spy.assert_called_once_with()
+            assert invalidated == ["inv"]
+    assert shutdown_calls == [(mounted_app, None)]
+
+    reset_spy.reset_mock()
+    invalidated.clear()
+    shutdown_calls.clear()
+    warm_app = create_app(defer_warmup=True)
+    mount_calls: list[Any] = []
+    with (
+        patch.object(jm_mod, "job_manager", SimpleNamespace(reset=reset_spy)),
+        patch.object(app_mod, "invalidate_cache_sync", side_effect=lambda: invalidated.append("inv")),
+        patch.object(app_mod, "_shutdown_engine_resources", _fake_shutdown),
+        patch.object(app_mod, "_warmup_heavy_imports", lambda: None),
+        patch.object(app_mod, "_mount_all_routers", lambda a: mount_calls.append(a)),
+        patch.object(app_mod, "_trim_process_heap", lambda: None),
+    ):
+        async with app_mod.lifespan(warm_app):
+            reset_spy.assert_called_once_with()
+            await warm_app.state.warmup_complete.wait()
+    assert len(shutdown_calls) == 1
+    passed_task = shutdown_calls[0][1]
+    assert passed_task is not None
+    await passed_task
+    assert warm_app.state.warmup_complete.is_set() is True
+    assert warm_app.state.warmup_error is None
+    assert mount_calls == [warm_app]
+
+
+@pytest.mark.asyncio
+async def test_app_lifespan_absent_manager_module() -> None:
+    """Pin lifespan/create_app skipping job_manager reset when the module is absent from sys.modules."""
+    shutdown_calls: list[tuple[Any, Any]] = []
+
+    async def _fake_shutdown(app_arg: Any, task_arg: Any) -> None:
+        shutdown_calls.append((app_arg, task_arg))
+
+    saved_mod = sys.modules.pop("fused_engine.jobs.manager", None)
+    absent_app = create_app(defer_warmup=True)
+    absent_app.state.routers_mounted = True
+    try:
+        with (
+            patch.object(app_mod, "invalidate_cache_sync", lambda: None),
+            patch.object(app_mod, "_shutdown_engine_resources", _fake_shutdown),
+        ):
+            async with app_mod.lifespan(absent_app):
+                assert "fused_engine.jobs.manager" not in sys.modules
+    finally:
+        if saved_mod is not None:
+            sys.modules["fused_engine.jobs.manager"] = saved_mod
+
+    saved_mod2 = sys.modules.pop("fused_engine.jobs.manager", None)
+    try:
+        with patch.object(app_mod, "_mount_all_routers", lambda _a: None):
+            eager = create_app(defer_warmup=False)
+        assert "fused_engine.jobs.manager" not in sys.modules
+        assert eager.state.warmup_complete.is_set() is True
+        assert eager.state.routers_mounted is False
+    finally:
+        if saved_mod2 is not None:
+            sys.modules["fused_engine.jobs.manager"] = saved_mod2

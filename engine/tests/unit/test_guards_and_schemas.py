@@ -26,7 +26,7 @@ from fused_engine.api.deps import set_active_store
 from fused_engine.api.responses import CustomORJSONResponse
 from fused_engine.api.routers.review import TicketStore, split_pair_id
 from fused_engine.app import create_app
-from fused_engine.errors import FuseProblemError
+from fused_engine.errors import FuseProblemError, default_code_and_remediation
 from fused_engine.schemas import (
     BridgeResolveRequest,
     ColumnSchema,
@@ -434,3 +434,80 @@ def test_responses_edge_containers_leaf_types_and_serialize_errors(monkeypatch: 
         )
         with pytest.raises(TypeError, match=r"serialize|serializable"):
             resp.render({"ok": 1})
+
+
+def test_errors_default_remediation_rules_and_problem_error_edges() -> None:
+    """Verify all status defaults, detail rules, keyword-only guard, and unknown-status title fallback."""
+    status_defaults = (
+        (400, "FUSE_BAD_REQUEST"),
+        (401, "FUSE_UNAUTHORIZED"),
+        (403, "FUSE_FORBIDDEN"),
+        (404, "FUSE_NOT_FOUND"),
+        (405, "METHOD_NOT_ALLOWED"),
+        (409, "FUSE_CONFLICT"),
+        (422, "FUSE_VALIDATION_ERROR"),
+        (500, "FUSE_INTERNAL_ERROR"),
+        (503, "SERVICE_UNAVAILABLE"),
+        (507, "DISK_FULL"),
+        (418, "FUSE_ERROR"),
+    )
+    for status, expected_code in status_defaults:
+        code, rem = default_code_and_remediation(status, "")
+        assert code == expected_code
+        assert rem
+
+    detail_cases = (
+        (409, "No project open", "PROJECT_NOT_OPEN"),
+        (400, "No project open", "FUSE_BAD_REQUEST"),
+        (409, "project lock active", "PROJECT_LOCKED"),
+        (400, "project lock active", "FUSE_BAD_REQUEST"),
+        (400, "path traversal blocked", "PATH_TRAVERSAL_DETECTED"),
+        (422, "legacy excel file", "LEGACY_EXCEL_FORMAT"),
+        (400, "bad .xls upload", "LEGACY_EXCEL_FORMAT"),
+        (400, "unsupported format", "UNSUPPORTED_FORMAT"),
+        (400, "unsupported extension", "UNSUPPORTED_FORMAT"),
+        (404, "missing source table", "SOURCE_NOT_FOUND"),
+        (404, "missing dataset", "SOURCE_NOT_FOUND"),
+        (400, "missing source table", "FUSE_BAD_REQUEST"),
+        (404, "missing column", "COLUMN_NOT_FOUND"),
+        (400, "missing column", "FUSE_BAD_REQUEST"),
+        (404, "profiling in progress", "PROFILE_IN_PROGRESS"),
+        (400, "profiling in progress", "FUSE_BAD_REQUEST"),
+        (404, "profile missing", "PROFILE_NOT_FOUND"),
+        (400, "profile missing", "FUSE_BAD_REQUEST"),
+        (400, "bad identifier", "INVALID_IDENTIFIER"),
+        (422, "bad identifier", "INVALID_IDENTIFIER"),
+        (404, "bad identifier", "FUSE_NOT_FOUND"),
+        (400, "missing equi-join", "BLOCKING_NO_EQUI_JOIN"),
+        (422, "need equality anchor", "BLOCKING_NO_EQUI_JOIN"),
+        (404, "missing equi-join", "FUSE_NOT_FOUND"),
+    )
+    for status, detail, expected_code in detail_cases:
+        assert default_code_and_remediation(status, detail)[0] == expected_code
+
+    unknown = FuseProblemError(status_code=599, detail="custom failure")
+    assert unknown.title == "HTTP Error"
+    assert unknown.code == "FUSE_ERROR"
+    assert unknown.problem_type == "https://fuse.local/problems/fuse-error"
+    assert unknown.context == {}
+
+    explicit = FuseProblemError(
+        400,
+        "bad",
+        title="Custom Title",
+        code="MY_CODE",
+        remediation="Fix it.",
+        problem_type="https://fuse.local/problems/custom",
+        context={"field": "x"},
+        headers={"X-Err": "1"},
+    )
+    assert (explicit.title, explicit.code, explicit.remediation) == ("Custom Title", "MY_CODE", "Fix it.")
+    assert (explicit.problem_type, explicit.context, explicit.headers) == (
+        "https://fuse.local/problems/custom",
+        {"field": "x"},
+        {"X-Err": "1"},
+    )
+
+    ctor: Any = FuseProblemError
+    with pytest.raises(TypeError):
+        ctor(400, "bad", "positional-title")

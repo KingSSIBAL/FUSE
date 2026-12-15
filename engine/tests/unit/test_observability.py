@@ -19,6 +19,7 @@ import pytest
 from fastapi.testclient import TestClient
 from starlette.responses import Response
 
+import fused_engine.cache as cache_mod
 from fused_engine.api import deps
 from fused_engine.app import create_app
 from fused_engine.cache import cache, fused_key_builder, get_cache_generation, get_cache_size, invalidate_cache_sync
@@ -399,6 +400,128 @@ def test_cache_generation_concurrency_and_namespace_isolation() -> None:
     assert calls_a == 1
     assert _long_running_a(3) == 30
     assert calls_a == 1
+
+
+def test_cache_key_builder_argument_normalization_and_reserved_kwargs(tmp_path: Path) -> None:
+    def _sample(value: int) -> int:
+        return value
+
+    kwargs = {"z": 3, "a": 2, "__fused_cache_request": object()}
+    key = fused_key_builder(_sample, namespace="scope", args=(1,), kwargs=kwargs)
+    assert key == fused_key_builder(
+        _sample, namespace="scope", args=(1,), kwargs={"a": 2, "z": 3, "__fused_cache_response": object()}
+    )
+    assert key != fused_key_builder(_sample, namespace="other", args=(1,), kwargs=kwargs)
+    assert key != fused_key_builder(_sample, namespace="scope", args=(2,), kwargs=kwargs)
+
+    project_path = tmp_path / "project"
+    assert fused_key_builder(
+        _sample, namespace="scope", kwargs={"store": MagicMock(project_dir=project_path)}
+    ) == fused_key_builder(_sample, namespace="scope", kwargs={"project_dir": project_path})
+
+    memory_a = MagicMock(in_memory=True)
+    memory_b = MagicMock(in_memory=True)
+    assert fused_key_builder(_sample, namespace="scope", kwargs={"store": memory_a}) == fused_key_builder(
+        _sample, namespace="scope", kwargs={"store": memory_a}
+    )
+    assert fused_key_builder(_sample, namespace="scope", kwargs={"store": memory_a}) != fused_key_builder(
+        _sample, namespace="scope", kwargs={"store": memory_b}
+    )
+
+
+def test_cache_wrapper_signature_expiry_and_root_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
+    invalidate_cache_sync()
+    now = 10.0
+    calls = 0
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    @cache(expire=5, namespace="wrapper_boundary")
+    def _compute(value: int, *, multiplier: int = 2) -> int:
+        """Return a scaled value."""
+        nonlocal calls
+        calls += 1
+        return value * multiplier
+
+    assert _compute.__name__ == "_compute"
+    assert _compute.__doc__ == "Return a scaled value."
+    wrapped_compute: Any = _compute
+    assert wrapped_compute.__wrapped__.__name__ == "_compute"
+    params = inspect.signature(_compute).parameters
+    assert params["multiplier"].kind is inspect.Parameter.KEYWORD_ONLY
+    assert params["__fused_cache_response"].kind is inspect.Parameter.KEYWORD_ONLY
+    with pytest.raises(TypeError):
+        _compute(3, 4)  # type: ignore[call-arg]
+
+    first = Response()
+    assert _compute(value=3, multiplier=4, __fused_cache_response=first) == 12  # type: ignore[call-arg]
+    assert first.headers["x-fuse-cache"] == "MISS"
+    now = 15.0
+    expired = Response()
+    assert _compute(value=3, multiplier=4, __fused_cache_response=expired) == 12  # type: ignore[call-arg]
+    assert expired.headers["x-fuse-cache"] == "MISS"
+    assert calls == 2
+
+    @cache(expire=None, namespace="never_expires")
+    def _constant() -> bool:
+        return False
+
+    assert _constant() is False
+    cached_false = Response()
+    assert _constant(__fused_cache_response=cached_false) is False  # type: ignore[call-arg]
+    assert cached_false.headers["x-fuse-cache"] == "HIT"
+
+    assert invalidate_cache_sync("fused-cache") == 2
+    cleared = Response()
+    assert _compute(value=3, multiplier=4, __fused_cache_response=cleared) == 12  # type: ignore[call-arg]
+    assert cleared.headers["x-fuse-cache"] == "MISS"
+
+
+def test_cache_mutation_boundary_edge_cases(tmp_path: Path) -> None:
+    """Kill remaining cache.py boundary mutants: ns_gen+=1 twice, is-True, dynamic keys, async @wraps, frozen kw-only."""
+    invalidate_cache_sync()
+    _, ns_before = get_cache_generation()
+    invalidate_cache_sync("aaa_ns")
+    invalidate_cache_sync("aaa_ns")
+    assert get_cache_generation()[1] == ns_before + 2
+
+    def _fn(a_param: int, z_param: int, __fused_cache_response: Any = None) -> int:
+        return a_param + z_param
+
+    store_key = "".join(["st", "ore"])
+    project_path = tmp_path / "proj_dyn"
+    assert fused_key_builder(
+        _fn, namespace="ns", kwargs={store_key: SimpleNamespace(project_dir=project_path)}
+    ) == fused_key_builder(_fn, namespace="ns", kwargs={"project_dir": project_path})
+
+    plain_obj = SimpleNamespace(project_dir=project_path)
+    int_one_obj = SimpleNamespace(in_memory=1, project_dir=project_path)
+    assert fused_key_builder(_fn, namespace="ns", kwargs={"store": plain_obj}) == fused_key_builder(
+        _fn, namespace="ns", kwargs={"project_dir": project_path}
+    )
+    assert fused_key_builder(_fn, namespace="ns", kwargs={"store": int_one_obj}) == fused_key_builder(
+        _fn, namespace="ns", kwargs={"project_dir": project_path}
+    )
+
+    wrapped_sig = inspect.signature(cache(namespace="sig_ns")(_fn))
+    assert list(wrapped_sig.parameters) == ["a_param", "z_param", "__fused_cache_response"]
+
+    @cache(namespace="async_ns")
+    async def _async_fn(x: int) -> int:
+        """Async doc."""
+        return x + 1
+
+    assert _async_fn.__name__ == "_async_fn"
+    assert _async_fn.__doc__ == "Async doc."
+
+    assert cache_mod._FrozenDict(items={"k": 1}) == {"k": 1}
+    assert cache_mod._FrozenList(items=[1, 2]) == [1, 2]
+
+    @cache(namespace="zzz_ns")
+    def _zzz() -> int:
+        return 7
+
+    assert _zzz() == 7
+    assert invalidate_cache_sync("".join(["fused", "-cache"])) >= 1
 
 
 def test_system_sse_replay_and_checkpoints(temp_project_store: ProjectStore) -> None:
