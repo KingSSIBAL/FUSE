@@ -16,6 +16,7 @@ from hypothesis import strategies as st
 
 from fused_engine.api.deps import set_active_store
 from fused_engine.api.routers import review_labels as rl_mod
+from fused_engine.api.routers.review_labels import calibration as cal_mod
 from fused_engine.app import create_app
 from fused_engine.review.calibration import (
     apply_beta_calibration,
@@ -687,6 +688,10 @@ async def test_calibration_holdout_quarantine_and_source_dedup(
         ("7", "8", "alpha", "zeta", 0.95, 2),
         ("9", "10", "alpha", "zeta", 0.95, 2),
         ("11", "12", "alpha", "zeta", 0.05, 0),
+        ("13", "14", "alpha", "zeta", 0.95, 2),
+        ("99", "100", "alpha", "zeta", 0.05, 0),
+        ("101", "102", "alpha", "zeta", 0.95, 2),
+        ("103", "104", "alpha", "zeta", 0.50, 1),
     ]
     con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?, ?, ?)", pair_rows)
     _add_label_rows(
@@ -726,6 +731,7 @@ async def test_calibration_holdout_quarantine_and_source_dedup(
             ("lbl_hi", "ls_bench", "101", "alpha", "102", "zeta", 1.5, "manual", None, base_ts),
             ("lbl_nan", "ls_bench", "103", "alpha", "104", "zeta", float("nan"), "manual", None, base_ts),
             ("lbl_imp", "ls_imp", "1", "alpha", "2", "zeta", 1.0, "manual", None, base_ts + timedelta(seconds=99)),
+            ("lbl_imp_extra", "ls_imp", "13", "alpha", "14", "zeta", 1.0, "manual", None, base_ts),
         ],
     )
     r_ho = await client.get("/api/v1/review/label-noise", params={"label_set_id": "ls_ho"})
@@ -738,11 +744,12 @@ async def test_calibration_holdout_quarantine_and_source_dedup(
     by_pair = {(it["uid_l"], it["uid_r"]): it for it in r_noise.json()["items"]}
     assert (by_pair[("1", "2")]["round_id"], by_pair[("1", "2")]["label_set_id"]) == ("rnd_a", "ls_bench")
     assert (by_pair[("3", "4")]["clerical_match_score"], by_pair[("5", "6")]["src_l"]) == (0.0, "default")
-    assert by_pair[("5", "6")]["round_id"] is None
+    assert (by_pair[("5", "6")]["round_id"], by_pair[("5", "6")]["label_set_id"]) == (None, "ls_bench")
     assert by_pair[("11", "12")]["self_confidence"] < 0.5
 
     r_all = await client.get("/api/v1/review/label-noise")
     assert r_all.status_code == 200
+    assert r_all.json()["total_labeled"] == 7
     assert {(it["uid_l"], it["uid_r"]): it for it in r_all.json()["items"]}[("1", "2")]["clerical_match_score"] == 0.0
 
     assert (await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_bench"})).status_code == 200
@@ -1177,23 +1184,29 @@ async def test_oof_folds_and_reliability_bins_exact_rounding(
 
     r_k1 = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_k1", "bins": 3})
     assert r_k1.status_code == 200
-    assert r_k1.json()["reliability_bins"][0]["bin_upper"] == pytest.approx(0.333333, abs=1e-9)
-    assert r_k1.json()["reliability_bins"][-1]["bin_lower"] == pytest.approx(0.666667, abs=1e-9)
+    b1 = r_k1.json()
+    assert b1["reliability_bins"][0]["bin_upper"] == pytest.approx(0.333333, abs=1e-9)
+    assert b1["reliability_bins"][-1]["bin_lower"] == pytest.approx(0.666667, abs=1e-9)
+    assert b1["brier_after"] != b1["brier_before"]
 
     r_k2 = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_k2", "bins": 7})
     assert r_k2.status_code == 200
     b2 = r_k2.json()
-    assert b2["ece_before"] == pytest.approx(0.0675, abs=1e-6)
-    assert b2["brier_before"] == pytest.approx(0.004875, abs=1e-6)
-    assert b2["ece_after"] != pytest.approx(b2["ece_before"], abs=1e-4)
+    assert b2["ece_before"] == 0.0675
+    assert b2["brier_before"] == 0.004875
+    assert round(b2["ece_after"], 6) != round(b2["ece_before"], 6)
+    assert round(b2["brier_after"], 6) != round(b2["brier_before"], 6)
+    assert (b2["ece_after"], b2["brier_after"]) == (0.021917, 0.000637)
 
     r_k5 = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_k5", "bins": 7})
     assert r_k5.status_code == 200
     b5 = r_k5.json()
-    assert b5["ece_before"] == pytest.approx(0.041667, abs=1e-5)
-    assert b5["brier_before"] == pytest.approx(0.104317, abs=1e-5)
-    assert b5["ece_after"] == pytest.approx(0.212202, abs=1e-5)
-    assert b5["brier_after"] == pytest.approx(0.153136, abs=1e-5)
+    assert (b5["ece_before"], b5["brier_before"], b5["ece_after"], b5["brier_after"]) == (
+        0.041667,
+        0.104317,
+        0.212202,
+        0.153136,
+    )
     assert [
         (x["bin_lower"], x["bin_upper"], x["count"], x["mean_predicted"], x["empirical_positive_rate"])
         for x in b5["reliability_bins"]
@@ -1240,24 +1253,30 @@ async def test_reliability_asymmetric_noise_and_brier_clamping(
     r_ext = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_k5", "bins": 7})
     assert r_ext.status_code == 200
     b_ext = r_ext.json()
-    assert b_ext["eta"] == pytest.approx(0.225, abs=1e-6)
-    assert b_ext["ece_before"] == pytest.approx(0.137727, abs=1e-5)
-    assert b_ext["brier_before"] == pytest.approx(0.0, abs=1e-6)
-    assert b_ext["reliability_bins"][0]["empirical_positive_rate"] == pytest.approx(0.181818, abs=1e-5)
+    assert b_ext["eta"] == 0.225
+    assert b_ext["ece_before"] == 0.137727
+    assert b_ext["brier_before"] == 0.0
+    assert b_ext["reliability_bins"][0]["empirical_positive_rate"] == 0.181818
     assert b_ext["reliability_bins"][1]["empirical_positive_rate"] == 0.0
     assert b_ext["reliability_bins"][-1]["empirical_positive_rate"] == 1.0
 
     monkeypatch.setattr(rl_mod, "fit_asymmetric_beta_calibration", lambda *_a, **_kw: (1.0, 1.0, 0.0, 0.55, 0.60))
     r_cap = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_k5", "bins": 7})
     assert r_cap.status_code == 200
-    assert r_cap.json()["eta"] == pytest.approx(0.499999, abs=1e-9)
-    assert r_cap.json()["ece_before"] == pytest.approx(0.208333, abs=1e-5)
-    assert r_cap.json()["brier_before"] == pytest.approx(0.0, abs=1e-6)
+    assert r_cap.json()["eta"] == 0.499999
+    assert r_cap.json()["ece_before"] == 0.208333
+    assert r_cap.json()["brier_before"] == 0.0
 
     monkeypatch.setattr(rl_mod, "fit_asymmetric_beta_calibration", lambda *_a, **_kw: (1.0, 1.0, 0.0, 0.20, 0.30))
     r_bhi = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_bhi", "bins": 2})
     assert r_bhi.status_code == 200
     assert r_bhi.json()["brier_before"] == pytest.approx(1.0, abs=1e-6)
+
+    monkeypatch.setattr(rl_mod, "fit_asymmetric_beta_calibration", lambda *_a, **_kw: (50.0, 50.0, 0.0, 0.0, 0.0))
+    monkeypatch.setattr(cal_mod, "fit_asymmetric_beta_calibration", lambda *_a, **_kw: (50.0, 50.0, 0.0, 0.0, 0.0))
+    r_sat = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_k5", "bins": 10})
+    assert r_sat.status_code == 200
+    assert r_sat.json()["reliability_bins"][-1]["bin_lower"] == 0.9
 
 
 @pytest.mark.asyncio
@@ -1397,8 +1416,8 @@ async def test_ltt_saved_beta_stratified_split_and_zone_empirical_stats(
     zb = r_zn.json()
     assert zb["certified"] is True
     assert (zb["auto_reject_count"], zb["clerical_count"], zb["auto_accept_count"]) == (149, 4, 151)
-    assert zb["empirical_fnr"] == pytest.approx(0.019868, abs=1e-6)
-    assert zb["empirical_fdr"] == pytest.approx(0.013158, abs=1e-6)
+    assert zb["empirical_fnr"] == 0.019868
+    assert zb["empirical_fdr"] == 0.013158
 
 
 @pytest.mark.asyncio
@@ -1472,3 +1491,358 @@ async def test_calibration_empty_missing_prob_and_malformed_saved_beta(
         mv = sess.get(ModelVersion, "v1")
         assert mv is not None
         assert mv.metrics_json["beta_calibration"]["importance_weighted"] is False
+
+
+@pytest.mark.asyncio
+async def test_calibration_parquet_bin_clamp_dedup_break_and_alpha_col(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify Parquet pop_hist LEAST(bins-1) on p=1.0, match_probability col priority, multi-source dedup, and continue."""
+    base_ts = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    _seed_cal_project(
+        temp_project_store,
+        sources=[{"name": "crm"}, {"name": "erp"}],
+        link_mode="link_only",
+        extra_cfg={"active_blocking_hash": "h16_cal_pq"},
+        label_sets=(("ls_pq_bin", "pqbin", "human"),),
+    )
+    pq_path = temp_project_store.pairs_dir / "h16_cal_pq" / "scored" / "v1" / "part_0.parquet"
+    _write_parquet_rel(
+        pq_path,
+        {
+            "alpha_col": [0.01, 0.01, 0.01, 0.01, 0.01, 0.01, 0.01],
+            "unique_id_l": ["1", "3", "5", "7", "8", "9", "10"],
+            "source_dataset_l": ["crm", "crm", "crm", "crm", "crm", "crm", "crm"],
+            "unique_id_r": ["2", "4", "6", "17", "18", "19", "20"],
+            "source_dataset_r": ["erp", "crm", "erp", "erp", "erp", "erp", "erp"],
+            "match_probability": [0.05, 0.55, 0.95, 1.0, 1.0, 1.0, 0.55],
+        },
+    )
+    with temp_project_store.get_sqlite_session() as sess:
+        for rid in ("r1", "r2", "r3", "r4"):
+            sess.add(ReviewRound(id=rid, label_set_id="ls_pq_bin", model_in_version="v1", status="completed"))
+        sess.commit()
+    _add_label_rows(
+        temp_project_store,
+        [
+            ("p_dup_new", "ls_pq_bin", "3", "crm", "4", "crm", 0.0, "manual", "r1", base_ts + timedelta(seconds=10)),
+            ("p_dup_old", "ls_pq_bin", "4", "src_crm", "3", "crm", 1.0, "manual", "r1", base_ts + timedelta(seconds=5)),
+            ("p_low", "ls_pq_bin", "1", "crm", "2", "erp", 0.0, "uncertain", "r2", base_ts + timedelta(seconds=2)),
+            ("p_hi", "ls_pq_bin", "5", "crm", "6", "erp", 1.0, "manual", "r3", base_ts + timedelta(seconds=1)),
+            ("p_other_s", "ls_pq_bin", "1", "crm", "2", "default", 0.0, "manual", "r4", base_ts),
+        ],
+    )
+    r_noise = await client.get("/api/v1/review/label-noise", params={"label_set_id": "ls_pq_bin", "folds": 2})
+    assert r_noise.status_code == 200
+    assert r_noise.json()["total_labeled"] == 4
+    by_pair = {(it["uid_l"], it["src_r"], it["round_id"]): it for it in r_noise.json()["items"]}
+    assert by_pair[("5", "erp", "r3")]["predicted_probability"] == 0.95
+    assert ("1", "default", "r4") in by_pair
+
+    r_cal = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_pq_bin", "bins": 10})
+    assert r_cal.status_code == 200
+    assert r_cal.json()["sample_count"] == 4
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        assert mv.metrics_json["beta_calibration"]["importance_weighted"] is True
+    assert r_cal.json()["ece_before"] == pytest.approx(0.192857, abs=1e-6)
+    assert r_cal.json()["brier_before"] == pytest.approx(0.088214, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_ltt_stratified_split_tiny_boundaries_and_max_eta_default(
+    client: AsyncClient, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify _stratified_beta_ltt_split tiny pos/neg edge boundaries (1/4, 4/1, 2/2, 4/2) and default max_eta=0.30."""
+    base_ts = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    _seed_cal_project(
+        temp_project_store,
+        label_sets=(
+            ("ls_1p1n", "p1n1", "human"),
+            ("ls_1p4n", "p1n4", "human"),
+            ("ls_4p1n", "p4n1", "human"),
+            ("ls_2p2n", "p2n2", "human"),
+            ("ls_4p2n", "p4n2", "human"),
+        ),
+    )
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, "
+        "source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_probability DOUBLE)"
+    )
+    con.executemany(
+        "INSERT INTO scored_pairs VALUES (?, ?, ?, ?, ?)",
+        [(f"u{i}", f"v{i}", "people", "people", 0.05 if i < 5 else 0.95) for i in range(10)],
+    )
+    rows: list[tuple[str, str, str, str, str, str, float | None, str, str | None, datetime]] = []
+    specs: tuple[tuple[str, tuple[int, ...], tuple[int, ...]], ...] = (
+        ("ls_1p1n", (5,), (0,)),
+        ("ls_1p4n", (5,), (0, 1, 2, 3)),
+        ("ls_4p1n", (5, 6, 7, 8), (0,)),
+        ("ls_2p2n", (5, 6), (0, 1)),
+        ("ls_4p2n", (5, 6, 7, 8), (0, 1)),
+    )
+    for ls_id, pos_ids, neg_ids in specs:
+        for i in (*pos_ids, *neg_ids):
+            rows.append(
+                (
+                    f"{ls_id}_{i}",
+                    ls_id,
+                    f"u{i}",
+                    "people",
+                    f"v{i}",
+                    "people",
+                    1.0 if i >= 5 else 0.0,
+                    "manual",
+                    None,
+                    base_ts,
+                )
+            )
+    _add_label_rows(temp_project_store, rows)
+
+    overlap_8 = [f"people:u{i}:people:v{i}" for i in range(8)]
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.metrics_json = {"beta_calibration": {"a": 1.0, "b": 1.0, "c": 0.0, "fitted_pair_keys": overlap_8}}
+        sess.add(mv)
+        sess.commit()
+
+    seen_max_etas: list[float] = []
+
+    def _spy_fit(probs: Any, ys: Any, *, max_eta: float = 0.30) -> tuple[float, float, float, float]:
+        seen_max_etas.append(max_eta)
+        return fit_noise_aware_beta_calibration(probs, ys, max_eta=max_eta)
+
+    monkeypatch.setattr(rl_mod, "fit_noise_aware_beta_calibration", _spy_fit)
+    for ls_id, exp_n in (("ls_1p1n", 2), ("ls_1p4n", 4), ("ls_4p1n", 4), ("ls_2p2n", 2), ("ls_4p2n", 4)):
+        r_sp = await client.post(
+            "/api/v1/review/ltt-thresholds",
+            json={"label_set_id": ls_id, "use_beta_calibration": True, "upper_grid": [0.9], "lower_grid": [0.1]},
+        )
+        assert r_sp.status_code == 200
+        assert r_sp.json()["sample_count"] == exp_n
+    assert seen_max_etas == [0.30, 0.30, 0.30, 0.30]
+
+
+@pytest.mark.asyncio
+async def test_ltt_disjoint_weights_validation_and_metrics_json_merge(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify exact 2-disjoint split, extra-length/non-uniform weights 422, and mv.metrics_json preservation."""
+    base_ts = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    _seed_cal_project(
+        temp_project_store,
+        metrics_json={"existing_key": "keep"},
+        label_sets=(("ls_disj2", "disj2", "human"), ("ls_cert30", "cert30", "human")),
+    )
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, "
+        "source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_probability DOUBLE)"
+    )
+    con.executemany(
+        "INSERT INTO scored_pairs VALUES (?, ?, ?, ?, ?)",
+        [(f"u{i}", f"v{i}", "people", "people", 0.05 if i < 5 else 0.95) for i in range(10)]
+        + [(f"c{i}", f"d{i}", "people", "people", 0.05 if i < 15 else 0.95) for i in range(30)],
+    )
+    rows = [
+        (f"d_{i}", "ls_disj2", f"u{i}", "people", f"v{i}", "people", 0.0 if i < 5 else 1.0, "manual", None, base_ts)
+        for i in range(10)
+    ] + [
+        (f"c_{i}", "ls_cert30", f"c{i}", "people", f"d{i}", "people", 0.0 if i < 15 else 1.0, "manual", None, base_ts)
+        for i in range(30)
+    ]
+    _add_label_rows(temp_project_store, rows)
+
+    overlap_8 = [f"people:u{i}:people:v{i}" for i in range(8)]
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.metrics_json = {
+            "existing_key": "keep",
+            "beta_calibration": {"a": 1.0, "b": 1.0, "c": 0.0, "fitted_pair_keys": overlap_8},
+        }
+        sess.add(mv)
+        sess.commit()
+
+    r_bad_w = await client.post(
+        "/api/v1/review/ltt-thresholds",
+        json={"label_set_id": "ls_disj2", "use_beta_calibration": True, "weights": [1.0] * 11, "max_weight": 1.0},
+    )
+    assert (r_bad_w.status_code, r_bad_w.json()["code"]) == (422, "INVALID_LTT_PARAMS")
+
+    r_need_mw = await client.post(
+        "/api/v1/review/ltt-thresholds",
+        json={"label_set_id": "ls_disj2", "use_beta_calibration": True, "weights": [1.0] * 9 + [2.0]},
+    )
+    assert (r_need_mw.status_code, r_need_mw.json()["code"]) == (422, "INVALID_LTT_PARAMS")
+
+    r_ok2 = await client.post(
+        "/api/v1/review/ltt-thresholds",
+        json={"label_set_id": "ls_disj2", "use_beta_calibration": True, "upper_grid": [0.9], "lower_grid": [0.1]},
+    )
+    assert r_ok2.status_code == 200
+    assert r_ok2.json()["sample_count"] == 2
+
+    r_cert = await client.post(
+        "/api/v1/review/ltt-thresholds",
+        json={
+            "label_set_id": "ls_cert30",
+            "use_beta_calibration": True,
+            "alpha_fdr": 0.25,
+            "alpha_fnr": 0.25,
+            "delta": 0.25,
+            "upper_grid": [0.9],
+            "lower_grid": [0.1],
+        },
+    )
+    assert r_cert.status_code == 200
+    assert r_cert.json()["certified"] is True
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        assert mv.metrics_json["existing_key"] == "keep"
+        assert "ltt_thresholds" in mv.metrics_json
+
+
+@pytest.mark.asyncio
+async def test_calibration_importance_weights_parquet_fallback_and_pool_only_ece(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify mv_ver=None scored parquet, pool parquet, DuckDB review_pool table, and exact bins=10 IW boundary."""
+    base_ts = datetime(2026, 6, 1, 12, 0, tzinfo=UTC)
+    _seed_cal_project(
+        temp_project_store,
+        mv_version=None,
+        sources=[{"name": "crm"}],
+        link_mode="dedupe_only",
+        extra_cfg={"active_blocking_hash": "h16_iw_fb"},
+        label_sets=(("ls_fb", "fb", "human"),),
+    )
+    pq_fb = temp_project_store.pairs_dir / "h16_iw_fb" / "scored" / "v_other" / "part_0.parquet"
+    probs = [0.05] * 80 + [0.095] * 10 + [0.105] * 10 + [0.95] * 10
+    n_tot = len(probs)
+    _write_parquet_rel(
+        pq_fb,
+        {
+            "unique_id_l": [str(i) for i in range(n_tot)],
+            "source_dataset_l": ["crm"] * n_tot,
+            "unique_id_r": [str(1000 + i) for i in range(n_tot)],
+            "source_dataset_r": ["crm"] * n_tot,
+            "match_probability": probs,
+        },
+    )
+    _add_label_rows(
+        temp_project_store,
+        [
+            ("fb_0", "ls_fb", "80", "crm", "1080", "crm", 0.0, "uncertain", None, base_ts),
+            ("fb_1", "ls_fb", "90", "crm", "1090", "crm", 0.0, "manual", None, base_ts),
+            ("fb_2", "ls_fb", "100", "crm", "1100", "crm", 1.0, "manual", None, base_ts),
+            ("fb_3", "ls_fb", "101", "crm", "1101", "crm", 1.0, "manual", None, base_ts),
+            ("fb_4", "ls_fb", "102", "crm", "1102", "crm", 1.0, "manual", None, base_ts),
+            ("fb_5", "ls_fb", "103", "crm", "1103", "crm", 0.0, "manual", None, base_ts),
+        ],
+        model_version=None,
+    )
+    r_fb = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_fb", "bins": 10})
+    assert r_fb.status_code == 200
+    assert r_fb.json()["persisted"] is False
+    assert r_fb.json()["ece_before"] == pytest.approx(0.087538, abs=1e-6)
+    fb_brier = r_fb.json()["brier_before"]
+
+    # Pool-only (no scored/ directory) also applies importance weights via include_pool=True
+    for fp in pq_fb.parent.glob("*.parquet"):
+        fp.unlink()
+    pq_pool = temp_project_store.pairs_dir / "h16_iw_fb" / "pool" / "review_pool_v1.parquet"
+    _write_parquet_rel(
+        pq_pool,
+        {
+            "unique_id_l": [str(i) for i in range(n_tot)],
+            "source_dataset_l": ["crm"] * n_tot,
+            "unique_id_r": [str(1000 + i) for i in range(n_tot)],
+            "source_dataset_r": ["crm"] * n_tot,
+            "match_probability": probs,
+        },
+    )
+    r_pl = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_fb", "bins": 10})
+    assert r_pl.status_code == 200
+    assert r_pl.json()["ece_before"] == pytest.approx(0.087538, abs=1e-6)
+    assert r_pl.json()["brier_before"] == pytest.approx(fb_brier, abs=1e-6)
+
+    # DuckDB review_pool table with mv_ver=None exercises fallback_any=(mv_ver is None) in _compute_active_importance_weights
+    pq_pool.unlink()
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE review_pool (unique_id_l VARCHAR, source_dataset_l VARCHAR, unique_id_r VARCHAR, source_dataset_r VARCHAR, match_probability DOUBLE)"
+    )
+    con.executemany(
+        "INSERT INTO review_pool VALUES (?, 'crm', ?, 'crm', ?)",
+        [(str(i), str(1000 + i), p) for i, p in enumerate(probs)],
+    )
+    r_tbl = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_fb", "bins": 10})
+    assert r_tbl.status_code == 200
+    assert r_tbl.json()["ece_before"] == pytest.approx(0.087538, abs=1e-6)
+    assert r_tbl.json()["brier_before"] == pytest.approx(fb_brier, abs=1e-6)
+
+
+@pytest.mark.asyncio
+async def test_calibration_default_only_multi_src_dedup_and_iw_scale_single_row(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Verify non_def len 0 & >=2 dedup guards, single-row active IW index 0, and mean_w division scaling."""
+    base_ts = datetime(2026, 6, 15, 12, 0, tzinfo=UTC)
+    _seed_cal_project(
+        temp_project_store,
+        sources=[],
+        link_mode="link_only",
+        label_sets=(
+            ("ls_def0", "def0", "human"),
+            ("ls_multi2", "multi2", "human"),
+            ("ls_one", "one", "human"),
+            ("ls_slight", "slight", "human"),
+        ),
+    )
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE scored_pairs (unique_id_l VARCHAR, unique_id_r VARCHAR, "
+        "source_dataset_l VARCHAR, source_dataset_r VARCHAR, match_probability DOUBLE)"
+    )
+    pop_rows = [
+        ("5", "6", "default", "zeta", 0.10),
+        ("5", "6", "alpha", "zeta", 0.10),
+        ("5", "6", "zeta", "zeta", 0.10),
+        ("1", "2", "default", "default", 0.90),
+    ]
+    pop_rows += [(f"p0_{i}", f"q0_{i}", "s", "s", 0.05) for i in range(500)]
+    pop_rows += [(f"p9_{i}", f"q9_{i}", "s", "s", 0.95) for i in range(501)]
+    con.executemany("INSERT INTO scored_pairs VALUES (?, ?, ?, ?, ?)", pop_rows)
+    slight_lbls = [
+        (f"sl0_{i}", "ls_slight", f"p0_{i}", "s", f"q0_{i}", "s", 0.0, "uncertain", None, base_ts) for i in range(25)
+    ] + [(f"sl9_{i}", "ls_slight", f"p9_{i}", "s", f"q9_{i}", "s", 1.0, "manual", None, base_ts) for i in range(25)]
+    _add_label_rows(
+        temp_project_store,
+        [
+            ("d0", "ls_def0", "1", "default", "2", "default", 1.0, "manual", None, base_ts),
+            ("m0", "ls_multi2", "5", "default", "6", "zeta", 0.0, "manual", None, base_ts),
+            ("m1", "ls_multi2", "5", "alpha", "6", "zeta", 0.0, "manual", None, base_ts),
+            ("m2", "ls_multi2", "5", "zeta", "6", "zeta", 0.0, "manual", None, base_ts),
+            ("o0", "ls_one", "p0_0", "s", "q0_0", "s", 0.0, "uncertain", None, base_ts),
+            *slight_lbls,
+        ],
+    )
+    r_d0 = await client.get("/api/v1/review/label-noise", params={"label_set_id": "ls_def0"})
+    assert (r_d0.status_code, r_d0.json()["total_labeled"]) == (200, 1)
+    r_m2 = await client.get("/api/v1/review/label-noise", params={"label_set_id": "ls_multi2"})
+    assert (r_m2.status_code, r_m2.json()["total_labeled"]) == (200, 3)
+
+    r_one = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_one"})
+    assert (r_one.status_code, r_one.json()["sample_count"]) == (200, 1)
+
+    r_sl = await client.post("/api/v1/review/calibrate-beta", json={"label_set_id": "ls_slight", "bins": 10})
+    assert r_sl.status_code == 200
+    with temp_project_store.get_sqlite_session() as sess:
+        mv = sess.get(ModelVersion, "v1")
+        assert mv is not None
+        assert mv.metrics_json["beta_calibration"]["importance_weighted"] is True
