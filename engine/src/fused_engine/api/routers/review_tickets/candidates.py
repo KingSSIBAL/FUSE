@@ -39,35 +39,6 @@ if TYPE_CHECKING:
     from fused_engine.storage.store import ProjectStore
 
 
-def _matches_target_pair(
-    rec: dict[str, Any], s_l: str | None, u_l: str, s_r: str | None, u_r: str, *, preferred_uid: str | None = None
-) -> bool:
-    cols = list(rec.keys())
-    col_l = resolve_pair_id_col(cols, "l", preferred_uid=preferred_uid, default="unique_id_l") or "unique_id_l"
-    col_r = resolve_pair_id_col(cols, "r", preferred_uid=preferred_uid, default="unique_id_r") or "unique_id_r"
-    ru_l, ru_r = str(rec.get(col_l, "")), str(rec.get(col_r, ""))
-    lmap = {c.lower(): c for c in cols}
-    sl_k, sr_k = (
-        lmap.get("source_dataset_l") or lmap.get("src_l") or "source_dataset_l",
-        lmap.get("source_dataset_r") or lmap.get("src_r") or "source_dataset_r",
-    )
-    rs_l, rs_r = str(rec.get(sl_k) or "default"), str(rec.get(sr_k) or "default")
-
-    def _eq(req_s: str | None, req_u: str, row_s: str, row_u: str) -> bool:
-        req_sl, row_sl = (req_s or "").lower(), row_s.lower()
-        return req_u == row_u and (
-            not req_sl
-            or req_sl == "default"
-            or row_sl == "default"
-            or req_sl == row_sl
-            or canonical_source_name(req_sl) == canonical_source_name(row_sl)
-        )
-
-    return (_eq(s_l, str(u_l), rs_l, ru_l) and _eq(s_r, str(u_r), rs_r, ru_r)) or (
-        _eq(s_l, str(u_l), rs_r, ru_r) and _eq(s_r, str(u_r), rs_l, ru_l)
-    )
-
-
 def _load_active_review_settings(store: ProjectStore, cfg: dict[str, Any], requested_mv: Any) -> dict[str, Any]:
     srcs = [s for s in (cfg.get("sources") or ()) if isinstance(s, dict)]
     uid_col = preferred_uid_from_cfg(cfg) or "unique_id"
@@ -327,25 +298,7 @@ def _seed_known_pairs_from_candidates(
         sr = str(row.get("source_dataset_r") or row.get("src_r") or "default")
         if ul and ur:
             seeded.update(((sl, ul, sr, ur), (sr, ur, sl, ul)))
-            if sl == "default" and sr == "default":
-                seeded.update(((None, ul, None, ur), (None, ur, None, ul)))
     return seeded
-
-
-def _build_tool_lookup_ids(
-    record_id: str, target_pair: tuple[str | None, str, str | None, str] | None, anc: tuple[str, str] | None
-) -> list[str]:
-    if target_pair is not None:
-        s_l, u_l, s_r, u_r = target_pair
-        return list(dict.fromkeys([record_id, u_l, u_r, *([f"{s_l}:{u_l}", f"{s_r}:{u_r}"] if s_l and s_r else [])]))
-    if anc is not None:
-        cs = canonical_source_name(anc[0])
-        return list(
-            dict.fromkeys(
-                [record_id, anc[1], f"{anc[0]}:{anc[1]}", f"{cs}:{anc[1]}", f"src_{cs}:{anc[1]}", f"norm_{cs}:{anc[1]}"]
-            )
-        )
-    return [record_id]
 
 
 def _resolve_tool_comparisons(
@@ -379,17 +332,15 @@ def _resolve_tool_comparisons(
         if target_pair is None and record_id not in known_uids
         else None
     )
-    lookup_ids = _build_tool_lookup_ids(record_id, target_pair, anc)
     comps = _load_candidate_comparisons(
-        con, store, ticket_info, lookup_ids, preferred_uid=pref_uid, target_pair=target_pair, anchor=anc
+        con, store, ticket_info, [record_id], preferred_uid=pref_uid, target_pair=target_pair, anchor=anc
     )
     if target_pair is not None:
         s_l, u_l, s_r, u_r = target_pair
-        exact = [r for r in comps if _matches_target_pair(r, s_l, u_l, s_r, u_r, preferred_uid=pref_uid)]
         uid_k = pref_uid or "unique_id"
         return (
-            [exact[0]]
-            if exact
+            [comps[0]]
+            if comps
             else (
                 [{f"{uid_k}_l": u_l, "source_dataset_l": s_l, f"{uid_k}_r": u_r, "source_dataset_r": s_r}]
                 if s_l and s_r

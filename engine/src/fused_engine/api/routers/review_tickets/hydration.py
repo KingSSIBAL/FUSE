@@ -64,21 +64,16 @@ def _has_src_uid_ci(src: str, cand: str, recs_by_key_ci: Mapping[tuple[str, str]
     return any((k, cand) in recs_by_key_ci for k in (src.lower(), s_low, f"src_{s_low}", f"norm_{s_low}"))
 
 
-def _resolve_hydration_uid(
-    uid: str,
-    src: str | None,
-    recs_by_key_ci: Mapping[tuple[str, str], dict[str, Any]],
-    recs_by_uid: Mapping[str, dict[str, Any]],
-) -> str:
+def _resolve_hydration_uid(uid: str, src: str | None, recs_by_key_ci: Mapping[tuple[str, str], dict[str, Any]]) -> str:
+    if not src or src.lower() == "default":
+        return uid
+    if _has_src_uid_ci(src, uid, recs_by_key_ci):
+        return uid
     stripped = strip_redundant_src_prefix(src, uid)
-    if src and src.lower() != "default":
-        if _has_src_uid_ci(src, uid, recs_by_key_ci):
-            return uid
-        if stripped != uid and _has_src_uid_ci(src, stripped, recs_by_key_ci):
-            return stripped
-        pref = f"{canonical_source_name(src)}:{uid}"
-        return pref if _has_src_uid_ci(src, pref, recs_by_key_ci) else stripped
-    return uid if (stripped == uid or uid in recs_by_uid) else stripped
+    if _has_src_uid_ci(src, stripped, recs_by_key_ci):
+        return stripped
+    pref = f"{canonical_source_name(src)}:{uid}"
+    return pref if _has_src_uid_ci(src, pref, recs_by_key_ci) else stripped
 
 
 def _hydrate_and_score_wide(
@@ -116,7 +111,7 @@ def _hydrate_and_score_wide(
         settings["unique_id_column_name"] = uc
 
     def _hydrate(uid: str, src: str | None) -> dict[str, Any]:
-        eff_u = _resolve_hydration_uid(uid, src, recs_by_key_ci, recs_by_uid)
+        eff_u = _resolve_hydration_uid(uid, src, recs_by_key_ci)
         return lookup_hydrated_record(
             eff_u, src, recs_by_key, recs_by_key_ci, recs_by_uid, src_pks, uc, fallback_ucol, len(input_tables)
         )
