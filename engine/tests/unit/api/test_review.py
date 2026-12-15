@@ -4255,6 +4255,13 @@ def test_review_tickets_store_defaults_and_cross_project_purge(monkeypatch: pyte
     assert ts_purge.validate_and_consume(tp_sw, project_key="p2") is None
     assert ts_purge.validate_and_consume(tp_2, project_key="p2") is None
 
+    ts_fresh = TicketStore(max_capacity=2)
+    t_fn, _ = ts_fresh.issue_ticket_with_nonce("fn", project_key=None)
+    assert ts_fresh.validate_and_consume("missing", project_key="b") is None
+    assert ts_fresh.validate_and_consume(t_fn, project_key="b") is not None
+    t_p1, _ = ts_fresh.issue_ticket_with_nonce("p1", project_key="p1")
+    assert ts_fresh.validate_and_consume(t_p1, project_key="".join(["p", "1"])) is not None
+
     tp_a, _ = ts_purge.issue_ticket_with_nonce("pa", ttl_seconds=50.0, project_key="a")
     tp_b, _ = ts_purge.issue_ticket_with_nonce("pb", ttl_seconds=50.0, project_key="b")
     assert ts_purge.validate_and_consume(tp_a, project_key="a") is None
@@ -5215,5 +5222,210 @@ async def test_review_tickets_upper_id_col_and_z_uid(client: AsyncClient, temp_p
         }
     )
     _, pg_3s = await _fetch_slt_page(client, {"record_id": "a:1:b:2"})
-    row_3s = _non_self_slt_rows(_parse_slt_html(pg_3s.text)[0])[0]
+    recs_3s, set_3s = _parse_slt_html(pg_3s.text)
+    assert set_3s["link_type"] == "link_and_dedupe"
+    row_3s = _non_self_slt_rows(recs_3s)[0]
     assert {row_3s["fn_l"], row_3s["fn_r"]} == {"A1", "B2"}
+
+
+@pytest.mark.asyncio
+async def test_review_tickets_coordinator_anchor_variants_and_uid_bounds(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Kill candidates.py L64/L92/L100/L119/L125/L294/L297/L299/L316/L321 via anchor variants, uid bounds, and blank-uid seeding."""
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_crm (a_id VARCHAR, fn VARCHAR); INSERT INTO src_crm VALUES ('1','Crm1'),('crm:1','CrmPfx')"
+    )
+    con.execute(
+        "CREATE TABLE src_alpha (a_id VARCHAR, fn VARCHAR); INSERT INTO src_alpha VALUES ('2','Alpha2'),('alpha:2','AlphaPfx')"
+    )
+    con.execute(
+        "CREATE TABLE src_zeta (a_id VARCHAR, fn VARCHAR); INSERT INTO src_zeta VALUES ('1','Zeta1'),('2','Zeta2')"
+    )
+    con.execute(
+        "CREATE TABLE scored_pairs (source_dataset_l VARCHAR, a_id_l VARCHAR, source_dataset_r VARCHAR, a_id_r VARCHAR, match_weight DOUBLE); "
+        "INSERT INTO scored_pairs VALUES ('src_crm','default:1','src_alpha','default:2',9.9),('src_crm','crm:1','src_alpha','alpha:2',3.3)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [
+                {"name": "crm", "unique_id_col": "a_id"},
+                {"name": "alpha", "unique_id_col": "a_id"},
+                {"name": "zeta", "unique_id_col": "a_id"},
+            ],
+            "comparisons": [_slt_exact_comp("fn")],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="h",
+                applied=True,
+                settings_json={"unique_id_column_name": "unique_id", "comparisons": [_slt_exact_comp("fn")]},
+            )
+        )
+        s.commit()
+
+    _, pg_aid = await _fetch_slt_page(client, {"record_id": "src_crm:1:src_alpha:2", "queue_source": "bridge"})
+    recs_aid, set_aid = _parse_slt_html(pg_aid.text)
+    assert set_aid["unique_id_column_name"] == "a_id"
+    row_aid = _non_self_slt_rows(recs_aid, "a_id")[0]
+    assert {row_aid["fn_l"], row_aid["fn_r"]} == {"CrmPfx", "AlphaPfx"}
+
+    _, pg_3b = await _fetch_slt_page(client, {"record_id": "u1:a:u2:b", "queue_source": "bridge"})
+    row_3b = _non_self_slt_rows(_parse_slt_html(pg_3b.text)[0], "a_id")[0]
+    assert {row_3b["a_id_l"], row_3b["a_id_r"]} == {"a", "b"}
+
+    rdir = temp_project_store.project_dir / "review"
+    rdir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(
+        pa.table(
+            {
+                "anchor_uid": ["default:1", "norm_crm:1", "crm:1"],
+                "source_dataset_l": ["crm", "crm", "crm"],
+                "a_id_l": ["1", "1", "1"],
+                "source_dataset_r": ["alpha", "alpha", "alpha"],
+                "a_id_r": ["99", "2", "3"],
+                "match_weight": [9.9, 1.0, 0.5],
+            }
+        ),
+        rdir / "round_rr_ap1_candidates.parquet",
+    )
+    _, pg_ap1 = await _fetch_slt_page(client, {"record_id": "src_crm:1", "round_id": "rr_ap1"})
+    r_ap1 = _non_self_slt_rows(_parse_slt_html(pg_ap1.text)[0], "a_id")[0]
+    assert "2" in {r_ap1["a_id_l"], r_ap1["a_id_r"]}
+
+    pq.write_table(
+        pa.table(
+            {
+                "anchor_uid": ["default:1", "crm:1"],
+                "source_dataset_l": ["crm", "crm"],
+                "a_id_l": ["1", "1"],
+                "source_dataset_r": ["alpha", "alpha"],
+                "a_id_r": ["99", "2"],
+                "match_weight": [9.9, 1.0],
+            }
+        ),
+        rdir / "round_rr_ap2_candidates.parquet",
+    )
+    _, pg_ap2 = await _fetch_slt_page(client, {"record_id": "norm_crm:1", "round_id": "rr_ap2"})
+    r_ap2 = _non_self_slt_rows(_parse_slt_html(pg_ap2.text)[0], "a_id")[0]
+    assert "2" in {r_ap2["a_id_l"], r_ap2["a_id_r"]}
+
+    for src_nm, rid_nm in (("alpha", "rr_ba"), ("zeta", "rr_bz")):
+        pq.write_table(
+            pa.table(
+                {
+                    "anchor_uid": ["1", f"{src_nm}:1"],
+                    "source_dataset_l": [src_nm, src_nm],
+                    "a_id_l": ["1", "1"],
+                    "source_dataset_r": ["crm", "crm"],
+                    "a_id_r": ["99", "2"],
+                    "match_weight": [9.0, 1.0],
+                }
+            ),
+            rdir / f"round_{rid_nm}_candidates.parquet",
+        )
+        _, pg_b = await _fetch_slt_page(client, {"record_id": f"{src_nm}:1", "round_id": rid_nm})
+        r_b = _non_self_slt_rows(_parse_slt_html(pg_b.text)[0], "a_id")[0]
+        assert "2" in {r_b["a_id_l"], r_b["a_id_r"]}
+
+
+@pytest.mark.asyncio
+async def test_review_tickets_coordinator_z_uid_seed_blank_and_bridge_synthesis(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Kill candidates.py L64/L294/L297/L299/L316/L321 and hydration.py L180/L183/L185/L196."""
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_crm (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_crm VALUES ('1','C1'),('3','C3'),('5','C5')"
+    )
+    con.execute(
+        "CREATE TABLE src_erp (unique_id VARCHAR, fn VARCHAR); INSERT INTO src_erp VALUES ('2','E2'),('3','E3'),('4','E4')"
+    )
+    con.execute(
+        "CREATE TABLE clusters_v1 (cluster_id VARCHAR, unique_id VARCHAR, source_dataset VARCHAR); INSERT INTO clusters_v1 VALUES ('cb','2','erp'),('cb','4','erp'),('cb','3','crm'),('cb','3','zeta'),('cb','3','erp'),('cb','5',NULL)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "crm"}, {"name": "erp"}],
+            "comparisons": [{"output_column_name": "fn", "comparison_levels": [{"sql_condition": "BAD SQL ((("}]}],
+        }
+    )
+    with temp_project_store.get_sqlite_session() as s:
+        s.add(
+            ModelVersion(
+                version="v1",
+                kind="em",
+                blocking_hash="h",
+                applied=True,
+                settings_json={
+                    "unique_id_column_name": "z_mv_uid",
+                    "comparisons": [
+                        {"output_column_name": "fn", "comparison_levels": [{"sql_condition": "BAD SQL ((("}]}
+                    ],
+                },
+            )
+        )
+        s.add(Job(id="j_cb", kind="incremental", status="completed"))
+        s.flush()
+        s.add(
+            BridgeResolution(
+                id="br_cb",
+                incremental_job_id="j_cb",
+                uid="erp:3",
+                src="erp",
+                candidate_cluster_ids_json=["cb"],
+                status="pending",
+            )
+        )
+        s.commit()
+
+    _, pg_cb = await _fetch_slt_page(client, {"bridge_id": "br_cb", "queue_source": "bridge"})
+    cb_rows = _non_self_slt_rows(_parse_slt_html(pg_cb.text)[0], "z_mv_uid")
+    assert len(cb_rows) == 5
+    null_row = next(r for r in cb_rows if r["z_mv_uid_r"] == "5" or r["z_mv_uid_l"] == "5")
+    assert null_row["source_dataset_r"] == "crm" or null_row["source_dataset_l"] == "crm"
+
+    con.execute("DROP TABLE src_crm; DROP TABLE src_erp")
+    con.execute("CREATE TABLE src_z (z_id VARCHAR, fn VARCHAR); INSERT INTO src_z VALUES ('1','Z1'),('2','Z2')")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "z", "unique_id_col": "z_id"}],
+            "comparisons": [_slt_exact_comp("fn")],
+        }
+    )
+    _, pg_zm = await _fetch_slt_page(client, {"record_id": "1:2", "queue_source": "bridge"})
+    assert _parse_slt_html(pg_zm.text)[1]["unique_id_column_name"] == "z_mv_uid"
+    _, pg_1b = await _fetch_slt_page(client, {"record_id": "u1:a:u2:b", "queue_source": "bridge"})
+    r_1b = _non_self_slt_rows(_parse_slt_html(pg_1b.text)[0], "z_mv_uid")[0]
+    assert {r_1b["z_mv_uid_l"], r_1b["z_mv_uid_r"]} == {"u1:a", "u2:b"}
+
+    with temp_project_store.get_sqlite_session() as s:
+        mv = s.get(ModelVersion, "v1")
+        assert mv is not None
+        mv.settings_json = {"unique_id_column_name": "unique_id", "comparisons": [_slt_exact_comp("fn")]}
+        s.commit()
+    _, pg_zid = await _fetch_slt_page(client, {"record_id": "1:2"})
+    assert _parse_slt_html(pg_zid.text)[1]["unique_id_column_name"] == "z_id"
+
+    con.execute("DROP TABLE src_z")
+    con.execute(
+        "CREATE TABLE scored_pairs (src_l VARCHAR, unique_id_l VARCHAR, src_r VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE); INSERT INTO scored_pairs VALUES ('default','p:q:r','default','s',3.5),('default','p:q:r','default','',9.9)"
+    )
+    _, pg_asym = await _fetch_slt_page(client, {"record_id": "p:q:r:s", "scores_visible": True})
+    asym_rows = _non_self_slt_rows(_parse_slt_html(pg_asym.text)[0])
+    assert len(asym_rows) == 1
+    assert asym_rows[0]["match_weight"] == pytest.approx(3.5)
