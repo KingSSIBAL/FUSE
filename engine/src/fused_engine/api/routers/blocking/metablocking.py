@@ -71,8 +71,6 @@ def _suggestion_sql(
         )
 
     lt = canonical_link_type(link_type)
-    if lt == "link_only" and len(tbls) < 2:
-        return "SELECT 0::BIGINT"
     if lt == "dedupe_only" or len(tbls) == 1:
         tcols = [escape_identifier(col_maps[0][c.lower()]) for c in key_cols]
         nn = " AND ".join(f"{qc} IS NOT NULL" for qc in tcols)
@@ -114,7 +112,7 @@ def estimate_suggestion_pairs(
     total_pairs_fn = _pkg_attr("compute_total_possible_pairs", compute_total_possible_pairs)
     sampled = any(count_rows_fn(con, t, store) > 1_000_000 for t in tbls)
     row = con.execute(_suggestion_sql(tbls, key_cols, lt, col_maps, sampled=sampled, seed=int(seed))).fetchone()
-    raw_est = (max(0, int(row[0])) * (400 if sampled else 1)) if row and row[0] is not None else 0
+    raw_est = int(row[0]) * (400 if sampled else 1) if row else 0
     return int(min(raw_est, total_pairs_fn(con, tbls, link_type=lt, store=store))) if sampled else raw_est
 
 
@@ -180,11 +178,13 @@ def _resolve_mb_preview_inputs(
     return [c for c in avail.values() if not c.startswith("__") and c.lower() not in excluded][:2], []
 
 
+_MB_LINK_TYPES: dict[str, MetaBlockingLinkType] = {"link_only": "link_only", "link_and_dedupe": "link_and_dedupe"}
+
+
 def _mb_link_type(link_type: str, has_src: bool) -> MetaBlockingLinkType:
     if not has_src:
         return "dedupe_only"
-    lt = canonical_link_type(link_type)
-    return "link_only" if lt == "link_only" else ("link_and_dedupe" if lt == "link_and_dedupe" else "dedupe_only")
+    return _MB_LINK_TYPES.get(canonical_link_type(link_type), "dedupe_only")
 
 
 def _compute_mb_preview(
@@ -255,7 +255,7 @@ def _compute_mb_preview(
         )
         mb_tbl = mb_res.output_table
         eff_raw = max(raw_pairs, mb_res.pair_count)
-        reduction = round(max(0.0, min(100.0, (1.0 - mb_res.pair_count / eff_raw) * 100.0)), 2) if eff_raw > 0 else 0.0
+        reduction = round((1.0 - mb_res.pair_count / eff_raw) * 100.0, 2) if eff_raw > 0 else 0.0
         return MetablockingPreviewResponse(
             edge_reduction_pct=reduction,
             raw_pairs=eff_raw,

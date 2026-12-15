@@ -1151,3 +1151,204 @@ def test_pr43_126_estimate_suggestion_pairs_single_table_link_only_returns_zero(
         assert est == 0
         est_alias = estimate_suggestion_pairs(con, ["solo"], ["k"], "link", [{"k": "k", "unique_id": "unique_id"}])
         assert est_alias == 0
+
+        # 3-table link_only verifies len(tbls) < 2 does not reject 3 tables (e.g. != 2 mutant)
+        con.execute("CREATE TABLE t_two AS SELECT i AS unique_id, 'SAME' AS k FROM range(1, 3) t(i)")
+        con.execute("CREATE TABLE t_three AS SELECT i AS unique_id, 'SAME' AS k FROM range(1, 2) t(i)")
+        est_3 = estimate_suggestion_pairs(
+            con, ["solo", "t_two", "t_three"], ["k"], "link_only", [{"k": "k"}, {"k": "k"}, {"k": "k"}]
+        )
+        assert est_3 == 10 * 2 + 10 * 1 + 2 * 1
+
+
+def test_metablocking_preview_link_and_dedupe_exact_rules_fallback_and_zero_pairs(tmp_path: Path) -> None:
+    """Cover link_and_dedupe 2-source preview, exact-only rules, fallback [:2]/__ skip, explicit block_columns override, zero-pair reduction, and temp cleanup."""
+    store = ProjectStore.open_project(tmp_path / "mb_cov", project_name="MB Cov")
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute(
+            "CREATE TABLE norm_a (unique_id VARCHAR, __internal VARCHAR, c1 VARCHAR, c2 VARCHAR, c3 VARCHAR, postcode VARCHAR)"
+        )
+        con.execute(
+            "CREATE TABLE norm_b (unique_id VARCHAR, __internal VARCHAR, c1 VARCHAR, c2 VARCHAR, c3 VARCHAR, postcode VARCHAR)"
+        )
+        con.executemany(
+            "INSERT INTO norm_a VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                ("a1", "x", "K1", "M", "Z", "SW1A"),
+                ("a2", "x", "K1", "M", "Z", "SW1B"),
+                ("a3", "x", "U1", "M", "Z", "EC1A"),
+                ("a4", "x", "U2", "M", "Z", "EC2A"),
+            ],
+        )
+        con.executemany(
+            "INSERT INTO norm_b VALUES (?, ?, ?, ?, ?, ?)",
+            [("b1", "y", "K1", "M", "Z", "SW1C"), ("b2", "y", "U3", "M", "Z", "W1A")],
+        )
+
+    # 1) link_and_dedupe multi-source includes within-source (a1,a2) and cross-source (a1,b1), (a2,b1) = 3 pairs
+    # Also spy on drop_rel to verify both mb_tbl and temp_view are explicitly dropped in finally
+    from unittest.mock import patch
+
+    from fused_engine.sqlutil import drop_rel as real_drop_rel
+
+    store.write_config(
+        {
+            "link_mode": "link_and_dedupe",
+            "sources": [
+                {"name": "a", "raw_table": "norm_a", "norm_table": "norm_a", "unique_id_col": "unique_id"},
+                {"name": "b", "raw_table": "norm_b", "norm_table": "norm_b", "unique_id_col": "unique_id"},
+            ],
+            "blocking": [{"id": "r_c1", "rule_sql": "l.c1 = r.c1", "enabled": True}],
+        }
+    )
+    client = _build_client(store)
+    with patch("fused_engine.api.routers.blocking.metablocking.drop_rel", side_effect=real_drop_rel) as spy_drop:
+        res_ld = client.post(
+            "/api/v1/blocking/metablocking/preview",
+            json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 20},
+        )
+    assert res_ld.status_code == 200
+    assert res_ld.json()["raw_pairs"] == 3
+    assert res_ld.json()["kept_pairs"] == 3
+    dropped_names = [c.args[1] for c in spy_drop.call_args_list]
+    assert len(dropped_names) == 2
+    assert any(n.startswith("_fuse_mb_prev_") for n in dropped_names)
+    assert any(n.startswith("_fuse_mb_") and not n.startswith("_fuse_mb_prev_") for n in dropped_names)
+
+    # 2) Only exact_rules (block_cols=[]) with substr prefix rule
+    res_exact_only = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={
+            "enabled": True,
+            "method": "arcs_rcnp",
+            "k": 5,
+            "max_block_size": 20,
+            "rules": [
+                {"id": "r_pref", "rule_sql": "substr(l.postcode, 1, 3) = substr(r.postcode, 1, 3)", "enabled": True}
+            ],
+        },
+    )
+    assert res_exact_only.status_code == 200
+    assert res_exact_only.json()["raw_pairs"] == 3
+    assert res_exact_only.json()["kept_pairs"] == 3
+
+    # 3) Explicit block_columns overrides config rules (even array_explode rules in config)
+    store.write_config(
+        {
+            **store.read_config(),
+            "blocking": [{"id": "r_arr", "rule_sql": "l.c1 = r.c1", "enabled": True, "arrays_to_explode": ["c1"]}],
+        }
+    )
+    res_exp_override = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 1, "max_block_size": 2, "block_columns": ["c2"]},
+    )
+    assert res_exp_override.status_code == 200
+    assert res_exp_override.json()["raw_pairs"] == 15
+    assert res_exp_override.json()["kept_pairs"] == 0
+    assert res_exp_override.json()["edge_reduction_pct"] == 100.0
+
+    # 4) Fallback columns (no rules, no block_columns) skips __internal and slices [:2] (distinct counts for [:1], [:2], [:3])
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("CREATE TABLE norm_fb (unique_id VARCHAR, __internal VARCHAR, c1 VARCHAR, c2 VARCHAR, c3 VARCHAR)")
+        con.executemany(
+            "INSERT INTO norm_fb VALUES (?, ?, ?, ?, ?)",
+            [
+                ("1", "x", "K1", "M", "Z"),
+                ("2", "x", "K2", "M", "Z"),
+                ("3", "x", "K3", "N1", "Z"),
+                ("4", "x", "K4", "N2", "Z"),
+            ],
+        )
+    store.write_config(
+        {
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "fb", "raw_table": "norm_fb", "norm_table": "norm_fb", "unique_id_col": "unique_id"}],
+            "blocking": [],
+        }
+    )
+    res_fb = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 50},
+    )
+    assert res_fb.status_code == 200
+    assert res_fb.json()["raw_pairs"] == 1
+    assert res_fb.json()["kept_pairs"] == 1
+
+    # 5) Zero matching pairs (eff_raw == 0) returns edge_reduction_pct == 0.0 without division by zero
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("CREATE TABLE norm_disjoint (unique_id VARCHAR, c1 VARCHAR)")
+        con.executemany("INSERT INTO norm_disjoint VALUES (?, ?)", [("1", "A"), ("2", "B")])
+    store.write_config(
+        {
+            "link_mode": "dedupe_only",
+            "sources": [
+                {
+                    "name": "disjoint",
+                    "raw_table": "norm_disjoint",
+                    "norm_table": "norm_disjoint",
+                    "unique_id_col": "unique_id",
+                }
+            ],
+            "blocking": [{"id": "r_d", "rule_sql": "l.c1 = r.c1", "enabled": True}],
+        }
+    )
+    res_zero = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 10},
+    )
+    assert res_zero.status_code == 200
+    assert res_zero.json()["raw_pairs"] == 0
+    assert res_zero.json()["kept_pairs"] == 0
+    assert res_zero.json()["edge_reduction_pct"] == 0.0
+
+
+def test_metablocking_preview_two_rules_cumulative_and_single_pair_reduction(tmp_path: Path) -> None:
+    """Cover cnt_res[-1].cumulative_pair_count with >1 rule and eff_raw == 1 with 100% reduction (eff_raw > 0 vs > 1)."""
+    store = ProjectStore.open_project(tmp_path / "mb_two_rules", project_name="MB Two Rules")
+    with contextlib.closing(store.get_duckdb_cursor()) as con:
+        con.execute("CREATE TABLE norm_p (unique_id VARCHAR, k1 VARCHAR, k2 VARCHAR)")
+        con.executemany(
+            "INSERT INTO norm_p VALUES (?, ?, ?)", [("1", "A", "X"), ("2", "A", "Y"), ("3", "B", "Z"), ("4", "C", "Z")]
+        )
+    store.write_config(
+        {
+            "link_mode": "dedupe_only",
+            "sources": [{"name": "p", "raw_table": "norm_p", "norm_table": "norm_p", "unique_id_col": "unique_id"}],
+            "blocking": [
+                {"id": "r1", "rule_sql": "l.k1 = r.k1", "enabled": True},
+                {"id": "r2", "rule_sql": "l.k2 = r.k2", "enabled": True},
+            ],
+        }
+    )
+    client = _build_client(store)
+    res_two = client.post(
+        "/api/v1/blocking/metablocking/preview",
+        json={"enabled": True, "method": "arcs_rcnp", "k": 5, "max_block_size": 10},
+    )
+    assert res_two.status_code == 200
+    assert res_two.json()["raw_pairs"] == 2
+    assert res_two.json()["kept_pairs"] == 2
+
+    # Empty count_comparisons_with_records result verifies raw_pairs = 0 fallback and default seed=42 stability
+    from unittest.mock import patch
+
+    with patch(
+        "fused_engine.api.routers.blocking.metablocking.count_comparisons_with_records", return_value=([], [], {}, 1.0)
+    ):
+        res_empty_cnt = client.post(
+            "/api/v1/blocking/metablocking/preview",
+            json={"enabled": False, "method": "arcs_rcnp", "k": 5, "max_block_size": 10},
+        )
+    assert res_empty_cnt.status_code == 200
+    assert res_empty_cnt.json()["raw_pairs"] == 0
+
+    # Verify default seed=42 stability on sampled estimate_suggestion_pairs
+    from fused_engine.api.routers.blocking.metablocking import estimate_suggestion_pairs
+
+    with contextlib.closing(duckdb.connect(":memory:")) as con:
+        con.execute("CREATE TABLE t_seed AS SELECT i AS unique_id, 'Same' AS k FROM range(1, 201) t(i)")
+        with patch("fused_engine.api.routers.blocking.count_table_rows", return_value=1_000_001):
+            est_def = estimate_suggestion_pairs(con, ["t_seed"], ["k"], "dedupe_only", [{"k": "k"}])
+            est_42 = estimate_suggestion_pairs(con, ["t_seed"], ["k"], "dedupe_only", [{"k": "k"}], seed=42)
+        assert est_def == est_42 == 14_400

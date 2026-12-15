@@ -388,7 +388,7 @@ def analyse_blocking_rules(
             targets = all_tbls if link_type not in ("dedupe", "dedupe_only") and len(all_tbls) > 1 else [all_tbls[0]]
             tot_raw = sum(count_table_rows(con, t, store) for t in targets)
             seed = resolve_project_seed(cfg)
-            sample_prop = _analysis_sample_prop(max(1, tot_raw))
+            sample_prop = _analysis_sample_prop(tot_raw)
             cnt_res, raw_recs, _, eff_prop = count_comparisons_with_records(
                 con=con,
                 input_tables=input_tables,

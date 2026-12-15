@@ -17,7 +17,6 @@ if TYPE_CHECKING:
 @pytest.mark.asyncio
 async def test_blocking_rules_crud_and_validation(client: AsyncClient, temp_project_store: ProjectStore) -> None:
     """Verify GET/PUT /api/v1/blocking/rules, POST /api/v1/blocking/validate, and removal of hidden POST alias."""
-    del temp_project_store
     r_get = await client.get("/api/v1/blocking/rules")
     assert r_get.status_code == 200
 
@@ -25,9 +24,25 @@ async def test_blocking_rules_crud_and_validation(client: AsyncClient, temp_proj
     assert (await client.post("/api/v1/blocking/rules", json=rules_payload)).status_code == 405
     r_put = await client.put("/api/v1/blocking/rules", json=rules_payload)
     assert r_put.status_code == 200
+    assert r_put.json() == [
+        {
+            "id": "r1",
+            "rule_sql": "l.first_name = r.first_name AND l.surname = r.surname",
+            "description": "",
+            "enabled": True,
+            "arrays_to_explode": None,
+        }
+    ]
+    assert temp_project_store.get_stage_state()["blocking"]["status"] == "done"
 
     r_val = await client.post("/api/v1/blocking/validate", json={"rule_sql": "l.first_name = r.first_name"})
     assert r_val.status_code == 200
+    assert r_val.json() == {
+        "valid": True,
+        "normalized_rules": ["l.first_name = r.first_name"],
+        "error": None,
+        "code": None,
+    }
 
 
 @pytest.mark.asyncio
@@ -467,6 +482,15 @@ async def test_blocking_rules_validation_or_splitting_and_empty_invalidation(
         assert r_err.status_code == 400
         assert r_err.json()["code"] == exp_code
 
+    # Empty rules before blocking is done: invalidates downstream predict without marking blocking done
+    temp_project_store.mark_stage_done("predict")
+    r_clear = await client.put("/api/v1/blocking/rules", json=[])
+    assert r_clear.status_code == 200
+    assert r_clear.json() == []
+    st_after_clear = temp_project_store.get_stage_state()
+    assert st_after_clear["predict"]["status"] == "stale"
+    assert st_after_clear["blocking"]["status"] != "done"
+
     r_or = await client.put(
         "/api/v1/blocking/rules",
         json=[
@@ -478,22 +502,22 @@ async def test_blocking_rules_validation_or_splitting_and_empty_invalidation(
     assert r_or.json()[0]["arrays_to_explode"] == []
     assert r_or.json()[1]["arrays_to_explode"] == ["tags"]
 
+    # Non-empty save marks blocking done AND invalidates downstream predict
     temp_project_store.mark_stage_done("predict")
-    r_clear = await client.put("/api/v1/blocking/rules", json=[])
-    assert r_clear.status_code == 200
-    assert r_clear.json() == []
-    assert temp_project_store.get_stage_state()["predict"]["status"] == "stale"
+    r_nonempty = await client.put(
+        "/api/v1/blocking/rules", json=[{"id": "r_done", "rule_sql": "l.first_name = r.first_name"}]
+    )
+    assert r_nonempty.status_code == 200
+    st_after_save = temp_project_store.get_stage_state()
+    assert st_after_save["blocking"]["status"] == "done"
+    assert st_after_save["predict"]["status"] == "stale"
 
 
 @pytest.mark.asyncio
 async def test_blocking_suggestions_single_multi_sampled_and_error_guards(
     client: AsyncClient, temp_project_store: ProjectStore
 ) -> None:
-    """Cover GET /blocking/suggestions across empty, 1-col, multi-source, >1M sampled estimation, and error paths."""
-    from unittest.mock import patch
-
-    from fastapi import HTTPException
-
+    """Cover GET /blocking/suggestions across empty, 1-col, 2-col, and 3-table/3-col common-column estimation."""
     assert (await client.get("/api/v1/blocking/suggestions")).json() == []
 
     con = temp_project_store.get_duckdb_connection()
@@ -510,37 +534,192 @@ async def test_blocking_suggestions_single_multi_sampled_and_error_guards(
     )
     r_1col = await client.get("/api/v1/blocking/suggestions")
     assert r_1col.status_code == 200
-    assert [s["rule_sql"] for s in r_1col.json()] == ['l."fn" = r."fn"']
-    assert r_1col.json()[0]["estimated_pairs"] == 1
+    assert r_1col.json() == [{"rule_sql": 'l."fn" = r."fn"', "description": "Exact match on fn", "estimated_pairs": 1}]
 
+    # 2 tables with differing columns (only_s1 FIRST) verify len(tbls) > 1 (vs < 1 / > 2) and 2-col suggestion count
+    con.execute("CREATE TABLE src_s1_2c (unique_id INT, only_s1 VARCHAR, fn VARCHAR, sn VARCHAR)")
+    con.execute("INSERT INTO src_s1_2c VALUES (1, 'u', 'A', 'X'), (2, 'u', 'A', 'Y')")
+    con.execute("CREATE TABLE src_s2_2c (unique_id INT, fn VARCHAR, sn VARCHAR, only_s2 VARCHAR)")
+    con.execute("INSERT INTO src_s2_2c VALUES (10, 'A', 'X', 'u'), (11, 'B', 'Y', 'v')")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "s1_2c"}, {"name": "s2_2c"}],
+            "link_mode": "link_only",
+        }
+    )
+    r_2c = await client.get("/api/v1/blocking/suggestions")
+    assert r_2c.status_code == 200
+    assert [(s["rule_sql"], s["estimated_pairs"]) for s in r_2c.json()] == [
+        ('l."fn" = r."fn" AND l."sn" = r."sn"', 1),
+        ('l."fn" = r."fn"', 2),
+        ('l."sn" = r."sn"', 2),
+    ]
+
+    # 3 tables with asymmetric extra columns, differing col order on ALL 3 tables, and city differing on (A, X)
     con.execute(
-        "CREATE TABLE src_s2 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_s2 VALUES (10, 'A', 'X'), (11, 'B', 'Y')"
+        "CREATE TABLE src_s2 (unique_id INT, sn VARCHAR, fn VARCHAR, city VARCHAR, only_s2 VARCHAR); "
+        "INSERT INTO src_s2 VALUES (10, 'X', 'A', 'SF', 'u'), (11, 'Y', 'B', 'LA', 'v')"
     )
     con.execute(
-        "DROP TABLE src_s1; CREATE TABLE src_s1 (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_s1 VALUES (1, 'A', 'X'), (2, 'A', 'Y')"
+        "CREATE TABLE src_s3 (unique_id INT, city VARCHAR, sn VARCHAR, fn VARCHAR); "
+        "INSERT INTO src_s3 VALUES (20, 'NY', 'X', 'A')"
     )
-    for mode, exp_est in (("link_only", 2), ("link_and_dedupe", 3)):
+    con.execute(
+        "DROP TABLE src_s1; CREATE TABLE src_s1 (unique_id INT, fn VARCHAR, sn VARCHAR, city VARCHAR, only_s1 VARCHAR); "
+        "INSERT INTO src_s1 VALUES (1, 'A', 'X', 'NY', 'p'), (2, 'A', 'Y', 'NY', 'q')"
+    )
+    for mode, exp_all in (
+        (
+            "link_only",
+            [
+                ('l."fn" = r."fn" AND l."sn" = r."sn"', "Exact match on fn and sn", 3),
+                ('l."fn" = r."fn"', "Exact match on fn", 5),
+                ('l."sn" = r."sn"', "Exact match on sn", 4),
+            ],
+        ),
+        (
+            "link_and_dedupe",
+            [
+                ('l."fn" = r."fn" AND l."sn" = r."sn"', "Exact match on fn and sn", 3),
+                ('l."fn" = r."fn"', "Exact match on fn", 6),
+                ('l."sn" = r."sn"', "Exact match on sn", 4),
+            ],
+        ),
+    ):
         temp_project_store.write_config(
-            {**temp_project_store.read_config(), "sources": [{"name": "s1"}, {"name": "s2"}], "link_mode": mode}
+            {
+                **temp_project_store.read_config(),
+                "sources": [{"name": "s1"}, {"name": "s2"}, {"name": "s3"}],
+                "link_mode": mode,
+            }
         )
         r_ms = await client.get("/api/v1/blocking/suggestions")
         assert r_ms.status_code == 200
-        assert len(r_ms.json()) == 3
-        assert r_ms.json()[1]["estimated_pairs"] == exp_est
+        assert [(s["rule_sql"], s["description"], s["estimated_pairs"]) for s in r_ms.json()] == exp_all
 
-    with patch("fused_engine.api.routers.blocking.count_table_rows", return_value=1_500_000):
-        for mode in ("dedupe_only", "link_only", "link_and_dedupe"):
+
+@pytest.mark.asyncio
+async def test_blocking_suggestions_sampled_dedupe_exclusion_and_errors(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover >1M sampled estimation, source-level unique_id_col/truth_col exclusion, and 0-pair count."""
+    from unittest.mock import patch
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_ex (custom_uid INT, custom_truth VARCHAR, fn VARCHAR)")
+    con.execute("INSERT INTO src_ex VALUES (1, 't1', 'A'), (2, 't1', 'B')")
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "ex", "unique_id_col": "custom_uid", "truth_col": "custom_truth"}],
+            "link_mode": "dedupe_only",
+        }
+    )
+    r_ex = await client.get("/api/v1/blocking/suggestions")
+    assert r_ex.status_code == 200
+    assert r_ex.json() == [{"rule_sql": 'l."fn" = r."fn"', "description": "Exact match on fn", "estimated_pairs": 0}]
+
+    # 200-row tables with 99 matching rows -> unsampled = 9801 (% 400 != 0), sampled % 400 == 0 != 9801
+    con.execute(
+        "CREATE TABLE src_s1 AS SELECT i AS unique_id, CASE WHEN i <= 99 THEN 'Same' ELSE 'U' || i END AS fn, 'City' AS sn FROM range(1, 201) t(i)"
+    )
+    con.execute(
+        "CREATE TABLE src_s2 AS SELECT i + 1000 AS unique_id, CASE WHEN i <= 99 THEN 'Same' ELSE 'V' || i END AS fn, 'City' AS sn FROM range(1, 201) t(i)"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "s1"}, {"name": "s2"}], "link_mode": "link_only"}
+    )
+    with patch("fused_engine.api.routers.blocking.count_table_rows", return_value=1_000_000):
+        r_exact = await client.get("/api/v1/blocking/suggestions")
+        assert r_exact.status_code == 200
+        assert r_exact.json()[0]["estimated_pairs"] == 9801
+
+    with (
+        patch("fused_engine.api.routers.blocking.count_table_rows", return_value=1_000_001),
+        patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=1_000_000),
+    ):
+        for mode, unsampled_val in (("dedupe_only", 4851), ("link_only", 9801), ("link_and_dedupe", 19503)):
             temp_project_store.write_config(
                 {**temp_project_store.read_config(), "sources": [{"name": "s1"}, {"name": "s2"}], "link_mode": mode}
             )
             r_smp = await client.get("/api/v1/blocking/suggestions")
             assert r_smp.status_code == 200
-            assert len(r_smp.json()) >= 1
+            est = r_smp.json()[0]["estimated_pairs"]
+            assert 0 < est < 1_000_000
+            assert est % 400 == 0
+            assert est != unsampled_val
 
-    with patch("fused_engine.api.routers.blocking.resolve_input_tables", side_effect=RuntimeError("sug-boom")):
+    with (
+        patch("fused_engine.api.routers.blocking.count_table_rows", return_value=1_000_001),
+        patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=123),
+    ):
+        r_capped = await client.get("/api/v1/blocking/suggestions")
+        assert r_capped.status_code == 200
+        assert r_capped.json()[0]["estimated_pairs"] == 123
+
+
+@pytest.mark.asyncio
+async def test_blocking_suggestions_dedupe_two_tables_and_error_guards(
+    client: AsyncClient, temp_project_store: ProjectStore, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Cover dedupe_only 2-table suggestion scoping and 422/HTTPException error guards."""
+    import logging
+    from unittest.mock import patch
+
+    from fastapi import HTTPException
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute(
+        "CREATE TABLE src_s1 AS SELECT i AS unique_id, CASE WHEN i <= 99 THEN 'Same' ELSE 'U' || i END AS fn, 'City' AS sn FROM range(1, 201) t(i)"
+    )
+
+    # 2 tables with link_mode='dedupe_only' via resolve_input_tables must only estimate table 0 (4851, not 4851 + 190)
+    # Distinct casing ('FN') & non-zero matches in s3_ded kill ReplaceOrWithAnd#0 and col_maps[0]->[-1]
+    con.execute(
+        "CREATE TABLE src_s3_ded AS SELECT i + 2000 AS unique_id, 'Same' AS \"FN\", 'City' AS sn FROM range(1, 21) t(i)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "s1"}, {"name": "s3_ded"}],
+            "link_mode": "dedupe_only",
+        }
+    )
+    with patch(
+        "fused_engine.api.routers.blocking.resolve_input_tables", return_value={"s1": "src_s1", "s3_ded": "src_s3_ded"}
+    ):
+        r_ded2 = await client.get("/api/v1/blocking/suggestions")
+        assert r_ded2.status_code == 200
+        assert r_ded2.json()[0]["estimated_pairs"] == 4851
+        with patch("fused_engine.api.routers.blocking.count_table_rows", return_value=1_000_001):
+            r_ded2_smp = await client.get("/api/v1/blocking/suggestions")
+            assert r_ded2_smp.status_code == 200
+            assert r_ded2_smp.json()[0]["estimated_pairs"] > 0
+
+    # Disjoint table s3_disj in dedupe_only sampled=True kills tbls[0]->tbls[-1] on line 82
+    con.execute(
+        "CREATE TABLE src_s3_disj AS SELECT i + 3000 AS unique_id, 'Disj' || i AS fn, 'City' AS sn FROM range(1, 21) t(i)"
+    )
+    with (
+        patch(
+            "fused_engine.api.routers.blocking.resolve_input_tables",
+            return_value={"s1": "src_s1", "s3_disj": "src_s3_disj"},
+        ),
+        patch("fused_engine.api.routers.blocking.count_table_rows", return_value=1_000_001),
+    ):
+        r_disj_smp = await client.get("/api/v1/blocking/suggestions")
+        assert r_disj_smp.status_code == 200
+        assert r_disj_smp.json()[0]["estimated_pairs"] > 0
+
+    with (
+        caplog.at_level(logging.WARNING, logger="fused_engine.api.routers.blocking"),
+        patch("fused_engine.api.routers.blocking.resolve_input_tables", side_effect=RuntimeError("sug-boom")),
+    ):
         r_err = await client.get("/api/v1/blocking/suggestions")
         assert r_err.status_code == 422
         assert r_err.json()["code"] == "BLOCKING_SUGGESTIONS_FAILED"
+        assert any(isinstance(rec.exc_info, tuple) for rec in caplog.records)
 
     with patch(
         "fused_engine.api.routers.blocking.resolve_input_tables",
@@ -556,14 +735,18 @@ async def test_blocking_analyse_or_disabled_skew_cache_sampling_and_errors(
     """Cover /blocking/analyse empty/no-tables, OR rules, disabled rules, skew cache & sampling, large-row cap, and errors."""
     from unittest.mock import patch
 
-    from fused_engine.api.routers.blocking import skew_cache_key
-    from fused_engine.blocking import blocking_cache_prefix
-    from fused_engine.schemas import BlockingRule
     from fused_engine.storage.models import BlockingCache
 
     r_empty = await client.post("/api/v1/blocking/analyse", json={"rules": []})
     assert r_empty.status_code == 200
-    assert (r_empty.json()["results"], r_empty.json()["cumulative_pair_count"]) == ([], 0)
+    assert r_empty.json() == {
+        "results": [],
+        "cumulative_pair_count": 0,
+        "cached_pairs_count": 0,
+        "total_possible_pairs": 0,
+        "total_cartesian_pairs": 0,
+        "chart_spec": None,
+    }
 
     r_no_tbl = await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r1", "rule_sql": "l.fn = r.fn"}]})
     assert r_no_tbl.status_code == 422
@@ -590,95 +773,421 @@ async def test_blocking_analyse_or_disabled_skew_cache_sampling_and_errors(
     r_mix1 = await client.post("/api/v1/blocking/analyse", json={"rules": rules_mix})
     assert r_mix1.status_code == 200
     res1 = r_mix1.json()["results"]
-    assert res1[0]["pair_count"] == 0
-    assert res1[0]["skew_estimate"] == 0.0
+    assert res1[0] == {"rule_id": "r_off", "pair_count": 0, "cached_pairs_count": 0, "skew_estimate": 0.0}
     assert res1[1]["pair_count"] == res1[3]["pair_count"] > 0
+    assert res1[1]["skew_estimate"] == pytest.approx(round(7 / 14, 4))
+    assert res1[2]["skew_estimate"] == pytest.approx(round(7 / 14, 4))
+
+    # Verify detect_block_skew limit=5 caps stored blocks list at 5 when >=6 distinct block keys exist
+    con.execute(
+        "CREATE TABLE src_six (unique_id INT, blk VARCHAR); "
+        "INSERT INTO src_six SELECT i, 'K' || (i % 6) FROM range(1, 13) t(i)"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "six"}], "link_mode": "dedupe_only"}
+    )
+    r_six = await client.post(
+        "/api/v1/blocking/analyse", json={"rules": [{"id": "r_six", "rule_sql": "l.blk = r.blk"}]}
+    )
+    assert r_six.status_code == 200
+    assert r_six.json()["results"][0]["skew_estimate"] == pytest.approx(0.1667)
+    with temp_project_store.get_sqlite_session() as sess:
+        from sqlalchemy import select
+
+        rows_bc = list(sess.scalars(select(BlockingCache)))
+        assert any(
+            isinstance(r.largest_block_json, dict) and len(r.largest_block_json.get("blocks", [])) == 5 for r in rows_bc
+        )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
 
     # Second call hits cached skew dict and `if not misses: return cached_skew`
-    r_mix2 = await client.post("/api/v1/blocking/analyse", json={"rules": rules_mix})
+    with patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=AssertionError("must use cache")):
+        r_mix2 = await client.post("/api/v1/blocking/analyse", json={"rules": rules_mix})
     assert r_mix2.status_code == 200
     assert r_mix2.json()["results"] == res1
 
-    # Seed legacy list-format largest_block_json (non-empty and empty) + unexpected non-dict/list + skew failure fallback
+
+@pytest.mark.asyncio
+async def test_blocking_analyse_skew_cache_formats_disabled_and_zero_rows(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover _read_skew_cache legacy/sentinel formats, cache miss continuation, all-disabled rules, and zero-row skew fallback."""
+    from unittest.mock import patch
+
+    from fused_engine.api.routers.blocking import skew_cache_key
+    from fused_engine.blocking import blocking_cache_prefix
+    from fused_engine.schemas import BlockingRule
+    from fused_engine.storage.models import BlockingCache
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR, sn VARCHAR)")
+    con.executemany(
+        "INSERT INTO src_a VALUES (?, ?, ?)",
+        [(i, "A" if i <= 4 else f"F{i}", "X" if i % 2 == 0 else f"S{i}") for i in range(1, 13)],
+    )
+    con.execute(
+        "CREATE TABLE src_b (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_b VALUES (100, 'A', 'X'), (101, 'B', 'Y')"
+    )
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
+
+    # Seed custom sentinel dict, legacy list (overflow >1.0 and 4-decimal 2-item list), dict-without-skew, empty list, and non-dict/list
+    # Patch count_comparisons_with_records so r_uncached has NO BlockingCache row (row is None) BEFORE r_sent
     pfx = blocking_cache_prefix(["src_a", "src_b"], "link_only", 1.0, 42, 14, con=con, store=temp_project_store)
     h_fn = skew_cache_key(BlockingRule(id="r_fn_list", rule_sql="l.fn = r.fn"), pfx)
     h_sn = skew_cache_key(BlockingRule(id="r_sn_empty", rule_sql="l.sn = r.sn"), pfx)
     h_unk = skew_cache_key(BlockingRule(id="r_unk_lb", rule_sql="l.fn = r.fn AND l.sn = r.sn"), pfx)
+    h_dict_no_sk = skew_cache_key(BlockingRule(id="r_dict_nosk", rule_sql="l.fn = r.sn AND l.sn = r.fn"), pfx)
+    h_sent = skew_cache_key(BlockingRule(id="r_sent", rule_sql="l.sn = r.fn"), pfx)
     with temp_project_store.get_sqlite_session() as sess:
         sess.merge(
             BlockingCache(
                 rule_hash=h_fn,
                 input_fingerprint="fp1",
                 est_pairs=1,
-                largest_block_json=[{"block_key": "A", "block_size": 7}],
+                largest_block_json=[{"block_key": "A", "block_size": 99}],
             )
         )
         sess.merge(BlockingCache(rule_hash=h_sn, input_fingerprint="fp2", est_pairs=0, largest_block_json=[]))
         sess.merge(BlockingCache(rule_hash=h_unk, input_fingerprint="fp3", est_pairs=0, largest_block_json="ignored"))
-        sess.commit()
-    r_list = await client.post(
-        "/api/v1/blocking/analyse",
-        json={
-            "rules": [
-                {"id": "r_fn_list", "rule_sql": "l.fn = r.fn"},
-                {"id": "r_sn_empty", "rule_sql": "l.sn = r.sn"},
-                {"id": "r_unk_lb", "rule_sql": "l.fn = r.fn AND l.sn = r.sn"},
-            ]
-        },
-    )
-    assert r_list.status_code == 200
-    assert r_list.json()["results"][0]["skew_estimate"] == pytest.approx(0.5)
-    assert r_list.json()["results"][1]["skew_estimate"] == 0.0
-
-    with patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=RuntimeError("skew boom")):
-        r_sk_err = await client.post(
-            "/api/v1/blocking/analyse", json={"rules": [{"id": "r_sk_err", "rule_sql": "l.fn = r.sn"}]}
+        sess.merge(
+            BlockingCache(rule_hash=h_dict_no_sk, input_fingerprint="fp5", est_pairs=0, largest_block_json={"other": 1})
         )
-        assert r_sk_err.status_code == 200
-        assert r_sk_err.json()["results"][0]["skew_estimate"] == 0.0
+        sess.merge(
+            BlockingCache(
+                rule_hash=h_sent, input_fingerprint="fp4", est_pairs=0, largest_block_json={"skew_estimate": 0.4321}
+            )
+        )
+        sess.commit()
+    with (
+        patch("fused_engine.api.routers.blocking.count_comparisons_with_records", return_value=([], [], {}, 1.0)),
+        patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=10),
+    ):
+        r_list = await client.post(
+            "/api/v1/blocking/analyse",
+            json={
+                "rules": [
+                    {"id": "r_uncached", "rule_sql": "l.fn = r.fn AND l.fn = r.sn"},
+                    {"id": "r_fn_list", "rule_sql": "l.fn = r.fn"},
+                    {"id": "r_sn_empty", "rule_sql": "l.sn = r.sn"},
+                    {"id": "r_unk_lb", "rule_sql": "l.fn = r.fn AND l.sn = r.sn"},
+                    {"id": "r_dict_nosk", "rule_sql": "l.fn = r.sn AND l.sn = r.fn"},
+                    {"id": "r_sent", "rule_sql": "l.sn = r.fn"},
+                ]
+            },
+        )
+    assert r_list.status_code == 200
+    assert r_list.json()["cumulative_pair_count"] == 0
+    assert r_list.json()["results"][0]["pair_count"] == 0
+    assert r_list.json()["results"][1]["skew_estimate"] == 1.0
+    assert r_list.json()["results"][2]["skew_estimate"] == 0.0
+    assert r_list.json()["results"][5]["skew_estimate"] == pytest.approx(0.4321)
+
+    # Legacy 2-element list with 4-decimal rounding (1 / 14 = 0.0714, vs lb[-1] == 2/14)
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.merge(
+            BlockingCache(
+                rule_hash=h_fn,
+                input_fingerprint="fp1",
+                est_pairs=1,
+                largest_block_json=[{"block_key": "A", "block_size": 1}, {"block_key": "B", "block_size": 2}],
+            )
+        )
+        sess.commit()
+    r_frac = await client.post(
+        "/api/v1/blocking/analyse", json={"rules": [{"id": "r_fn_list", "rule_sql": "l.fn = r.fn"}]}
+    )
+    assert r_frac.status_code == 200
+    assert r_frac.json()["results"][0]["skew_estimate"] == pytest.approx(0.0714)
+
+    # Rule 1 fails in detect_block_skew while rule 2 succeeds (`continue` vs `break`) + block_size > denom clamped to 1.0
+    from fused_engine.blocking import BlockSkewResult
+
+    def _skew_first_err_second_huge(*, rule: BlockingRule, **_kw: object) -> list[BlockSkewResult]:
+        if rule.id == "r_fail":
+            raise RuntimeError("skew boom")
+        return [BlockSkewResult(block_key="A", block_size=99)]
+
+    with patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=_skew_first_err_second_huge):
+        r_sk_err = await client.post(
+            "/api/v1/blocking/analyse",
+            json={
+                "rules": [
+                    {"id": "r_fail", "rule_sql": "l.fn = r.sn"},
+                    {"id": "r_huge", "rule_sql": "l.sn = r.sn AND l.fn = r.sn"},
+                ]
+            },
+        )
+    assert r_sk_err.status_code == 200
+    assert r_sk_err.json()["results"][0]["skew_estimate"] == 0.0
+    assert r_sk_err.json()["results"][1]["skew_estimate"] == 1.0
+
+
+@pytest.mark.asyncio
+async def test_blocking_analyse_null_and_zero_row_tables(client: AsyncClient, temp_project_store: ProjectStore) -> None:
+    """Cover empty detect_block_skew result (`if blocks else 0.0`) and 0-row `max(1, tot_raw)` guard."""
+    from unittest.mock import patch
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR); INSERT INTO src_a VALUES (1, NULL), (2, NULL)")
+    con.execute("CREATE TABLE src_b (unique_id INT, fn VARCHAR); INSERT INTO src_b VALUES (10, NULL)")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
+    r_null_blocks = await client.post(
+        "/api/v1/blocking/analyse", json={"rules": [{"id": "r_null", "rule_sql": "l.fn = r.fn"}]}
+    )
+    assert r_null_blocks.status_code == 200
+    assert r_null_blocks.json()["results"][0]["skew_estimate"] == 0.0
+
+    # Fresh empty tables (0 rows -> tot_raw=0) with mocked BlockSkewResult kill LtE_Eq/LtE_Is on 157 & max(1, tot_raw)
+    from fused_engine.blocking import BlockSkewResult
+
+    con.execute(
+        "CREATE TABLE src_empty_a (unique_id INT, fn VARCHAR); CREATE TABLE src_empty_b (unique_id INT, fn VARCHAR)"
+    )
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "empty_a"}, {"name": "empty_b"}],
+            "link_mode": "link_only",
+        }
+    )
+    with (
+        patch("fused_engine.api.routers.blocking.count_comparisons_with_records", return_value=([], [], {}, 1.0)),
+        patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=0),
+        patch(
+            "fused_engine.api.routers.blocking.detect_block_skew",
+            return_value=[BlockSkewResult(block_key="A", block_size=1)],
+        ),
+    ):
+        r_zero_rows = await client.post(
+            "/api/v1/blocking/analyse", json={"rules": [{"id": "r_zero", "rule_sql": "l.fn = r.fn"}]}
+        )
+    assert r_zero_rows.status_code == 200
+    assert r_zero_rows.json()["cumulative_pair_count"] == 0
+    assert r_zero_rows.json()["results"][0]["skew_estimate"] == 1.0
+
+    # Seed legacy BlockingCache on 0-row tables to kill max(1, tot_raw) -> max(0/2, tot_raw) at line 246
+    from fused_engine.api.routers.blocking import skew_cache_key
+    from fused_engine.blocking import blocking_cache_prefix
+    from fused_engine.schemas import BlockingRule
+    from fused_engine.storage.models import BlockingCache
+
+    pfx0 = blocking_cache_prefix(
+        ["src_empty_a", "src_empty_b"], "link_only", 1.0, 42, 0, con=con, store=temp_project_store
+    )
+    h0 = skew_cache_key(BlockingRule(id="r_zcache", rule_sql="l.fn = r.fn"), pfx0)
+    with temp_project_store.get_sqlite_session() as sess:
+        sess.merge(
+            BlockingCache(
+                rule_hash=h0,
+                input_fingerprint="fp0",
+                est_pairs=0,
+                largest_block_json=[{"block_key": "A", "block_size": 1}],
+            )
+        )
+        sess.commit()
+    with (
+        patch("fused_engine.api.routers.blocking.count_comparisons_with_records", return_value=([], [], {}, 1.0)),
+        patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=0),
+    ):
+        r_zero_cached = await client.post(
+            "/api/v1/blocking/analyse", json={"rules": [{"id": "r_zcache", "rule_sql": "l.fn = r.fn"}]}
+        )
+    assert r_zero_cached.status_code == 200
+    assert r_zero_cached.json()["results"][0]["skew_estimate"] == 1.0
 
 
 @pytest.mark.asyncio
 async def test_blocking_analyse_skew_sampling_large_row_cap_and_errors(
     client: AsyncClient, temp_project_store: ProjectStore
 ) -> None:
-    """Cover /blocking/analyse _prepare_skew_tables sampling, large-row _analysis_sample_prop cap, and error guards."""
+    """Cover /blocking/analyse _prepare_skew_tables sampling and _SKEW_SAMPLE_LIMIT=500_000 boundary."""
     from unittest.mock import patch
-
-    from fastapi import HTTPException
-
-    from fused_engine.blocking import ComparisonCountResult
 
     con = temp_project_store.get_duckdb_connection()
     con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR, sn VARCHAR)")
-    con.executemany("INSERT INTO src_a VALUES (?, ?, ?)", [(i, "A" if i <= 4 else f"F{i}", "X") for i in range(1, 13)])
-    con.execute("CREATE TABLE src_b (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_b VALUES (100, 'A', 'X')")
+    con.executemany("INSERT INTO src_a VALUES (?, ?, ?)", [(i, "A" if i <= 9 else f"F{i}", "X") for i in range(1, 13)])
+    con.execute(
+        "CREATE TABLE src_b (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_b VALUES (100, 'A', 'X'), (101, 'A', 'Y')"
+    )
     temp_project_store.write_config(
         {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
     )
 
-    with patch("fused_engine.api.routers.blocking._SKEW_SAMPLE_LIMIT", 5):
+    from fused_engine.sqlutil import drop_rel as real_drop_rel
+
+    with (
+        patch("fused_engine.api.routers.blocking._SKEW_SAMPLE_LIMIT", 5),
+        patch("fused_engine.api.routers.blocking.drop_rel", side_effect=real_drop_rel) as spy_drop_skew,
+    ):
         r_smp_link = await client.post(
             "/api/v1/blocking/analyse", json={"rules": [{"id": "r_smp1", "rule_sql": "l.fn = r.fn"}]}
         )
         assert r_smp_link.status_code == 200
+        # src_a (12->5 rows) + src_b (2->1 row) => denom=6; verify non-zero skew and explicit drop_rel cleanup
+        assert 0.0 < r_smp_link.json()["results"][0]["skew_estimate"] <= 1.0
+        assert any(str(c.args[1]).startswith("_fuse_skew_") for c in spy_drop_skew.call_args_list)
+
         temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only"})
         with patch("fused_engine.api.routers.blocking.resolve_input_tables", return_value={"a": "src_a", "b": "src_b"}):
             r_smp_ded = await client.post(
                 "/api/v1/blocking/analyse", json={"rules": [{"id": "r_smp2", "rule_sql": "l.fn = r.fn"}]}
             )
         assert r_smp_ded.status_code == 200
+        # In dedupe_only, total_rows=12 (src_a only), ns=5, sample_rows=5 -> skew is rounded by denom=5
+        sk_ded = r_smp_ded.json()["results"][0]["skew_estimate"]
+        assert sk_ded in {round(k / 5, 4) for k in range(2, 6)}
 
-    # Large-row _analysis_sample_prop (0.20 and 0.05) + cap when eff_prop < 1.0 + error propagation
+    # Test exact _SKEW_SAMPLE_LIMIT=500_000 boundary (500_000 unsampled vs 500_001 sampled) and ns == t_rows boundary
+    seen_skew_tables: list[dict[str, str]] = []
+
+    def _spy_skew(
+        *, con: object, input_tables: dict[str, str], rule: object, limit: int, link_type: str
+    ) -> list[object]:
+        del con, rule, limit, link_type
+        seen_skew_tables.append(dict(input_tables))
+        return []
+
+    with (
+        patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=_spy_skew),
+        patch("fused_engine.api.routers.blocking.count_comparisons_with_records", return_value=([], [], {}, 1.0)),
+        patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=10),
+    ):
+        temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only"})
+        with patch("fused_engine.api.routers.blocking.count_table_rows", return_value=500_000):
+            await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r_b1", "rule_sql": "l.fn = r.fn"}]})
+        assert seen_skew_tables[-1]["a"] == "src_a"
+
+        with patch("fused_engine.api.routers.blocking.count_table_rows", return_value=500_001):
+            await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r_b2", "rule_sql": "l.fn = r.fn"}]})
+        assert seen_skew_tables[-1]["a"].startswith("_fuse_skew_")
+
+
+@pytest.mark.asyncio
+async def test_blocking_analyse_skew_sample_precision_and_dedupe_targets(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover _prepare_skew_tables rounding precision, t_rows == ns no-sample boundary, and dedupe_only target scoping."""
+    from typing import Any
+    from unittest.mock import patch
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a AS SELECT i AS unique_id, 'A' AS fn, 'X' AS sn FROM range(1, 12) t(i)")
+    con.execute("CREATE TABLE src_b AS SELECT i + 100 AS unique_id, 'A' AS fn, 'X' AS sn FROM range(1, 3) t(i)")
+    seen_skew_counts: list[dict[str, tuple[str, int]]] = []
+
+    def _spy_skew_counts(*, con: Any, input_tables: dict[str, str], **_kw: object) -> list[object]:
+        seen_skew_counts.append(
+            {k: (t, int(con.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0])) for k, t in input_tables.items()}
+        )
+        return []
+
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
+    with (
+        patch("fused_engine.api.routers.blocking._SKEW_SAMPLE_LIMIT", 7),
+        patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=_spy_skew_counts),
+    ):
+        await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r_ns1", "rule_sql": "l.fn = r.fn"}]})
+        assert seen_skew_counts[-1]["a"][1] == 6
+        assert seen_skew_counts[-1]["b"][1] == 1
+
+    # limit=3 on 20 + 2 rows -> 3*2/22=0.27 -> round=0, max(1,0)=1 kills max(0/2, ...); 2+1 with limit=2 kills t_rows > ns vs >=
+    con.execute("CREATE TABLE src_m_a AS SELECT i AS unique_id, 'A' AS fn FROM range(1, 21) t(i)")
+    con.execute("CREATE TABLE src_m_b AS SELECT i + 100 AS unique_id, 'A' AS fn FROM range(1, 3) t(i)")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "m_a"}, {"name": "m_b"}], "link_mode": "link_only"}
+    )
+    with (
+        patch("fused_engine.api.routers.blocking._SKEW_SAMPLE_LIMIT", 3),
+        patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=_spy_skew_counts),
+    ):
+        await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r_min1", "rule_sql": "l.fn = r.fn"}]})
+        assert seen_skew_counts[-1]["m_b"][1] == 1
+
+    # When total_rows=3 > limit=2, t_rows=1 == ns=round(2*1/3)=1 so eq_b must NOT be sampled (kills > vs >=)
+    con.execute("CREATE TABLE src_eq_a AS SELECT i AS unique_id, 'A' AS fn, 'X' AS sn FROM range(1, 3) t(i)")
+    con.execute("CREATE TABLE src_eq_b AS SELECT i + 100 AS unique_id, 'A' AS fn, 'X' AS sn FROM range(1, 2) t(i)")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "eq_a"}, {"name": "eq_b"}], "link_mode": "link_only"}
+    )
+    with (
+        patch("fused_engine.api.routers.blocking._SKEW_SAMPLE_LIMIT", 2),
+        patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=_spy_skew_counts),
+    ):
+        await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r_ns_eq", "rule_sql": "l.fn = r.fn"}]})
+        assert seen_skew_counts[-1]["eq_a"][0].startswith("_fuse_skew_")
+        assert seen_skew_counts[-1]["eq_b"] == ("src_eq_b", 1)
+
+    # dedupe_only with 3 tables: continue vs break on non-target ded_b must keep ded_c in skew_tables
+    con.execute("CREATE TABLE src_ded_a AS SELECT i AS unique_id, 'A' AS fn, 'X' AS sn FROM range(1, 9) t(i)")
+    con.execute("CREATE TABLE src_ded_b AS SELECT i + 100 AS unique_id, 'A' AS fn, 'X' AS sn FROM range(1, 9) t(i)")
+    con.execute("CREATE TABLE src_ded_c AS SELECT i + 200 AS unique_id, 'A' AS fn, 'X' AS sn FROM range(1, 9) t(i)")
+    temp_project_store.write_config({**temp_project_store.read_config(), "link_mode": "dedupe_only"})
+    with (
+        patch("fused_engine.api.routers.blocking._SKEW_SAMPLE_LIMIT", 9),
+        patch(
+            "fused_engine.api.routers.blocking.resolve_input_tables",
+            return_value={"ded_a": "src_ded_a", "ded_b": "src_ded_b", "ded_c": "src_ded_c"},
+        ),
+        patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=_spy_skew_counts),
+    ):
+        await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r_ded_tgt", "rule_sql": "l.fn = r.fn"}]})
+        assert set(seen_skew_counts[-1]) == {"ded_a", "ded_b", "ded_c"}
+        assert seen_skew_counts[-1]["ded_a"] == ("src_ded_a", 8)
+
+    with (
+        patch("fused_engine.api.routers.blocking._SKEW_SAMPLE_LIMIT", 4),
+        patch(
+            "fused_engine.api.routers.blocking.resolve_input_tables",
+            return_value={"ded_a": "src_ded_a", "ded_b": "src_ded_b", "ded_c": "src_ded_c"},
+        ),
+        patch("fused_engine.api.routers.blocking.detect_block_skew", side_effect=_spy_skew_counts),
+    ):
+        await client.post("/api/v1/blocking/analyse", json={"rules": [{"id": "r_ded_cont", "rule_sql": "l.sn = r.sn"}]})
+        assert set(seen_skew_counts[-1]) == {"ded_a", "ded_b", "ded_c"}
+        assert seen_skew_counts[-1]["ded_a"][0].startswith("_fuse_skew_")
+        assert seen_skew_counts[-1]["ded_a"][1] == 4
+        assert seen_skew_counts[-1]["ded_b"] == ("src_ded_b", 8)
+
+
+@pytest.mark.asyncio
+async def test_blocking_analyse_sample_proportion_and_cap(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover _analysis_sample_prop boundaries (100k, 100k+1, 1M, 1M+1) and total_possible_pairs cap."""
+    from unittest.mock import patch
+
+    from fused_engine.blocking import ComparisonCountResult
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR); INSERT INTO src_a VALUES (1, 'A')")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}], "link_mode": "dedupe_only"}
+    )
+
+    # _analysis_sample_prop boundaries (100_000->1.0, 100_001->0.20, 1_000_000->0.20, 1_000_001->0.05) + cap vs no-cap
     fake_cnt = [
         ComparisonCountResult(rule_id="r_cap", rule_sql="l.fn = r.fn", pair_count=999, cumulative_pair_count=999)
     ]
-    for fake_rows in (200_000, 2_000_000):
+    for fake_rows, exp_prop, eff_prop, exp_out in (
+        (100_000, 1.0, 1.0, 999),
+        (100_001, 0.20, 0.2, 50),
+        (1_000_000, 0.20, 0.2, 50),
+        (1_000_001, 0.05, 0.05, 50),
+    ):
         with (
             patch("fused_engine.api.routers.blocking.count_table_rows", return_value=fake_rows),
             patch(
-                "fused_engine.api.routers.blocking.count_comparisons_with_records", return_value=(fake_cnt, [], {}, 0.2)
-            ),
+                "fused_engine.api.routers.blocking.count_comparisons_with_records",
+                return_value=(fake_cnt, [], {}, eff_prop),
+            ) as mock_cnt,
             patch("fused_engine.api.routers.blocking.compute_total_possible_pairs", return_value=50),
             patch("fused_engine.api.routers.blocking._compute_rule_skews", return_value={}),
         ):
@@ -686,8 +1195,189 @@ async def test_blocking_analyse_skew_sampling_large_row_cap_and_errors(
                 "/api/v1/blocking/analyse", json={"rules": [{"id": "r_cap", "rule_sql": "l.fn = r.fn"}]}
             )
             assert r_cap.status_code == 200
-            assert r_cap.json()["cumulative_pair_count"] == 50
-            assert r_cap.json()["results"][0]["pair_count"] == 50
+            assert mock_cnt.call_args.kwargs["record_sample_proportion"] == pytest.approx(exp_prop)
+            assert r_cap.json()["cumulative_pair_count"] == exp_out
+            assert r_cap.json()["results"][0]["pair_count"] == exp_out
+            assert r_cap.json()["results"][0]["skew_estimate"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_blocking_analyse_or_union_exact_boundary_and_mismatch_ids(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover _compute_or_union_counts len(cnt_res)==len(branches), mismatching rule_id fallback, and first_enabled=False."""
+    from unittest.mock import patch
+
+    from fused_engine.blocking import ComparisonCountResult
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_a VALUES (1, 'A', 'X')")
+    con.execute("CREATE TABLE src_b (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_b VALUES (2, 'A', 'X')")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
+    # Exact len(cnt_res) == len(branches) == 2 skips count_or_rule_union
+    with (
+        patch(
+            "fused_engine.api.routers.blocking.count_comparisons_with_records",
+            return_value=(
+                [
+                    ComparisonCountResult(rule_id="r_eq_1", rule_sql="s1", pair_count=1, cumulative_pair_count=1),
+                    ComparisonCountResult(rule_id="r_eq_2", rule_sql="s2", pair_count=2, cumulative_pair_count=3),
+                ],
+                [],
+                {},
+                1.0,
+            ),
+        ),
+        patch("fused_engine.api.routers.blocking.count_or_rule_union", return_value=99) as mock_eq,
+        patch("fused_engine.api.routers.blocking._compute_rule_skews", return_value={}),
+    ):
+        r_eq = await client.post(
+            "/api/v1/blocking/analyse", json={"rules": [{"id": "r_eq", "rule_sql": "l.fn = r.fn OR l.sn = r.sn"}]}
+        )
+        assert r_eq.status_code == 200
+        assert mock_eq.call_count == 0
+        assert r_eq.json()["results"][0]["pair_count"] == 3
+
+    # Mismatching rule_ids ('aaa_1' <= 'r_mis_1' and 'zzz_1' >= 'r_mis_1') kill both Eq_LtE#0 and Eq_GtE#0
+    for bad_prefix in ("aaa", "zzz"):
+        with (
+            patch(
+                "fused_engine.api.routers.blocking.count_comparisons_with_records",
+                return_value=(
+                    [
+                        ComparisonCountResult(
+                            rule_id=f"{bad_prefix}_1", rule_sql="s1", pair_count=1, cumulative_pair_count=1
+                        ),
+                        ComparisonCountResult(
+                            rule_id=f"{bad_prefix}_2", rule_sql="s2", pair_count=2, cumulative_pair_count=3
+                        ),
+                    ],
+                    [],
+                    {},
+                    1.0,
+                ),
+            ),
+            patch("fused_engine.api.routers.blocking.count_or_rule_union", return_value=9) as mock_mis,
+            patch("fused_engine.api.routers.blocking._compute_rule_skews", return_value={}),
+        ):
+            r_mis = await client.post(
+                "/api/v1/blocking/analyse", json={"rules": [{"id": "r_mis", "rule_sql": "l.fn = r.fn OR l.sn = r.sn"}]}
+            )
+            assert r_mis.status_code == 200
+            assert mock_mis.call_count == 1
+            assert r_mis.json()["results"][0]["pair_count"] == 9
+
+    # First enabled is 1-branch, second is 2-branch OR whose branch IDs happen to match cnt_res[:2]: first_enabled=False must still call count_or_rule_union
+    with (
+        patch(
+            "fused_engine.api.routers.blocking.count_comparisons_with_records",
+            return_value=(
+                [
+                    ComparisonCountResult(rule_id="r_or2_1", rule_sql="s1", pair_count=1, cumulative_pair_count=1),
+                    ComparisonCountResult(rule_id="r_or2_2", rule_sql="s2", pair_count=2, cumulative_pair_count=3),
+                ],
+                [],
+                {},
+                1.0,
+            ),
+        ),
+        patch("fused_engine.api.routers.blocking.count_or_rule_union", return_value=7) as mock_fe,
+        patch("fused_engine.api.routers.blocking._compute_rule_skews", return_value={}),
+    ):
+        r_fe = await client.post(
+            "/api/v1/blocking/analyse",
+            json={
+                "rules": [
+                    {"id": "r_one", "rule_sql": "l.fn = r.fn"},
+                    {"id": "r_or2", "rule_sql": "l.fn = r.fn OR l.sn = r.sn"},
+                ]
+            },
+        )
+        assert r_fe.status_code == 200
+        assert mock_fe.call_count == 1
+        assert r_fe.json()["results"][1]["pair_count"] == 7
+
+
+@pytest.mark.asyncio
+async def test_blocking_analyse_or_union_fast_path_and_error_guards(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover _compute_or_union_counts fast-path vs fallback, counts_by_sql fallback, and 422/HTTPException propagation."""
+    from unittest.mock import patch
+
+    from fastapi import HTTPException
+
+    from fused_engine.blocking import ComparisonCountResult
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE TABLE src_a (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_a VALUES (1, 'A', 'X')")
+    con.execute("CREATE TABLE src_b (unique_id INT, fn VARCHAR, sn VARCHAR); INSERT INTO src_b VALUES (2, 'A', 'X')")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "a"}, {"name": "b"}], "link_mode": "link_only"}
+    )
+    three_or_cnt = [
+        ComparisonCountResult(rule_id="r_or3_1", rule_sql="s1", pair_count=2, cumulative_pair_count=2),
+        ComparisonCountResult(rule_id="r_or3_2", rule_sql="s2", pair_count=3, cumulative_pair_count=4),
+        ComparisonCountResult(rule_id="r_or3_3", rule_sql="s3", pair_count=5, cumulative_pair_count=7),
+        ComparisonCountResult(rule_id="r_or_next_1", rule_sql="s4", pair_count=1, cumulative_pair_count=8),
+        ComparisonCountResult(rule_id="r_or_next_2", rule_sql="s5", pair_count=1, cumulative_pair_count=9),
+    ]
+    with (
+        patch(
+            "fused_engine.api.routers.blocking.count_comparisons_with_records", return_value=(three_or_cnt, [], {}, 1.0)
+        ),
+        patch("fused_engine.api.routers.blocking.count_or_rule_union", return_value=11) as mock_union,
+        patch("fused_engine.api.routers.blocking._compute_rule_skews", return_value={}),
+    ):
+        r_or3 = await client.post(
+            "/api/v1/blocking/analyse",
+            json={
+                "rules": [
+                    {"id": "r_dis", "rule_sql": "l.fn = r.fn", "enabled": False},
+                    {"id": "r_or3", "rule_sql": "l.fn = r.fn OR l.sn = r.sn OR l.fn = r.sn"},
+                    {"id": "r_or_next", "rule_sql": "l.fn = r.fn OR l.sn = r.sn"},
+                ]
+            },
+        )
+        assert r_or3.status_code == 200
+        assert mock_union.call_count == 1
+        assert [x["pair_count"] for x in r_or3.json()["results"]] == [0, 7, 11]
+        assert r_or3.json()["cumulative_pair_count"] == 9
+
+    # Test when first enabled rule is 1-branch, second OR rule cannot reuse fast-path and calls count_or_rule_union
+    with (
+        patch(
+            "fused_engine.api.routers.blocking.count_comparisons_with_records",
+            return_value=(
+                [
+                    ComparisonCountResult(
+                        rule_id="other_id", rule_sql="l.fn = r.fn", pair_count=4, cumulative_pair_count=4
+                    ),
+                    ComparisonCountResult(rule_id="r_or2_1", rule_sql="x1", pair_count=2, cumulative_pair_count=5),
+                    ComparisonCountResult(rule_id="r_or2_2", rule_sql="x2", pair_count=3, cumulative_pair_count=8),
+                ],
+                [],
+                {},
+                1.0,
+            ),
+        ),
+        patch("fused_engine.api.routers.blocking.count_or_rule_union", return_value=6) as mock_union2,
+        patch("fused_engine.api.routers.blocking._compute_rule_skews", return_value={}),
+    ):
+        r_sql_fb = await client.post(
+            "/api/v1/blocking/analyse",
+            json={
+                "rules": [
+                    {"id": "r_sql_match", "rule_sql": "l.fn = r.fn"},
+                    {"id": "r_or2", "rule_sql": "l.fn = r.fn OR l.sn = r.sn"},
+                ]
+            },
+        )
+        assert r_sql_fb.status_code == 200
+        assert mock_union2.call_count == 1
+        assert [x["pair_count"] for x in r_sql_fb.json()["results"]] == [4, 6]
 
     with patch(
         "fused_engine.api.routers.blocking.count_comparisons_with_records", side_effect=RuntimeError("ana-boom")
@@ -723,7 +1413,7 @@ async def test_metablocking_preview_no_columns_and_unexpected_error(
     )
     r_none = await client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True})
     assert r_none.status_code == 200
-    assert (r_none.json()["raw_pairs"], r_none.json()["kept_pairs"]) == (0, 0)
+    assert (r_none.json()["raw_pairs"], r_none.json()["kept_pairs"], r_none.json()["edge_reduction_pct"]) == (0, 0, 0.0)
 
     with patch("fused_engine.api.routers.blocking._compute_mb_preview", side_effect=RuntimeError("mb-boom")):
         r_err = await client.post("/api/v1/blocking/metablocking/preview", json={"enabled": True})

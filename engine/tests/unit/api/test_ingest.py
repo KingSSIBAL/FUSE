@@ -1063,3 +1063,88 @@ async def test_mapping_validates_uid_when_parquet_only_has_row_or_lacks_uid_col(
         )
     assert r_no_meta.status_code == 200
     assert r_no_meta.json()["truth_col"] == "pq_truth"
+
+
+@pytest.mark.asyncio
+async def test_preview_source_query_bounds_mapping_cache_and_staleness_noop(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover GET /sources/{name}/preview Query bounds/defaults, __a != __row mapping, mapping cache loop, and pending truth-col no-op."""
+    from fused_engine.schemas import SourcePreviewResponse
+
+    con = temp_project_store.get_duckdb_connection()
+    con.execute("CREATE OR REPLACE VIEW src_bnd AS SELECT 1 AS __row, 'u1' AS uid, 'c1' AS cluster, 'v' AS a")
+    temp_project_store.write_config(
+        {**temp_project_store.read_config(), "sources": [{"name": "bnd", "columns": ["uid", "cluster", "a"]}]}
+    )
+
+    stub_prev = SourcePreviewResponse(name="bnd", columns=["uid"], rows=[], total_rows=0)
+    with patch("fused_engine.api.routers.ingest.get_source_preview", return_value=stub_prev) as mock_prev:
+        assert (await client.get("/api/v1/sources/bnd/preview")).status_code == 200
+        assert mock_prev.call_args.kwargs["limit"] == 50
+        assert mock_prev.call_args.kwargs["offset"] == 0
+        for q_ok in ("limit=1&offset=0", "limit=1000&offset=2147483647"):
+            assert (await client.get(f"/api/v1/sources/bnd/preview?{q_ok}")).status_code == 200
+        for q_bad in ("limit=0", "limit=1001", "offset=-1", "offset=2147483648"):
+            assert (await client.get(f"/api/v1/sources/bnd/preview?{q_bad}")).status_code == 422
+
+    # Mapping target '__a' ('__a' <= '__row' is True) must NOT trigger __row rejection; sole non-parquet source still invalidates caches
+    with patch("fused_engine.api.routers.ingest.invalidate_cache_sync") as mock_inv:
+        r_map = await client.put("/api/v1/sources/mapping", json={"source_name": "bnd", "mapping": {"a": "__a"}})
+        assert r_map.status_code == 200
+        for ns in ("profile", "tables", "charts", "comparisons"):
+            mock_inv.assert_any_call(ns)
+
+    # Pending dashboard/review stages must NOT trigger _utc_now / meta write in _mark_evaluation_stages_stale (changed = False)
+    with patch("fused_engine.api.routers.ingest._utc_now") as mock_now:
+        r_tc = await client.put("/api/v1/sources/truth-column", json={"source_name": "bnd", "truth_col": "cluster"})
+    assert r_tc.status_code == 200
+    assert mock_now.call_count == 0
+    assert temp_project_store.get_stage_state()["dashboard"]["status"] != "stale"
+
+
+@pytest.mark.asyncio
+async def test_mapping_uid_validation_parquet_vs_stale_view_fallbacks(
+    client: AsyncClient, temp_project_store: ProjectStore
+) -> None:
+    """Cover _validate_parquet_uid False/True paths with duplicate-UID views, uppercase ID ('I'<'_'), and valid parquet precedence."""
+    eff_dir = temp_project_store.sources_dir
+    eff_dir.mkdir(parents=True, exist_ok=True)
+    pq.write_table(pa.table({"__row": [1, 2]}), eff_dir / "row_only_dup.parquet")
+    pq.write_table(pa.table({"other_col": ["a", "b"]}), eff_dir / "missing_uid_dup.parquet")
+    pq.write_table(pa.table({"ID": ["dup", "dup"], "x": ["1", "2"]}), eff_dir / "upper_dup.parquet")
+    pq.write_table(pa.table({"uid": ["u1", "u2"], "x": ["1", "2"]}), eff_dir / "good_pq.parquet")
+
+    con = temp_project_store.get_duckdb_connection()
+    for view_name in ("src_no_pq_dup", "src_row_only_dup", "src_missing_uid_dup", "src_good_pq"):
+        con.execute(
+            f"CREATE OR REPLACE VIEW \"{view_name}\" AS SELECT 1 AS __row, 'dup' AS uid, '1' AS x UNION ALL SELECT 2, 'dup', '2'"
+        )
+
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [
+                {"name": "no_pq_dup", "unique_id_col": "uid", "columns": ["uid", "x"]},
+                {"name": "row_only_dup", "unique_id_col": "uid", "columns": ["uid", "x"]},
+                {"name": "missing_uid_dup", "unique_id_col": "uid", "columns": ["uid", "x"]},
+                {"name": "upper_dup", "unique_id_col": "ID", "columns": ["ID", "x"]},
+                {"name": "good_pq", "unique_id_col": "uid", "columns": ["uid", "x"]},
+            ],
+        }
+    )
+
+    for bad_src in ("no_pq_dup", "row_only_dup", "missing_uid_dup", "upper_dup"):
+        r_dup = await client.put("/api/v1/sources/mapping", json={"source_name": bad_src, "mapping": {"x": "canon_x"}})
+        assert r_dup.status_code == 422
+        assert r_dup.json()["code"] == "DUPLICATE_UNIQUE_ID"
+
+    # Valid parquet takes precedence over stale duplicate src_good_pq view (kills line 176 AddNot/IsNot_Is and 166 True->False)
+    temp_project_store.write_config(
+        {
+            **temp_project_store.read_config(),
+            "sources": [{"name": "good_pq", "unique_id_col": "uid", "columns": ["uid", "x"]}],
+        }
+    )
+    r_good = await client.put("/api/v1/sources/mapping", json={"source_name": "good_pq", "mapping": {"x": "canon_x"}})
+    assert r_good.status_code == 200
