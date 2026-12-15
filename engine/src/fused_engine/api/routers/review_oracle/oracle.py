@@ -45,6 +45,8 @@ if TYPE_CHECKING:
     from fused_engine.api.deps import DuckCon
     from fused_engine.storage.store import ProjectStore
 
+    type _TruthEntry = tuple[str, str | None]
+
 
 def _find_truth_column(
     con: DuckCon,
@@ -221,9 +223,7 @@ def _fetch_truth_rows_for_uids(
             entry = (src_name, str(cid_val) if cid_val is not None else None)
             u_s = str(uid_val)
             raw_uids.add(u_s)
-            truth_by_uid[u_s] = truth_by_uid[f"{src_name}:{u_s}"] = entry
-            if cs != src_name:
-                truth_by_uid[f"{cs}:{u_s}"] = entry
+            truth_by_uid[u_s] = entry
             truth_by_src_uid[(src_name, u_s)] = entry
             for s_key in (cs, f"src_{cs}", f"norm_{cs}"):
                 truth_by_src_uid.setdefault((s_key, u_s), entry)
@@ -291,9 +291,9 @@ def _normalize_pair_source(src: str, default_src: str, *, single_source: bool) -
 @dataclass(frozen=True, slots=True)
 class _RoundOracleLookup:
     pairs_to_label: list[tuple[str, str, str, str]]
-    truth_by_uid: dict[str, tuple[str, str | None]]
-    truth_by_src_uid: dict[tuple[str, str], tuple[str, str | None]]
-    truth_by_src_uid_ci: dict[tuple[str, str], tuple[str, str | None]]
+    truth_by_uid: dict[str, _TruthEntry]
+    truth_by_src_uid: dict[tuple[str, str], _TruthEntry]
+    truth_by_src_uid_ci: dict[tuple[str, str], _TruthEntry]
     default_src: str
     single_source: bool
 
