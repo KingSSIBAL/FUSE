@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "git_commit": "5b0930b7efa6e5544e5cec43f53814d5510865af",
+  "git_commit": "7ea9b03e51a89c8f05a0c0b781b5aeff24273570",
   "source_sha256": {
     "engine/src/fused_engine/api/routers/dashboard_stats/__init__.py": "ac1d1ef4a64193fd36eac9fa737bf4db7efea7dfef53f7ee57a8346a226db954",
     "engine/src/fused_engine/api/routers/dashboard_stats/survey_ci.py": "ce957407b8d6614d9b302c033b5469840424b25ba812408fdf0637666941b117",
@@ -11,8 +11,8 @@
     "engine/src/fused_engine/export/imputation.py": "0d926c1ac08018ce6868426daf9d30981221f79e9a24dd251db2bb275345f6f7",
     "engine/src/fused_engine/review/calibration.py": "6edb84a28d4e0c9197de295130287f16fd1593831a62ad0ce65d7bbaf8476c0e",
     "engine/src/fused_engine/review/oasis.py": "711656445b077103e0a0d2c3495d18b7e738ec04a93ade94fdc97715ef57e7f2",
-    "engine/src/fused_engine/splink_layer/cluster/sbl.py": "a3871d3da464fee618edfd6e5beb066b6f350832c49de81b3f670c1455bb6ab1",
-    "engine/src/fused_engine/splink_layer/cluster/sbl_prep.py": "2c209eb462f56f47fb93f687db5880a8da5e7c058fdfaed9b66faa4fd166fc72",
+    "engine/src/fused_engine/splink_layer/cluster/sbl.py": "8b99c02d937e73da38212fe70059a7c71bc736c1201aa890280be3d3772e5102",
+    "engine/src/fused_engine/splink_layer/cluster/sbl_prep.py": "cc439db74cdfd09de55dbfb0ffbacab40e9ef48bbfd28816705f6cf33750c450",
     "engine/src/fused_engine/splink_layer/em/estimation.py": "98d46bc8047e29d9035d12af24fa043bd4239f9f73ea2130d391504dc43f37a1",
     "engine/src/fused_engine/splink_layer/em/probabilities.py": "15153a1bfc32c84808592a92bbc93aa72731a7b114a40e36ab425987932b4bb9",
     "engine/src/fused_engine/splink_layer/evaluation/truth_space.py": "1743efaf2f920ffe6853a098db82975d03cfc492c5c4284af6588679bb7586d2",
@@ -22,7 +22,7 @@
     "tools/formal_checks/pillar3_sympy.py": "8223351986ef80e397d20e126183e3a721df0995c456e99bceee1e5d783bbdc6",
     "tools/formal_checks/pillar4_oracles.py": "8c2aa66514a271806ceb5a56a7ba57258f885831892b6220793ab94fb06bdeb7"
   },
-  "generated_at_utc": "2026-12-14T19:12:37.009102+00:00",
+  "generated_at_utc": "2026-12-15T03:10:05.311858+00:00",
   "oracle_versions": {
     "z3": "5.5.0",
     "scipy": "1.18.1",
@@ -30,7 +30,7 @@
     "sympy": "1.14.0",
     "networkx": "3.7"
   },
-  "elapsed_seconds": 23.529,
+  "elapsed_seconds": 53.127,
   "checks_passed": 21,
   "checks_total": 21,
   "all_passed": true,
@@ -92,7 +92,7 @@
       },
       "checks_passed": 4,
       "checks_total": 4,
-      "elapsed_seconds": 4.196
+      "elapsed_seconds": 7.674
     },
     "pillar_2_exact_enumeration_minimax": {
       "passed": true,
@@ -199,7 +199,7 @@
       },
       "checks_passed": 5,
       "checks_total": 5,
-      "elapsed_seconds": 16.61
+      "elapsed_seconds": 39.868
     },
     "pillar_3_sympy_algebraic_kkt": {
       "passed": true,
@@ -260,7 +260,7 @@
       },
       "checks_passed": 5,
       "checks_total": 5,
-      "elapsed_seconds": 1.057
+      "elapsed_seconds": 3.221
     },
     "pillar_4_independent_library_oracles": {
       "passed": true,
@@ -330,7 +330,7 @@
       },
       "checks_passed": 7,
       "checks_total": 7,
-      "elapsed_seconds": 1.629
+      "elapsed_seconds": 2.244
     }
   }
 }
