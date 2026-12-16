@@ -918,12 +918,27 @@ jobs:
             }
             $edgeDriverDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
           }
-          if (-not (Get-Command gsudo -ErrorAction SilentlyContinue) -and -not (Test-Path "C:\Program Files\gsudo\Current\gsudo.exe" -PathType Leaf)) {
-            choco install gsudo -y --no-progress
-            if ($LASTEXITCODE -ne 0) { throw "choco install gsudo failed" }
+          $gsudoPaths = @(
+            "C:\Program Files\gsudo\Current\gsudo.exe",
+            "C:\tools\gsudo\Current\gsudo.exe",
+            "C:\ProgramData\chocolatey\bin\gsudo.exe",
+            "C:\ProgramData\chocolatey\lib\gsudo\bin\gsudo.exe"
+          )
+          $hasGsudo = (Get-Command gsudo -ErrorAction SilentlyContinue) -or ($gsudoPaths | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1)
+          if (-not $hasGsudo) {
+            if (Get-Command winget -ErrorAction SilentlyContinue) {
+              winget install --id gerardog.gsudo --exact --source winget --installer-type wix --silent --accept-package-agreements --accept-source-agreements
+            }
+            $hasGsudo = (Get-Command gsudo -ErrorAction SilentlyContinue) -or ($gsudoPaths | Where-Object { Test-Path $_ -PathType Leaf } | Select-Object -First 1)
+            if (-not $hasGsudo) {
+              choco install gsudo -y --no-progress
+              if ($LASTEXITCODE -ne 0) { throw "Failed to install gsudo via winget or choco" }
+            }
           }
-          if (Test-Path "C:\Program Files\gsudo\Current" -PathType Container) {
-            "C:\Program Files\gsudo\Current" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          foreach ($dir in @("C:\Program Files\gsudo\Current", "C:\tools\gsudo\Current", "C:\ProgramData\chocolatey\bin", "C:\ProgramData\chocolatey\lib\gsudo\bin")) {
+            if (Test-Path $dir -PathType Container) {
+              $dir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            }
           }
           if (-not (Test-Path "$HOME/.cargo/bin/tauri-driver.exe" -PathType Leaf)) {
             cargo install tauri-driver --locked --version 2.1.0

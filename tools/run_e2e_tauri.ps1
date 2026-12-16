@@ -23,16 +23,19 @@ $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 
 $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
 if ($IsAdmin -and -not $DeElevated) {
-    $GsudoCmd = Get-Command gsudo.exe -ErrorAction SilentlyContinue
-    $GsudoPath = if ($GsudoCmd -and $GsudoCmd.Source) {
-        $GsudoCmd.Source
-    } elseif (Test-Path -LiteralPath "C:\Program Files\gsudo\Current\gsudo.exe" -PathType Leaf) {
-        "C:\Program Files\gsudo\Current\gsudo.exe"
-    } else {
-        $null
-    }
+    $GsudoCmd = Get-Command gsudo -ErrorAction SilentlyContinue
+    $GsudoCandidates = @(
+        $(if ($GsudoCmd -and $GsudoCmd.Source) { $GsudoCmd.Source }),
+        "C:\Program Files\gsudo\Current\gsudo.exe",
+        "C:\tools\gsudo\Current\gsudo.exe",
+        "C:\ProgramData\chocolatey\bin\gsudo.exe",
+        "C:\ProgramData\chocolatey\lib\gsudo\bin\gsudo.exe"
+    )
+    $GsudoPath = $GsudoCandidates |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) -and (Test-Path -LiteralPath $_ -PathType Leaf) } |
+        Select-Object -First 1
     if ($GsudoPath) {
-        Write-Host "Re-launching run_e2e_tauri.ps1 at Medium integrity via gsudo (WebView2 150+ CDP requirement)..."
+        Write-Host "Re-launching run_e2e_tauri.ps1 at Medium integrity via gsudo ($GsudoPath)..."
         $PwshExe = (Get-Process -Id $PID).Path
         $ChildArgs = @("-NoLogo", "-NoProfile", "-File", $PSCommandPath, "-DriverPort", "$DriverPort", "-DeElevated")
         if (-not [string]::IsNullOrWhiteSpace($ExePath)) { $ChildArgs += @("-ExePath", $ExePath) }
@@ -41,7 +44,11 @@ if ($IsAdmin -and -not $DeElevated) {
         & $GsudoPath --integrity Medium $PwshExe @ChildArgs
         exit $LASTEXITCODE
     }
-    Write-Warning "Running elevated without gsudo; WebView2 Runtime 150+ ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS when elevated, so tauri-driver /session may time out."
+    $Msg = "Running elevated without gsudo; WebView2 Runtime 150+ ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS when elevated, so tauri-driver /session will time out."
+    if ($RequireDriver) {
+        throw $Msg
+    }
+    Write-Warning $Msg
 }
 
 function Resolve-BinaryPath([string]$ExeName, [string[]]$ExtraDirs) {
