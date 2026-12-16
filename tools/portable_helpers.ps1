@@ -283,7 +283,16 @@ function Invoke-DesktopJobObjectSmokeTest([string]$StagedExe, [string]$StageDir)
             [void]$AppProc.WaitForExit(100)
         }
         if ($ChildPyProcs.Count -lt 1) {
-            throw "Staged FUSE.exe did not spawn child python.exe sidecar under Job Object within 20s"
+            $ErrLogPath = Join-Path $AppSmokeLogs "startup_error.log"
+            $PanicLogPath = Join-Path $AppSmokeLogs "rust_panic.log"
+            $TraceLogPath = Join-Path $AppSmokeLogs "boot_trace.log"
+            $ErrLog = if (Test-Path -LiteralPath $ErrLogPath) { Get-Content -LiteralPath $ErrLogPath -Raw } else { "<none>" }
+            $PanicLog = if (Test-Path -LiteralPath $PanicLogPath) { Get-Content -LiteralPath $PanicLogPath -Raw } else { "<none>" }
+            $TraceLog = if (Test-Path -LiteralPath $TraceLogPath) { Get-Content -LiteralPath $TraceLogPath -Raw } else { "<none>" }
+            $ExpectedPrefix = Get-NormalizedDirPrefix -RootDir $StageDir
+            $LivePy = @(Get-Process -Name "python" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id):$($_.Path)" }) -join '; '
+            $LogList = @(Get-ChildItem -LiteralPath $AppSmokeLogs -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '
+            throw "Staged FUSE.exe (PID=$($AppProc.Id), HasExited=$($AppProc.HasExited)) did not spawn child python.exe sidecar under Job Object within 20s. expected_prefix=$ExpectedPrefix live_python=[$LivePy] logs=[$LogList] boot_trace=$TraceLog startup_error.log=$ErrLog rust_panic.log=$PanicLog"
         }
         if (Test-Path (Join-Path $AppSmokeLogs "rust_panic.log")) {
             throw "Staged FUSE.exe recorded a panic in rust_panic.log during startup"
