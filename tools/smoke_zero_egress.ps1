@@ -111,6 +111,7 @@ function Test-IsLoopbackOrUnspecifiedAddress([string]$Address) {
     }
     $parsed = $null
     if ([System.Net.IPAddress]::TryParse($clean, [ref]$parsed)) {
+        if ($parsed.IsIPv4MappedToIPv6) { $parsed = $parsed.MapToIPv4() }
         if ([System.Net.IPAddress]::IsLoopback($parsed)) { return $true }
         if ($parsed.Equals([System.Net.IPAddress]::Any) -or $parsed.Equals([System.Net.IPAddress]::IPv6Any)) {
             return $true
@@ -146,8 +147,10 @@ function Assert-ZeroEgressAuditLogs {
         $xml = $null
         try { $xml = [xml]$ev.ToXml() } catch { continue }
         $dataMap = @{}
-        foreach ($node in @($xml.Event.EventData.Data)) {
-            if ($node.Name) { $dataMap[[string]$node.Name] = [string]$node.'#text' }
+        foreach ($node in @($xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data']"))) {
+            if ($null -eq $node) { continue }
+            $attrName = $node.GetAttribute("Name")
+            if ($attrName) { $dataMap[$attrName] = [string]$node.InnerText }
         }
         $evPid = 0
         $pidMatched = ($dataMap.ContainsKey("ProcessId") -and [int]::TryParse($dataMap["ProcessId"], [ref]$evPid) -and $pidSet.Contains($evPid))
@@ -189,12 +192,13 @@ function Assert-ZeroEgressAuditLogs {
             $evPid = if ($null -ne $ev.ProcessId) { [int]$ev.ProcessId } else { 0 }
             $xml = $null
             try { $xml = [xml]$ev.ToXml() } catch { continue }
-            $dataNodes = @($xml.Event.EventData.Data)
+            $dataNodes = @($xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data']"))
             $pidMatched = $pidSet.Contains($evPid)
             if (-not $pidMatched) {
                 foreach ($node in $dataNodes) {
+                    if ($null -eq $node) { continue }
                     $dPid = 0
-                    if ($node.Name -match '(?i)^p(rocess)?id$' -and [int]::TryParse([string]$node.'#text', [ref]$dPid) -and $pidSet.Contains($dPid)) {
+                    if ($node.GetAttribute("Name") -match '(?i)^p(rocess)?id$' -and [int]::TryParse([string]$node.InnerText, [ref]$dPid) -and $pidSet.Contains($dPid)) {
                         $pidMatched = $true
                         $evPid = $dPid
                         break
@@ -203,10 +207,11 @@ function Assert-ZeroEgressAuditLogs {
             }
             if (-not $pidMatched) { continue }
             foreach ($node in $dataNodes) {
-                $name = [string]$node.Name
-                $val = [string]$node.'#text'
+                if ($null -eq $node) { continue }
+                $name = $node.GetAttribute("Name")
+                $val = [string]$node.InnerText
                 if ([string]::IsNullOrWhiteSpace($val)) { continue }
-                if ($name -match '(?i)(remote|dst|dest|peer).*addr|(?i)ipaddress') {
+                if ($name -match '(?i)^((remote|dst|dest|peer).*addr(ess)?|ipaddress)$') {
                     if (-not (Test-IsLoopbackOrUnspecifiedAddress -Address $val)) {
                         $violations.Add("ETW-TCPIP pid=$evPid $name=$val")
                     }
