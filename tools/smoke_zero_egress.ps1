@@ -33,14 +33,38 @@ if (Test-Path -LiteralPath $HelpersPath -PathType Leaf) {
         $ErrorActionPreference = "Continue"
         try { & $Command } finally { $ErrorActionPreference = $prev }
     }
+    function Resolve-LongPath([string]$Path) {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        if ($IsWindows -or $env:OS -eq "Windows_NT") {
+            if (-not ("FuseWin32Path" -as [type])) {
+                Add-Type -TypeDefinition '
+    using System;
+    using System.Runtime.InteropServices;
+    using System.Text;
+    public static class FuseWin32Path {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        public static string ToLongPath(string path) {
+            var sb = new StringBuilder(32768);
+            uint len = GetLongPathNameW(path, sb, (uint)sb.Capacity);
+            return (len > 0 && len < sb.Capacity) ? sb.ToString() : path;
+        }
+    }
+    '
+            }
+            return [FuseWin32Path]::ToLongPath($full)
+        }
+        return $full
+    }
     function Get-NormalizedDirPrefix([string]$RootDir) {
-        return [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        return (Resolve-LongPath -Path $RootDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
     }
     function Get-StagedProcesses([string]$RootDir, [string[]]$Names = @("python")) {
         $prefix = Get-NormalizedDirPrefix -RootDir $RootDir
         return @(
             Get-Process -Name $Names -ErrorAction SilentlyContinue |
-                Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }
+                Where-Object { $_.Path -and (Resolve-LongPath -Path $_.Path).StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }
         )
     }
     function Stop-StagedProcesses([string]$RootDir, [string[]]$Names = @("FUSE", "python")) {
@@ -48,8 +72,14 @@ if (Test-Path -LiteralPath $HelpersPath -PathType Leaf) {
     }
     function Stop-ScopedWebView2Processes([string]$Wv2DataDir) {
         if ([string]::IsNullOrWhiteSpace($Wv2DataDir)) { return }
+        $longDir = Resolve-LongPath -Path $Wv2DataDir
         Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($Wv2DataDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+            Where-Object {
+                $_.CommandLine -and (
+                    $_.CommandLine.IndexOf($Wv2DataDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                    $_.CommandLine.IndexOf($longDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+                )
+            } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     }
 }
@@ -624,6 +654,7 @@ try {
         $AppPsi.EnvironmentVariables["FUSED_DATA_DIR"] = $DataDir
         $AppPsi.EnvironmentVariables["WEBVIEW2_USER_DATA_FOLDER"] = $Wv2Dir
         $AppPsi.EnvironmentVariables["FUSE_RESOURCES_DIR"] = $ResourcesDir
+        $AppPsi.EnvironmentVariables["FUSE_NONINTERACTIVE"] = "1"
         $AppProc = [System.Diagnostics.Process]::Start($AppPsi)
         [void]$AllTrackedPids.Add($AppProc.Id)
 

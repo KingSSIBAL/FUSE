@@ -15,14 +15,38 @@ if (Test-Path -LiteralPath $HelpersPath -PathType Leaf) {
         $ErrorActionPreference = "Continue"
         try { & $Command } finally { $ErrorActionPreference = $prev }
     }
+    function Resolve-LongPath([string]$Path) {
+        $full = [System.IO.Path]::GetFullPath($Path)
+        if ($IsWindows -or $env:OS -eq "Windows_NT") {
+            if (-not ("FuseWin32Path" -as [type])) {
+                Add-Type -TypeDefinition '
+    using System;
+    using System.Runtime.InteropServices;
+    using System.Text;
+    public static class FuseWin32Path {
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+        private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+        public static string ToLongPath(string path) {
+            var sb = new StringBuilder(32768);
+            uint len = GetLongPathNameW(path, sb, (uint)sb.Capacity);
+            return (len > 0 && len < sb.Capacity) ? sb.ToString() : path;
+        }
+    }
+    '
+            }
+            return [FuseWin32Path]::ToLongPath($full)
+        }
+        return $full
+    }
     function Get-NormalizedDirPrefix([string]$RootDir) {
-        return [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        return (Resolve-LongPath -Path $RootDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
     }
     function Get-StagedProcesses([string]$RootDir, [string[]]$Names = @("python")) {
         $prefix = Get-NormalizedDirPrefix -RootDir $RootDir
         return @(
             Get-Process -Name $Names -ErrorAction SilentlyContinue |
-                Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }
+                Where-Object { $_.Path -and (Resolve-LongPath -Path $_.Path).StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }
         )
     }
     function Stop-StagedProcesses([string]$RootDir, [string[]]$Names = @("FUSE", "python")) {
@@ -30,8 +54,14 @@ if (Test-Path -LiteralPath $HelpersPath -PathType Leaf) {
     }
     function Stop-ScopedWebView2Processes([string]$Wv2DataDir) {
         if ([string]::IsNullOrWhiteSpace($Wv2DataDir)) { return }
+        $longDir = Resolve-LongPath -Path $Wv2DataDir
         Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-            Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($Wv2DataDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+            Where-Object {
+                $_.CommandLine -and (
+                    $_.CommandLine.IndexOf($Wv2DataDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                    $_.CommandLine.IndexOf($longDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+                )
+            } |
             ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     }
 }
@@ -72,14 +102,17 @@ foreach ($req in @("FUSE.exe", "python\python.exe", "resources")) {
 }
 
 $RunId = [Guid]::NewGuid().ToString("N").Substring(0, 12)
-$InstallDir = Join-Path $env:TEMP "fuse-ro-install-$RunId"
-$ExternalDir = Join-Path $env:TEMP "fuse-ro-userstate-$RunId"
+$TempRoot = Resolve-LongPath -Path $env:TEMP
+$InstallDir = Join-Path $TempRoot "fuse-ro-install-$RunId"
+$ExternalDir = Join-Path $TempRoot "fuse-ro-userstate-$RunId"
+$SidecarLogs = Join-Path $ExternalDir "sidecar-logs"
+$SidecarData = Join-Path $ExternalDir "sidecar-data"
 $ExternalLogs = Join-Path $ExternalDir "logs"
 $ExternalData = Join-Path $ExternalDir "data"
 $ExternalWv2 = Join-Path $ExternalDir "webview2"
 $UserSid = [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 
-New-Item -ItemType Directory -Path $InstallDir, $ExternalLogs, $ExternalData, $ExternalWv2 -Force | Out-Null
+New-Item -ItemType Directory -Path $InstallDir, $SidecarLogs, $SidecarData, $ExternalLogs, $ExternalData, $ExternalWv2 -Force | Out-Null
 
 $AclApplied = $false
 $SidecarProc = $null
@@ -98,7 +131,7 @@ try {
     $BeforeSnapshot = Get-DirectorySnapshot -RootDir $InstallDir
 
     Invoke-NativeAllowStderr {
-        & icacls.exe $InstallDir /inheritance:r /grant:r "*${UserSid}:(OI)(CI)(RX)" "NT AUTHORITY\SYSTEM:(OI)(CI)(F)" /deny "*${UserSid}:(OI)(CI)(WD,AD,WEA,WA,DC)" /C /Q | Out-Null
+        & icacls.exe $InstallDir /inheritance:r /grant:r "*${UserSid}:(OI)(CI)(RX)" "*S-1-15-2-1:(OI)(CI)(RX)" "NT AUTHORITY\SYSTEM:(OI)(CI)(F)" /deny "*${UserSid}:(OI)(CI)(WD,AD,WEA,WA,DC)" /C /Q | Out-Null
     }
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to apply read-only NTFS ACL to $InstallDir (icacls exit=$LASTEXITCODE)"
@@ -133,8 +166,8 @@ try {
     $SidecarPsi.EnvironmentVariables["FUSED_TOKEN"] = $SmokeToken
     $SidecarPsi.EnvironmentVariables["FUSED_APPDIR"] = $InstallDir
     $SidecarPsi.EnvironmentVariables["FUSE_RESOURCES_DIR"] = $InstallRes
-    $SidecarPsi.EnvironmentVariables["FUSE_LOG_DIR"] = $ExternalLogs
-    $SidecarPsi.EnvironmentVariables["FUSED_DATA_DIR"] = $ExternalData
+    $SidecarPsi.EnvironmentVariables["FUSE_LOG_DIR"] = $SidecarLogs
+    $SidecarPsi.EnvironmentVariables["FUSED_DATA_DIR"] = $SidecarData
     $SidecarPsi.EnvironmentVariables["PYTHONDONTWRITEBYTECODE"] = "1"
     $SidecarPsi.EnvironmentVariables["PYTHONUTF8"] = "1"
     $SidecarPsi.EnvironmentVariables["PYTHONNOUSERSITE"] = "1"
@@ -200,7 +233,7 @@ try {
     $AppProc = [System.Diagnostics.Process]::Start($AppPsi)
     $AppSw = [System.Diagnostics.Stopwatch]::StartNew()
     $ChildPy = @()
-    while ($AppSw.ElapsedMilliseconds -lt 120000) {
+    while ($AppSw.ElapsedMilliseconds -lt 45000) {
         if ($AppProc.HasExited) {
             $ErrLogPath = Join-Path $ExternalLogs "startup_error.log"
             $PanicLogPath = Join-Path $ExternalLogs "rust_panic.log"
@@ -217,7 +250,10 @@ try {
         $PanicLogPath = Join-Path $ExternalLogs "rust_panic.log"
         $ErrLog = if (Test-Path -LiteralPath $ErrLogPath) { Get-Content -LiteralPath $ErrLogPath -Raw } else { "<none>" }
         $PanicLog = if (Test-Path -LiteralPath $PanicLogPath) { Get-Content -LiteralPath $PanicLogPath -Raw } else { "<none>" }
-        throw "FUSE.exe did not spawn sidecar python.exe within 120s under read-only NTFS. startup_error.log=$ErrLog rust_panic.log=$PanicLog"
+        $ExpectedPrefix = Get-NormalizedDirPrefix -RootDir $InstallDir
+        $LivePy = @(Get-Process -Name "python" -ErrorAction SilentlyContinue | ForEach-Object { "$($_.Id):$($_.Path)" }) -join '; '
+        $LogList = @(Get-ChildItem -LiteralPath $ExternalLogs -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ', '
+        throw "FUSE.exe (PID=$($AppProc.Id), HasExited=$($AppProc.HasExited)) did not spawn sidecar python.exe within 45s under read-only NTFS. expected_prefix=$ExpectedPrefix live_python=[$LivePy] external_logs=[$LogList] startup_error.log=$ErrLog rust_panic.log=$PanicLog"
     }
     if (Test-Path -LiteralPath (Join-Path $ExternalLogs "rust_panic.log")) {
         throw "FUSE.exe recorded a panic in rust_panic.log under read-only NTFS"
