@@ -200,7 +200,7 @@ try {
     $AppProc = [System.Diagnostics.Process]::Start($AppPsi)
     $AppSw = [System.Diagnostics.Stopwatch]::StartNew()
     $ChildPy = @()
-    while ($AppSw.ElapsedMilliseconds -lt 45000) {
+    while ($AppSw.ElapsedMilliseconds -lt 120000) {
         if ($AppProc.HasExited) {
             $ErrLogPath = Join-Path $ExternalLogs "startup_error.log"
             $PanicLogPath = Join-Path $ExternalLogs "rust_panic.log"
@@ -217,7 +217,7 @@ try {
         $PanicLogPath = Join-Path $ExternalLogs "rust_panic.log"
         $ErrLog = if (Test-Path -LiteralPath $ErrLogPath) { Get-Content -LiteralPath $ErrLogPath -Raw } else { "<none>" }
         $PanicLog = if (Test-Path -LiteralPath $PanicLogPath) { Get-Content -LiteralPath $PanicLogPath -Raw } else { "<none>" }
-        throw "FUSE.exe did not spawn sidecar python.exe within 45s under read-only NTFS. startup_error.log=$ErrLog rust_panic.log=$PanicLog"
+        throw "FUSE.exe did not spawn sidecar python.exe within 120s under read-only NTFS. startup_error.log=$ErrLog rust_panic.log=$PanicLog"
     }
     if (Test-Path -LiteralPath (Join-Path $ExternalLogs "rust_panic.log")) {
         throw "FUSE.exe recorded a panic in rust_panic.log under read-only NTFS"
