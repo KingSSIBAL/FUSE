@@ -95,16 +95,37 @@ pub fn shutdown_shell_runtime(watchdog_tx: &SyncSender<()>, state: &AppState) {
     }
 }
 
-pub fn run() {
-    install_panic_hook();
+/// Append a timestamped boot step to `<logs>/boot_trace.log` for startup diagnostics.
+fn trace_boot_step(step: &str) {
+    use std::io::Write as _;
+    let (_, stamp) = format_utc_now();
+    let path = resolve_logs_dir().join("boot_trace.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "[{stamp}] {step}");
+    }
+}
 
-    #[cfg(windows)]
+/// Verify the `WebView2` runtime and point it at the app data dir on Windows.
+#[cfg(windows)]
+fn prepare_webview2() {
     if ensure_webview2_available().is_err() {
         std::process::exit(1);
     }
+    trace_boot_step("ensure_webview2_available:ok");
+    configure_webview2_env();
+    trace_boot_step("configure_webview2_env:ok");
+}
+
+pub fn run() {
+    trace_boot_step("run:start");
+    install_panic_hook();
 
     #[cfg(windows)]
-    configure_webview2_env();
+    prepare_webview2();
 
     let (watchdog_tx, watchdog_rx) = sync_channel::<()>(1);
     let _stop_guard = WatchdogStopGuard(watchdog_tx.clone());
@@ -156,8 +177,10 @@ pub fn run() {
             }
         })
         .setup(move |app| {
+            trace_boot_step("setup:entered");
             specta.mount_events(app);
             let app_state = app.state::<AppState>();
+            trace_boot_step("initialize_shell_runtime:start");
             if let Err(err) = initialize_shell_runtime(
                 app.handle().clone(),
                 &app_state,
@@ -178,17 +201,22 @@ pub fn run() {
                 }
                 return Err(Box::new(err));
             }
+            trace_boot_step("initialize_shell_runtime:ok");
             Ok(())
         })
         .invoke_handler(specta_builder::<tauri::Wry>().invoke_handler())
         .build(tauri::generate_context!());
+    trace_boot_step("builder_build:done");
 
     match app {
-        Ok(app) => app.run(move |app_handle, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                shutdown_shell_runtime(&watchdog_tx, &app_handle.state::<AppState>());
-            }
-        }),
+        Ok(app) => {
+            trace_boot_step("app_run:start");
+            app.run(move |app_handle, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    shutdown_shell_runtime(&watchdog_tx, &app_handle.state::<AppState>());
+                }
+            });
+        }
         Err(e) => {
             if !matches!(e, tauri::Error::Setup(_)) {
                 record_startup_error(&resolve_logs_dir(), "Error while running application", &e);
