@@ -84,7 +84,7 @@ function normalizeDirPrefix(rootDir: string): string {
   return path.resolve(rootDir).replace(/[\\/]+$/, '') + path.sep;
 }
 
-function runPowerShell(command: string): string {
+export function runPowerShell(command: string): string {
   const res = spawnSync(
     'powershell.exe',
     ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-Command', command],
@@ -377,11 +377,14 @@ export async function runScenarioWorkspaceCreateIngestRestart(
   ctx: TauriE2eContext,
 ): Promise<{ result: ScenarioResult; state: WorkspaceState }> {
   const start = Date.now();
+  const log = ctx.logger ?? ((line: string) => console.log(line));
   const ops = ctx.processOps ?? defaultProcessOps;
   const projectDir = path.join(ctx.dataDir, 'projects', 'e2e_restart_ws');
 
   // Session 1: Create workspace, ingest fake_1000 preset, persist custom config
+  log('[E2E] Scenario 1: creating WebDriver session 1...');
   const session1 = await ctx.client.createSession({ application: ctx.exePath });
+  log(`[E2E] Scenario 1: session 1 created (${session1})`);
   let firstPid = 0;
   try {
     const title = await ctx.client.getTitle(session1);
@@ -389,7 +392,9 @@ export async function runScenarioWorkspaceCreateIngestRestart(
     const url = await ctx.client.getUrl(session1);
     assertCondition(isTauriAppUrl(url), `Unexpected WebView2 URL: '${url}'`);
 
+    log('[E2E] Scenario 1: fetching engine endpoint 1...');
     const ep1 = await fetchEngineEndpoint(ctx.client, session1);
+    log(`[E2E] Scenario 1: engine endpoint 1 ready (port=${String(ep1.port)}, pid=${String(ep1.pid)})`);
     firstPid = ep1.pid;
     await waitForEngineReady(ep1);
 
@@ -468,7 +473,9 @@ export async function runScenarioWorkspaceCreateIngestRestart(
   }
 
   // Session 2: Full cold restart on the same FUSED_DATA_DIR and reopen persisted workspace
+  log('[E2E] Scenario 1: creating WebDriver session 2 (cold restart)...');
   const session2 = await ctx.client.createSession({ application: ctx.exePath });
+  log(`[E2E] Scenario 1: session 2 created (${session2})`);
   const ep2 = await fetchEngineEndpoint(ctx.client, session2);
   assertCondition(
     ep2.pid !== firstPid,

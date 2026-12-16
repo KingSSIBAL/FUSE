@@ -48,6 +48,40 @@ export class WebDriverError extends Error {
   }
 }
 
+export class WebDriverTransportError extends Error {
+  readonly method: string;
+  readonly endpointPath: string;
+  readonly url: string;
+  readonly timeoutMs: number;
+  readonly elapsedMs: number;
+  readonly timedOut: boolean;
+
+  constructor(
+    method: string,
+    endpointPath: string,
+    url: string,
+    timeoutMs: number,
+    elapsedMs: number,
+    cause: unknown,
+  ) {
+    const causeName = cause instanceof Error ? cause.name : typeof cause;
+    const causeMessage = cause instanceof Error ? cause.message : String(cause);
+    const timedOut = causeName === 'TimeoutError' || causeName === 'AbortError';
+    const reason = timedOut ? `timed out after ${String(timeoutMs)}ms` : `transport failure after ${String(elapsedMs)}ms`;
+    super(
+      `WebDriver ${method} ${endpointPath} ${reason} (url=${url}, elapsed=${String(elapsedMs)}ms, cause=${causeName}: ${causeMessage})`,
+      { cause },
+    );
+    this.name = 'WebDriverTransportError';
+    this.method = method;
+    this.endpointPath = endpointPath;
+    this.url = url;
+    this.timeoutMs = timeoutMs;
+    this.elapsedMs = elapsedMs;
+    this.timedOut = timedOut;
+  }
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
@@ -139,17 +173,25 @@ export class WebDriverClient {
     timeoutMs?: number,
   ): Promise<unknown> {
     const url = `${this.baseUrl}${endpointPath}`;
+    const effectiveTimeoutMs = timeoutMs ?? this.defaultTimeoutMs;
+    const startedAt = Date.now();
     const init: RequestInit = {
       method,
       headers: body !== undefined ? { 'Content-Type': 'application/json' } : {},
-      signal: AbortSignal.timeout(timeoutMs ?? this.defaultTimeoutMs),
+      signal: AbortSignal.timeout(effectiveTimeoutMs),
     };
     if (body !== undefined) {
       init.body = JSON.stringify(body);
     }
 
-    const res = await fetch(url, init);
-    const rawText = await res.text();
+    let res: Response;
+    let rawText: string;
+    try {
+      res = await fetch(url, init);
+      rawText = await res.text();
+    } catch (err) {
+      throw new WebDriverTransportError(method, endpointPath, url, effectiveTimeoutMs, Date.now() - startedAt, err);
+    }
     let parsed: unknown = null;
     if (rawText.length > 0) {
       try {
@@ -205,7 +247,7 @@ export class WebDriverClient {
           },
         },
       },
-      options.timeoutMs ?? 45_000,
+      options.timeoutMs ?? 60_000,
     );
     return extractSessionId(payload);
   }
