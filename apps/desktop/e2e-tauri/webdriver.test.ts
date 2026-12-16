@@ -21,6 +21,7 @@ import {
   W3C_ELEMENT_KEY,
   WebDriverClient,
   WebDriverError,
+  WebDriverTransportError,
 } from './webdriver.ts';
 
 interface RecordedRequest {
@@ -200,6 +201,40 @@ describe('WebDriverClient (W3C HTTP protocol)', () => {
 
     await client.closeWindow(sessionId);
     await client.deleteSession(sessionId);
+  });
+
+  it('throws WebDriverTransportError with context when /status hangs past the timeout', async () => {
+    const server = http.createServer(() => {
+      // Never respond: the fetch hangs until the abort signal fires.
+    });
+    await new Promise<void>((resolve) => {
+      server.listen(0, '127.0.0.1', resolve);
+    });
+    const addr = server.address() as AddressInfo;
+    const baseUrl = `http://127.0.0.1:${String(addr.port)}`;
+    try {
+      const client = new WebDriverClient({ baseUrl });
+      const err = await client.getStatus(300).then(
+        () => null,
+        (e: unknown) => e,
+      );
+      expect(err).toBeInstanceOf(WebDriverTransportError);
+      const transportErr = err as WebDriverTransportError;
+      expect(transportErr.name).toBe('WebDriverTransportError');
+      expect(transportErr.method).toBe('GET');
+      expect(transportErr.endpointPath).toBe('/status');
+      expect(transportErr.timeoutMs).toBe(300);
+      expect(transportErr.timedOut).toBe(true);
+      expect(transportErr.url).toContain(baseUrl);
+      expect(transportErr.message).toContain('GET /status');
+      expect(transportErr.message).toContain('timed out after 300ms');
+      expect(typeof transportErr.elapsedMs).toBe('number');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+    }
   });
 
   it('parses legacy element/session responses and throws on malformed payloads or poll timeout', async () => {
@@ -502,7 +537,7 @@ describe('runAllTauriE2eScenarios orchestration (mock WebDriver + mock Engine)',
 
     const results = await runAllTauriE2eScenarios(ctx);
     expect(results).toHaveLength(5);
-    expect(logs).toHaveLength(5);
+    expect(logs).toHaveLength(11);
     expect(sessionCount).toBe(2);
     expect(fuseAlive).toBe(false);
     expect(pythonAlive).toBe(false);

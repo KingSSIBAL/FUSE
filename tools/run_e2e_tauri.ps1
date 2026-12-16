@@ -48,22 +48,53 @@ function Get-FreeLoopbackPort {
     }
 }
 
+function Resolve-LongPath([string]$Path) {
+    $full = [System.IO.Path]::GetFullPath($Path)
+    if ($IsWindows -or $env:OS -eq "Windows_NT") {
+        if (-not ("FuseWin32Path" -as [type])) {
+            Add-Type -TypeDefinition '
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+public static class FuseWin32Path {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern uint GetLongPathNameW(string lpszShortPath, StringBuilder lpszLongPath, uint cchBuffer);
+
+    public static string ToLongPath(string path) {
+        var sb = new StringBuilder(32768);
+        uint len = GetLongPathNameW(path, sb, (uint)sb.Capacity);
+        return (len > 0 && len < sb.Capacity) ? sb.ToString() : path;
+    }
+}
+'
+        }
+        return [FuseWin32Path]::ToLongPath($full)
+    }
+    return $full
+}
+
 function Get-NormalizedPrefix([string]$RootDir) {
-    return [System.IO.Path]::GetFullPath($RootDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    return (Resolve-LongPath -Path $RootDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 }
 
 function Get-StagedProcesses([string]$RootDir, [string[]]$Names) {
     $prefix = Get-NormalizedPrefix -RootDir $RootDir
     return @(
         Get-Process -Name $Names -ErrorAction SilentlyContinue |
-            Where-Object { $_.Path -and $_.Path.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }
+            Where-Object { $_.Path -and (Resolve-LongPath -Path $_.Path).StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase) }
     )
 }
 
 function Stop-ScopedWebView2Processes([string]$Wv2Dir) {
     if ([string]::IsNullOrWhiteSpace($Wv2Dir)) { return }
+    $longDir = Resolve-LongPath -Path $Wv2Dir
     Get-CimInstance Win32_Process -Filter "Name = 'msedgewebview2.exe'" -ErrorAction SilentlyContinue |
-        Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($Wv2Dir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 } |
+        Where-Object {
+            $_.CommandLine -and (
+                $_.CommandLine.IndexOf($Wv2Dir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+                $_.CommandLine.IndexOf($longDir, [System.StringComparison]::OrdinalIgnoreCase) -ge 0
+            )
+        } |
         ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
@@ -122,7 +153,7 @@ if (-not (Test-Path -LiteralPath $RunnerScript -PathType Leaf)) {
     throw "E2E runner script not found at '$RunnerScript'"
 }
 
-$TempRoot = Join-Path $env:TEMP ("fuse-e2e-tauri-" + [Guid]::NewGuid().ToString("N"))
+$TempRoot = Join-Path (Resolve-LongPath -Path $env:TEMP) ("fuse-e2e-tauri-" + [Guid]::NewGuid().ToString("N"))
 $DataDir = Join-Path $TempRoot "data"
 $LogDir = Join-Path $TempRoot "logs"
 $Wv2Dir = Join-Path $TempRoot "webview2"
@@ -151,6 +182,7 @@ $DriverProc = $null
 $DriverPid = $null
 $RunnerExit = 1
 $OrphanFailure = $null
+$FailureLogDump = ""
 
 try {
     $DriverProc = [System.Diagnostics.Process]::Start($DriverPsi)
@@ -242,11 +274,21 @@ try {
     }
 
     Stop-ScopedWebView2Processes -Wv2Dir $Wv2Dir
+    if ($RunnerExit -ne 0) {
+        $TracePath = Join-Path $LogDir "boot_trace.log"
+        $ErrLogPath = Join-Path $LogDir "startup_error.log"
+        $PanicLogPath = Join-Path $LogDir "rust_panic.log"
+        $TraceText = if (Test-Path -LiteralPath $TracePath) { (Get-Content -LiteralPath $TracePath -Raw).Trim() } else { "<none>" }
+        $ErrText = if (Test-Path -LiteralPath $ErrLogPath) { (Get-Content -LiteralPath $ErrLogPath -Raw).Trim() } else { "<none>" }
+        $PanicText = if (Test-Path -LiteralPath $PanicLogPath) { (Get-Content -LiteralPath $PanicLogPath -Raw).Trim() } else { "<none>" }
+        $LogFiles = @(Get-ChildItem -LiteralPath $LogDir -Force -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Name) -join ", "
+        $FailureLogDump = " logs=[$LogFiles] boot_trace=$TraceText startup_error.log=$ErrText rust_panic.log=$PanicText"
+    }
     Remove-Item -Recurse -Force -LiteralPath $TempRoot -ErrorAction SilentlyContinue
 }
 
 if ($RunnerExit -ne 0) {
-    throw "Real-Tauri WebView2 E2E runner exited with code $RunnerExit"
+    throw "Real-Tauri WebView2 E2E runner exited with code $RunnerExit.$FailureLogDump"
 }
 if ($OrphanFailure) {
     throw $OrphanFailure
