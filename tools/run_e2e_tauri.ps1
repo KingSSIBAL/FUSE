@@ -11,7 +11,8 @@ param(
     [string]$ExePath = "",
     [string]$StageDir = "",
     [int]$DriverPort = 4444,
-    [switch]$RequireDriver
+    [switch]$RequireDriver,
+    [switch]$DeElevated
 )
 
 Set-StrictMode -Version Latest
@@ -19,6 +20,29 @@ $ErrorActionPreference = "Stop"
 $PSNativeCommandUseErrorActionPreference = $false
 
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
+
+$IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+if ($IsAdmin -and -not $DeElevated) {
+    $GsudoCmd = Get-Command gsudo.exe -ErrorAction SilentlyContinue
+    $GsudoPath = if ($GsudoCmd -and $GsudoCmd.Source) {
+        $GsudoCmd.Source
+    } elseif (Test-Path -LiteralPath "C:\Program Files\gsudo\Current\gsudo.exe" -PathType Leaf) {
+        "C:\Program Files\gsudo\Current\gsudo.exe"
+    } else {
+        $null
+    }
+    if ($GsudoPath) {
+        Write-Host "Re-launching run_e2e_tauri.ps1 at Medium integrity via gsudo (WebView2 150+ CDP requirement)..."
+        $PwshExe = (Get-Process -Id $PID).Path
+        $ChildArgs = @("-NoLogo", "-NoProfile", "-File", $PSCommandPath, "-DriverPort", "$DriverPort", "-DeElevated")
+        if (-not [string]::IsNullOrWhiteSpace($ExePath)) { $ChildArgs += @("-ExePath", $ExePath) }
+        if (-not [string]::IsNullOrWhiteSpace($StageDir)) { $ChildArgs += @("-StageDir", $StageDir) }
+        if ($RequireDriver) { $ChildArgs += "-RequireDriver" }
+        & $GsudoPath --integrity Medium $PwshExe @ChildArgs
+        exit $LASTEXITCODE
+    }
+    Write-Warning "Running elevated without gsudo; WebView2 Runtime 150+ ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS when elevated, so tauri-driver /session may time out."
+}
 
 function Resolve-BinaryPath([string]$ExeName, [string[]]$ExtraDirs) {
     $cmd = Get-Command $ExeName -ErrorAction SilentlyContinue
