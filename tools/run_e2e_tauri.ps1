@@ -41,8 +41,11 @@ if ($IsAdmin -and -not $DeElevated) {
         if (-not [string]::IsNullOrWhiteSpace($ExePath)) { $ChildArgs += @("-ExePath", $ExePath) }
         if (-not [string]::IsNullOrWhiteSpace($StageDir)) { $ChildArgs += @("-StageDir", $StageDir) }
         if ($RequireDriver) { $ChildArgs += "-RequireDriver" }
-        & $GsudoPath --integrity Medium $PwshExe @ChildArgs
-        exit $LASTEXITCODE
+        & $GsudoPath --direct --integrity Medium $PwshExe @ChildArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "De-elevated run_e2e_tauri.ps1 exited with code $LASTEXITCODE"
+        }
+        return
     }
     $Msg = "Running elevated without gsudo; WebView2 Runtime 150+ ignores WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS when elevated, so tauri-driver /session will time out."
     if ($RequireDriver) {
