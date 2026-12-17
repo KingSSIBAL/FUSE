@@ -154,6 +154,7 @@ function Assert-ZeroEgressAuditLogs {
     }
     $ntSuffixes = @($TargetBinaries | ForEach-Object { $_ -replace '^[A-Za-z]:', '' } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     $violations = New-Object System.Collections.Generic.List[string]
+    $headerOnly = New-Object System.Collections.Generic.List[string]
 
     # 1. Inspect WFP / Windows Firewall Security events (5152/5157) using PID + NT device-path suffix matching.
     $secEvents = @(
@@ -211,23 +212,29 @@ function Assert-ZeroEgressAuditLogs {
             }
         }
         foreach ($ev in $etwEvents) {
-            $evPid = if ($null -ne $ev.ProcessId) { [int]$ev.ProcessId } else { 0 }
             $xml = $null
             try { $xml = [xml]$ev.ToXml() } catch { continue }
             $dataNodes = @($xml.SelectNodes("/*[local-name()='Event']/*[local-name()='EventData']/*[local-name()='Data']"))
-            $pidMatched = $pidSet.Contains($evPid)
-            if (-not $pidMatched) {
-                foreach ($node in $dataNodes) {
-                    if ($null -eq $node) { continue }
-                    $dPid = 0
-                    if ($node.GetAttribute("Name") -match '(?i)^p(rocess)?id$' -and [int]::TryParse([string]$node.InnerText, [ref]$dPid) -and $pidSet.Contains($dPid)) {
-                        $pidMatched = $true
-                        $evPid = $dPid
-                        break
-                    }
+            # The ETW header PID is whatever process was on-CPU when tcpip.sys logged the event (often a DPC),
+            # so only a payload PID attributes traffic. Header-only matches are reported, not failed.
+            $payloadPid = $null
+            foreach ($node in $dataNodes) {
+                if ($null -eq $node) { continue }
+                $dPid = 0
+                if ($node.GetAttribute("Name") -match '(?i)^p(rocess)?id$' -and [int]::TryParse([string]$node.InnerText, [ref]$dPid)) {
+                    $payloadPid = $dPid
+                    break
                 }
             }
-            if (-not $pidMatched) { continue }
+            $headerPid = if ($null -ne $ev.ProcessId) { [int]$ev.ProcessId } else { 0 }
+            $sink = $null
+            if ($null -ne $payloadPid) {
+                if ($pidSet.Contains($payloadPid)) { $sink = $violations }
+            } elseif ($pidSet.Contains($headerPid)) {
+                $sink = $headerOnly
+            }
+            if ($null -eq $sink) { continue }
+            $evPid = if ($null -ne $payloadPid) { $payloadPid } else { $headerPid }
             foreach ($node in $dataNodes) {
                 if ($null -eq $node) { continue }
                 $name = $node.GetAttribute("Name")
@@ -236,11 +243,16 @@ function Assert-ZeroEgressAuditLogs {
                 if ($name -match '(?i)^((remote|dst|dest|peer).*addr(ess)?|ipaddress)$') {
                     $decoded = ConvertFrom-EtwSockAddr -Value $val
                     if (-not (Test-IsLoopbackOrUnspecifiedAddress -Address $decoded)) {
-                        $violations.Add("ETW-TCPIP pid=$evPid $name=$decoded")
+                        $sink.Add("ETW-TCPIP id=$($ev.Id) pid=$evPid $name=$decoded")
                     }
                 }
             }
         }
+    }
+
+    if ($headerOnly.Count -gt 0) {
+        $hoUnique = @($headerOnly | Select-Object -Unique | Select-Object -First 20)
+        Write-Warning ("ETW header-PID-only non-loopback events (unattributable, not failing; $($headerOnly.Count) total): " + ($hoUnique -join "; "))
     }
 
     if ($violations.Count -gt 0) {
