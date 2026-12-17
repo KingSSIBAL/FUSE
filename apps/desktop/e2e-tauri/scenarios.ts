@@ -315,6 +315,14 @@ export async function fetchEngineEndpoint(client: WebDriverClient, sessionId: st
   return { base_url: baseUrl, port, pid, token };
 }
 
+async function waitForAppPageReady(client: WebDriverClient, sessionId: string, timeoutMs = 20_000): Promise<void> {
+  await pollUntil(
+    async () => ({ title: await client.getTitle(sessionId), url: await client.getUrl(sessionId) }),
+    ({ title, url }) => /FUSE/i.test(title) && isTauriAppUrl(url),
+    { timeoutMs, intervalMs: 150, description: 'WebView2 Tauri app page (title + URL)' },
+  );
+}
+
 export async function waitForEngineReady(endpoint: EngineEndpoint, timeoutMs = 20_000): Promise<void> {
   await pollUntil(
     () => engineFetch(endpoint, 'GET', '/projects'),
@@ -387,10 +395,7 @@ export async function runScenarioWorkspaceCreateIngestRestart(
   log(`[E2E] Scenario 1: session 1 created (${session1})`);
   let firstPid = 0;
   try {
-    const title = await ctx.client.getTitle(session1);
-    assertCondition(/FUSE/i.test(title), `Unexpected WebView2 title: '${title}'`);
-    const url = await ctx.client.getUrl(session1);
-    assertCondition(isTauriAppUrl(url), `Unexpected WebView2 URL: '${url}'`);
+    await waitForAppPageReady(ctx.client, session1);
 
     log('[E2E] Scenario 1: fetching engine endpoint 1...');
     const ep1 = await fetchEngineEndpoint(ctx.client, session1);
@@ -476,6 +481,7 @@ export async function runScenarioWorkspaceCreateIngestRestart(
   log('[E2E] Scenario 1: creating WebDriver session 2 (cold restart)...');
   const session2 = await ctx.client.createSession({ application: ctx.exePath });
   log(`[E2E] Scenario 1: session 2 created (${session2})`);
+  await waitForAppPageReady(ctx.client, session2);
   const ep2 = await fetchEngineEndpoint(ctx.client, session2);
   assertCondition(
     ep2.pid !== firstPid,
