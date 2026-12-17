@@ -135,9 +135,25 @@ function ConvertFrom-EtwSockAddr([string]$Value) {
     return $Value
 }
 
-# Azure platform virtual IP used for runner DNS/metadata; allowed only on DNS port 53.
-function Test-IsAzurePlatformDns([string]$Address, [string]$Port) {
-    return ($Address -eq "168.63.129.16" -and $Port -eq "53")
+function Get-EtwSockAddrPort([string]$Value) {
+    if ($Value -notmatch '^(?:[0-9A-Fa-f]{2})+$' -or $Value.Length -lt 8) { return "" }
+    return [string][Convert]::ToInt32($Value.Substring(4, 4), 16)
+}
+
+# pid -> "image | command line" captured while tracked processes are alive, for violation diagnostics.
+$script:PidInfo = @{}
+function Register-PidInfo([int]$ProcessId) {
+    if ($script:PidInfo.ContainsKey($ProcessId)) { return }
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
+    if ($proc) {
+        $cmd = [string]$proc.CommandLine
+        if ($cmd.Length -gt 2000) { $cmd = $cmd.Substring(0, 2000) + "..." }
+        $script:PidInfo[$ProcessId] = "$($proc.Name) | $cmd"
+    }
+}
+function Format-PidInfo([int]$ProcessId) {
+    if ($script:PidInfo.ContainsKey($ProcessId)) { return " proc=[$($script:PidInfo[$ProcessId])]" }
+    return ""
 }
 
 function Assert-ZeroEgressAuditLogs {
@@ -189,9 +205,8 @@ function Assert-ZeroEgressAuditLogs {
         if ($pidMatched -or $pathMatched) {
             $dest = if ($dataMap.ContainsKey("DestAddress")) { $dataMap["DestAddress"] } else { "" }
             $destPort = if ($dataMap.ContainsKey("DestPort")) { $dataMap["DestPort"] } else { "" }
-            if (Test-IsAzurePlatformDns -Address $dest -Port $destPort) { continue }
             if ([string]::IsNullOrWhiteSpace($dest) -or -not (Test-IsLoopbackOrUnspecifiedAddress -Address $dest)) {
-                $violations.Add("Security/$($ev.Id) pid=$evPid app=$appName dest=$dest port=$destPort proto=$($dataMap['Protocol'])")
+                $violations.Add("Security/$($ev.Id) pid=$evPid app=$appName dest=$dest port=$destPort proto=$($dataMap['Protocol'])$(Format-PidInfo -ProcessId $evPid)")
             }
         }
     }
@@ -243,7 +258,10 @@ function Assert-ZeroEgressAuditLogs {
                 if ($name -match '(?i)^((remote|dst|dest|peer).*addr(ess)?|ipaddress)$') {
                     $decoded = ConvertFrom-EtwSockAddr -Value $val
                     if (-not (Test-IsLoopbackOrUnspecifiedAddress -Address $decoded)) {
-                        $sink.Add("ETW-TCPIP id=$($ev.Id) pid=$evPid $name=$decoded")
+                        $port = Get-EtwSockAddrPort -Value $val
+                        $portText = if ($port) { " port=$port" } else { "" }
+                        $procText = if ([object]::ReferenceEquals($sink, $violations)) { Format-PidInfo -ProcessId $evPid } else { "" }
+                        $sink.Add("ETW-TCPIP id=$($ev.Id) pid=$evPid $name=$decoded$portText$procText")
                     }
                 }
             }
@@ -300,6 +318,7 @@ function Get-ScopedTrackedPids([int[]]$ExplicitPids, [string]$Wv2DataDir) {
             }
         }
     }
+    foreach ($p in $pidSet) { Register-PidInfo -ProcessId $p }
     return @($pidSet)
 }
 
@@ -521,6 +540,7 @@ try {
 
     $SidecarProc = [System.Diagnostics.Process]::Start($Psi)
     [void]$AllTrackedPids.Add($SidecarProc.Id)
+    Register-PidInfo -ProcessId $SidecarProc.Id
     $ErrTask = $SidecarProc.StandardError.ReadToEndAsync()
 
     $ReadyPort = $null
@@ -726,6 +746,9 @@ try {
             if ($observedStagedPy -and $AppSw.ElapsedMilliseconds -ge 3000) { break }
             Start-Sleep -Milliseconds 200
         }
+        $script:PidInfo.Values |
+            Where-Object { $_ -like 'msedgewebview2.exe*' -and $_ -notmatch '--type=' } |
+            ForEach-Object { Write-Host "[Desktop] WebView2 browser process: $_" }
         if (-not $observedStagedPy) {
             throw "Staged FUSE.exe did not spawn child python.exe within 10s during zero-egress desktop audit."
         }
