@@ -120,6 +120,26 @@ function Test-IsLoopbackOrUnspecifiedAddress([string]$Address) {
     return $false
 }
 
+# ETW Microsoft-Windows-TCPIP reports addresses as raw SOCKADDR hex blobs (AF_INET=0200..., AF_INET6=1700...).
+function ConvertFrom-EtwSockAddr([string]$Value) {
+    if ($Value -notmatch '^(?:[0-9A-Fa-f]{2})+$' -or $Value.Length -lt 16) { return $Value }
+    $bytes = [byte[]]::new($Value.Length / 2)
+    for ($i = 0; $i -lt $bytes.Length; $i++) { $bytes[$i] = [Convert]::ToByte($Value.Substring(2 * $i, 2), 16) }
+    $family = $bytes[0] + 256 * $bytes[1]
+    if ($family -eq 2 -and $bytes.Length -ge 8) {
+        return ([System.Net.IPAddress]::new([byte[]]$bytes[4..7])).ToString()
+    }
+    if ($family -eq 23 -and $bytes.Length -ge 24) {
+        return ([System.Net.IPAddress]::new([byte[]]$bytes[8..23])).ToString()
+    }
+    return $Value
+}
+
+# Azure platform virtual IP used for runner DNS/metadata; allowed only on DNS port 53.
+function Test-IsAzurePlatformDns([string]$Address, [string]$Port) {
+    return ($Address -eq "168.63.129.16" -and $Port -eq "53")
+}
+
 function Assert-ZeroEgressAuditLogs {
     param(
         [Parameter(Mandatory = $true)][datetime]$AuditStartUtc,
@@ -167,8 +187,10 @@ function Assert-ZeroEgressAuditLogs {
         }
         if ($pidMatched -or $pathMatched) {
             $dest = if ($dataMap.ContainsKey("DestAddress")) { $dataMap["DestAddress"] } else { "" }
+            $destPort = if ($dataMap.ContainsKey("DestPort")) { $dataMap["DestPort"] } else { "" }
+            if (Test-IsAzurePlatformDns -Address $dest -Port $destPort) { continue }
             if ([string]::IsNullOrWhiteSpace($dest) -or -not (Test-IsLoopbackOrUnspecifiedAddress -Address $dest)) {
-                $violations.Add("Security/$($ev.Id) pid=$evPid app=$appName dest=$dest")
+                $violations.Add("Security/$($ev.Id) pid=$evPid app=$appName dest=$dest port=$destPort proto=$($dataMap['Protocol'])")
             }
         }
     }
@@ -212,8 +234,9 @@ function Assert-ZeroEgressAuditLogs {
                 $val = [string]$node.InnerText
                 if ([string]::IsNullOrWhiteSpace($val)) { continue }
                 if ($name -match '(?i)^((remote|dst|dest|peer).*addr(ess)?|ipaddress)$') {
-                    if (-not (Test-IsLoopbackOrUnspecifiedAddress -Address $val)) {
-                        $violations.Add("ETW-TCPIP pid=$evPid $name=$val")
+                    $decoded = ConvertFrom-EtwSockAddr -Value $val
+                    if (-not (Test-IsLoopbackOrUnspecifiedAddress -Address $decoded)) {
+                        $violations.Add("ETW-TCPIP pid=$evPid $name=$decoded")
                     }
                 }
             }
@@ -221,7 +244,9 @@ function Assert-ZeroEgressAuditLogs {
     }
 
     if ($violations.Count -gt 0) {
-        throw ("NFR-S1 zero-egress audit FAILED ($($violations.Count) non-loopback violation(s)): " + ($violations -join "; "))
+        $unique = @($violations | Select-Object -Unique)
+        $shown = @($unique | Select-Object -First 20)
+        throw ("NFR-S1 zero-egress audit FAILED ($($violations.Count) non-loopback violation(s), $($unique.Count) unique; first $($shown.Count)): " + ($shown -join "; "))
     }
 }
 
