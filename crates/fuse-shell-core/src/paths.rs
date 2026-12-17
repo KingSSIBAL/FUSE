@@ -287,7 +287,7 @@ pub fn configure_webview2_env() {
     let _ = fs::create_dir_all(&webview_dir);
     std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &webview_dir);
     let hardened_args =
-        "--disable-features=msSmartScreenProtection,Translate --disable-background-networking --disable-sync --no-first-run";
+        "--disable-features=msSmartScreenProtection,Translate --disable-background-networking --disable-sync --no-first-run --no-proxy-server \"--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1, EXCLUDE localhost\"";
     let merged_args = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
         .ok()
         .filter(|v| !v.trim().is_empty())
