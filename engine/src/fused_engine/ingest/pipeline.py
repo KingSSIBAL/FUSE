@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import os
 import shutil
@@ -195,6 +196,7 @@ def _copy_tabular_to_parquet(
     job_ctx: JobContext | None = None,
     *,
     scope_key: Any = None,
+    full_type_scan: bool = False,
 ) -> None:
     if fmt == SourceFormat.XLSX:
         _copy_xlsx_to_parquet(con, eff, sel_sheet, clean_cols, output_parquet)
@@ -203,7 +205,9 @@ def _copy_tabular_to_parquet(
     row_pfx = 'row_number() OVER () AS "__row", ' if need_row else ""
     with _preserve_insertion_order(con, scope_key=scope_key) if need_row else contextlib.nullcontext():
         for parallel in (False,) if need_row else (True, False):
-            rsql = build_read_sql(eff, fmt, sel_sheet, delim, parallel=parallel, encoding=enc)
+            rsql = build_read_sql(
+                eff, fmt, sel_sheet, delim, parallel=parallel, encoding=enc, full_type_scan=full_type_scan
+            )
             try:
                 raws = [str(r[0]) for r in con.execute(f"DESCRIBE FROM {rsql}").fetchall()]
                 projs = ", ".join(
@@ -349,10 +353,27 @@ class IngestPipeline:
         fmt, clean_cols, sel_sheet, delim, enc = inspect_source(con, eff, encoding=enc_hint)
         if not clean_cols:
             raise CorruptedFileError("Source contains no columns.")
+        copy = functools.partial(
+            _copy_tabular_to_parquet,
+            con,
+            eff,
+            fmt,
+            sel_sheet,
+            delim,
+            enc,
+            clean_cols,
+            output_parquet,
+            job_ctx=job_ctx,
+            scope_key=self.store,
+        )
         try:
-            _copy_tabular_to_parquet(
-                con, eff, fmt, sel_sheet, delim, enc, clean_cols, output_parquet, job_ctx=job_ctx, scope_key=self.store
-            )
+            try:
+                copy()
+            except duckdb.Error as exc:
+                # DuckDB sniffs CSV types from the first 20,480 rows; a later value can contradict them.
+                if fmt not in (SourceFormat.CSV, SourceFormat.TSV) or "could not convert" not in str(exc).lower():
+                    raise
+                copy(full_type_scan=True)
         except duckdb.InterruptException:
             raise
         except duckdb.Error as exc:
