@@ -3276,3 +3276,23 @@ def test_ingest_views_formats_encoding_mutation_kills(tmp_path: Path) -> None:
         ):
             pass
         assert spy_ins.call_count == 1
+
+
+def test_ingest_csv_retries_full_type_scan_when_late_value_breaks_sniffed_type(tmp_path: Path) -> None:
+    """A column that looks numeric for the whole 20,480-row sniff sample but holds text later must still ingest."""
+    rows = [f"{i},{i % 7}" for i in range(1, 20_601)]
+    rows[-1] = "20600,Yes"
+    csv_f = tmp_path / "late_text.csv"
+    csv_f.write_text("id,tel_local\n" + "\n".join(rows) + "\n", encoding="utf-8")
+
+    with ProjectStore(tmp_path / "p_late") as st:
+        st.initialize_layout("Late Text")
+        res = IngestPipeline(st).ingest_source("late", csv_f, unique_id_col="id")
+
+        last = (
+            st.get_duckdb_connection()
+            .execute(f"SELECT tel_local FROM read_parquet({su.sql_str(str(res.parquet_path))}) WHERE id = 20600")
+            .fetchone()
+        )
+    assert res.row_count == 20_600
+    assert last == ("Yes",)

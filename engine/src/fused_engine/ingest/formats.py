@@ -234,6 +234,7 @@ def build_read_sql(
     encoding: str | None = None,
     *,
     all_varchar: bool = False,
+    full_type_scan: bool = False,
 ) -> str:
     ps = _pq_sql(path)
     if fmt in (SourceFormat.CSV, SourceFormat.TSV):
@@ -243,7 +244,8 @@ def build_read_sql(
         el = (encoding or "").lower()
         de = _DUCKDB_ENC.get(el, el)
         e_part = f", encoding={su.sql_str(de)}" if de and de != "utf-8" else ""
-        return f"read_csv({ps}, header={str(header).lower()}, auto_detect=true, null_padding={str(null_padding).lower()}, parallel={str(parallel).lower()}{d_part}{e_part})"
+        s_part = ", sample_size=-1" if full_type_scan else ""
+        return f"read_csv({ps}, header={str(header).lower()}, auto_detect=true, null_padding={str(null_padding).lower()}, parallel={str(parallel).lower()}{d_part}{e_part}{s_part})"
     if fmt == SourceFormat.XLSX:
         av_part = ", all_varchar=true" if all_varchar else ""
         return (
