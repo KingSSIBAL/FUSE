@@ -210,8 +210,11 @@ def create_project(req: ProjectCreateRequest) -> ProjectDetailSummary:
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Project path exists and is a file, not a directory"
             )
         if is_non_empty:
-            raise HTTPException(
-                status_code=status.HTTP_400_BAD_REQUEST, detail="Target directory already exists and is not empty"
+            raise prob(
+                status.HTTP_400_BAD_REQUEST,
+                "PROJECT_DIR_NOT_EMPTY",
+                "Target directory already exists and is not empty",
+                "Choose an empty or new folder, or rename the project if using the default projects directory.",
             )
         store = _activate_project_store(proj_path, project_name=req.name)
         _apply_initial_project_config(store, req)

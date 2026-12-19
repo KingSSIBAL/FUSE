@@ -60,6 +60,8 @@ describe('NewProjectWizard step navigation and create error recovery', () => {
     expect(await axe(container)).toHaveNoViolations();
 
     // Step 1: enter name and trigger Browse dialog rejection fallback path
+    const folderHint = screen.getByText(/Empty or new folder/i);
+    expect(screen.getByLabelText('Project Folder').getAttribute('aria-describedby')).toContain(folderHint.id);
     await user.type(await screen.findByLabelText('Project Name'), 'Entity Link Q3');
     vi.mocked(open).mockRejectedValueOnce(new Error('Dialog unavailable'));
     await user.click(screen.getByRole('button', { name: 'Browse' }));
@@ -100,6 +102,29 @@ describe('NewProjectWizard step navigation and create error recovery', () => {
     expect(useUIStore.getState().projectMetadata).toMatchObject({ id: 'proj_wiz_1', linkMode: 'link_and_dedupe' });
 
     failSettings = false;
+  });
+
+  it('returns to Step 1 when create fails with PROJECT_DIR_NOT_EMPTY', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    server.use(
+      http.post('*/api/v1/projects/create', () =>
+        typedProblemResponse({
+          status: 400,
+          code: 'PROJECT_DIR_NOT_EMPTY',
+          detail: 'Target directory already exists and is not empty',
+          remediation: 'Choose an empty or new folder, or rename the project if using the default projects directory.',
+        }),
+      ),
+    );
+    renderWithProviders(<NewProjectWizard isOpen onClose={onClose} />);
+    await user.type(await screen.findByLabelText('Project Name'), 'Existing Folder Test');
+    await user.click(screen.getByRole('button', { name: 'Continue' }));
+    await user.click(await screen.findByRole('button', { name: 'Continue' }));
+    await user.click(await screen.findByRole('button', { name: 'Create Workspace' }));
+    expect(await screen.findByText(/Step 1 of 3/)).toBeInstanceOf(HTMLElement);
+    expect(screen.getByLabelText('Project Folder')).toBeInstanceOf(HTMLInputElement);
+    expect(onClose).not.toHaveBeenCalled();
   });
 });
 

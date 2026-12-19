@@ -6,7 +6,7 @@ import { zodResolver } from 'mantine-form-zod-resolver';
 import { Button, Group, Modal, NumberInput, Radio, Stack, Text, TextInput } from '@mantine/core';
 import { ArrowLeft, ArrowRight, Check, Folder } from 'lucide-react';
 import { open } from '@tauri-apps/plugin-dialog';
-import { unwrap } from '@/api/client';
+import { isApiError, unwrap } from '@/api/client';
 import { createProjectApiV1ProjectsCreatePost, updateProjectSettingsApiV1ProjectsSettingsPut } from '@/api/generated/endpoints';
 import { useEngine } from '@/context/EngineContext';
 import { showToast } from '@/lib/toast';
@@ -75,7 +75,7 @@ export function NewProjectWizard({ isOpen, onClose }: NewProjectWizardProps): Re
 
   const handleBrowse = async () => {
     try {
-      const sel = await open({ directory: true, multiple: false, title: 'Choose Project Directory' });
+      const sel = await open({ directory: true, multiple: false, title: 'Choose Empty or New Project Folder' });
       if (typeof sel === 'string') form.setFieldValue('path', sel);
     } catch {
       form.setFieldValue('path', `C:/FUSE_Projects/${sanitizeFolderSlug(form.values.name || 'new_project')}`);
@@ -133,6 +133,7 @@ export function NewProjectWizard({ isOpen, onClose }: NewProjectWizardProps): Re
       showToast.success(`Project "${proj.name}" created successfully.`);
       handleClose();
     } catch (err: unknown) {
+      if (isApiError(err) && err.code === 'PROJECT_DIR_NOT_EMPTY') setStep(1);
       showToast.problem('Failed to create project', err);
     } finally {
       setIsSubmitting(false);
@@ -178,9 +179,11 @@ export function NewProjectWizard({ isOpen, onClose }: NewProjectWizardProps): Re
             <Group gap="xs" align="flex-end">
               <TextInput
                 label="Project Folder"
+                description="Empty or new folder; leave blank for default."
                 placeholder="Select or enter folder path..."
                 size="xs"
-                className="flex-1 font-mono"
+                className="flex-1"
+                classNames={{ input: 'font-mono' }}
                 {...form.getInputProps('path')}
               />
               <Button
