@@ -27,11 +27,7 @@ if TYPE_CHECKING:
 
 type P = Path | str
 EXCEL_MAX_DATA_ROWS = 1_048_575
-_SP = "('=','+','-','@',CHR(9),CHR(10),CHR(11),CHR(12),CHR(13))"
-_OPS = "('=','+','-','@')"
-_WS_CHARS = (
-    "' ' || CHR(9) || CHR(10) || CHR(11) || CHR(12) || CHR(13) || CHR(160) || CHR(8203) || CHR(12288) || CHR(65279)"
-)
+_FORMULA_RE_SQL = r"'^(?:[=+\-@\x09\x0a\x0b\x0c\x0d]|[ \x09\x0a\x0b\x0c\x0d\x{00a0}\x{200b}\x{3000}\x{feff}]*[=+\-@])'"
 _HEADER_FORMULA_RE = re.compile(r"^(?:[=+\-@\t\r\n\x0b\x0c]|[\s\u200b\ufeff]*[=+\-@])")
 _BAD_SHEET_RE, _BAD_FILE_RE = re.compile(r"[\\/?*:\[\]]"), re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _BAD_EXPORT_PART_RE = re.compile(r'[<>:"|?*\x00-\x1f]')
@@ -94,7 +90,7 @@ def _col_sql(col: str, ctype: str, san: bool, fmt: str = "csv", *, san_header: b
     if fmt == "parquet" and (ct.endswith("]") or ct.startswith(("STRUCT(", "MAP(", "LIST("))):
         return e
     s = f"({e}::VARCHAR)"
-    cond = f"{e} IS NOT NULL AND (SUBSTR({s},1,1) IN {_SP} OR SUBSTR(LTRIM({s}, {_WS_CHARS}),1,1) IN {_OPS})"
+    cond = f"{e} IS NOT NULL AND regexp_matches({s}, {_FORMULA_RE_SQL})"
     val_expr = e if (not ct or _SCALAR_STR_RE.fullmatch(ct)) else s
     return f"CASE WHEN {cond} THEN ''''||{val_expr} ELSE {val_expr} END AS {out_e}"
 
