@@ -2133,10 +2133,12 @@ async def test_projects_crud_open_errors_and_list_continue(
         "file"
         in (await client.post("/api/v1/projects/create", json={"name": "F", "path": str(f_path)})).json()["detail"]
     )
-    assert (
-        "not empty"
-        in (await client.post("/api/v1/projects/create", json={"name": "N", "path": str(ne_dir)})).json()["detail"]
-    )
+    ne_resp = await client.post("/api/v1/projects/create", json={"name": "N", "path": str(ne_dir)})
+    assert ne_resp.status_code == 400
+    assert "application/problem+json" in ne_resp.headers["content-type"]
+    assert ne_resp.json()["code"] == "PROJECT_DIR_NOT_EMPTY"
+    assert "not empty" in ne_resp.json()["detail"]
+    assert "rename" in ne_resp.json()["remediation"].lower()
 
     closed_dir = tmp_path / "closed_second_list"
     with ProjectStore.open_project(closed_dir, project_name="SecondListed"):
