@@ -506,6 +506,56 @@ def test_core_quote_col_sql_and_type_alias_boundaries() -> None:
     assert "THEN ''''||\"m\"" in core_mod._col_sql("m", "", True, "csv")
 
 
+def test_formula_sanitization_unicode_ws_parity_and_wide_csv(tmp_path: Path) -> None:
+    """Verify anchored regexp_matches handles Unicode/control prefixes and stays linear on wide CSV exports."""
+    import csv
+
+    import duckdb
+    import pyarrow as pa
+
+    import fused_engine.export.core as core_mod
+
+    samples = [
+        ("=1+1", "'=1+1"),
+        ("+cmd", "'+cmd"),
+        ("-1", "'-1"),
+        ("@foo", "'@foo"),
+        ("\tcmd", "'\tcmd"),
+        ("\ncmd", "'\ncmd"),
+        ("\x0bcmd", "'\x0bcmd"),
+        ("\x0ccmd", "'\x0ccmd"),
+        ("\rcmd", "'\rcmd"),
+        (" \t\n\r\x0b\x0c\u00a0\u200b\u3000\ufeff=1", "' \t\n\r\x0b\x0c\u00a0\u200b\u3000\ufeff=1"),
+        ("\u00a0+1", "'\u00a0+1"),
+        ("\u200b-1", "'\u200b-1"),
+        ("\u3000@x", "'\u3000@x"),
+        ("\ufeff=x", "'\ufeff=x"),
+        ("a\n=1", "a\n=1"),
+        ("   hello", "   hello"),
+        ("\x85=1", "\x85=1"),
+        ("", ""),
+    ]
+    with duckdb.connect(":memory:") as con:
+        vals = [s[0] for s in samples] + [None]
+        con.register("edge_san", pa.table({"id": list(range(len(vals))), "val": pa.array(vals, type=pa.string())}))
+        edge_csv = tmp_path / "edge.csv"
+        core_mod.export_to_csv(edge_csv, con=con, table_name="edge_san", sanitize_formulas=True)
+        with edge_csv.open("r", encoding="utf-8", newline="") as f:
+            got = [row[1] for row in csv.reader(f)][1:]
+        assert got == [s[1] for s in samples] + [""]
+
+        wide_cols = {f"c_{i}": [f"=SUM({r})" if r % 10 == 0 else f"v_{r}_{i}" for r in range(1000)] for i in range(120)}
+        con.register("wide_san", pa.table(wide_cols))
+        wide_csv = tmp_path / "wide.csv"
+        core_mod.export_to_csv(wide_csv, con=con, table_name="wide_san", sanitize_formulas=True)
+        with wide_csv.open("r", encoding="utf-8", newline="") as f:
+            wide_rows = list(csv.reader(f))
+        assert len(wide_rows) == 1001
+        assert len(wide_rows[0]) == 120
+        assert wide_rows[1][0] == "'=SUM(0)"
+        assert wide_rows[2][0] == "v_1_0"
+
+
 def test_core_resolve_destination_edge_cases_and_disk_confinement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

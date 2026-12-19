@@ -60,6 +60,27 @@ _FUSE_SLT_CSS = (
 )
 _GF1 = r"<link[^>]+fonts\.g(?:oogleapis|static)\.com[^>]*>"
 _GF2 = r"@import\s+url\([^)]*fonts\.g(?:oogleapis|static)\.com[^)]*\);?"
+# Upstream slt.js hardcodes "unique_id" in these two functions; inject unique_id_column_name instead.
+_SLT_CUSTOM_UID_PATCHES: tuple[tuple[str, str], ...] = (
+    (
+        "function _table_cells_d3_data_mapper(splink_scores_filter){return(",
+        "function _table_cells_d3_data_mapper(splink_scores_filter,unique_id_column_name){return(",
+    ),
+    ('let uid_col = "unique_id";', "let uid_col = unique_id_column_name;"),
+    (
+        'define("table_cells_d3_data_mapper", ["splink_scores_filter"], _table_cells_d3_data_mapper)',
+        'define("table_cells_d3_data_mapper", ["splink_scores_filter","unique_id_column_name"], _table_cells_d3_data_mapper)',
+    ),
+    (
+        "function _shade_potential_match_cells(original_row,white_green_colour_scale_match_prob,columns_to_highlight_similarity,white_green_colour_scale,leven,white_blue_colour_scale,transitive_highlight_width,padding_with_highlight,score_to_truth_status){return(",
+        "function _shade_potential_match_cells(original_row,white_green_colour_scale_match_prob,columns_to_highlight_similarity,white_green_colour_scale,leven,white_blue_colour_scale,transitive_highlight_width,padding_with_highlight,score_to_truth_status,unique_id_column_name){return(",
+    ),
+    ('if (p_row["unique_id"] != row_id)', "if (p_row[unique_id_column_name] != row_id)"),
+    (
+        'define("shade_potential_match_cells", ["original_row","white_green_colour_scale_match_prob","columns_to_highlight_similarity","white_green_colour_scale","leven","white_blue_colour_scale","transitive_highlight_width","padding_with_highlight","score_to_truth_status"], _shade_potential_match_cells)',
+        'define("shade_potential_match_cells", ["original_row","white_green_colour_scale_match_prob","columns_to_highlight_similarity","white_green_colour_scale","leven","white_blue_colour_scale","transitive_highlight_width","padding_with_highlight","score_to_truth_status","unique_id_column_name"], _shade_potential_match_cells)',
+    ),
+)
 
 
 def _first_nonempty(r: _Rec, *keys: str, default: str) -> str:
@@ -303,8 +324,13 @@ def _cached_slt_template_parts(lt_dir_str: str, mount_preds: bool) -> tuple[str,
         "<title>Splink Clerical Labelling Tool (FUSE Offline Bundle)</title>", "<title>FUSE Labelling Tool</title>"
     )
     tpl = tpl.replace("<body>", "@@{fuse_body_header}", 1).replace("</body>", "@@{fuse_body_tail}", 1)
+    slt_js = assets["slt.js"]
+    for old, new in _SLT_CUSTOM_UID_PATCHES:
+        if old not in slt_js:
+            raise RuntimeError(f"Unexpected slt.js format; missing patch anchor: {old[:80]!r}")
+        slt_js = slt_js.replace(old, new, 1)
     static_td: dict[str, str] = {
-        "slt": assets["slt.js"],
+        "slt": slt_js,
         "d3": assets["d3.js"],
         "stdlib": assets["stdlib.js"],
         **_c.labelling_template_fragments(view_in_jupyter=False, show_splink_predictions_in_interface=mount_preds),

@@ -156,6 +156,59 @@ def test_slt_blind_mode_toggle_and_holdout_lock_enforcement() -> None:
         assert ho_res["nonSelf"][0]["match_probability"] == 0.5
 
 
+def _extract_slt_fn_src(rendered: str, name: str) -> str:
+    m = re.search(rf"function _{name}\([^)]*\)\{{return\([\s\S]*?\n  \)\}}", rendered)
+    assert m is not None, f"Missing _{name} in rendered SLT HTML"
+    return m.group(0)
+
+
+def test_slt_custom_unique_id_injects_column_name_in_cell_mapper(tmp_path: Path) -> None:
+    """Verify patched slt.js maps, updates, and shades custom-UID rows without self-match borders, and fails fast on drift."""
+    from fused_engine.splink_layer.slt_scoring import html_render
+
+    settings = {"unique_id_column_name": "rec_id", "link_type": "dedupe_only", "comparisons": [_exact("fn")]}
+    rec = {"rec_id_l": "1", "rec_id_r": "2", "fn_l": "Alice", "fn_r": "Alicia"}
+    rendered = render_labelling_tool_html([rec], settings, nonce="cust_uid_1234567890", holdout_locked=True)
+    mapper_src = _extract_slt_fn_src(rendered, "table_cells_d3_data_mapper")
+    update_src = _extract_slt_fn_src(rendered, "form_oninput_update_value")
+    shade_src = _extract_slt_fn_src(rendered, "shade_potential_match_cells")
+    node_bin = shutil.which("node")
+    assert node_bin is not None
+    js = (
+        f"{mapper_src}\n{update_src}\n{shade_src}\n"
+        "const mapper = _table_cells_d3_data_mapper(() => true, 'rec_id'); "
+        "const updater = _form_oninput_update_value(class {}); "
+        "const shader = _shade_potential_match_cells({ rec_id: '1', fn: 'Alice' }, () => '#fff', ['fn'], () => '#fff', () => 0.2, () => '#00f', '4px', '1px', () => '', 'rec_id'); "
+        "const row2 = { rec_id: '2', fn: 'Alicia', clerical_match_score: { value: 1.0 }, notes_input: { value: '' } }; "
+        "const cells = mapper(row2); "
+        "const scoreCell = cells.find(c => c._key === 'clerical_match_score'); "
+        "const fnCell = cells.find(c => c._key === 'fn'); "
+        "const el = { value: { '2': { rec_id: '2', fn: 'Alicia', clerical_match_score_value: 0.0 } }, dispatchEvent() {} }; "
+        "updater(scoreCell, el); "
+        "const runShade = (vals) => { const styles = {}; const sel = { style(k, v) { styles[k] = typeof v === 'function' ? v(fnCell) : v; return sel; } }; shader(fnCell, sel, { value: vals }); return styles; }; "
+        "const selfOnly = runShade({ '2': { rec_id: '2', fn: 'Alicia', clerical_match_score_value: 1.0 } }); "
+        "const withPeer = runShade({ '2': { rec_id: '2', fn: 'Alicia', clerical_match_score_value: 1.0 }, '3': { rec_id: '3', fn: 'Alicia', clerical_match_score_value: 1.0 } }); "
+        "console.log(JSON.stringify({ rowUid: fnCell._row_uid, updatedScore: el.value['2'].clerical_match_score_value, selfHasBorder: Boolean(selfOnly['border-left'] || selfOnly.border || selfOnly['border-color']), peerHasBorder: Boolean(withPeer['border-left'] || withPeer.border || withPeer['border-color']) }));"
+    )
+    out = json.loads(subprocess.run([node_bin, "-e", js], capture_output=True, text=True, check=True).stdout.strip())
+    assert out == {"rowUid": "2", "updatedScore": 1.0, "selfHasBorder": False, "peerHasBorder": True}
+    assert (
+        'define("table_cells_d3_data_mapper", ["splink_scores_filter","unique_id_column_name"], _table_cells_d3_data_mapper)'
+        in rendered
+    )
+    assert (
+        'define("shade_potential_match_cells", ["original_row","white_green_colour_scale_match_prob","columns_to_highlight_similarity","white_green_colour_scale","leven","white_blue_colour_scale","transitive_highlight_width","padding_with_highlight","score_to_truth_status","unique_id_column_name"], _shade_potential_match_cells)'
+        in rendered
+    )
+
+    bad_dir = tmp_path / "bad_lt"
+    bad_dir.mkdir()
+    for fn in ("slt.js", "d3.js", "stdlib.js", "template.html"):
+        (bad_dir / fn).write_text("// drifted", encoding="utf-8")
+    with pytest.raises(RuntimeError, match=r"Unexpected slt\.js format"):
+        html_render._cached_slt_template_parts(str(bad_dir), False)
+
+
 @pytest.mark.asyncio
 async def test_get_tool_page_enforces_project_wide_holdout_lock(
     client: AsyncClient, temp_project_store: ProjectStore
