@@ -53,16 +53,14 @@ export default defineConfig({
     rolldownOptions: {
       output: {
         codeSplitting: {
-          includeDependenciesRecursively: false,
-          groups: [
-            {
-              debugName: 'vendor-chunks',
-              name(id: string) {
-                if (!id.includes('node_modules') || /\.css($|\?)/.test(id)) return undefined;
-                return CHUNKS.find(([m]) => (typeof m === 'string' ? id.includes(m) : m.test(id)))?.[1];
-              },
-            },
-          ],
+          groups: CHUNKS.map(([m, name], idx) => ({
+            name,
+            priority: CHUNKS.length - idx,
+            test: (id: string) =>
+              id.includes('node_modules') &&
+              !/\.css($|\?)/.test(id) &&
+              (typeof m === 'string' ? id.includes(m) : m.test(id)),
+          })),
         },
       },
     },
