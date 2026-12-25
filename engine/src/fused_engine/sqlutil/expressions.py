@@ -302,8 +302,9 @@ def register_sql_macros(con: Any) -> None:
         "[list_filter(list_transform(str_split(REGEXP_REPLACE(TRIM(CAST(v AS VARCHAR)),'\\s+',' ','g'),' '),"
         "w->double_metaphone(w)),dm->len(dm)>0)],"
         "codes->CASE WHEN len(codes)=0 THEN CAST([] AS VARCHAR[]) "
-        "ELSE list_distinct([array_to_string(list_transform(codes,c->c[1]),' '),"
-        "array_to_string(list_transform(codes,c->COALESCE(c[2],c[1])),' ')]) END"
+        "ELSE list_transform([[array_to_string(list_transform(codes,c->c[1]),' '),"
+        "array_to_string(list_transform(codes,c->COALESCE(c[2],c[1])),' ')]],"
+        "pa->CASE WHEN pa[1]=pa[2] THEN [pa[1]] ELSE [pa[1],pa[2]] END)[1] END"
         ")[1] END"
     )
     mc = "CREATE OR REPLACE MACRO"
