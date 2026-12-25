@@ -35,6 +35,8 @@ export function InlineLibraryPanel({
   const [canonicalInput, setCanonicalInput] = useState('');
   const reqSeqRef = useRef(0);
   const mutatingRef = useRef(false);
+  const categoryRef = useRef(category);
+  categoryRef.current = category;
 
   const { selectedProject, captureGuard } = useProjectGuard(() => {
     reqSeqRef.current += 1;
@@ -62,30 +64,33 @@ export function InlineLibraryPanel({
   const loadEntries = useCallback(
     async (signal?: AbortSignal) => {
       if (!client || !expanded) return;
+      const reqCategory = category;
       const seq = ++reqSeqRef.current;
       const isStale = captureGuard();
+      const isInvalid = (): boolean =>
+        Boolean(signal?.aborted) || seq !== reqSeqRef.current || isStale() || categoryRef.current !== reqCategory;
       setIsLoading(true);
       try {
         const res = unwrap(
           await listSynonymsApiV1LibrariesSynonymsGet(
             {
-              category,
+              category: reqCategory,
               limit: 100,
               ...(debouncedQuery ? { query: debouncedQuery } : {}),
             },
             { client, ...(signal ? { signal } : {}) },
           ),
         );
-        if (signal?.aborted || seq !== reqSeqRef.current || isStale()) return;
+        if (isInvalid()) return;
         const items = Array.isArray(res?.items) ? res.items : [];
         setEntries(items);
         setTotal(typeof res?.total === 'number' ? res.total : items.length);
       } catch (err: unknown) {
-        if (!signal?.aborted && !isStale() && !(err instanceof DOMException && err.name === 'AbortError')) {
+        if (!isInvalid() && !(err instanceof DOMException && err.name === 'AbortError')) {
           showToast.problem('Failed to load synonym library', err);
         }
       } finally {
-        if (!signal?.aborted && seq === reqSeqRef.current && !isStale()) {
+        if (!isInvalid()) {
           setIsLoading(false);
         }
       }
@@ -102,9 +107,17 @@ export function InlineLibraryPanel({
 
   if (!expanded) return null;
 
-  const afterMutation = async (message: string): Promise<void> => {
+  const afterMutation = async (
+    message: string,
+    isStale: () => boolean,
+    reqCategory: string,
+  ): Promise<void> => {
     markDownstreamStale('normalize', 'Synonym overrides modified');
-    await loadEntries();
+    if (isStale()) return;
+    if (categoryRef.current === reqCategory) {
+      await loadEntries();
+    }
+    if (isStale()) return;
     onLibraryChange?.();
     showToast.success(message);
   };
@@ -117,20 +130,21 @@ export function InlineLibraryPanel({
       showToast.error('Please enter both raw term and canonical replacement.');
       return;
     }
+    const reqCategory = category;
     const isStale = captureGuard();
     mutatingRef.current = true;
     setIsMutating(true);
     try {
       unwrap(
         await createSynonymApiV1LibrariesSynonymsPost(
-          { category, term, canonical, variants: [term], scope: 'project' },
+          { category: reqCategory, term, canonical, variants: [term], scope: 'project' },
           { client },
         ),
       );
       if (isStale()) return;
       setRawInput('');
       setCanonicalInput('');
-      await afterMutation(`Added override "${term}" → "${canonical}".`);
+      await afterMutation(`Added override "${term}" → "${canonical}".`, isStale, reqCategory);
     } catch (err: unknown) {
       if (!isStale()) showToast.problem('Failed to add synonym override', err);
     } finally {
@@ -143,18 +157,19 @@ export function InlineLibraryPanel({
 
   const handleRemoveSeed = async (entry: SynonymEntry): Promise<void> => {
     if (mutatingRef.current || !client) return;
+    const reqCategory = category;
     const isStale = captureGuard();
     mutatingRef.current = true;
     setIsMutating(true);
     try {
       unwrap(
         await createSynonymApiV1LibrariesSynonymsPost(
-          { category, term: entry.term, canonical: entry.term, variants: [entry.term], scope: 'project' },
+          { category: reqCategory, term: entry.term, canonical: entry.term, variants: [entry.term], scope: 'project' },
           { client },
         ),
       );
       if (isStale()) return;
-      await afterMutation(`Removed seed "${entry.term}" for this project.`);
+      await afterMutation(`Removed seed "${entry.term}" for this project.`, isStale, reqCategory);
     } catch (err: unknown) {
       if (!isStale()) showToast.problem('Failed to remove global seed', err);
     } finally {
@@ -167,6 +182,7 @@ export function InlineLibraryPanel({
 
   const handleDeleteEntry = async (entry: SynonymEntry, mode: 'delete' | 'restore'): Promise<void> => {
     if (mutatingRef.current || !client) return;
+    const reqCategory = category;
     const isStale = captureGuard();
     mutatingRef.current = true;
     setIsMutating(true);
@@ -177,6 +193,8 @@ export function InlineLibraryPanel({
         mode === 'restore'
           ? `Restored global seed "${entry.term}".`
           : `Deleted project override "${entry.term}".`,
+        isStale,
+        reqCategory,
       );
     } catch (err: unknown) {
       if (!isStale()) {
@@ -203,6 +221,7 @@ export function InlineLibraryPanel({
 
   return (
     <Stack
+      role="region"
       gap="xs"
       mt={4}
       p="xs"
@@ -272,90 +291,97 @@ export function InlineLibraryPanel({
           </Text>
         </Group>
       ) : entries.length > 0 ? (
-        <Stack gap={4} className="max-h-48 overflow-y-auto pr-1" role="list" aria-label="Synonym entries">
-          {entries.map((entry) => {
-            const isProject = entry.scope === 'project';
-            const isSuppressed = isProject && entry.term.toLowerCase() === entry.canonical.toLowerCase();
-            return (
-              <Group
-                key={entry.id}
-                role="listitem"
-                justify="space-between"
-                gap="xs"
-                px="xs"
-                py={4}
-                className="rounded border border-border bg-card"
-              >
-                <Group gap="xs" wrap="nowrap" className="min-w-0">
-                  {isSuppressed ? (
-                    <span className="text-xs font-mono line-through text-muted-foreground truncate">
-                      {entry.term}
-                    </span>
-                  ) : (
-                    <>
-                      <span className="text-xs font-mono font-semibold truncate">{entry.term}</span>
-                      <span className="text-xs text-muted-foreground" aria-hidden="true">
-                        →
+        <>
+          <Stack gap={4} className="max-h-48 overflow-y-auto pr-1" role="list" aria-label="Synonym entries">
+            {entries.map((entry) => {
+              const isProject = entry.scope === 'project';
+              const isSuppressed = isProject && entry.term.toLowerCase() === entry.canonical.toLowerCase();
+              return (
+                <Group
+                  key={entry.id}
+                  role="listitem"
+                  justify="space-between"
+                  gap="xs"
+                  px="xs"
+                  py={4}
+                  className="rounded border border-border bg-card"
+                >
+                  <Group gap="xs" wrap="nowrap" className="min-w-0">
+                    {isSuppressed ? (
+                      <span className="text-xs font-mono line-through text-muted-foreground truncate">
+                        {entry.term}
                       </span>
-                      <span className="text-xs truncate">{entry.canonical}</span>
-                    </>
-                  )}
+                    ) : (
+                      <>
+                        <span className="text-xs font-mono font-semibold truncate">{entry.term}</span>
+                        <span className="text-xs text-muted-foreground" aria-hidden="true">
+                          →
+                        </span>
+                        <span className="text-xs truncate">{entry.canonical}</span>
+                      </>
+                    )}
+                  </Group>
+                  <Group gap={6} wrap="nowrap">
+                    {isSuppressed ? (
+                      <>
+                        <Badge size="xs" color="gray" variant="light">
+                          Removed
+                        </Badge>
+                        <Button
+                          size="compact-xs"
+                          variant="subtle"
+                          disabled={isMutating}
+                          leftSection={<RotateCcw className="w-3 h-3" aria-hidden="true" />}
+                          aria-label={`Restore ${entry.term}`}
+                          onClick={() => void handleDeleteEntry(entry, 'restore')}
+                        >
+                          Restore
+                        </Button>
+                      </>
+                    ) : isProject ? (
+                      <>
+                        <Badge size="xs" color="blue" variant="light">
+                          Project
+                        </Badge>
+                        <ActionIcon
+                          variant="subtle"
+                          color="red"
+                          size="sm"
+                          disabled={isMutating}
+                          aria-label={`Delete ${entry.term}`}
+                          onClick={() => void handleDeleteEntry(entry, 'delete')}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        </ActionIcon>
+                      </>
+                    ) : (
+                      <>
+                        <Badge size="xs" color="gray" variant="outline">
+                          Seed
+                        </Badge>
+                        <Button
+                          size="compact-xs"
+                          variant="subtle"
+                          color="gray"
+                          disabled={isMutating}
+                          aria-label={`Remove ${entry.term}`}
+                          onClick={() => void handleRemoveSeed(entry)}
+                        >
+                          Remove
+                        </Button>
+                      </>
+                    )}
+                  </Group>
                 </Group>
-                <Group gap={6} wrap="nowrap">
-                  {isSuppressed ? (
-                    <>
-                      <Badge size="xs" color="gray" variant="light">
-                        Removed
-                      </Badge>
-                      <Button
-                        size="compact-xs"
-                        variant="subtle"
-                        disabled={isMutating}
-                        leftSection={<RotateCcw className="w-3 h-3" aria-hidden="true" />}
-                        aria-label={`Restore ${entry.term}`}
-                        onClick={() => void handleDeleteEntry(entry, 'restore')}
-                      >
-                        Restore
-                      </Button>
-                    </>
-                  ) : isProject ? (
-                    <>
-                      <Badge size="xs" color="blue" variant="light">
-                        Project
-                      </Badge>
-                      <ActionIcon
-                        variant="subtle"
-                        color="red"
-                        size="sm"
-                        disabled={isMutating}
-                        aria-label={`Delete ${entry.term}`}
-                        onClick={() => void handleDeleteEntry(entry, 'delete')}
-                      >
-                        <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-                      </ActionIcon>
-                    </>
-                  ) : (
-                    <>
-                      <Badge size="xs" color="gray" variant="outline">
-                        Seed
-                      </Badge>
-                      <Button
-                        size="compact-xs"
-                        variant="subtle"
-                        color="gray"
-                        disabled={isMutating}
-                        aria-label={`Remove ${entry.term}`}
-                        onClick={() => void handleRemoveSeed(entry)}
-                      >
-                        Remove
-                      </Button>
-                    </>
-                  )}
-                </Group>
-              </Group>
-            );
-          })}
-        </Stack>
+              );
+            })}
+          </Stack>
+          {total > entries.length && (
+            <Text size="xs" c="dimmed">
+              Showing {entries.length} of {total} — use search to filter
+            </Text>
+          )}
+        </>
       ) : (
         <Text size="xs" c="dimmed" py="xs">
           No synonym entries found for {category}.
