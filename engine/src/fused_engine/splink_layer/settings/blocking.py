@@ -59,7 +59,7 @@ def _is_afn(n: Any) -> bool:
 
 def _unwrap_len(n: Any) -> Any:
     u = n.unnest()
-    if isinstance(u, (exp.Length, exp.ArraySize, exp.Cardinality)):
+    if isinstance(u, (exp.Length, exp.ArraySize)):
         return u.this
     if (
         isinstance(u, exp.Anonymous)
