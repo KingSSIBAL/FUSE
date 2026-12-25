@@ -392,7 +392,7 @@ describe('BlockingEditor SQL compilation, skew warnings, explode arrays & link_o
       const validateSqls = h.post.mock.calls
         .filter((call) => call[0] === '/api/v1/blocking/validate')
         .map((call) => (call[1] as { rule_sql?: string } | undefined)?.rule_sql ?? '');
-      expect(validateSqls.some((sql) => sql.includes('double_metaphone'))).toBe(true);
+      expect(validateSqls.some((sql) => sql.includes('fuse_double_metaphone'))).toBe(true);
     });
     errSpy.mockRestore();
     infoSpy.mockRestore();

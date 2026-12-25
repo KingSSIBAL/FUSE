@@ -82,4 +82,48 @@ describe('BeforeAfterDiffPreview rendering, source sampling, and error states', 
     const errEl = await screen.findByTestId('macro-preview-error');
     expect(errEl.textContent).toContain('Preview invalid:');
   });
+
+  it('immediately re-fetches macro preview when refreshVersion increments', async () => {
+    let previewPostCount = 0;
+    server.use(
+      http.get('*/api/v1/sources/:name/preview', () =>
+        HttpResponse.json({ rows: [{ company_name: 'acme corp' }] }),
+      ),
+      http.post('*/api/v1/normalize/macros/preview', () => {
+        previewPostCount += 1;
+        return HttpResponse.json({
+          rows: [
+            {
+              input_value: 'acme corp',
+              output_value: previewPostCount === 1 ? 'acme corp' : 'acme Corporation',
+            },
+          ],
+        });
+      }),
+    );
+
+    const { rerender } = renderWithProviders(
+      <BeforeAfterDiffPreview
+        column="company_name"
+        steps={[{ type: 'synonym_lookup', params: { category: 'company_suffixes' } }]}
+        selectedSource="src_a"
+        refreshVersion={0}
+      />,
+    );
+
+    expect(await screen.findByText('EQ')).toBeInstanceOf(HTMLElement);
+    expect(previewPostCount).toBe(1);
+
+    rerender(
+      <BeforeAfterDiffPreview
+        column="company_name"
+        steps={[{ type: 'synonym_lookup', params: { category: 'company_suffixes' } }]}
+        selectedSource="src_a"
+        refreshVersion={1}
+      />,
+    );
+
+    expect(await screen.findByText('acme Corporation')).toBeInstanceOf(HTMLElement);
+    expect(previewPostCount).toBe(2);
+  });
 });

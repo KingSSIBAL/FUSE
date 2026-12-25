@@ -11,11 +11,15 @@ import {
   buildProfileResponse,
   buildProjectConfig,
   buildSourcePreviewResponse,
+  buildSynonymEntry,
+  buildSynonymListResponse,
   buildTableSchemaResponse,
+  getCreateSynonymApiV1LibrariesSynonymsPostMockHandler,
   getGetProfileApiV1ProfileGetMockHandler,
   getGetProjectConfigApiV1ProjectsConfigGetMockHandler,
   getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler,
   getListMacrosApiV1NormalizeMacrosGetMockHandler,
+  getListSynonymsApiV1LibrariesSynonymsGetMockHandler,
   getPreviewMacroApiV1NormalizeMacrosPreviewPostMockHandler,
   getPreviewSourceApiV1SourcesSourceNamePreviewGetMockHandler,
   getPutMacrosApiV1NormalizeMacrosPutMockHandler,
@@ -721,5 +725,90 @@ describe('Wave 1 macro derived-column insertion order', () => {
         'rare_token_idf',
       ]);
     });
+  });
+});
+
+describe('MacroStepChain inline library preview refresh', () => {
+  beforeEach(resetMacroEnv);
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('re-fetches BeforeAfterDiffPreview immediately after inline synonym library mutation', async () => {
+    const user = userEvent.setup();
+    let hasOverride = false;
+    let previewCalls = 0;
+    seedProj('proj_inline_preview_refresh');
+
+    server.use(
+      getListMacrosApiV1NormalizeMacrosGetMockHandler(() => [
+        buildMacroDefinition({
+          id: 'm_org',
+          name: 'org_name',
+          input_column: 'org_name',
+          output_column: 'org_name',
+          steps: [{ type: 'synonym_replace', enabled: true, params: { category: 'company_suffixes' } }],
+        }),
+      ]),
+      getGetProjectConfigApiV1ProjectsConfigGetMockHandler(() =>
+        buildProjectConfig({ sources: [{ name: 's1', columns: ['org_name'] }] }),
+      ),
+      getGetTableSchemaApiV1TablesTableNameSchemaGetMockHandler(() =>
+        buildTableSchemaResponse({
+          columns: [{ name: 'org_name', type: 'VARCHAR', nullable: true, primary_key: false }],
+        }),
+      ),
+      getGetProfileApiV1ProfileGetMockHandler(() => buildProfileResponse()),
+      getPreviewSourceApiV1SourcesSourceNamePreviewGetMockHandler(() =>
+        buildSourcePreviewResponse({ rows: [{ org_name: 'acme ltd' }] }),
+      ),
+      getPreviewMacroApiV1NormalizeMacrosPreviewPostMockHandler(() => {
+        previewCalls += 1;
+        return buildMacroPreviewResponse({
+          rows: [{ input_value: 'acme ltd', output_value: hasOverride ? 'acme Limited' : 'acme ltd' }],
+        });
+      }),
+      getListSynonymsApiV1LibrariesSynonymsGetMockHandler(() =>
+        buildSynonymListResponse(
+          hasOverride
+            ? [
+                buildSynonymEntry({
+                  id: 'ov_1',
+                  category: 'company_suffixes',
+                  term: 'ltd',
+                  canonical: 'Limited',
+                  scope: 'project',
+                }),
+              ]
+            : [],
+        ),
+      ),
+      getCreateSynonymApiV1LibrariesSynonymsPostMockHandler(() => {
+        hasOverride = true;
+        return buildSynonymEntry({
+          id: 'ov_1',
+          category: 'company_suffixes',
+          term: 'ltd',
+          canonical: 'Limited',
+          scope: 'project',
+        });
+      }),
+    );
+
+    const { container } = renderWithProviders(<MacroStepChain />);
+    expect(await screen.findByText('synonym_lookup')).toBeInstanceOf(HTMLElement);
+    await waitFor(() => expect(previewCalls).toBeGreaterThanOrEqual(1));
+    const initialCalls = previewCalls;
+
+    await user.click(screen.getByRole('button', { name: 'Edit Library' }));
+    expect(await screen.findByLabelText('Raw synonym term')).toBeInstanceOf(HTMLElement);
+    expect(await axe(container)).toHaveNoViolations();
+
+    fireEvent.change(screen.getByLabelText('Raw synonym term'), { target: { value: 'ltd' } });
+    fireEvent.change(screen.getByLabelText('Canonical synonym term'), { target: { value: 'Limited' } });
+    await user.click(screen.getByRole('button', { name: 'Add' }));
+
+    expect(await screen.findByText('acme Limited')).toBeInstanceOf(HTMLElement);
+    expect(previewCalls).toBeGreaterThan(initialCalls);
   });
 });

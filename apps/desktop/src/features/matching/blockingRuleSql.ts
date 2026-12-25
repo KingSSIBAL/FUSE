@@ -73,7 +73,7 @@ export function buildBlockingClause(
       prefix3: [`substr(${l}, 1, 3) = substr(${r}, 1, 3)`, `3-char ${c}`],
       prefix1: [`substr(${l}, 1, 1) = substr(${r}, 1, 1)`, `1st-char ${c}`],
       year: [`substr(${l}, 1, 4) = substr(${r}, 1, 4)`, `Year(${c})`],
-      dmetaphone: [`double_metaphone(${l})[1] = double_metaphone(${r})[1]`, `DMetaphone(${c})`],
+      dmetaphone: [`fuse_double_metaphone(${l})[1] = fuse_double_metaphone(${r})[1]`, `DMetaphone(${c})`],
       soundex: [`soundex(${l}) = soundex(${r})`, `Soundex(${c})`],
       token_sort: [`${ts(l)} = ${ts(r)}`, `TokenSort(${c})`],
       array_intersect: [`len(array_intersect(l."${c}", r."${c}")) >= 1`, `ArrayExplode(${c})`],
@@ -187,7 +187,7 @@ const JW_SQL_RE = /\bjaro_winkler(?:_similarity)?\s*\(/i;
 const STRICT_ORDER_INVARIANT_SQL_RE =
   /\b(?:org_simhash_128|simhash_128|s2_br|token_sort|list_sort|array_sort|jaccard|columns_reversed|bit_count)\b|_s2br\b/i;
 const ARRAY_OVERLAP_SQL_RE = /\b(?:array_intersect|list_intersect|array_has_any|list_has_any)\b/i;
-const DMETA_SQL_RE = /\bdouble_metaphone\s*\(|_dmeta(?:_[lr])?\b/i;
+const DMETA_SQL_RE = /\b(?:fuse_)?double_metaphone\s*\(|_dmeta(?:_[lr])?\b/i;
 const ORDER_INVARIANT_LABEL_RE =
   /\b(?:org_simhash|simhash|s2_?br|token[\s_-]*sort|jaccard|array[\s_-]*intersect|columns?[\s_-]*reversed|reversed)\b/i;
 const ARRAY_INTERSECT_REF_RE =

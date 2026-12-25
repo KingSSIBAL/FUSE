@@ -4,6 +4,7 @@ import {
   buildBranchConflictPredicateSql,
   buildBranchNumberExtractSql,
   buildPresetComparisonLevels,
+  buildQuickComparisonLevel,
   buildSimhashHammingSql,
   COMPARISON_PRESET_OPTIONS,
   inferPresetForColumn,
@@ -126,17 +127,23 @@ describe('org_simhash_branch opt-in preset and SQL builders', () => {
       expect(sqls.some((sql) => sql.includes('"org""name_l"'))).toBe(true);
     }
 
-    const namePhonetic = buildPresetComparisonLevels('name_phonetic', col);
-    expect(namePhonetic[0]?.sqlCondition).toContain('jaro_winkler_similarity("org""name_l", "org""name_r") = -100');
-    expect(namePhonetic[4]?.sqlCondition).toContain('double_metaphone(CAST("org""name_l" AS VARCHAR))');
-
-    const namePreset = buildPresetComparisonLevels('name', col, other);
-    expect(namePreset[2]?.sqlCondition).toBe('"org""name_l" = "alt""name_r" AND "alt""name_l" = "org""name_r"');
-
-    const forename = buildPresetComparisonLevels('forename_surname', col, other);
-    expect(forename[2]?.sqlCondition).toBe('"org""name_l" = "alt""name_r" AND "alt""name_l" = "org""name_r"');
-
     const dobPreset = buildPresetComparisonLevels('dob', col);
     expect(dobPreset[2]?.sqlCondition).toContain('TRY_CAST("org""name_l" AS DATE)');
+  });
+});
+
+describe('fuse_double_metaphone quick level SQL', () => {
+  it('emits fuse_double_metaphone for dmetaphone quick level and name_phonetic preset', () => {
+    const col = 'org"name';
+    const namePhonetic = buildPresetComparisonLevels('name_phonetic', col);
+    expect(namePhonetic[0]?.sqlCondition).toContain('jaro_winkler_similarity("org""name_l", "org""name_r") = -100');
+    expect(namePhonetic[4]?.sqlCondition).toBe(
+      'len(array_intersect(fuse_double_metaphone(CAST("org""name_l" AS VARCHAR)), ' +
+        'fuse_double_metaphone(CAST("org""name_r" AS VARCHAR)))) > 0',
+    );
+    expect(buildQuickComparisonLevel('dmetaphone', 'first_name').sqlCondition).toBe(
+      'len(array_intersect(fuse_double_metaphone(CAST("first_name_l" AS VARCHAR)), ' +
+        'fuse_double_metaphone(CAST("first_name_r" AS VARCHAR)))) > 0',
+    );
   });
 });

@@ -149,8 +149,8 @@ export function buildQuickComparisonLevel(
       levenshtein: ['Levenshtein <= 1', `levenshtein(${cl}, ${cr}) <= 1`],
       dmetaphone: [
         'Double Metaphone',
-        `len(array_intersect(double_metaphone(CAST("${c}_l" AS VARCHAR)), ` +
-          `double_metaphone(CAST("${c}_r" AS VARCHAR)))) > 0`,
+        `len(array_intersect(fuse_double_metaphone(CAST("${c}_l" AS VARCHAR)), ` +
+          `fuse_double_metaphone(CAST("${c}_r" AS VARCHAR)))) > 0`,
       ],
       columns_reversed: [
         'Columns reversed',

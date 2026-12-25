@@ -1,7 +1,8 @@
-import React from 'react';
-import { ActionIcon, Badge, Group, NativeSelect, Switch, Text, TextInput } from '@mantine/core';
+import React, { useState } from 'react';
+import { ActionIcon, Badge, Button, Group, NativeSelect, Switch, Text, TextInput } from '@mantine/core';
 import { GripVertical, Trash2 } from 'lucide-react';
 import type { SortableItemControls } from '@/components/common/SortableList';
+import { InlineLibraryPanel } from './InlineLibraryPanel';
 import {
   type MacroStepConfig,
   paramStr,
@@ -18,6 +19,7 @@ interface MacroStepItemCardProps {
   onCommitOnEnter: (e: React.KeyboardEvent) => void;
   onToggleEnabled: (id: string) => void;
   onDelete: (id: string) => void;
+  onLibraryChange?: (() => void) | undefined;
 }
 
 export function MacroStepItemCard({
@@ -28,7 +30,9 @@ export function MacroStepItemCard({
   onCommitOnEnter,
   onToggleEnabled,
   onDelete,
+  onLibraryChange,
 }: MacroStepItemCardProps): React.JSX.Element {
+  const [libraryOpen, setLibraryOpen] = useState(false);
   const displayLabel = step.label || STEP_DEFAULT_LABELS[step.stepType] || step.stepType;
   const desc =
     (typeof step.params?.description === 'string' ? step.params.description : undefined) ??
@@ -36,14 +40,16 @@ export function MacroStepItemCard({
   const params = step.params ?? {};
   const selDef = SELECT_PARAMS[step.stepType];
   const sqlVal = paramStr(params.sql_expression ?? params.expression ?? params.sql);
+  const synonymCategory = paramStr(params.category, 'company_suffixes');
 
   return (
     <div
-      className={`p-2.5 rounded-lg border border-border flex items-center justify-between gap-2 ${
+      className={`p-2.5 rounded-lg border border-border flex flex-col gap-2 ${
         step.enabled ? 'bg-card' : 'bg-muted/40 border-dashed'
       }`}
     >
-      <Group gap="xs" wrap="nowrap" className="min-w-0 flex-1">
+      <div className="flex items-center justify-between gap-2">
+        <Group gap="xs" wrap="nowrap" className="min-w-0 flex-1">
         <button
           type="button"
           {...ctrl.dragHandleProps}
@@ -82,6 +88,16 @@ export function MacroStepItemCard({
                   onCommitParams();
                 }}
               />
+              {step.stepType === 'synonym_lookup' && (
+                <Button
+                  size="compact-xs"
+                  variant={libraryOpen ? 'light' : 'default'}
+                  aria-expanded={libraryOpen}
+                  onClick={() => setLibraryOpen((open) => !open)}
+                >
+                  Edit Library
+                </Button>
+              )}
             </Group>
           )}
           {step.stepType === 'null_if' && (
@@ -156,6 +172,14 @@ export function MacroStepItemCard({
           <Trash2 className="w-3.5 h-3.5" />
         </ActionIcon>
       </Group>
+      </div>
+      {step.stepType === 'synonym_lookup' && libraryOpen && (
+        <InlineLibraryPanel
+          category={synonymCategory}
+          expanded={libraryOpen}
+          onLibraryChange={onLibraryChange}
+        />
+      )}
     </div>
   );
 }
