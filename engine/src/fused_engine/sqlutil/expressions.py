@@ -295,8 +295,20 @@ def register_sql_macros(con: Any) -> None:
     m1 += "str_split(REGEXP_REPLACE(TRIM(v),'\\s+',' ','g'),' ')),' ') END"
     m2 = "CASE WHEN v IS NULL THEN NULL WHEN v='' THEN '' ELSE array_to_string(list_transform("
     m2 += "str_split(LOWER(v),' '),x->upper(substr(x,1,1))||substr(x,2)),' ') END"
+    m3 = (
+        "CASE WHEN v IS NULL THEN NULL "
+        "WHEN TRIM(CAST(v AS VARCHAR))='' THEN CAST([] AS VARCHAR[]) "
+        "ELSE list_transform("
+        "[list_filter(list_transform(str_split(REGEXP_REPLACE(TRIM(CAST(v AS VARCHAR)),'\\s+',' ','g'),' '),"
+        "w->double_metaphone(w)),dm->len(dm)>0)],"
+        "codes->CASE WHEN len(codes)=0 THEN CAST([] AS VARCHAR[]) "
+        "ELSE list_transform([[array_to_string(list_transform(codes,c->c[1]),' '),"
+        "array_to_string(list_transform(codes,c->COALESCE(c[2],c[1])),' ')]],"
+        "pa->CASE WHEN pa[1]=pa[2] THEN [pa[1]] ELSE [pa[1],pa[2]] END)[1] END"
+        ")[1] END"
+    )
     mc = "CREATE OR REPLACE MACRO"
-    con.execute(f"{mc} token_sort(v) AS ({m1}); {mc} initcap(v) AS ({m2});")
+    con.execute(f"{mc} token_sort(v) AS ({m1}); {mc} initcap(v) AS ({m2}); {mc} fuse_double_metaphone(v) AS ({m3});")
 
 
 def split_top_level_or_rules(sql: str, dialect: Any = "duckdb", known_columns: Any = None) -> Any:

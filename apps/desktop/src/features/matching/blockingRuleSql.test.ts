@@ -42,6 +42,10 @@ describe('blockingRuleSql pure SQL builders & mappers', () => {
       expect(built.label.length).toBeGreaterThan(0);
     }
     expect(buildBlockingClause('first_name', 'swapped', 'first_name').sql).toContain('r."first_name"');
+    expect(buildBlockingClause('first_name', 'dmetaphone').sql).toBe(
+      'fuse_double_metaphone(CAST(l."first_name" AS VARCHAR))[1] = ' +
+        'fuse_double_metaphone(CAST(r."first_name" AS VARCHAR))[1]',
+    );
   });
 
   it('compiles nested RuleGroupType queries, sanitizes fields, and maps raw blocking rules', () => {
@@ -182,5 +186,21 @@ describe('blockingRuleSql SQL-escaped double-quoted identifier matching (F-024)'
     ];
     const warn = detectRareTokenJwWarning(rules, dmetaComparisons, macros);
     expect(warn?.columns).toEqual(['org"x_rare_tokens']);
+
+    const fuseDmetaComparisons = [
+      {
+        output_column_name: 'org_cmp',
+        comparison_levels: [
+          { sql_condition: 'jaro_winkler_similarity("org_name_l", "org_name_r") >= 0.9', label: 'JW' },
+          {
+            sql_condition:
+              'len(array_intersect(fuse_double_metaphone(CAST("org_name_l" AS VARCHAR)), ' +
+              'fuse_double_metaphone(CAST("org_name_r" AS VARCHAR)))) > 0',
+            label: 'Double Metaphone',
+          },
+        ],
+      },
+    ];
+    expect(detectRareTokenJwWarning(rules, fuseDmetaComparisons, macros)?.columns).toEqual(['org"x_rare_tokens']);
   });
 });

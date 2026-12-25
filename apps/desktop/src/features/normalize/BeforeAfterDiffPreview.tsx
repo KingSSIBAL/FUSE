@@ -17,6 +17,7 @@ export interface BeforeAfterDiffPreviewProps {
   availableSources?: string[] | undefined;
   selectedSource?: string | undefined;
   onSelectSource?: ((source: string) => void) | undefined;
+  refreshVersion?: number | undefined;
 }
 
 const DEFAULT_SAMPLES = [
@@ -34,7 +35,8 @@ export function BeforeAfterDiffPreview({
   sampleValues,
   availableSources,
   selectedSource,
-  onSelectSource
+  onSelectSource,
+  refreshVersion,
 }: BeforeAfterDiffPreviewProps = {}): React.JSX.Element {
   const { client } = useEngine();
   const [diffs, setDiffs] = useState<Array<{
@@ -52,6 +54,7 @@ export function BeforeAfterDiffPreview({
   const cacheRef = useRef<Record<string, string[]>>({}),
     prevStepsRef = useRef<string |
       null>(null),
+    prevRefreshRef = useRef(refreshVersion),
     reqSeqRef = useRef(0),
     abortRef = useRef<AbortController |
       null>(null);
@@ -197,12 +200,14 @@ export function BeforeAfterDiffPreview({
     if (!client) return;
     const c = new AbortController();
     const stepsChanged = prevStepsRef.current !== null && prevStepsRef.current !== serSteps;
+    const refreshChanged = prevRefreshRef.current !== refreshVersion;
     prevStepsRef.current = serSteps;
+    prevRefreshRef.current = refreshVersion;
     const abortAll = () => { c.abort(); abortRef.current?.abort(); reqSeqRef.current += 1; };
-    if (!stepsChanged) { void fetchPreview(c.signal); return abortAll; }
+    if (!stepsChanged || refreshChanged) { void fetchPreview(c.signal); return abortAll; }
     const t = setTimeout(() => { void fetchPreview(c.signal); }, 250);
     return () => { clearTimeout(t); abortAll(); };
-  }, [client, serSteps, fetchPreview]);
+  }, [client, serSteps, refreshVersion, fetchPreview]);
 
   const changed = diffs.filter((d) => d.changed).length, pct = diffs.length > 0 ? (changed / diffs.length) * 100 : 0;
   const renderVal = (

@@ -33,8 +33,16 @@ def double_metaphone(val: Any) -> list[str] | None:
         return []
     from doublemetaphone import doublemetaphone as _dm
 
-    p, a = _dm(s)
-    return [] if not p else ([p] if a in ("", p) else [p, a])
+    prim, alt = list[str](), list[str]()
+    for w in s.split():
+        p, a = _dm(w)
+        if p:
+            prim.append(p)
+            alt.append(a or p)
+    if not prim:
+        return []
+    p_str, a_str = " ".join(prim), " ".join(alt)
+    return [p_str] if a_str == p_str else [p_str, a_str]
 
 
 def soundex(val: str | None) -> str | None:

@@ -40,6 +40,7 @@ export function MacroStepChain(): React.JSX.Element {
   const [previewSource, setPreviewSource] = useState('');
   const [sourceFilter, setSourceFilter] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [libraryVersion, setLibraryVersion] = useState(0);
   const [isRunning, setIsRunning] = useState(false);
   const runningRef = useRef(false);
   const {
@@ -398,6 +399,7 @@ export function MacroStepChain(): React.JSX.Element {
                     syncMacros(targetColumn, next);
                     showToast.info('Removed macro step.');
                   }}
+                  onLibraryChange={() => setLibraryVersion((v) => v + 1)}
                 />
               )}
             />
@@ -413,6 +415,7 @@ export function MacroStepChain(): React.JSX.Element {
             column={activeInputCol}
             outputColumn={isDerivedTarget ? targetColumn : `${activeInputCol || 'name'}_norm`}
             steps={steps.filter((s) => s.enabled).map((s) => ({ type: s.stepType, params: s.params }))}
+            refreshVersion={libraryVersion}
             {...(activeColSources.length > 0 ? { availableSources: activeColSources } : {})}
             {...(effectivePreviewSource ? { selectedSource: effectivePreviewSource } : {})}
             onSelectSource={setPreviewSource}

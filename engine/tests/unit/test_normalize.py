@@ -257,7 +257,7 @@ def test_distinct_values_evaluation_sql_injection_and_phonetics(
         )
     )
     norm_con.execute(sql_dm)
-    assert norm_con.execute("SELECT nd FROM norm_co WHERE __row = 1").fetchone() == (["AKMKRP"],)
+    assert norm_con.execute("SELECT nd FROM norm_co WHERE __row = 1").fetchone() == (["AKM KRP"],)
 
     sql_low_card = MacroCompiler.compile_table_materialization_sql(
         "co", [_macro("ml", "L", "name", "nl", ["lower"])], ["__row", "name"], distinct_ratios={"name": 0.15}
@@ -2527,3 +2527,61 @@ def test_runner_materialize_source_norm_and_target_resolution_edges(
     run_normalize_job(JobContext("j_rn_dd", "normalize", {"source_name": "ma"}, st, threading.Event()))
     assert con.execute("SELECT org_rt FROM norm_ma").fetchone() == ([],)
     assert con.execute("SELECT org_rt FROM norm_mb").fetchone() == ([],)
+
+
+def test_multiword_double_metaphone_sql_macro_and_pyarrow_fallback(
+    norm_con: duckdb.DuckDBPyConnection, temp_project_store: ProjectStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify fuse_double_metaphone SQL macro, return_mode='primary', and PyArrow fallback when macro is absent."""
+    bare = duckdb.connect(":memory:")
+    try:
+        register_sql_macros(bare)
+        assert "double_metaphone" in norm_pa._pyarrow_ops_for_cursor(bare)
+    finally:
+        bare.close()
+
+    monkeypatch.setattr(norm_pa, "_has_duckdb_fn", lambda _cur, name: name == "double_metaphone")
+    assert "double_metaphone" in norm_pa._pyarrow_ops_for_cursor(norm_con)
+    monkeypatch.setattr(norm_pa, "_has_duckdb_fn", lambda _cur, _name: True)
+    assert "double_metaphone" not in norm_pa._pyarrow_ops_for_cursor(norm_con)
+    monkeypatch.undo()
+
+    samples = ("John Smith", "Acme Corp", "Mary Jane Watson", "John   Smith", "John 123 Smith", "12345", None)
+    vals_sql = ", ".join(f"({i + 1}, {norm_compiler.escape_literal(v)})" for i, v in enumerate(samples))
+    macros = [
+        _macro("m_dm_arr", "DMArray", "name", "name_dm", ["double_metaphone"]),
+        MacroDefinition(
+            id="m_dm_prim",
+            name="DMPrimary",
+            input_column="name",
+            output_column="name_dm_prim",
+            steps=[MacroStep(type="double_metaphone", params={"return_mode": "primary"})],
+        ),
+    ]
+    expected = [
+        (["JN SM0", "AN XMT"], "JN SM0"),
+        (["AKM KRP"], "AKM KRP"),
+        (["MR JN ATSN", "MR AN FTSN"], "MR JN ATSN"),
+        (["JN SM0", "AN XMT"], "JN SM0"),
+        (["JN SM0", "AN XMT"], "JN SM0"),
+        ([], None),
+        (None, None),
+    ]
+
+    norm_con.execute(f"CREATE TABLE src_mwdm (__row INT, name VARCHAR); INSERT INTO src_mwdm VALUES {vals_sql};")
+    assert materialize_source_norm(temp_project_store, norm_con, "mwdm", macros) == len(samples)
+    assert norm_con.execute("SELECT name_dm, name_dm_prim FROM norm_mwdm ORDER BY __row").fetchall() == expected
+
+    no_macro_con = duckdb.connect(":memory:")
+    try:
+        register_phonetic_udfs(no_macro_con)
+        assert "double_metaphone" in norm_pa._pyarrow_ops_for_cursor(no_macro_con)
+        no_macro_con.execute(
+            f"CREATE TABLE src_mwdm_pa (__row INT, name VARCHAR); INSERT INTO src_mwdm_pa VALUES {vals_sql};"
+        )
+        assert materialize_source_norm(temp_project_store, no_macro_con, "mwdm_pa", macros) == len(samples)
+        assert (
+            no_macro_con.execute("SELECT name_dm, name_dm_prim FROM norm_mwdm_pa ORDER BY __row").fetchall() == expected
+        )
+    finally:
+        no_macro_con.close()

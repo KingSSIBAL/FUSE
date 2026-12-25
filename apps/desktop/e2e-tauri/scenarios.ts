@@ -393,7 +393,7 @@ export async function runScenarioWorkspaceCreateIngestRestart(
   log('[E2E] Scenario 1: creating WebDriver session 1...');
   const session1 = await ctx.client.createSession({ application: ctx.exePath });
   log(`[E2E] Scenario 1: session 1 created (${session1})`);
-  let firstPid = 0;
+  let firstPid: number;
   try {
     await waitForAppPageReady(ctx.client, session1);
 

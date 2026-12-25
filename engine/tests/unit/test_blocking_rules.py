@@ -6,6 +6,7 @@ import hashlib
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
+import duckdb
 import pytest
 import splink.blocking_rule_library as brl
 import splink.comparison_library as cl
@@ -38,13 +39,13 @@ from fused_engine.blocking import (
 from fused_engine.schemas import BlockingAnalysisRequest, BlockingRule
 from fused_engine.splink_layer.predict import create_splink_linker
 from fused_engine.splink_layer.settings import compile_settings_dict, create_custom_blocking_rule
+from fused_engine.sqlutil import register_sql_macros
 from fused_engine.storage.models import BlockingCache
-from fused_engine.storage.store import ProjectStore
+from fused_engine.storage.store import ProjectStore, register_phonetic_udfs
 
 if TYPE_CHECKING:
     from pathlib import Path
 
-    import duckdb
     from httpx import AsyncClient
 
 _HOSTILE_BLOCKING_SQL = (
@@ -712,3 +713,30 @@ def test_rules_uid_resolution_and_normalization_edges(ephemeral_duckdb_con: duck
         "rule_1",
         "rule_2",
     ]
+
+
+def test_fuse_double_metaphone_blocking_validation_and_join_on() -> None:
+    """Verify fuse_double_metaphone blocking rule passes AST validation and executes cleanly in JOIN ON and count_comparisons."""
+    rule_sql = (
+        'fuse_double_metaphone(CAST(l."name" AS VARCHAR))[1] = fuse_double_metaphone(CAST(r."name" AS VARCHAR))[1]'
+    )
+    validated = validate_blocking_sql(rule_sql)
+    assert "fuse_double_metaphone" in validated.lower()
+
+    con = duckdb.connect(":memory:")
+    try:
+        register_phonetic_udfs(con)
+        register_sql_macros(con)
+        con.execute(
+            "CREATE TABLE dm_blk (unique_id INT, name VARCHAR); "
+            "INSERT INTO dm_blk VALUES (1, 'John Smith'), (2, 'Jon Smyth'), (3, 'Acme Corp'), (4, 'Akme Korp'), (5, 'Mary Jane Watson'), (6, '12345'), (7, NULL);"
+        )
+        pairs = con.execute(
+            f"SELECT l.unique_id, r.unique_id FROM dm_blk l JOIN dm_blk r ON {validated} AND l.unique_id < r.unique_id ORDER BY 1, 2"
+        ).fetchall()
+        assert pairs == [(1, 2), (3, 4)]
+
+        counts = count_comparisons(con, "dm_blk", [validated], link_type="dedupe_only")
+        assert [(c.rule_id, c.pair_count, c.cumulative_pair_count) for c in counts] == [("rule_1", 2, 2)]
+    finally:
+        con.close()

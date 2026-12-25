@@ -20,7 +20,7 @@
     "ci:fast": "uv run --directory engine just --justfile ../Justfile fast",
     "install-hooks": "powershell -ExecutionPolicy Bypass -File ./scripts/install_hooks.ps1"
   },
-  "packageManager": "pnpm@12.4.1",
+  "packageManager": "pnpm@12.30.1",
   "engines": {
     "node": ">=22.0.0",
     "pnpm": ">=10.0.0"

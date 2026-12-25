@@ -23,11 +23,16 @@ use tauri::{Listener, Manager};
 
 fn is_python_pid_alive(py: &Path, pid: u32) -> Result<bool, Box<dyn std::error::Error>> {
     let script = [
-        "import psutil, sys",
+        "import os, psutil, sys",
         "pid = int(sys.argv[1])",
         "try:",
         "    proc = psutil.Process(pid)",
-        "    alive = proc.status() != psutil.STATUS_ZOMBIE and 'python' in proc.name().lower()",
+        "    alive = (",
+        "        pid != os.getpid()",
+        "        and proc.status() != psutil.STATUS_ZOMBIE",
+        "        and 'python' in proc.name().lower()",
+        "        and any('fused_engine' in a for a in proc.cmdline())",
+        "    )",
         "except psutil.Error:",
         "    alive = False",
         "sys.exit(0 if alive else 1)",
