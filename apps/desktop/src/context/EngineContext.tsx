@@ -132,7 +132,7 @@ export const EngineProvider: React.FC<EngineProviderProps> = ({ children }) => {
         try {
           const restartRes = await bindings.commands.restartEngine();
           if (!mountedRef.current || seq !== restartSeqRef.current) return;
-          if (restartRes.status === 'error') throw new Error(restartRes.error);
+          if (restartRes.status === 'error') throw new Error(restartRes.error, { cause: probeErr });
           resolved = toEndpoint(restartRes.data);
           lastHandledEndpointKeyRef.current = endpointKey(resolved);
         } finally {

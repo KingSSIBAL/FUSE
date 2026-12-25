@@ -150,7 +150,7 @@ export function DataGrid<TData extends Record<string, unknown>>(props: DataGridP
     >
       {row.getVisibleCells().map((cell) => {
         const isNum = (cell.column.columnDef.meta as { isNumeric?: boolean } | undefined)?.isNumeric;
-        let content: React.ReactNode = null;
+        let content: React.ReactNode;
         try { content = flexRender(cell.column.columnDef.cell, cell.getContext()); } catch { content = null; }
         return <Table.Td
           key={cell.id}

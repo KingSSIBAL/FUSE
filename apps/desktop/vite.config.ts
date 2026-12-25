@@ -48,13 +48,21 @@ export default defineConfig({
   envPrefix: ['VITE_', 'TAURI_'],
   build: {
     target: 'chrome105',
-    minify: !process.env.TAURI_ENV_DEBUG ? 'esbuild' : false,
+    minify: !process.env.TAURI_ENV_DEBUG,
     sourcemap: !!process.env.TAURI_ENV_DEBUG,
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks(id: string) {
-          if (!id.includes('node_modules') || /\.css($|\?)/.test(id)) return undefined;
-          return CHUNKS.find(([m]) => (typeof m === 'string' ? id.includes(m) : m.test(id)))?.[1];
+        codeSplitting: {
+          includeDependenciesRecursively: false,
+          groups: [
+            {
+              debugName: 'vendor-chunks',
+              name(id: string) {
+                if (!id.includes('node_modules') || /\.css($|\?)/.test(id)) return undefined;
+                return CHUNKS.find(([m]) => (typeof m === 'string' ? id.includes(m) : m.test(id)))?.[1];
+              },
+            },
+          ],
         },
       },
     },
