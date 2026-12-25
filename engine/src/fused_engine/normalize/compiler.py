@@ -157,7 +157,7 @@ def _mk_fn(k: str) -> Callable[[str, dict[str, Any]], str]:
     return lambda e, p: _g1(k, e, p)
 
 
-_PH, _DM = "fuse_phone_e164(CAST({} AS VARCHAR), {})", "double_metaphone({}){}"
+_PH, _DM = "fuse_phone_e164(CAST({} AS VARCHAR), {})", "fuse_double_metaphone({}){}"
 _EM = "REGEXP_REPLACE(LOWER(TRIM({})), '\\+[^@]+@', '@')"
 _REM = "trim collapse_whitespace regex_replace regex_extract date_iso token_sort null_if custom_sql"
 STEP_REGISTRY: dict[str, Callable[[str, dict[str, Any]], str]] = {

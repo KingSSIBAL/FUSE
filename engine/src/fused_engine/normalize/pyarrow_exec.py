@@ -59,6 +59,8 @@ def _has_duckdb_fn(cur: Any, name: str) -> bool:
 
 def _pyarrow_ops_for_cursor(cur: Any) -> frozenset[str]:
     missing = {op for op in _PYARROW_FALLBACK_OPS if not _has_duckdb_fn(cur, op)}
+    if not _has_duckdb_fn(cur, "fuse_double_metaphone"):
+        missing.add("double_metaphone")
     return _PYARROW_ALWAYS_OPS | missing
 
 

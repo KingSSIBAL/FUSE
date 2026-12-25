@@ -2320,3 +2320,25 @@ def test_w1b_lazy_duckdb_hydration_and_sqlite_uow_no_deadlock(tmp_path: Path) ->
         finally:
             if not st.is_closed:
                 st.close()
+
+
+@pytest.mark.parametrize(
+    ("raw_val", "expected"),
+    [
+        (None, None),
+        ("", []),
+        ("   ", []),
+        ("12345", []),
+        (12345, []),
+        ("Ada", ["AT"]),
+        ("Smith", ["SM0", "XMT"]),
+        ("John Smith", ["JN SM0", "AN XMT"]),
+        ("Acme Corp", ["AKM KRP"]),
+        ("Mary Jane Watson", ["MR JN ATSN", "MR AN FTSN"]),
+        ("John   Smith", ["JN SM0", "AN XMT"]),
+        ("John 123 Smith", ["JN SM0", "AN XMT"]),
+    ],
+)
+def test_double_metaphone_multiword_and_edge_cases(raw_val: Any, expected: list[str] | None) -> None:
+    """Verify udfs.double_metaphone encodes each word independently while keeping single-word and empty/None behavior identical."""
+    assert udfs_mod.double_metaphone(raw_val) == expected
