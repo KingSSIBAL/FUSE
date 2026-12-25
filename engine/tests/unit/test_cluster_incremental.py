@@ -4662,14 +4662,25 @@ def test_prop_incremental_correlation_clustering_differential_oracle_and_cfg_for
                     n_iterations=2,
                     seed=42,
                 )
-                # Build batch oracle over base + x0 with identical edges & config
-                con.execute("CREATE TABLE full_n AS SELECT unique_id FROM base_n UNION ALL SELECT 'x0'")
-                con.execute("CREATE TABLE full_e AS SELECT * FROM scored_pairs")
-                con.executemany("INSERT INTO full_e VALUES ('x0', ?, ?)", inc_links)
+                base_cid = {
+                    str(u): str(c) for c, u in con.execute("SELECT cluster_id, unique_id FROM clusters").fetchall()
+                }
+                touched_cids = {base_cid[t] for t, w in inc_links if w >= 0.0}
+                touched_base = {u for u, c in base_cid.items() if c in touched_cids}
+                touched_set = touched_base | {"x0"}
+
+                # Build batch oracle over the induced subgraph of touched clusters + x0
+                con.execute("CREATE TABLE sub_n (unique_id VARCHAR)")
+                con.executemany("INSERT INTO sub_n VALUES (?)", [(u,) for u in sorted(touched_set)])
+                sub_edges = [(u, v, w) for u, v, w in base_edges if u in touched_base and v in touched_base] + [
+                    ("x0", t, w) for t, w in inc_links if t in touched_base
+                ]
+                con.execute("CREATE TABLE sub_e (unique_id_l VARCHAR, unique_id_r VARCHAR, match_weight DOUBLE)")
+                con.executemany("INSERT INTO sub_e VALUES (?, ?, ?)", sub_edges)
                 cluster_correlation_leiden(
                     con,
-                    "full_n",
-                    "full_e",
+                    "sub_n",
+                    "sub_e",
                     output_table="batch_clusters",
                     threshold_match_weight=0.0,
                     resolution=resolution,
@@ -4699,17 +4710,15 @@ def test_prop_incremental_correlation_clustering_differential_oracle_and_cfg_for
                     method="correlation_clustering",
                 )
                 if not res_inc["bridges_queued"]:
-                    inc_part = _partition_sets(
-                        {
-                            str(u): str(c)
-                            for c, u in con.execute("SELECT cluster_id, unique_id FROM clusters").fetchall()
-                        }
-                    )
-                    # Untouched b3 may stay separate if not connected above threshold; compare partition on touched nodes
-                    touched_set = {"b0", "b1", "b2", "x0"}
-                    inc_proj = {frozenset(g & touched_set) for g in inc_part if g & touched_set}
-                    batch_proj = {frozenset(g & touched_set) for g in batch_part if g & touched_set}
-                    assert inc_proj == batch_proj
+                    inc_cid = {
+                        str(u): str(c) for c, u in con.execute("SELECT cluster_id, unique_id FROM clusters").fetchall()
+                    }
+                    inc_part = _partition_sets({u: c for u, c in inc_cid.items() if u in touched_set})
+                    assert inc_part == batch_part
+                    untouched_base = set(base_cid) - touched_base
+                    touched_new_cids = {inc_cid[u] for u in touched_set}
+                    assert {u: inc_cid[u] for u in untouched_base} == {u: base_cid[u] for u in untouched_base}
+                    assert all(inc_cid[u] not in touched_new_cids for u in untouched_base)
             finally:
                 con.close()
 
